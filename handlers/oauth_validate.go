@@ -1,0 +1,126 @@
+package handlers
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"archive-go/config"
+)
+
+const googleTokenURL = "https://oauth2.googleapis.com/token"
+
+// oauthCheck is one automatic check reported to the setup wizard.
+type oauthCheck struct {
+	Name    string `json:"name"`
+	OK      bool   `json:"ok"`
+	Message string `json:"message"`
+}
+
+// oauthValidateResponse is the POST /api/admin/oauth/validate payload. It never
+// includes the client secret.
+type oauthValidateResponse struct {
+	Valid  bool         `json:"valid"`
+	Checks []oauthCheck `json:"checks"`
+}
+
+// ValidateOAuth mirrors the setup wizard's credential check: format checks
+// plus a live probe against Google's token endpoint. It never stores anything
+// and never returns the client secret.
+func ValidateOAuth(cfg *config.Config) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, ok := parseTextBody(cfg, w, r)
+		if !ok {
+			return
+		}
+
+		clientID := strings.TrimSpace(body["client_id"])
+		clientSecret := body["client_secret"]
+		redirectURI := strings.TrimSpace(body["redirect_uri"])
+
+		checks := make([]oauthCheck, 0, 4)
+		add := func(name string, ok bool, message string) {
+			checks = append(checks, oauthCheck{Name: name, OK: ok, Message: message})
+		}
+
+		idOK := clientID != "" && strings.HasSuffix(clientID, ".apps.googleusercontent.com") && len(clientID) <= 512
+		if idOK {
+			add("client_id_format", true, "Client ID looks like a Google OAuth client ID.")
+		} else {
+			add("client_id_format", false, "Client ID must end with .apps.googleusercontent.com.")
+		}
+
+		secretOK := clientSecret != "" && len(clientSecret) <= 256
+		if secretOK {
+			add("client_secret_format", true, "Client secret is present.")
+		} else {
+			add("client_secret_format", false, "Client secret is required (max 256 characters).")
+		}
+
+		uriOK := redirectURI != "" && validRedirectURI(redirectURI)
+		if uriOK {
+			add("redirect_uri_format", true, "Redirect URI is a valid HTTPS address.")
+		} else {
+			add("redirect_uri_format", false, "Redirect URI must be a valid HTTPS address (http is allowed only for localhost).")
+		}
+
+		valid := idOK && secretOK && uriOK
+		if valid {
+			probeOK, probeMsg := probeGoogleCredentials(clientID, clientSecret, redirectURI)
+			add("google_credentials", probeOK, probeMsg)
+			valid = probeOK
+		} else {
+			add("google_credentials", false, "Skipped because the format checks failed.")
+		}
+
+		writeJSON(w, http.StatusOK, oauthValidateResponse{Valid: valid, Checks: checks})
+	})
+}
+
+// probeGoogleCredentials asks Google's token endpoint whether the client
+// credentials work. It sends an authorization_code request with a bogus code:
+// Google authenticates the client first, so invalid_client means the
+// credentials are wrong, while invalid_grant means they are valid and only the
+// fake code was rejected. The probe is a single request and stores nothing.
+func probeGoogleCredentials(clientID, clientSecret, redirectURI string) (bool, string) {
+	form := url.Values{}
+	form.Set("grant_type", "authorization_code")
+	form.Set("code", "archive-go-setup-validation")
+	form.Set("redirect_uri", redirectURI)
+	form.Set("client_id", clientID)
+	form.Set("client_secret", clientSecret)
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Post(googleTokenURL, "application/x-www-form-urlencoded", strings.NewReader(form.Encode()))
+	if err != nil {
+		return false, "Could not reach Google: " + err.Error()
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+
+	var parsed struct {
+		Error       string `json:"error"`
+		Description string `json:"error_description"`
+	}
+	_ = json.Unmarshal(data, &parsed)
+
+	switch parsed.Error {
+	case "":
+		return true, "Google accepted the client credentials."
+	case "invalid_grant":
+		return true, "Google accepted the client credentials (the test code was rejected as expected)."
+	case "invalid_client":
+		return false, "Google rejected the client ID or client secret."
+	case "redirect_uri_mismatch":
+		return false, "Google accepted the credentials but the redirect URI is not registered for this client."
+	case "unauthorized_client":
+		return false, "This client ID is not a Web application client."
+	case "invalid_request":
+		return false, "Google rejected the request: " + parsed.Description
+	default:
+		return false, "Google rejected the credentials: " + parsed.Error
+	}
+}

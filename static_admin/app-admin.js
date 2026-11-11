@@ -237,13 +237,14 @@ function bindGlassModalChrome() {
   cancelBtn?.addEventListener("click", () => resolveConfirm(false));
   okBtn?.addEventListener("click", () => resolveConfirm(true));
 
-  ["auth-modal", "folder-modal", "rename-modal", "move-modal", "confirm-modal", "settings-modal"].forEach((id) => {
+  ["auth-modal", "folder-modal", "rename-modal", "move-modal", "confirm-modal", "settings-modal", "oauth-wizard-modal"].forEach((id) => {
     const modal = document.getElementById(id);
     modal?.addEventListener("click", (e) => {
       if (e.target !== modal) return;
       if (id === "confirm-modal") resolveConfirm(false);
       else if (id === "folder-modal") closeFolderModal();
       else if (id === "settings-modal") closeSettingsModal();
+      else if (id === "oauth-wizard-modal") closeGlassModal("oauth-wizard-modal");
       else if (id === "rename-modal") closeRenameModal();
       else if (id === "move-modal") closeMoveModal();
       else closeGlassModal(id);
@@ -270,6 +271,7 @@ function bindGlassModalChrome() {
     if (activeGlassModalId === "confirm-modal") resolveConfirm(false);
     else if (activeGlassModalId === "folder-modal") closeFolderModal();
     else if (activeGlassModalId === "settings-modal") closeSettingsModal();
+    else if (activeGlassModalId === "oauth-wizard-modal") closeGlassModal("oauth-wizard-modal");
     else if (activeGlassModalId === "rename-modal") closeRenameModal();
     else if (activeGlassModalId === "move-modal") closeMoveModal();
     else if (activeGlassModalId === "auth-modal") closeGlassModal("auth-modal");
@@ -298,6 +300,27 @@ function bindUiHandlers() {
   document.getElementById("settings-btn")?.addEventListener("click", openSettingsModal);
   document.getElementById("settings-form")?.addEventListener("submit", handleSaveSettings);
   document.getElementById("settings-cancel-btn")?.addEventListener("click", closeSettingsModal);
+  document.getElementById("launch-wizard-btn")?.addEventListener("click", () => {
+    closeSettingsModal();
+    openWizard();
+  });
+  document.getElementById("oauth-setup-btn")?.addEventListener("click", openWizard);
+
+  document.getElementById("wizard-cancel-1")?.addEventListener("click", () => closeGlassModal("oauth-wizard-modal"));
+  document.getElementById("wizard-prepare-check")?.addEventListener("change", (e) => {
+    document.getElementById("wizard-next-1").disabled = !e.target.checked;
+  });
+  document.getElementById("wizard-next-1")?.addEventListener("click", () => goWizardStep(2));
+  document.getElementById("wizard-back-2")?.addEventListener("click", () => goWizardStep(1));
+  document.getElementById("wizard-validate-btn")?.addEventListener("click", validateWizardCredentials);
+  document.getElementById("wizard-back-3")?.addEventListener("click", () => goWizardStep(2));
+  document.getElementById("wizard-save-btn")?.addEventListener("click", saveWizardCredentials);
+  document.getElementById("wizard-finish-btn")?.addEventListener("click", () => closeGlassModal("oauth-wizard-modal"));
+  document.getElementById("wizard-test-btn")?.addEventListener("click", () => {
+    closeGlassModal("oauth-wizard-modal");
+    connectGoogleDrive();
+  });
+  document.getElementById("wizard-copy-redirect")?.addEventListener("click", copyWizardRedirect);
 
   document.querySelectorAll("[data-tab]").forEach((btn) => {
     btn.addEventListener("click", () => switchMainTab(btn.dataset.tab));
@@ -1238,6 +1261,200 @@ function connectGoogleDrive() {
     if (data.url) window.open(data.url, "_blank");
     else showSuccessModal("Failed to start Google Drive connection.", true);
   }).catch(() => showSuccessModal("Failed to start Google Drive connection.", true));
+}
+
+const WIZARD_STEP_COUNT = 4;
+let wizardStep = 1;
+
+function suggestedRedirectURI() {
+  return window.location.origin + "/api/auth/google/callback";
+}
+
+async function openWizard() {
+  if (!authToken) return;
+  wizardStep = 1;
+  renderWizardStep();
+
+  const suggestion = suggestedRedirectURI();
+  const suggestionEl = document.getElementById("wizard-redirect-suggestion");
+  if (suggestionEl) suggestionEl.textContent = suggestion;
+  document.getElementById("wizard-redirect-uri").value = suggestion;
+  document.getElementById("wizard-client-id").value = "";
+  document.getElementById("wizard-client-secret").value = "";
+  document.getElementById("wizard-prepare-check").checked = false;
+  document.getElementById("wizard-next-1").disabled = true;
+  document.getElementById("wizard-save-btn").disabled = true;
+  document.getElementById("wizard-validation-results").replaceChildren();
+  const validateBtn = document.getElementById("wizard-validate-btn");
+  validateBtn.disabled = false;
+  validateBtn.textContent = "Validate credentials";
+
+  openGlassModal("oauth-wizard-modal");
+
+  // Prefill credentials already stored so a re-run does not start blank.
+  try {
+    const res = await fetch(AUTH_URL + "/api/admin/settings", {
+      headers: { Authorization: "Bearer " + authToken }
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.client_id) document.getElementById("wizard-client-id").value = data.client_id;
+      if (data.redirect_uri) {
+        document.getElementById("wizard-redirect-uri").value = data.redirect_uri;
+        if (suggestionEl) suggestionEl.textContent = data.redirect_uri;
+      }
+    }
+  } catch (error) {
+    // Prefill is best-effort; the wizard works without it.
+  }
+}
+
+function goWizardStep(step) {
+  wizardStep = Math.min(Math.max(step, 1), WIZARD_STEP_COUNT);
+  renderWizardStep();
+}
+
+function renderWizardStep() {
+  document.querySelectorAll("#wizard-steps .wizard-step").forEach((el) => {
+    const n = Number(el.dataset.step);
+    el.classList.toggle("is-active", n === wizardStep);
+    el.classList.toggle("is-done", n < wizardStep);
+  });
+  for (let i = 1; i <= WIZARD_STEP_COUNT; i++) {
+    document.getElementById("wizard-pane-" + i)?.classList.toggle("hidden", i !== wizardStep);
+  }
+}
+
+function createWizardResultRow(ok, message) {
+  const row = document.createElement("div");
+  row.className = "wizard-result-row " + (ok ? "is-ok" : "is-fail");
+  const mark = document.createElement("span");
+  mark.className = "wizard-result-mark";
+  mark.setAttribute("aria-hidden", "true");
+  mark.textContent = ok ? "✓" : "!";
+  const body = document.createElement("div");
+  body.className = "wizard-result-body";
+  const title = document.createElement("strong");
+  title.textContent = ok ? "Passed" : "Failed";
+  const text = document.createElement("span");
+  text.textContent = message;
+  body.append(title, text);
+  row.append(mark, body);
+  return row;
+}
+
+async function validateWizardCredentials() {
+  const btn = document.getElementById("wizard-validate-btn");
+  const results = document.getElementById("wizard-validation-results");
+  const saveBtn = document.getElementById("wizard-save-btn");
+  const payload = {
+    client_id: document.getElementById("wizard-client-id").value.trim(),
+    client_secret: document.getElementById("wizard-client-secret").value,
+    redirect_uri: document.getElementById("wizard-redirect-uri").value.trim()
+  };
+
+  btn.disabled = true;
+  btn.textContent = "Validating...";
+  saveBtn.disabled = true;
+  results.replaceChildren(createArchiveState("Checking credentials with Google"));
+
+  try {
+    const res = await fetch(AUTH_URL + "/api/admin/oauth/validate", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + authToken,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify(payload)
+    });
+    if (res.status === 401) {
+      clearExpiredSession();
+      throw new Error("Your admin session expired. Sign in again.");
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "Validation failed.");
+
+    results.replaceChildren();
+    (data.checks || []).forEach((check) => {
+      results.appendChild(createWizardResultRow(check.ok, check.message));
+    });
+    saveBtn.disabled = !data.valid;
+    goWizardStep(3);
+    if (!data.valid) {
+      toast("Credential validation failed. Review the checks above.", "error");
+    }
+  } catch (err) {
+    results.replaceChildren();
+    results.appendChild(createWizardResultRow(false, err.message || "Validation failed."));
+    saveBtn.disabled = true;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Validate credentials";
+  }
+}
+
+async function saveWizardCredentials() {
+  const btn = document.getElementById("wizard-save-btn");
+  const payload = {
+    client_id: document.getElementById("wizard-client-id").value.trim(),
+    client_secret: document.getElementById("wizard-client-secret").value,
+    redirect_uri: document.getElementById("wizard-redirect-uri").value.trim()
+  };
+
+  btn.disabled = true;
+  btn.textContent = "Saving...";
+  try {
+    const res = await fetch(AUTH_URL + "/api/admin/oauth/credentials", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + authToken,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify(payload)
+    });
+    if (res.status === 401) {
+      clearExpiredSession();
+      throw new Error("Your admin session expired. Sign in again.");
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "Failed to save credentials.");
+    toast("Google OAuth credentials saved.");
+    goWizardStep(4);
+  } catch (err) {
+    toast(err.message || "Failed to save credentials.", "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Save credentials";
+  }
+}
+
+function copyWizardRedirect() {
+  const value = document.getElementById("wizard-redirect-suggestion")?.textContent || "";
+  if (!value) return;
+  const btn = document.getElementById("wizard-copy-redirect");
+  const done = () => {
+    if (!btn) return;
+    btn.textContent = "Copied";
+    setTimeout(() => { btn.textContent = "Copy"; }, 1600);
+  };
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(value).then(done).catch(() => fallbackCopyText(value, done));
+  } else {
+    fallbackCopyText(value, done);
+  }
+}
+
+function fallbackCopyText(value, done) {
+  const ta = document.createElement("textarea");
+  ta.value = value;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand("copy"); } catch (error) { /* ignore */ }
+  ta.remove();
+  done();
 }
 
 async function removeStorageAccount(email, button) {

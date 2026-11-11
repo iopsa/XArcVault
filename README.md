@@ -44,9 +44,12 @@ optionally restrict it to the domain only.
 - **Settings panel** — change the root folder, per-account quota, admin
   username/password, Google OAuth credentials, and endpoints from a form,
   **live without a restart**, saved automatically to the config file.
+- **Guided OAuth setup** — the built-in wizard walks you through creating your
+  own Google Cloud OAuth client, checks the format, and validates the
+  credentials against Google before saving.
 - **Secure login** — JWT token (120-minute expiry) + login attempt throttling.
-- **Encrypted token storage** — OAuth access/refresh tokens are sealed with
-  AES-256-GCM before they are written to `credentials/oauth_tokens.json`.
+- **Encrypted secret storage** — OAuth access/refresh tokens and the Google
+  client secret are sealed with AES-256-GCM before they are written to disk.
 - **Safer OAuth flow** — PKCE (S256) plus a state cookie, and Google grants are
   revoked when an account is disconnected.
 - **Flexible access** — open the panel from a domain host or localhost, and
@@ -93,6 +96,11 @@ optionally restrict it to the domain only.
 
 > The OAuth client lets the **Connect Drive** button request access to your
 > Google accounts. You only need to do this **once**.
+
+> **Shortcut:** after installing, open the panel and click **OAuth setup** — the
+> wizard shows these steps in the browser, prefills the redirect URI, and
+> validates the credentials against Google before saving. The manual steps below
+> are still useful if you prefer the console directly.
 
 1. Open [console.cloud.google.com](https://console.cloud.google.com) and create
    a new project (e.g. `archive`), or use an existing one.
@@ -300,6 +308,9 @@ are saved automatically to `oauth_config.json` (with a `.bak` backup).
 | Backend URL | Optional nginx proxy for uploads/downloads. Leave empty to use this page's origin. |
 | Auth URL | Leave empty to use this page's origin. |
 
+Click **Launch setup wizard** (under the Google OAuth group) to create or
+replace the OAuth client with guided steps and automatic validation.
+
 After saving, the page reloads automatically **only if** the backend/auth URL
 or the admin username changed.
 
@@ -326,6 +337,8 @@ Known environment variables: `PORT`, `APP_DOMAIN`, `ADMIN_DOMAIN_ONLY`,
 | Login always rejected | Make sure the password is set (`set-password`), the username matches, and the host is allowed. |
 | Service fails to start | `journalctl -u archive-go -e` — usually a wrong `BASE_DIR` / `CONFIG_PATH`. |
 | Connect Drive button fails / OAuth error | The `redirect_uri` in the config must match the one registered in Google Cloud **exactly** (including `https`). |
+| Wizard: "Google rejected the client ID or client secret" | The pair is wrong, or the client is not a **Web application**. Recreate the OAuth client and re-enter both values. |
+| Wizard: "redirect URI is not registered" | Add the exact redirect URI shown in the wizard to **Authorized redirect URIs** in Google Cloud, then validate again. |
 | Upload fails with "storage full" | Check the **Storage pool** tab; raise the storage cap in Settings or add a Drive account. |
 | Upload too large through a tunnel/proxy | Set **Backend URL** to an nginx host with a larger `client_max_body_size` (see Step 9). |
 | Newly uploaded file does not appear | Wait ~30 seconds (cache) or delete another file in the same folder and reload. |
@@ -338,12 +351,13 @@ Known environment variables: `PORT`, `APP_DOMAIN`, `ADMIN_DOMAIN_ONLY`,
 - `secret_key` is generated automatically on first run. Changing it invalidates
   all active login sessions.
 - `token_encryption_key` is generated automatically on first run and used to
-  encrypt the OAuth tokens stored in `credentials/oauth_tokens.json`
-  (AES-256-GCM, values written as `enc:v1:<base64(nonce+ciphertext)>`).
-  **Keep a backup of it together with the token file** — if the key is lost, the
-  stored tokens can no longer be decrypted and the accounts must be connected
-  again. A legacy plaintext token file is migrated to encrypted form on the
-  first start after the upgrade.
+  encrypt the secrets stored on disk — the OAuth tokens in
+  `credentials/oauth_tokens.json` and the Google `client_secret` in
+  `oauth_config.json` (AES-256-GCM, values written as
+  `enc:v1:<base64(nonce+ciphertext)>`). **Keep a backup of it together with the
+  token file** — if the key is lost, the stored secrets can no longer be
+  decrypted and the accounts must be connected again. Legacy plaintext values
+  are migrated to encrypted form on the first start after the upgrade.
 - OAuth logins use **PKCE (S256)**: the code verifier is held in an HttpOnly
   cookie, so a leaked authorization code cannot be exchanged without it. The
   OAuth `state` is bound to the same cookie.

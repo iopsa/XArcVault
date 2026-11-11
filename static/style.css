@@ -1384,3 +1384,138 @@ a {
         transition-duration: 0.01ms !important;
     }
 }
+
+/* Guided Google OAuth setup wizard */
+.wizard-steps {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    margin: 0 0 1.5rem;
+    border-bottom: 1px solid var(--line);
+    padding-bottom: 1rem;
+}
+
+.wizard-step {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    color: var(--ink-dim);
+    font: 500 0.62rem var(--font-mono);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+}
+
+.wizard-step span {
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border: 1px solid var(--line-strong);
+    border-radius: 50%;
+    color: var(--ink-mid);
+    font: 600 0.62rem var(--font-mono);
+}
+
+.wizard-step.is-active {
+    color: var(--ink-bright);
+}
+
+.wizard-step.is-active span {
+    border-color: var(--ink);
+    background: var(--ink);
+    color: var(--paper);
+}
+
+.wizard-step.is-done span {
+    border-color: var(--success);
+    color: var(--success);
+}
+
+.wizard-lead {
+    margin: 0 0 1rem;
+    color: var(--ink-mid);
+    font-size: 0.86rem;
+    line-height: 1.6;
+}
+
+.wizard-list {
+    margin: 0 0 1.25rem;
+    padding-left: 1.25rem;
+    color: var(--ink-mid);
+    font-size: 0.84rem;
+    line-height: 1.7;
+}
+
+.wizard-list li {
+    margin-bottom: 0.5rem;
+}
+
+.wizard-list strong {
+    color: var(--ink-bright);
+    font-weight: 600;
+}
+
+.wizard-list code {
+    padding: 0.1rem 0.3rem;
+    border: 1px solid var(--line);
+    background: var(--paper);
+    color: var(--ink-bright);
+    font: 500 0.78rem var(--font-mono);
+    word-break: break-all;
+}
+
+.wizard-redirect {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-top: 0.4rem;
+}
+
+.wizard-redirect code {
+    flex: 1;
+}
+
+.wizard-results {
+    display: grid;
+    gap: 0.5rem;
+    margin-bottom: 0.5rem;
+}
+
+.wizard-result-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.7rem;
+    padding: 0.7rem 0.8rem;
+    border: 1px solid var(--line);
+    border-left: 2px solid var(--danger);
+    background: var(--paper);
+}
+
+.wizard-result-row.is-ok {
+    border-left-color: var(--success);
+}
+
+.wizard-result-mark {
+    color: var(--danger);
+    font: 600 0.9rem var(--font-mono);
+    line-height: 1.4;
+}
+
+.wizard-result-row.is-ok .wizard-result-mark {
+    color: var(--success);
+}
+
+.wizard-result-body {
+    display: grid;
+    gap: 0.15rem;
+    color: var(--ink-mid);
+    font-size: 0.82rem;
+    line-height: 1.5;
+}
+
+.wizard-result-body strong {
+    color: var(--ink-bright);
+    font: 600 0.66rem var(--font-mono);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+}
