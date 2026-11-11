@@ -1,4 +1,4 @@
-// Command archive-go is the Go rebuild of /home/archive-index/server.js —
+// Command archive-go is the Go rebuild of the original Node.js server —
 // the Google Drive Pooling Archive Web Manager anti-backend.
 package main
 

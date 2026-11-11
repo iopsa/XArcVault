@@ -67,7 +67,7 @@ func Load(cfgPath string) (*Config, error) {
 			uploadTmpDir:      "/tmp",
 			port:              defaultString(os.Getenv("PORT"), "3098"),
 			bindAddr:          "127.0.0.1",
-			appDomain:         defaultString(os.Getenv("APP_DOMAIN"), "sindex.my.id"),
+			appDomain:         defaultString(os.Getenv("APP_DOMAIN"), "example.com"),
 		}
 
 		cfg.apiHost = "api." + cfg.appDomain

@@ -1,189 +1,194 @@
 # Archive-GO
 
-**Panel web untuk menjadikan banyak akun Google Drive sebagai satu kolam penyimpanan.**
-*(A web panel that pools many Google Drive accounts into one storage pool.)*
+**A web panel that pools many Google Drive accounts into one storage pool.**
 
-Archive-GO adalah antarmuka administrasi untuk mengelola kumpulan akun Google
-Drive: mengunggah file, menjelajahi isi folder, memantau kuota tiap akun,
-menambah akun lewat login Google, dan menghapus file — semuanya dari satu
-halaman web. Dirakit sebagai **satu binary Go** yang ringan (RAM ±10–20 MB),
-pengganti aplikasi Node.js lama dengan fitur yang sama plus **panel Settings**
-baru untuk mengubah konfigurasi tanpa restart.
+Archive-GO is an administration interface for managing a pool of Google Drive
+accounts: upload files, browse folder contents, monitor per-account quota, add
+accounts via Google login, and delete files — all from a single web page. It is
+built as a **single lightweight Go binary** (RAM ~10–20 MB), a replacement for
+the old Node.js app with the same feature set plus a new **Settings panel** for
+changing configuration without a restart.
 
 ---
 
-## Daftar isi
+## Table of contents
 
-- [Fitur](#fitur)
-- [Yang Anda butuhkan](#yang-anda-butuhkan)
-- [Cara instalasi langkah demi langkah](#cara-instalasi-langkah-demi-langkah)
-- [Panel Settings](#panel-settings)
-- [Perintah CLI](#perintah-cli)
+- [Features](#features)
+- [What you need](#what-you-need)
+- [Step-by-step installation](#step-by-step-installation)
+- [Settings panel](#settings-panel)
+- [CLI commands](#cli-commands)
 - [Troubleshooting](#troubleshooting)
-- [Keamanan](#keamanan)
-- [Arsitektur & pengembangan](#arsitektur--pengembangan)
+- [Security](#security)
+- [Architecture & development](#architecture--development)
 
 ---
 
-## Fitur
+## Features
 
-- **Upload banyak file / seisi folder sekaligus** — file masuk antrian, lalu
-  otomatis dialihkan ke Drive dengan ruang kosong terbanyak.
-- **Penjelajahan folder** — lihat isi folder, masuk/keluar folder, dan unduh
-  file (mendukung *range request*, jadi video bisa di-seek).
-- **Kuota tiap akun** — pantau pemakaian dan batas penyimpanan tiap akun.
-- **Tambah akun Drive lewat Google (OAuth)** — akun yang ditambahkan bisa
-  dilepas kapan saja; file di Drive akun tidak ikut terhapus.
-- **Hapus file** dari pool.
-- **Panel Settings** — ganti root folder, kuota per akun, username/password
-  admin, kredensial Google OAuth, dan URL backend lewat form, **langsung aktif
-  tanpa restart**, tersimpan otomatis ke file konfigurasi.
-- **Login aman** — token JWT (berakhir 120 menit) + pembatasan percobaan login.
-
----
-
-## Yang Anda butuhkan
-
-1. **VPS / server Linux** — Ubuntu 22.04+ atau Debian 12+, RAM minimal 512 MB.
-2. **Domain** — dengan dua *sub-domain* yang diarahkan (DNS A record) ke IP
-   publik VPS Anda:
-   - `upload1.domainanda.com` — untuk panel admin
-   - `api.domainanda.com` — untuk upload/unduh file (oleh nginx)
-3. **Project Google Cloud + OAuth Client** — gratis, dibuat ±5 menit (Lihat
-   [Langkah 2](#langkah-2--buat-oauth-client-di-google-cloud)).
-4. **Satu folder Google Drive** — sebagai "root" tempat semua file archive
-   disimpan (folder pribadi atau *Shared Drive*).
-5. **Go 1.22+** — *atau* cukup unduh binary dari halaman
-   [Releases](https://github.com/x-inu/Archive-GO/releases) (tidak perlu
-   install Go sama sekali).
+- **Multi-file / whole-folder uploads** — files enter a queue, then are
+  automatically routed to the Drive account with the most free space.
+- **Folder browsing** — view folder contents, navigate in and out, and download
+  files (range requests supported, so video seeking works).
+- **Per-account quota** — monitor usage and storage caps for each account.
+- **Add Drive accounts via Google (OAuth)** — accounts can be disconnected at
+  any time; files on the account's Drive are not deleted.
+- **Delete files** from the pool.
+- **Settings panel** — change the root folder, per-account quota, admin
+  username/password, Google OAuth credentials, and backend URLs from a form,
+  **live without a restart**, saved automatically to the config file.
+- **Secure login** — JWT token (120-minute expiry) + login attempt throttling.
 
 ---
 
-## Cara instalasi langkah demi langkah
+## What you need
 
-### Langkah 1 — Siapkan folder root di Google Drive
+1. **A Linux VPS** — Ubuntu 22.04+ or Debian 12+, at least 512 MB RAM.
+2. **A domain** — with DNS A records pointing to your VPS's public IP. You can
+   use the apex domain and any subdomains you like; the examples below use:
+   - `upload1.example.com` — admin panel
+   - `api.example.com` — file upload/download (through nginx)
 
-1. Buka [drive.google.com](https://drive.google.com), buat folder baru
-   (misalnya `Archive`), atau gunakan *Shared Drive* yang sudah ada.
-2. Buka folder itu, lalu salin **ID folder** dari URL:
+   > These hostnames are **optional examples, not requirements**. The app
+   > accepts the apex domain and every subdomain of the domain you configure in
+   > `APP_DOMAIN`; `upload1.` and `api.` are simply the built-in defaults used
+   > for the admin panel and the upload backend.
+3. **A Google Cloud project + OAuth client** — free, takes about 5 minutes (see
+   [Step 2](#step-2--create-an-oauth-client-in-google-cloud)).
+4. **One Google Drive folder** — the "root" where all archived files are stored
+   (a personal folder or a Shared Drive).
+5. **Go 1.22+** — *or* just download the binary from the
+   [Releases](https://github.com/x-inu/Archive-GO/releases) page (no Go
+   installation needed).
+
+---
+
+## Step-by-step installation
+
+### Step 1 — Create the root folder in Google Drive
+
+1. Open [drive.google.com](https://drive.google.com), create a new folder
+   (e.g. `Archive`), or use an existing Shared Drive.
+2. Open the folder and copy the **folder ID** from the URL:
    `https://drive.google.com/drive/folders/`**`1AbCdEfGhIjKlMnOpQrStUvWxYz`**
-   → ID-nya adalah `1AbCdEfGhIjKlMnOpQrStUvWxYz`.
+   → the ID is `1AbCdEfGhIjKlMnOpQrStUvWxYz`.
 
-### Langkah 2 — Buat OAuth Client di Google Cloud
+### Step 2 — Create an OAuth client in Google Cloud
 
-> OAuth Client dipakai agar tombol **Connect Drive** bisa meminta izin ke
-> akun Google Anda. Anda hanya perlu melakukan ini **sekali**.
+> The OAuth client lets the **Connect Drive** button request access to your
+> Google accounts. You only need to do this **once**.
 
-1. Buka [console.cloud.google.com](https://console.cloud.google.com) dan buat
-   project baru (misalnya `archive`), atau pakai project yang sudah ada.
-2. Menu **APIs & Services → Library** → cari **Google Drive API** →
+1. Open [console.cloud.google.com](https://console.cloud.google.com) and create
+   a new project (e.g. `archive`), or use an existing one.
+2. Go to **APIs & Services → Library** → search for **Google Drive API** →
    **Enable**.
-3. Menu **APIs & Services → OAuth consent screen** → pilih **External** →
-   isi nama aplikasi (misalnya `Archive-GO`) dan email Anda → **Save**.
-   - Agar tidak perlu verifikasi Google, biarkan consent screen di mode
-     **Testing** dan tambahkan email-EMAIL akun yang akan dipakai sebagai
-     **test users** (maks. 100 user).
-4. Menu **APIs & Services → Credentials** → **Create Credentials → OAuth
-   client ID** → tipe **Web application**.
-   - **Authorized redirect URI**: isi dengan
-     `https://upload1.domainanda.com/api/auth/google/callback`
-     (sesuaikan domain Anda — harus **persis** sama, termasuk huruf besar/kecil).
-   - Klik **Create** — akan muncul **Client ID** dan **Client Secret**.
-     Salin keduanya.
+3. Go to **APIs & Services → OAuth consent screen** → choose **External** →
+   fill in the app name (e.g. `Archive-GO`) and your email → **Save**.
+   - To avoid Google's verification process, keep the consent screen in
+     **Testing** mode and add the emails of the accounts you will use as
+     **test users** (max 100 users).
+4. Go to **APIs & Services → Credentials** → **Create Credentials → OAuth
+   client ID** → type **Web application**.
+   - **Authorized redirect URI**: enter
+     `https://upload1.example.com/api/auth/google/callback`
+     (adjust to your domain — it must match **exactly**, including
+     upper/lowercase).
+   - Click **Create** — the **Client ID** and **Client Secret** appear. Copy
+     both.
 
-### Langkah 3 — Pasang Archive-GO di VPS
+### Step 3 — Install Archive-GO on the VPS
 
 ```bash
-# Opsi A: dari source (butuh Go 1.22+)
-sudo apt update && sudo apt install -y git golang-go   # contoh untuk Debian/Ubuntu
+# Option A: from source (needs Go 1.22+)
+sudo apt update && sudo apt install -y git golang-go   # example for Debian/Ubuntu
 cd /opt
 sudo git clone https://github.com/x-inu/Archive-GO.git archive-go
 cd archive-go
 go build -o archive-go .
 
-# Opsi B: pakai binary rilis (tanpa install Go)
+# Option B: use the release binary (no Go install)
 cd /opt
 sudo mkdir -p archive-go && cd archive-go
-# unduh Archive-GO_1.0.0_linux_amd64.tar.gz dari halaman Releases, lalu:
+# download Archive-GO_1.0.0_linux_amd64.tar.gz from the Releases page, then:
 sudo tar -xzf ~/Archive-GO_1.0.0_linux_amd64.tar.gz
 sudo chmod +x archive-go
 ```
 
-### Langkah 4 — Buat file konfigurasi
+### Step 4 — Create the config file
 
 ```bash
 cp oauth_config.example.json oauth_config.json
 nano oauth_config.json
 ```
 
-Isi sesuai data Anda:
+Fill in your data:
 
-| Field | Isi dengan |
+| Field | Value |
 |---|---|
-| `root_folder_id` | ID folder dari Langkah 1 |
-| `client_id` | Client ID dari Langkah 2 |
-| `client_secret` | Client Secret dari Langkah 2 |
-| `redirect_uri` | URL redirect yang Anda daftarkan di Langkah 2 |
-| `admin_username` | Username login admin (default `admin`) |
-| `secret_key` | **Biarkan kosong** — otomatis dibuat saat pertama dijalankan |
+| `root_folder_id` | Folder ID from Step 1 |
+| `client_id` | Client ID from Step 2 |
+| `client_secret` | Client Secret from Step 2 |
+| `redirect_uri` | The redirect URL you registered in Step 2 |
+| `admin_username` | Admin login username (default `admin`) |
+| `secret_key` | **Leave empty** — generated automatically on first run |
 
-Field `admin_password_hash` **jangan diisi manual** — gunakan perintah di
-Langkah 5.
+Do **not** fill in `admin_password_hash` manually — use the command in Step 5.
 
-### Langkah 5 — Set password admin
-
-```bash
-./archive-go set-password 'passwordAndaYangKuat'
-```
-
-Perintah ini membuat *hash* password secara otomatis dan menyimpannya ke
-`oauth_config.json` (aman, atomik). Minimal 8 karakter.
-
-### Langkah 6 — Coba jalankan
+### Step 5 — Set the admin password
 
 ```bash
-APP_DOMAIN=domainanda.com ./archive-go
+./archive-go set-password 'yourStrongPassword'
 ```
 
-Sampai muncul baris `GDrive Pooling Admin Backend (Go) running on
-127.0.0.1:3098`. Sekarang coba buka `http://IP_VPS:3098/admin` di browser
-(sementara pakai IP, sebelum nginx dipasang) dan login dengan username +
-password Anda.
+This command creates the password hash automatically and saves it to
+`oauth_config.json` (safe, atomic). Minimum 8 characters.
 
-> Akses panel **harus** lewat host `upload1.domainanda.com` (atau
-> `api.domainanda.com`). Kalau dibuka lewat IP/browser lain, aplikasi
-> menjawab `403 Access denied` — ini pengaman, bukan kerusakan.
+### Step 6 — Try running it
 
-### Langkah 7 — Jadikan service systemd (supaya otomatis nyala)
+```bash
+APP_DOMAIN=example.com ./archive-go
+```
+
+Wait for the line `GDrive Pooling Admin Backend (Go) running on
+127.0.0.1:3098`. Then open `http://VPS_IP:3098/admin` in a browser
+(temporarily via IP, before nginx is set up) and log in with your username +
+password.
+
+> Panel access **must** go through a host under your `APP_DOMAIN` (for example
+> `upload1.example.com` or `api.example.com`, or the apex domain itself). If
+> opened via IP or another domain, the app answers `403 Access denied` — this
+> is a security measure, not a malfunction.
+
+### Step 7 — Run it as a systemd service (so it starts automatically)
 
 ```bash
 sudo cp deploy/archive-go.service /etc/systemd/system/archive-go.service
 sudo nano /etc/systemd/system/archive-go.service
 ```
 
-Sesuaikan `APP_DOMAIN=example.com` dengan domain Anda, dan pastikan
-`WorkingDirectory`/`BASE_DIR`/`CONFIG_PATH`/`CREDENTIALS_DIR` menunjuk ke
-lokasi instalasi Anda. Lalu:
+Adjust `APP_DOMAIN=example.com` to your domain, and make sure
+`WorkingDirectory` / `BASE_DIR` / `CONFIG_PATH` / `CREDENTIALS_DIR` point to
+your installation. Then:
 
 ```bash
 sudo systemctl daemon-reload
 sudo systemctl enable --now archive-go
-sudo systemctl status archive-go      # harus "active (running)"
-journalctl -u archive-go -f           # log berjalan
+sudo systemctl status archive-go      # should be "active (running)"
+journalctl -u archive-go -f           # live logs
 ```
 
-### Langkah 8 — Pasang domain + HTTPS (nginx)
+### Step 8 — Set up domains + HTTPS (nginx)
 
-Contoh konfigurasi nginx (certificate dari [Certbot](https://certbot.eff.org/)
+Example nginx configuration (certificate from [Certbot](https://certbot.eff.org/)
 / Let's Encrypt):
 
 ```nginx
-# Panel admin
+# Admin panel
 server {
     listen 443 ssl;
-    server_name upload1.domainanda.com;
-    ssl_certificate     /etc/letsencrypt/live/domainanda.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/domainanda.com/privkey.pem;
+    server_name upload1.example.com;
+    ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
 
     location / {
         proxy_pass http://127.0.0.1:3098;
@@ -194,12 +199,12 @@ server {
     }
 }
 
-# Backend upload/unduh (dibatasi ukuran body 16 GB)
+# Upload/download backend (body size capped at 16 GB)
 server {
     listen 8065 ssl;
-    server_name api.domainanda.com;
-    ssl_certificate     /etc/letsencrypt/live/domainanda.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/domainanda.com/privkey.pem;
+    server_name api.example.com;
+    ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
     client_max_body_size 16G;
 
     location / {
@@ -213,95 +218,95 @@ server {
 }
 ```
 
-> **Catatan Cloudflare Tunnel:** kalau Anda memakai Cloudflare Tunnel (bukan
-> nginx langsung), `backend_url` di panel Settings otomatis diarahkan ke
-> `https://api.domainanda.com:8065` — upload/unduh tetap lewat nginx karena
-> Tunnel membatasi ukuran *body* request.
+> **Cloudflare Tunnel note:** if you use a Cloudflare Tunnel instead of direct
+> nginx, the `backend_url` in the Settings panel is pointed at
+> `https://api.example.com:8065` — uploads/downloads still go through nginx
+> because the Tunnel caps request body size.
 
-Verifikasi akhir:
+Final verification:
 
 ```bash
-curl https://upload1.domainanda.com/api/health
+curl https://upload1.example.com/api/health
 # {"status":"Google Drive Pooling API is running"}
 ```
 
-Lalu buka `https://upload1.domainanda.com/admin`, login, dan tambahkan akun
-Drive pertama Anda lewat tombol **Connect Drive**.
+Then open `https://upload1.example.com/admin`, log in, and add your first Drive
+account via the **Connect Drive** button.
 
 ---
 
-## Panel Settings
+## Settings panel
 
-Tombol **Settings** di kanan atas header (muncul setelah login) membuka form
-pengaturan. Perubahan **langsung berlaku tanpa restart** dan otomatis
-disimpan ke `oauth_config.json` (dengan backup `.bak`).
+The **Settings** button in the top-right of the header (visible after login)
+opens the settings form. Changes take effect **live, without a restart**, and
+are saved automatically to `oauth_config.json` (with a `.bak` backup).
 
-| Field | Keterangan |
+| Field | Description |
 |---|---|
-| Root folder ID | Folder Drive tempat archive berakar |
-| Primary download account | Akun utama untuk melayani unduhan (opsional) |
-| Account storage cap (GiB) | Batas per akun; `0` = tanpa batas |
-| Admin username | Username login admin |
-| New admin password | Kosongkan bila tidak ingin mengganti (min. 8 karakter) |
-| Google OAuth Client ID / Secret | Kosongkan secret bila tidak ingin mengganti |
-| Redirect URI | URL callback OAuth (harus HTTPS) |
-| Backend URL / Auth URL | Kosongkan untuk nilai bawaan |
+| Root folder ID | Drive folder the archive is rooted at |
+| Primary download account | Main account for serving downloads (optional) |
+| Account storage cap (GiB) | Per-account limit; `0` = unlimited |
+| Admin username | Admin login username |
+| New admin password | Leave empty to keep the current one (min. 8 characters) |
+| Google OAuth Client ID / Secret | Leave the secret empty to keep the current one |
+| Redirect URI | OAuth callback URL (must be HTTPS) |
+| Backend URL / Auth URL | Leave empty for the default values |
 
-Setelah menyimpan, halaman akan otomatis memuat ulang **hanya jika** URL
-backend/auth atau username admin berubah.
+After saving, the page reloads automatically **only if** the backend/auth URL
+or the admin username changed.
 
-## Perintah CLI
+## CLI commands
 
-| Perintah | Kegunaan |
+| Command | Purpose |
 |---|---|
-| `./archive-go` | Menjalankan server (mode normal) |
-| `./archive-go set-password 'password'` | Men-set password admin (install baru) |
-| `./archive-go set-password` | Sama, tapi password dibaca dari input (tidak tampil di riwayat shell) |
-| `go build -o archive-go .` | Membangun binary dari source |
-| `./scripts/build.sh` | Build produksi (static, ukuran kecil) |
+| `./archive-go` | Run the server (normal mode) |
+| `./archive-go set-password 'password'` | Set the admin password (fresh install) |
+| `./archive-go set-password` | Same, but the password is read from input (not shown in shell history) |
+| `go build -o archive-go .` | Build the binary from source |
+| `./scripts/build.sh` | Production build (static, small size) |
 
-Variabel lingkungan yang dikenal: `PORT`, `APP_DOMAIN`, `BASE_DIR`,
-`CONFIG_PATH`, `CREDENTIALS_DIR`, `UPLOAD_TMP_DIR`, `MAX_UPLOAD_BYTES`,
+Known environment variables: `PORT`, `APP_DOMAIN`, `BASE_DIR`, `CONFIG_PATH`,
+`CREDENTIALS_DIR`, `UPLOAD_TMP_DIR`, `MAX_UPLOAD_BYTES`,
 `ACCOUNT_STORAGE_CAP_BYTES`, `BACKEND_URL`, `AUTH_URL`.
 
 ## Troubleshooting
 
-| Gejala | Penyebab / solusi |
+| Symptom | Cause / fix |
 |---|---|
-| `403 Access denied` saat membuka `/admin` | Panel hanya boleh dibuka lewat host `upload1.domainanda.com` / `api.domainanda.com`. Buka lewat URL itu. |
-| Login selalu ditolak | Pastikan password sudah di-set (`set-password`), username cocok, dan Anda login lewat host admin. |
-| Service gagal start | `journalctl -u archive-go -e` — biasanya path `BASE_DIR`/`CONFIG_PATH` salah. |
-| Tombol Connect Drive gagal / OAuth error | `redirect_uri` di config harus **persis** sama dengan yang terdaftar di Google Cloud (termasuk `https`). |
-| Upload gagal "penyimpanan penuh" | Cek tab **Storage pool**; naikkan *storage cap* di Settings atau tambah akun Drive. |
-| File yang baru diupload tidak muncul | Tunggu ±30 detik (cache) atau hapus file lain di folder yang sama lalu muat ulang. |
+| `403 Access denied` when opening `/admin` | The panel may only be opened via a host under your `APP_DOMAIN`. Open it via that URL. |
+| Login always rejected | Make sure the password is set (`set-password`), the username matches, and you log in via the admin host. |
+| Service fails to start | `journalctl -u archive-go -e` — usually a wrong `BASE_DIR` / `CONFIG_PATH`. |
+| Connect Drive button fails / OAuth error | The `redirect_uri` in the config must match the one registered in Google Cloud **exactly** (including `https`). |
+| Upload fails with "storage full" | Check the **Storage pool** tab; raise the storage cap in Settings or add a Drive account. |
+| Newly uploaded file does not appear | Wait ~30 seconds (cache) or delete another file in the same folder and reload. |
 
-## Keamanan
+## Security
 
-- **`oauth_config.json` dan `credentials/` berisi rahasia** (client secret,
-  token OAuth, hash password). Jangan bagikan, jangan unggah ke git.
-- Selalu gunakan **HTTPS** — password admin dikirim dari browser.
-- `secret_key` dibuat otomatis saat pertama jalan. Menggantinya membatalkan
-  semua sesi login yang sedang aktif.
-- Ganti password admin secara berkala lewat panel **Settings**.
-- Aplikasi hanya mendengarkan di `127.0.0.1` — jangan buka portnya ke
-  internet tanpa nginx/tunnel di depannya.
+- **`oauth_config.json` and `credentials/` contain secrets** (client secret,
+  OAuth tokens, password hash). Do not share them, do not commit them to git.
+- Always use **HTTPS** — the admin password is sent from the browser.
+- `secret_key` is generated automatically on first run. Changing it invalidates
+  all active login sessions.
+- Change the admin password regularly via the **Settings** panel.
+- The app listens on `127.0.0.1` only — do not expose the port to the internet
+  without nginx/a tunnel in front of it.
 
-## Arsitektur & pengembangan
+## Architecture & development
 
-- **Binary**: Go 1.22+, CGO mati, dependensi 4 paket (`jwt/v5`, `x/crypto`,
-  `x/oauth2`, `google-api-go-client`), sisanya stdlib.
-- **Paket**: `config` (env + `oauth_config.json`), `crypto` (JWT HS256 +
-  bcrypt), `middleware` (CORS, security headers, host check, auth, rate
-  limit), `drive` (pool akun, quota, cache, lookup paralel), `handlers`
-  (HTTP endpoints).
-- **Alur**: login (bcrypt + JWT 120 menit) → panel admin → upload lewat
-  `POST /api/upload` (staging di disk → resumable ke Drive), unduh lewat
-  `GET /api/download/:id` (proxy streaming, mendukung range).
-- **Struktur data**: `credentials/` (service account & token OAuth),
-  `static/` + `static_admin/` (aset frontend), `oauth_config.json` (konfigurasi
-  runtime).
+- **Binary**: Go 1.22+, CGO disabled, 4 direct dependencies (`jwt/v5`,
+  `x/crypto`, `x/oauth2`, `google-api-go-client`), everything else stdlib.
+- **Packages**: `config` (env + `oauth_config.json`), `crypto` (JWT HS256 +
+  bcrypt), `middleware` (CORS allowlist, security headers + CSP, host check,
+  auth, per-IP rate limit), `drive` (account pool, quota, cache, parallel
+  lookup), `handlers` (HTTP endpoints).
+- **Flow**: login (bcrypt + 120-minute JWT) → admin panel → upload via
+  `POST /api/upload` (disk staging → resumable to Drive), download via
+  `GET /api/download/:id` (streaming proxy, range supported).
+- **Data layout**: `credentials/` (service accounts & OAuth tokens),
+  `static/` + `static_admin/` (frontend assets), `oauth_config.json` (runtime
+  configuration).
 
 ---
 
-Repo ini **belum memiliki berkas lisensi** — secara default semua hak milik
-pencipta. Hubungi pemilik repo bila ingin menggunakan ulang kode ini.
+This repository **does not include a license file** — by default, all rights are
+reserved. Contact the repo owner if you want to reuse this code.
