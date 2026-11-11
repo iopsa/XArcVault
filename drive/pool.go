@@ -1,0 +1,242 @@
+// Package drive implements the Google Drive account pool of server.js:
+// initDrivePool (170-234), pool refresh throttle (239-249), getPrimaryClient
+// (455-463) plus the quota/lookup helpers, with parallelism + TTL caching
+// improvements noted inline.
+package drive
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"archive-go/config"
+
+	gdrive "google.golang.org/api/drive/v3"
+	"google.golang.org/api/option"
+
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google"
+)
+
+const (
+	// Mirror server.js ANCESTRY_TTL_MS etc.
+	ancestryTTL      = 10 * time.Minute
+	ancestryMaxDepth = 25
+	ancestryMaxSize  = 5000
+	// Improvements: metadata + quota caches (not in server.js).
+	metaTTL     = 2 * time.Minute
+	metaMaxSize = 10000
+	quotaTTL    = 60 * time.Second
+	// Mirror server.js POOL_REFRESH_COOLDOWN_MS.
+	refreshCooldown = time.Minute
+	// Improvement: parallel scans are capped at this many accounts at once.
+	parallelScanLimit = 8
+)
+
+// Sentinel errors mirroring the thrown error messages in server.js.
+var (
+	ErrNoAccounts  = fmt.Errorf("Tidak ada akun Google Drive yang terhubung. Hubungkan akun di panel admin.")
+	ErrPoolEmpty   = fmt.Errorf("Storage pool kosong. Hubungkan akun Google Drive terlebih dahulu.")
+	ErrStorageFull = fmt.Errorf("Semua penyimpanan penuh atau tidak dapat diakses.")
+)
+
+// TokenRecord is one OAuth2 account entry of oauth_tokens.json.
+type TokenRecord struct {
+	Token        string   `json:"token"`
+	RefreshToken string   `json:"refresh_token"`
+	TokenURI     string   `json:"token_uri"`
+	ClientID     string   `json:"client_id"`
+	ClientSecret string   `json:"client_secret"`
+	Scopes       []string `json:"scopes"`
+}
+
+// AccountQuota mirrors the JSON returned by /api/storage/status.
+type AccountQuota struct {
+	Email       string `json:"email"`
+	Limit       int64  `json:"limit"`
+	Usage       int64  `json:"usage"`
+	Free        int64  `json:"free"`
+	ActualLimit int64  `json:"actual_limit"`
+	Cap         *int64 `json:"cap"`
+	Removable   bool   `json:"removable"`
+}
+
+type ancestryEntry struct {
+	allowed bool
+	expires time.Time
+}
+
+type metaEntry struct {
+	parents []string
+	expires time.Time
+}
+
+type quotaEntry struct {
+	val     AccountQuota
+	expires time.Time
+}
+
+// Pool holds all connected Drive clients (service accounts + OAuth2 users).
+type Pool struct {
+	cfg *config.Config
+
+	mu       sync.RWMutex
+	clients  map[string]*gdrive.Service
+	emails   []string // insertion order, primary account stays untouched
+	oauthSet map[string]bool
+
+	refreshMu   sync.Mutex
+	lastRefresh time.Time
+
+	ancestryMu sync.Mutex
+	ancestry   map[string]ancestryEntry
+
+	metaMu sync.Mutex
+	meta   map[string]metaEntry
+
+	quotaMu sync.Mutex
+	quota   map[string]quotaEntry
+
+	tokenMu sync.Mutex // serializes oauth_tokens.json mutations
+}
+
+// NewPool creates an empty pool.
+func NewPool(cfg *config.Config) *Pool {
+	return &Pool{
+		cfg:      cfg,
+		clients:  map[string]*gdrive.Service{},
+		oauthSet: map[string]bool{},
+		ancestry: map[string]ancestryEntry{},
+		meta:     map[string]metaEntry{},
+		quota:    map[string]quotaEntry{},
+	}
+}
+
+// Load (re)reads credentials/, mirroring initDrivePool(). It swaps the whole
+// snapshot atomically so in-flight handlers keep using the previous clients.
+func (p *Pool) Load(ctx context.Context) error {
+	dir := p.cfg.CredentialsDir()
+	clients := map[string]*gdrive.Service{}
+	var emails []string
+	oauthSet := map[string]bool{}
+
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() || !strings.HasSuffix(name, ".json") || name == "oauth_tokens.json" {
+				continue
+			}
+			svc, email := p.loadServiceAccount(ctx, filepath.Join(dir, name))
+			if svc != nil {
+				if _, dup := clients[email]; !dup {
+					emails = append(emails, email)
+				}
+				clients[email] = svc
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		log.Printf("Gagal membaca direktori credentials: %v", err)
+	}
+
+	tokens := p.ReadTokens()
+	tokenEmails := make([]string, 0, len(tokens))
+	for email := range tokens {
+		tokenEmails = append(tokenEmails, email)
+	}
+	sort.Strings(tokenEmails)
+	for _, email := range tokenEmails {
+		svc := p.loadOAuthClient(ctx, email, tokens[email])
+		if svc != nil {
+			if _, dup := clients[email]; !dup {
+				emails = append(emails, email)
+			}
+			clients[email] = svc
+			oauthSet[email] = true
+		}
+	}
+
+	p.mu.Lock()
+	p.clients = clients
+	p.emails = emails
+	p.oauthSet = oauthSet
+	p.mu.Unlock()
+	return nil
+}
+
+// loadServiceAccount loads one service account JSON; nil on skip/failure.
+func (p *Pool) loadServiceAccount(ctx context.Context, path string) (*gdrive.Service, string) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		log.Printf("Gagal memuat service account dari %s: %v", filepath.Base(path), err)
+		return nil, ""
+	}
+	var creds struct {
+		Type        string `json:"type"`
+		PrivateKey  string `json:"private_key"`
+		ClientEmail string `json:"client_email"`
+	}
+	if err := json.Unmarshal(data, &creds); err != nil {
+		log.Printf("Gagal memuat service account dari %s: %v", filepath.Base(path), err)
+		return nil, ""
+	}
+	if creds.Type != "service_account" {
+		return nil, ""
+	}
+	if creds.PrivateKey == "" || strings.Contains(creds.PrivateKey, "YOUR_PRIVATE_KEY") {
+		log.Printf("Menyunting Service Account template/kosong (dilewati): %s", creds.ClientEmail)
+		return nil, ""
+	}
+	googleCreds, err := google.CredentialsFromJSON(ctx, data, gdrive.DriveScope)
+	if err != nil {
+		log.Printf("Gagal membuat auth client dari service account: %v", err)
+		return nil, ""
+	}
+	svc, err := gdrive.NewService(ctx, option.WithTokenSource(googleCreds.TokenSource))
+	if err != nil {
+		log.Printf("Gagal membuat auth client dari service account: %v", err)
+		return nil, ""
+	}
+	log.Printf("Berhasil memuat Service Account: %s", creds.ClientEmail)
+	return svc, creds.ClientEmail
+}
+
+// loadOAuthClient builds an auto-refreshing OAuth2 Drive client (parity with
+// oauth2Client.setCredentials({refresh_token, access_token})).
+func (p *Pool) loadOAuthClient(ctx context.Context, email string, rec TokenRecord) *gdrive.Service {
+	clientID := rec.ClientID
+	if clientID == "" {
+		clientID = p.cfg.ClientID()
+	}
+	clientSecret := rec.ClientSecret
+	if clientSecret == "" {
+		clientSecret = p.cfg.ClientSecret()
+	}
+	conf := &oauth2.Config{
+		ClientID:     clientID,
+		ClientSecret: clientSecret,
+		Endpoint:     google.Endpoint,
+	}
+	// Seed the source with the refresh token only: a stored access token has
+	// no expiry metadata, so oauth2 would treat it as never-expiring and hit
+	// Drive with a dead token (Node auto-refreshes on 401; we refresh
+	// proactively and then cache until expiry).
+	tok := &oauth2.Token{RefreshToken: rec.RefreshToken}
+	if rec.RefreshToken == "" && rec.Token != "" {
+		// Degenerate store entry: best-effort with the bare access token.
+		tok.AccessToken = rec.Token
+	}
+	svc, err := gdrive.NewService(ctx, option.WithTokenSource(conf.TokenSource(ctx, tok)))
+	if err != nil {
+		log.Printf("Gagal memuat OAuth2 Account %s: %v", email, err)
+		return nil
+	}
+	log.Printf("Berhasil memuat OAuth2 Account: %s", email)
+	return svc
+}

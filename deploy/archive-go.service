@@ -1,0 +1,36 @@
+[Unit]
+Description=Archive-GO — Google Drive Pooling Archive Backend
+After=network.target
+
+[Service]
+Type=simple
+# WorkingDirectory, BASE_DIR, CONFIG_PATH, CREDENTIALS_DIR: sesuaikan dengan
+# lokasi instalasi Anda (standar: semua di /opt/archive-go).
+WorkingDirectory=/opt/archive-go
+ExecStart=/opt/archive-go/archive-go
+Restart=on-failure
+RestartSec=3
+
+# Batas sumber daya untuk VPS spek minimum.
+MemoryMax=256M
+CPUQuota=50%
+TasksMax=256
+
+# Keamanan
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/archive-go
+RestrictSUIDSGID=yes
+ProtectHome=read-only
+
+# PORT: port listen (loopback saja, di depan nginx/tunnel).
+# APP_DOMAIN: domain induk — host admin = upload1.<domain>, host API = api.<domain>.
+Environment=PORT=3098
+Environment=APP_DOMAIN=example.com
+Environment=BASE_DIR=/opt/archive-go
+Environment=CONFIG_PATH=/opt/archive-go/oauth_config.json
+Environment=CREDENTIALS_DIR=/opt/archive-go/credentials
+
+[Install]
+WantedBy=multi-user.target

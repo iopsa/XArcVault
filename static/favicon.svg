@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" fill="#000000"/>
+  <rect x="5" y="5" width="54" height="54" fill="none" stroke="#cdc4ba" stroke-width="2"/>
+  <text x="32" y="44" fill="#eee8df" font-family="serif" font-size="38" font-weight="600" text-anchor="middle">蔵</text>
+</svg>

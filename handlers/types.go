@@ -1,0 +1,191 @@
+// Package handlers implements the HTTP endpoints mirroring server.js:
+// login (725-747), OAuth (750-865), storage (871-914), files (917-1042),
+// download (1091-1248) and upload (1250-1436).
+package handlers
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"archive-go/middleware"
+)
+
+var (
+	driveIDRe     = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)       // server.js isValidDriveId
+	emailRe       = regexp.MustCompile(`^[^\s@]+@[^\s@]+$`)      // server.js /api/storage/accounts
+	rangeRe       = regexp.MustCompile(`^bytes=(\d*)-(\d*)$`)    // server.js parseRange
+	encodeNonSafe = regexp.MustCompile(`[^A-Za-z0-9\-_.!~*'()]`) // encodeURIComponent equivalent
+)
+
+const rootPlaceholder = "YOUR_SHARED_ROOT_FOLDER_ID_HERE"
+
+// isValidDriveID mirrors server.js isValidDriveId (length<=256, URL-safe).
+func isValidDriveID(id string) bool {
+	return id != "" && len(id) <= 256 && driveIDRe.MatchString(id)
+}
+
+// escapeDriveQueryValue mirrors server.js escapeDriveQueryValue.
+func escapeDriveQueryValue(v string) string {
+	s := strings.ReplaceAll(v, `\`, `\\`)
+	return strings.ReplaceAll(s, `'`, `\'`)
+}
+
+// escapeHTML mirrors server.js escapeHtml (OAuth callback pages).
+func escapeHTML(v string) string {
+	return strings.NewReplacer(
+		`&`, `&amp;`,
+		`<`, `&lt;`,
+		`>`, `&gt;`,
+		`"`, `&quot;`,
+		`'`, `&#39;`,
+	).Replace(v)
+}
+
+// encodeURIComponent mirrors the JS builtin used by contentDisposition.
+func encodeURIComponent(s string) string {
+	return encodeNonSafe.ReplaceAllStringFunc(s, func(c string) string {
+		out := make([]byte, 0, len(c)*3)
+		for i := 0; i < len(c); i++ {
+			b := c[i]
+			out = append(out, '%', upperHex(b>>4), upperHex(b&0xF))
+		}
+		return string(out)
+	})
+}
+
+func upperHex(b byte) byte {
+	if b < 10 {
+		return '0' + b
+	}
+	return 'A' + b - 10
+}
+
+// formatBytes mirrors server.js formatBytesServer (binary units, 1 decimal).
+func formatBytes(n int64) string {
+	if n <= 0 {
+		return "tanpa batas"
+	}
+	units := []string{"B", "KB", "MB", "GB", "TB"}
+	f := float64(n)
+	i := 0
+	for f >= 1024 && i < len(units)-1 {
+		f /= 1024
+		i++
+	}
+	return fmt.Sprintf("%.1f %s", f, units[i])
+}
+
+// contentDisposition mirrors server.js contentDisposition (RFC 6266/5987).
+func contentDisposition(filename string) string {
+	var sb strings.Builder
+	for _, r := range filename {
+		if r >= 0x20 && r <= 0x7e && r != '"' && r != '\\' {
+			sb.WriteRune(r)
+		} else {
+			sb.WriteByte('_')
+		}
+	}
+	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, sb.String(), encodeURIComponent(filename))
+}
+
+// byteRange mirrors parseRange(); prev=true when a header was provided.
+type byteRange struct {
+	start, end int64
+}
+
+func parseRange(header string, total int64) (rng byteRange, present, invalid bool) {
+	if header == "" {
+		return
+	}
+	m := rangeRe.FindStringSubmatch(strings.TrimSpace(header))
+	if m == nil {
+		invalid = true
+		return
+	}
+	rawStart, rawEnd := m[1], m[2]
+	if rawStart == "" && rawEnd == "" {
+		invalid = true
+		return
+	}
+	if rawStart == "" {
+		// Suffix range: last N bytes ("bytes=-500").
+		suffixLen, err := strconv.ParseInt(rawEnd, 10, 64)
+		if err != nil || suffixLen <= 0 {
+			invalid = true
+			return
+		}
+		start := total - suffixLen
+		if start < 0 {
+			start = 0
+		}
+		rng = byteRange{start: start, end: total - 1}
+	} else {
+		start, err := strconv.ParseInt(rawStart, 10, 64)
+		if err != nil || start >= total {
+			invalid = true
+			return
+		}
+		end := total - 1
+		if rawEnd != "" {
+			e, err := strconv.ParseInt(rawEnd, 10, 64)
+			if err != nil {
+				invalid = true
+				return
+			}
+			end = e
+		}
+		if end > total-1 {
+			end = total - 1
+		}
+		if end < start {
+			invalid = true
+			return
+		}
+		rng = byteRange{start: start, end: end}
+	}
+	present = true
+	return
+}
+
+// randomHex mirrors crypto.randomBytes(n).toString('hex').
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// writeJSON mirrors res.json (Content-Type set by Express).
+func writeJSON(w http.ResponseWriter, status int, payload interface{}) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+// writeJSONNoEscape matches res.json but keeps field order stable via structs.
+// json.NewEncoder already escapes HTML (< > &) like Express does.
+
+// writeErr writes {"detail":"..."} — the standard error envelope.
+func writeErr(w http.ResponseWriter, status int, detail string) {
+	writeJSON(w, status, map[string]string{"detail": detail})
+}
+
+// hostHeader returns the request host without port, lower-cased.
+func hostHeader(r *http.Request) string {
+	return middleware.HostOnly(r.Host)
+}
+
+// oauthURLHost parses the origin of a URL (used for /config.js).
+func oauthURLHost(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}

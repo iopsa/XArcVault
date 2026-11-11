@@ -1,0 +1,10 @@
+{
+  "root_folder_id": "YOUR_SHARED_ROOT_FOLDER_ID_HERE",
+  "client_id": "YOUR_GOOGLE_CLIENT_ID.apps.googleusercontent.com",
+  "client_secret": "YOUR_GOOGLE_CLIENT_SECRET",
+  "redirect_uri": "https://upload1.example.com/api/auth/google/callback",
+  "admin_username": "admin",
+  "admin_password_hash": "",
+  "primary_download_account": "",
+  "secret_key": ""
+}

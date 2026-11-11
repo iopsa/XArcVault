@@ -1,0 +1,1170 @@
+// Admin UI — full features. Served ONLY from the configured ADMIN_HOST.
+// Portable config: the backend serves /config.js which sets
+// window.ARCHIVE_CONFIG (backendUrl / authUrl) before this script runs, so no
+// domain is hardcoded here. Upload & download go to backendUrl because that
+// path must bypass the tunnel's request body limit.
+const API_URL = window.location.origin;
+const ARCHIVE_CONFIG = window.ARCHIVE_CONFIG || {};
+const AUTH_URL = ARCHIVE_CONFIG.authUrl || window.location.origin;
+const BACKEND_URL = ARCHIVE_CONFIG.backendUrl || window.location.origin;
+
+// File names come from Google Drive and are attacker-controlled, so they must
+// never be interpolated into innerHTML unescaped.
+function createArchiveIcon(type) {
+  const wrapper = document.createElement("span");
+  wrapper.className = "file-icon";
+  wrapper.setAttribute("aria-hidden", "true");
+  wrapper.innerHTML = type === "folder"
+    ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3 6h7l2 3h9v10H3z"/></svg>'
+    : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M6 2h8l4 4v16H6zM14 2v5h4"/></svg>';
+  return wrapper;
+}
+
+function createArchiveCell(className) {
+  const cell = document.createElement("div");
+  cell.className = "directory-cell " + className;
+  cell.setAttribute("role", "cell");
+  return cell;
+}
+
+function createArchiveState(message, isError = false) {
+  const state = document.createElement("div");
+  state.className = "state-row" + (isError ? " error-state" : "");
+  state.setAttribute("role", "row");
+  const mark = document.createElement("span");
+  mark.className = "state-mark";
+  mark.setAttribute("aria-hidden", "true");
+  mark.textContent = isError ? "!" : "—";
+  const text = document.createElement("span");
+  text.textContent = message;
+  state.append(mark, text);
+  return state;
+}
+
+function formatArchiveDate(value) {
+  if (!value) return "—";
+  return new Intl.DateTimeFormat("en", {
+    year: "numeric",
+    month: "short",
+    day: "2-digit"
+  }).format(new Date(value));
+}
+
+function tokenIsCurrent(token) {
+  if (!token) return false;
+  try {
+    const payload = JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
+    return !payload.exp || payload.exp * 1000 > Date.now();
+  } catch (error) {
+    return false;
+  }
+}
+
+function ensureToastContainer() {
+  let container = document.getElementById("toast-container");
+  if (!container) {
+    container = document.createElement("div");
+    container.id = "toast-container";
+    container.setAttribute("aria-live", "polite");
+    container.setAttribute("aria-atomic", "true");
+    document.body.appendChild(container);
+  }
+  return container;
+}
+
+function toast(message, type = "success", duration = 2800) {
+  const container = ensureToastContainer();
+  const el = document.createElement("div");
+  el.className = "glass-toast " + type;
+
+  const icons = {
+    success: '<svg class="glass-toast-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>',
+    error: '<svg class="glass-toast-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m0 3.75h.008v.008H12V16.5zm9-4.5a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>',
+    info: '<svg class="glass-toast-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path stroke-linecap="round" stroke-linejoin="round" d="M11.25 11.25h.008v.008H11.25v-.008zM12 15.75h.008v.008H12v-.008zM12 6.75a.75.75 0 100 1.5.75.75 0 000-1.5z"/><path stroke-linecap="round" stroke-linejoin="round" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>'
+  };
+
+  el.innerHTML = (icons[type] || icons.info) + '<div class="glass-toast-body"></div><button class="glass-toast-close" type="button" aria-label="Close">×</button>';
+  el.querySelector(".glass-toast-body").textContent = message;
+  container.appendChild(el);
+  requestAnimationFrame(() => el.classList.add("show"));
+
+  const remove = () => {
+    el.classList.add("hide");
+    el.classList.remove("show");
+    setTimeout(() => el.remove(), 220);
+  };
+
+  el.querySelector(".glass-toast-close").addEventListener("click", remove);
+  setTimeout(remove, duration);
+}
+
+function showSuccessModal(message, isError = false) {
+  toast(message, isError ? "error" : "success");
+}
+
+let currentFolderId = null;
+let folderHistory = [];
+let authToken = localStorage.getItem("authToken") || null;
+let confirmResolver = null;
+let activeGlassModalId = null;
+let modalReturnFocus = null;
+
+function openGlassModal(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  modalReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  el.classList.remove("hidden");
+  activeGlassModalId = id;
+  document.body.classList.add("modal-open");
+  el.querySelector(".modal-content")?.focus();
+}
+
+function closeGlassModal(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.classList.add("hidden");
+  if (activeGlassModalId === id) activeGlassModalId = null;
+  if (!activeGlassModalId) {
+    document.body.classList.remove("modal-open");
+    modalReturnFocus?.focus();
+    modalReturnFocus = null;
+  }
+}
+
+function closeFolderModal() {
+  closeGlassModal("folder-modal");
+  const input = document.getElementById("folder-name-input");
+  const btn = document.getElementById("folder-submit-btn");
+  if (input) input.value = "";
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = "Create";
+  }
+}
+
+function showCreateFolderPrompt() {
+  openGlassModal("folder-modal");
+  const input = document.getElementById("folder-name-input");
+  if (input) {
+    input.value = "";
+    setTimeout(() => input.focus(), 30);
+  }
+}
+
+async function handleCreateFolder(event) {
+  event.preventDefault();
+  const input = document.getElementById("folder-name-input");
+  const btn = document.getElementById("folder-submit-btn");
+  const name = (input?.value || "").trim();
+  if (!name) {
+    toast("Folder name cannot be empty.", "error");
+    input?.focus();
+    return;
+  }
+
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Creating...";
+  }
+
+  try {
+    const formData = new FormData();
+    formData.append("name", name);
+    if (currentFolderId) formData.append("parent_id", currentFolderId);
+    const res = await fetch(API_URL + "/api/folder", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + authToken },
+      body: formData
+    });
+    if (!res.ok) {
+      const d = await res.json().catch(() => ({}));
+      throw new Error(d.detail || "Failed to create folder.");
+    }
+    closeFolderModal();
+    toast("Folder created successfully.");
+    loadDirectory(currentFolderId);
+  } catch (err) {
+    toast(err.message || "Failed to create folder.", "error");
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Create";
+    }
+  }
+}
+
+function showConfirmDialog({ title = "Confirm", message = "Are you sure?", okText = "OK", danger = false } = {}) {
+  return new Promise((resolve) => {
+    const modal = document.getElementById("confirm-modal");
+    const titleEl = document.getElementById("confirm-modal-title");
+    const msgEl = document.getElementById("confirm-modal-message");
+    const okBtn = document.getElementById("confirm-ok-btn");
+    const cancelBtn = document.getElementById("confirm-cancel-btn");
+    if (!modal || !okBtn || !cancelBtn) {
+      resolve(window.confirm(message));
+      return;
+    }
+
+    if (confirmResolver) {
+      confirmResolver(false);
+      confirmResolver = null;
+    }
+
+    titleEl.textContent = title;
+    msgEl.textContent = message;
+    okBtn.textContent = okText;
+    okBtn.className = danger ? "btn btn-danger" : "btn btn-primary";
+    confirmResolver = resolve;
+    openGlassModal("confirm-modal");
+  });
+}
+
+function resolveConfirm(result) {
+  closeGlassModal("confirm-modal");
+  if (confirmResolver) {
+    const resolve = confirmResolver;
+    confirmResolver = null;
+    resolve(!!result);
+  }
+}
+
+function bindGlassModalChrome() {
+  const cancelBtn = document.getElementById("confirm-cancel-btn");
+  const okBtn = document.getElementById("confirm-ok-btn");
+  cancelBtn?.addEventListener("click", () => resolveConfirm(false));
+  okBtn?.addEventListener("click", () => resolveConfirm(true));
+
+  ["auth-modal", "folder-modal", "confirm-modal", "settings-modal"].forEach((id) => {
+    const modal = document.getElementById(id);
+    modal?.addEventListener("click", (e) => {
+      if (e.target !== modal) return;
+      if (id === "confirm-modal") resolveConfirm(false);
+      else if (id === "folder-modal") closeFolderModal();
+      else if (id === "settings-modal") closeSettingsModal();
+      else closeGlassModal(id);
+    });
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Tab" && activeGlassModalId) {
+      const modal = document.getElementById(activeGlassModalId);
+      const focusable = Array.from(modal?.querySelectorAll('button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])') || []);
+      if (focusable.length) {
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    }
+    if (e.key !== "Escape") return;
+    if (activeGlassModalId === "confirm-modal") resolveConfirm(false);
+    else if (activeGlassModalId === "folder-modal") closeFolderModal();
+    else if (activeGlassModalId === "settings-modal") closeSettingsModal();
+    else if (activeGlassModalId === "auth-modal") closeGlassModal("auth-modal");
+  });
+}
+
+// All handlers are bound here rather than via inline on* attributes, so the CSP
+// no longer needs script-src 'unsafe-inline'.
+function bindUiHandlers() {
+  document.getElementById("auth-btn")?.addEventListener("click", () => {
+    if (authToken) handleLogout();
+    else toggleAuthModal();
+  });
+  document.getElementById("auth-cancel-btn")?.addEventListener("click", toggleAuthModal);
+  document.getElementById("auth-form")?.addEventListener("submit", handleLogin);
+
+  document.getElementById("folder-form")?.addEventListener("submit", handleCreateFolder);
+  document.getElementById("folder-cancel-btn")?.addEventListener("click", closeFolderModal);
+
+  document.getElementById("settings-btn")?.addEventListener("click", openSettingsModal);
+  document.getElementById("settings-form")?.addEventListener("submit", handleSaveSettings);
+  document.getElementById("settings-cancel-btn")?.addEventListener("click", closeSettingsModal);
+
+  document.querySelectorAll("[data-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => switchMainTab(btn.dataset.tab));
+    btn.addEventListener("keydown", (event) => {
+      if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+      event.preventDefault();
+      const nextTab = btn.dataset.tab === "files" ? "storage" : "files";
+      switchMainTab(nextTab);
+      document.getElementById("tab-btn-" + nextTab)?.focus();
+    });
+  });
+
+  document.getElementById("upload-form")?.addEventListener("submit", handleUpload);
+  document.getElementById("create-folder-btn")?.addEventListener("click", showCreateFolderPrompt);
+  document.getElementById("connect-drive-btn")?.addEventListener("click", connectGoogleDrive);
+
+  const fileInput = document.getElementById("file-input");
+  const folderInput = document.getElementById("folder-input");
+  fileInput?.addEventListener("change", () => updateFileLabel(fileInput));
+  folderInput?.addEventListener("change", () => updateFolderLabel(folderInput));
+  document.getElementById("pick-files-btn")?.addEventListener("click", () => fileInput?.click());
+  document.getElementById("pick-folder-btn")?.addEventListener("click", () => folderInput?.click());
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  if (!history.state) {
+    history.replaceState({ folderHistory: [], currentFolderId: null }, "");
+  }
+  folderHistory = history.state.folderHistory || [];
+  window.addEventListener("popstate", (event) => {
+    const state = event.state;
+    if (state && state.currentFolderId !== currentFolderId) {
+      folderHistory = state.folderHistory || [];
+      loadDirectory(state.currentFolderId);
+    }
+  });
+  window.addEventListener("message", (event) => {
+    const allowedOrigin = ARCHIVE_CONFIG.oauthOrigin || (() => {
+      try { return new URL(AUTH_URL).origin; } catch (error) { return window.location.origin; }
+    })();
+    if (event.origin !== allowedOrigin || event.data?.type !== "archive-oauth-complete") return;
+    toast("Google Drive account connected.");
+    loadStoragePoolQuota();
+  });
+  bindGlassModalChrome();
+  bindUiHandlers();
+  initDropzone();
+  checkAuthStatus();
+  loadDirectory(history.state.currentFolderId || null);
+});
+
+function checkAuthStatus() {
+  const settingsBtn = document.getElementById("settings-btn");
+  const authBtn = document.getElementById("auth-btn");
+  const adminPanel = document.getElementById("admin-panel");
+  const adminTabs = document.getElementById("admin-tabs");
+  const directoryFrame = document.querySelector(".admin-directory");
+
+  if (authToken && !tokenIsCurrent(authToken)) {
+    authToken = null;
+    localStorage.removeItem("authToken");
+  }
+
+  if (authToken) {
+    settingsBtn?.classList.remove("hidden");
+    authBtn.textContent = "Logout";
+    adminPanel?.classList.remove("hidden");
+    adminTabs?.classList.remove("hidden");
+    directoryFrame?.classList.add("is-authenticated");
+  } else {
+    settingsBtn?.classList.add("hidden");
+    authBtn.textContent = "Admin login";
+    adminPanel?.classList.add("hidden");
+    adminTabs?.classList.add("hidden");
+    directoryFrame?.classList.remove("is-authenticated");
+    document.getElementById("storage-pool-pane")?.classList.add("hidden");
+    document.getElementById("file-manager-pane")?.classList.remove("hidden");
+    document.getElementById("tab-btn-files")?.classList.add("is-active");
+    document.getElementById("tab-btn-storage")?.classList.remove("is-active");
+    document.getElementById("tab-btn-files")?.setAttribute("aria-selected", "true");
+    document.getElementById("tab-btn-storage")?.setAttribute("aria-selected", "false");
+    if (document.getElementById("tab-btn-files")) document.getElementById("tab-btn-files").tabIndex = 0;
+    if (document.getElementById("tab-btn-storage")) document.getElementById("tab-btn-storage").tabIndex = -1;
+  }
+}
+
+function clearExpiredSession() {
+  authToken = null;
+  localStorage.removeItem("authToken");
+  checkAuthStatus();
+}
+
+function toggleAuthModal() {
+  const modal = document.getElementById("auth-modal");
+  if (!modal) return;
+  if (modal.classList.contains("hidden")) {
+    const usernameInput = document.getElementById("login-username");
+    if (usernameInput && !usernameInput.value) {
+      usernameInput.value = ARCHIVE_CONFIG.adminUsername || "admin";
+    }
+    openGlassModal("auth-modal");
+    setTimeout(() => document.getElementById("password")?.focus(), 30);
+  } else {
+    closeGlassModal("auth-modal");
+  }
+}
+
+async function handleLogin(event) {
+  event.preventDefault();
+  const password = document.getElementById("password").value;
+  const usernameInput = document.getElementById("login-username");
+  const username = (usernameInput?.value || "").trim() || (ARCHIVE_CONFIG.adminUsername || "admin");
+  try {
+    const formData = new FormData();
+    formData.append("username", username);
+    formData.append("password", password);
+
+    const res = await fetch(AUTH_URL + "/api/auth/login", { method: "POST", body: formData });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "Unable to sign in.");
+    authToken = data.access_token;
+    localStorage.setItem("authToken", authToken);
+    checkAuthStatus();
+    toggleAuthModal();
+    document.getElementById("password").value = "";
+    showSuccessModal("Admin session started.");
+    loadDirectory(currentFolderId);
+  } catch (err) {
+    showSuccessModal(err.message, true);
+  }
+}
+
+function handleLogout() {
+  authToken = null;
+  localStorage.removeItem("authToken");
+  checkAuthStatus();
+  showSuccessModal("Logged out successfully.");
+  loadDirectory(currentFolderId);
+}
+
+function closeSettingsModal() {
+  closeGlassModal("settings-modal");
+}
+
+async function openSettingsModal() {
+  if (!authToken) return;
+  try {
+    const res = await fetch(AUTH_URL + "/api/admin/settings", {
+      headers: { Authorization: "Bearer " + authToken }
+    });
+    if (res.status === 401) {
+      clearExpiredSession();
+      throw new Error("Your admin session expired. Sign in again.");
+    }
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || "Failed to load settings.");
+    }
+    const data = await res.json();
+
+    document.getElementById("setting-root-folder").value = data.root_folder_id || "";
+    document.getElementById("setting-primary-account").value = data.primary_download_account || "";
+    const gib = Number(data.account_storage_cap_bytes || 0) / 1073741824;
+    document.getElementById("setting-cap-gib").value = parseFloat(gib.toFixed(2)) || 0;
+    document.getElementById("setting-admin-username").value = data.admin_username || "";
+    document.getElementById("setting-admin-password").value = "";
+    document.getElementById("setting-client-id").value = data.client_id || "";
+    document.getElementById("setting-client-secret").value = "";
+    document.getElementById("setting-client-secret").placeholder = data.client_secret_set
+      ? "Leave blank to keep current"
+      : "No secret configured yet";
+    document.getElementById("setting-redirect-uri").value = data.redirect_uri || "";
+    document.getElementById("setting-backend-url").value = data.backend_url || "";
+    document.getElementById("setting-auth-url").value = data.auth_url || "";
+
+    openGlassModal("settings-modal");
+    setTimeout(() => document.getElementById("setting-root-folder")?.focus(), 30);
+  } catch (err) {
+    toast(err.message || "Failed to load settings.", "error");
+  }
+}
+
+async function handleSaveSettings(event) {
+  event.preventDefault();
+  const btn = document.getElementById("settings-submit-btn");
+  const payload = {
+    root_folder_id: document.getElementById("setting-root-folder").value.trim(),
+    primary_download_account: document.getElementById("setting-primary-account").value.trim(),
+    account_storage_cap_gib: document.getElementById("setting-cap-gib").value,
+    admin_username: document.getElementById("setting-admin-username").value.trim(),
+    admin_password: document.getElementById("setting-admin-password").value,
+    client_id: document.getElementById("setting-client-id").value.trim(),
+    client_secret: document.getElementById("setting-client-secret").value,
+    redirect_uri: document.getElementById("setting-redirect-uri").value.trim(),
+    backend_url: document.getElementById("setting-backend-url").value.trim(),
+    auth_url: document.getElementById("setting-auth-url").value.trim()
+  };
+
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Saving...";
+  }
+
+  try {
+    const res = await fetch(AUTH_URL + "/api/admin/settings", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + authToken,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify(payload)
+    });
+    if (res.status === 401) {
+      clearExpiredSession();
+      throw new Error("Your admin session expired. Sign in again.");
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "Failed to save settings.");
+
+    closeSettingsModal();
+    toast("Settings saved.");
+    if (data.reload_required) {
+      toast("Reloading to apply the new URLs...", "info");
+      setTimeout(() => window.location.reload(), 900);
+      return;
+    }
+    // The archive root may have moved: restart browsing at the root.
+    currentFolderId = null;
+    folderHistory = [];
+    history.replaceState({ folderHistory: [], currentFolderId: null }, "");
+    loadDirectory(null);
+    if (!document.getElementById("storage-pool-pane")?.classList.contains("hidden")) {
+      loadStoragePoolQuota();
+    }
+  } catch (err) {
+    toast(err.message || "Failed to save settings.", "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Save settings";
+    }
+  }
+}
+
+async function downloadAdminFile(file) {
+  try {
+    const res = await fetch(API_URL + file.download_url + "/ticket", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + authToken }
+    });
+    if (res.status === 401) {
+      clearExpiredSession();
+      throw new Error("Your admin session expired. Sign in again.");
+    }
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.detail || "Failed to download file.");
+    }
+
+    const data = await res.json().catch(() => ({}));
+    if (!data.ticket) throw new Error("Failed to authorize download.");
+
+    const link = document.createElement("a");
+    const downloadUrl = new URL(BACKEND_URL + file.download_url);
+    downloadUrl.searchParams.set("ticket", data.ticket);
+    link.href = downloadUrl;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } catch (err) {
+    toast(err.message || "Failed to download file.", "error");
+  }
+}
+
+function createAdminDirectoryRow(file) {
+  const row = document.createElement("article");
+  row.className = "directory-row";
+  row.setAttribute("role", "row");
+  const typeCell = createArchiveCell("type-cell");
+  typeCell.appendChild(createArchiveIcon(file.is_folder ? "folder" : "file"));
+  const nameCell = createArchiveCell("name-cell");
+
+  if (file.is_folder) {
+    const button = document.createElement("button");
+    button.className = "folder-button";
+    button.type = "button";
+    button.textContent = file.name;
+    button.setAttribute("aria-label", "Open folder " + file.name);
+    button.addEventListener("click", () => {
+      folderHistory.push({ id: currentFolderId, name: file.name });
+      history.pushState({ folderHistory: folderHistory.map((entry) => ({ ...entry })), currentFolderId: file.id }, "");
+      loadDirectory(file.id);
+    });
+    nameCell.appendChild(button);
+  } else {
+    const button = document.createElement("button");
+    button.className = "folder-button";
+    button.type = "button";
+    button.textContent = file.name;
+    button.setAttribute("aria-label", "Download " + file.name);
+    button.addEventListener("click", () => downloadAdminFile(file));
+    nameCell.appendChild(button);
+  }
+
+  const dateCell = createArchiveCell("date-cell");
+  dateCell.textContent = formatArchiveDate(file.modified_time);
+  const sizeCell = createArchiveCell("size-cell");
+  sizeCell.textContent = file.is_folder ? "—" : formatBytes(file.size);
+  row.append(typeCell, nameCell, dateCell, sizeCell);
+
+  if (authToken) {
+    const ownerCell = createArchiveCell("owner-cell");
+    ownerCell.textContent = file.owner || "—";
+    ownerCell.title = file.owner || "Owner unavailable";
+    const actionCell = createArchiveCell("action-cell");
+    const deleteButton = document.createElement("button");
+    deleteButton.className = "btn-delete";
+    deleteButton.type = "button";
+    deleteButton.textContent = "Delete";
+    deleteButton.setAttribute("aria-label", "Delete " + file.name);
+    deleteButton.addEventListener("click", () => deleteItem(file.id, file.name));
+    actionCell.appendChild(deleteButton);
+    row.append(ownerCell, actionCell);
+  }
+  return row;
+}
+
+function createAdminParentRow() {
+  const row = document.createElement("article");
+  row.className = "directory-row parent-row";
+  row.setAttribute("role", "row");
+  const typeCell = createArchiveCell("type-cell");
+  typeCell.appendChild(createArchiveIcon("folder"));
+  const nameCell = createArchiveCell("name-cell");
+  const button = document.createElement("button");
+  button.className = "folder-button";
+  button.type = "button";
+  button.textContent = "../ Parent directory";
+  button.addEventListener("click", handleParentNavigation);
+  nameCell.appendChild(button);
+  const dateCell = createArchiveCell("date-cell");
+  dateCell.textContent = "UP ONE LEVEL";
+  const sizeCell = createArchiveCell("size-cell");
+  sizeCell.textContent = "—";
+  row.append(typeCell, nameCell, dateCell, sizeCell);
+  if (authToken) {
+    row.append(createArchiveCell("owner-cell"), createArchiveCell("action-cell"));
+  }
+  return row;
+}
+
+async function loadDirectory(folderId = null) {
+  const directoryList = document.getElementById("directory-list");
+  const itemCount = document.getElementById("item-count");
+  directoryList.replaceChildren(createArchiveState("Reading archive index"));
+  directoryList.setAttribute("aria-busy", "true");
+  itemCount.textContent = "SYNCING";
+
+  try {
+    const url = new URL(API_URL + "/api/files");
+    if (folderId) url.searchParams.set("folder_id", folderId);
+    if (!authToken) {
+      directoryList.replaceChildren(createArchiveState("Sign in to browse the archive"));
+      itemCount.textContent = "AUTH REQUIRED";
+      return;
+    }
+    const res = await fetch(url, { headers: { Authorization: "Bearer " + authToken } });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && authToken) {
+      clearExpiredSession();
+      toast("Your admin session expired. Sign in again.", "error");
+      directoryList.replaceChildren(createArchiveState("Sign in to browse the archive"));
+      itemCount.textContent = "AUTH REQUIRED";
+      return;
+    }
+    if (!res.ok) throw new Error(data.detail || "Failed to load this directory.");
+
+    currentFolderId = data.current_folder || null;
+    const path = folderHistory.map((entry) => entry.name).join(" / ");
+    document.getElementById("archive-title").textContent = path ? "Index / " + path : "Index of /";
+    directoryList.replaceChildren();
+    if (!data.is_root) directoryList.appendChild(createAdminParentRow());
+
+    if (data.message) {
+      directoryList.appendChild(createArchiveState(data.message));
+      itemCount.textContent = "UNAVAILABLE";
+      return;
+    }
+
+    const files = Array.isArray(data.files) ? data.files : [];
+    files.forEach((file) => directoryList.appendChild(createAdminDirectoryRow(file)));
+    if (files.length === 0) directoryList.appendChild(createArchiveState("This directory is empty"));
+    itemCount.textContent = files.length + (files.length === 1 ? " ITEM" : " ITEMS");
+  } catch (err) {
+    directoryList.replaceChildren(createArchiveState(err.message || "Failed to load the archive.", true));
+    itemCount.textContent = "LOAD ERROR";
+  } finally {
+    directoryList.setAttribute("aria-busy", "false");
+  }
+}
+
+function handleParentNavigation() {
+  if (history.state && history.state.folderHistory && history.state.folderHistory.length > 0) history.back();
+  else if (folderHistory.length > 0) { const prev = folderHistory.pop(); loadDirectory(prev.id); }
+}
+
+function formatBytes(bytes, decimals = 2) {
+  if (bytes == null) return "—";
+  if (Number(bytes) === 0) return "0 Bytes";
+  const k = 1024, dm = decimals < 0 ? 0 : decimals;
+  const sizes = ["Bytes", "KB", "MB", "GB", "TB"];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + " " + sizes[i];
+}
+
+// Multi-file / folder upload queue (admin)
+let archiveUploadQueue = [];
+let archiveUploading = false;
+let archiveUploadDone = 0;
+let archiveUploadFailed = 0;
+const archiveFolderCache = new Map(); // parentId\nname -> folderId
+let pendingArchiveSelection = [];
+
+function updateFileLabel(input) {
+  const label = document.getElementById("file-input-label");
+  const dropzone = document.getElementById("upload-dropzone");
+  if (!input.files || input.files.length === 0) {
+    resetFileLabel();
+    pendingArchiveSelection = [];
+    return;
+  }
+  pendingArchiveSelection = Array.from(input.files).map((file) => ({
+    file,
+    relativePath: file.webkitRelativePath || file.name
+  }));
+  if (label) {
+    label.textContent = input.files.length === 1
+      ? input.files[0].name
+      : `${input.files.length} files selected`;
+  }
+  if (dropzone) dropzone.classList.add("has-files");
+  // clear folder input so submit uses latest selection source
+  const folderInput = document.getElementById("folder-input");
+  if (folderInput) folderInput.value = "";
+}
+
+function updateFolderLabel(input) {
+  const label = document.getElementById("file-input-label");
+  const dropzone = document.getElementById("upload-dropzone");
+  if (!input.files || input.files.length === 0) {
+    resetFileLabel();
+    pendingArchiveSelection = [];
+    return;
+  }
+  pendingArchiveSelection = Array.from(input.files).map((file) => ({
+    file,
+    relativePath: file.webkitRelativePath || file.name
+  }));
+  if (label) {
+    const top = (input.files[0].webkitRelativePath || input.files[0].name).split("/")[0];
+    label.textContent = `Folder: ${top} (${input.files.length} file)`;
+  }
+  if (dropzone) dropzone.classList.add("has-files");
+  const fileInput = document.getElementById("file-input");
+  if (fileInput) fileInput.value = "";
+}
+
+function resetFileLabel() {
+  const label = document.getElementById("file-input-label");
+  const dropzone = document.getElementById("upload-dropzone");
+  if (label) label.textContent = "Drop files here or choose from disk";
+  if (dropzone) dropzone.classList.remove("has-files");
+  pendingArchiveSelection = [];
+}
+
+function initDropzone() {
+  const dz = document.getElementById("upload-dropzone");
+  if (!dz) return;
+  ["dragenter", "dragover"].forEach(evt => {
+    dz.addEventListener(evt, (e) => { e.preventDefault(); e.stopPropagation(); dz.classList.add("dragover"); });
+  });
+  ["dragleave", "drop"].forEach(evt => {
+    dz.addEventListener(evt, (e) => { e.preventDefault(); e.stopPropagation(); dz.classList.remove("dragover"); });
+  });
+  dz.addEventListener("drop", (e) => {
+    const files = e.dataTransfer.files;
+    if (!files || files.length === 0) return;
+    const fileInput = document.getElementById("file-input");
+    if (fileInput) { fileInput.files = files; updateFileLabel(fileInput); }
+  });
+}
+
+function normalizeArchiveRelPath(relPath, fileName) {
+  const raw = (relPath || fileName || "").replace(/\\/g, "/").replace(/^\/+/, "");
+  const parts = raw.split("/").filter(Boolean);
+  if (!parts.length) return { dirs: [], fileName: fileName || "file" };
+  const name = parts.pop();
+  return { dirs: parts, fileName: name || fileName || "file" };
+}
+
+function updateArchiveQueueStatus(extra = "") {
+  const el = document.getElementById("upload-queue-status");
+  if (!el) return;
+  const total = archiveUploadDone + archiveUploadFailed + archiveUploadQueue.length + (archiveUploading ? 1 : 0);
+  const current = archiveUploadDone + archiveUploadFailed + (archiveUploading ? 1 : 0);
+  const base = total > 0
+    ? `Queue: ${current}/${total}` + (archiveUploadFailed ? ` · failed ${archiveUploadFailed}` : "")
+    : "";
+  el.textContent = [base, extra].filter(Boolean).join(" · ");
+}
+
+async function ensureArchiveFolder(parentId, name) {
+  const parentKey = parentId || "root";
+  const cacheKey = parentKey + "\n" + name;
+  if (archiveFolderCache.has(cacheKey)) return archiveFolderCache.get(cacheKey);
+
+  const formData = new FormData();
+  formData.append("name", name);
+  if (parentId) formData.append("parent_id", parentId);
+
+  const res = await fetch(API_URL + "/api/folder", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + authToken },
+    body: formData
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.folder || !data.folder.id) {
+    throw new Error(data.detail || ('Failed to create folder "' + name + '"'));
+  }
+  archiveFolderCache.set(cacheKey, data.folder.id);
+  return data.folder.id;
+}
+
+async function resolveArchiveUploadFolderId(relativePath, fileName, destinationFolderId = currentFolderId) {
+  const { dirs } = normalizeArchiveRelPath(relativePath, fileName);
+  let parentId = destinationFolderId || null;
+  for (const dir of dirs) {
+    parentId = await ensureArchiveFolder(parentId, dir);
+  }
+  return parentId;
+}
+
+function uploadSingleArchiveFile(file, folderId) {
+  return new Promise((resolve) => {
+    const formData = new FormData();
+    if (folderId) formData.append("folder_id", folderId);
+    formData.append("file", file);
+
+    const progressContainer = document.getElementById("upload-progress-container");
+    const progressFill = document.getElementById("upload-progress-fill");
+    const progressBar = document.getElementById("upload-progress-bar");
+    const progressPercent = document.getElementById("upload-percentage");
+    const progressFilename = document.getElementById("upload-filename");
+    const progressSpeed = document.getElementById("upload-speed");
+    const progressTarget = document.getElementById("upload-target-drive");
+
+    progressContainer.classList.remove("hidden");
+    progressFilename.textContent = file.name;
+    progressPercent.textContent = "0%";
+    progressPercent.style.color = "";
+    progressFill.style.width = "0%";
+    progressFill.style.backgroundColor = "";
+    progressBar?.setAttribute("aria-valuenow", "0");
+    progressBar?.removeAttribute("aria-valuetext");
+    progressSpeed.textContent = "0 MB/s";
+    progressTarget.textContent = "Connecting to server...";
+
+    const xhr = new XMLHttpRequest();
+    let startTime = Date.now();
+
+    xhr.upload.addEventListener("progress", (e) => {
+      if (!e.lengthComputable) return;
+      const percentage = Math.round((e.loaded / e.total) * 100);
+      if (percentage === 100) {
+        progressFill.style.width = "100%";
+        progressPercent.textContent = "Processing...";
+        progressBar?.setAttribute("aria-valuenow", "100");
+        progressBar?.setAttribute("aria-valuetext", "Upload received. Processing on Google Drive.");
+        progressSpeed.textContent = "Uploading from VPS to Google Drive...";
+        progressTarget.textContent = "Connecting to storage pool...";
+      } else {
+        progressFill.style.width = percentage + "%";
+        progressPercent.textContent = percentage + "%";
+        progressBar?.setAttribute("aria-valuenow", String(percentage));
+        const elapsedSeconds = (Date.now() - startTime) / 1000;
+        if (elapsedSeconds > 0) {
+          const speedMB = (e.loaded / (1024 * 1024)) / elapsedSeconds;
+          progressSpeed.textContent = speedMB.toFixed(1) + " MB/s";
+        }
+        progressTarget.textContent = "Uploading to VPS server...";
+      }
+    });
+
+    xhr.addEventListener("load", () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        let data = {};
+        try { data = JSON.parse(xhr.responseText); } catch (e) {}
+        progressPercent.textContent = "Success!";
+        progressPercent.style.color = "var(--success)";
+        progressFill.style.backgroundColor = "var(--success)";
+        progressSpeed.textContent = "100% Done";
+        progressTarget.textContent = "Stored on: " + (data.account_used || "-");
+        progressBar?.setAttribute("aria-valuetext", "Upload complete");
+        resolve({ ok: true, data });
+      } else {
+        let errMsg = "Failed to upload file.";
+        try {
+          const d = JSON.parse(xhr.responseText);
+          errMsg = d.detail || errMsg;
+        } catch (e) {}
+        resolve({ ok: false, error: errMsg });
+      }
+    });
+
+    xhr.addEventListener("error", () => resolve({ ok: false, error: "Failed to upload file (connection lost)." }));
+    xhr.addEventListener("abort", () => resolve({ ok: false, error: "Upload canceled." }));
+
+    xhr.open("POST", BACKEND_URL + "/api/upload");
+    xhr.setRequestHeader("Authorization", "Bearer " + authToken);
+    xhr.send(formData);
+  });
+}
+
+async function processArchiveUploadQueue() {
+  if (archiveUploading) return;
+  if (!archiveUploadQueue.length) return;
+
+  archiveUploading = true;
+  updateArchiveQueueStatus();
+
+  while (archiveUploadQueue.length) {
+    const item = archiveUploadQueue.shift();
+    updateArchiveQueueStatus(item.file.name);
+    try {
+      const folderId = await resolveArchiveUploadFolderId(item.relativePath, item.file.name, item.destinationFolderId);
+      const result = await uploadSingleArchiveFile(item.file, folderId);
+      if (result.ok) archiveUploadDone += 1;
+      else {
+        archiveUploadFailed += 1;
+        toast("Failed: " + item.file.name + " — " + result.error, "error");
+      }
+    } catch (err) {
+      archiveUploadFailed += 1;
+      toast("Failed: " + item.file.name + " — " + (err.message || err), "error");
+    }
+    updateArchiveQueueStatus();
+  }
+
+  archiveUploading = false;
+  const done = archiveUploadDone;
+  const failed = archiveUploadFailed;
+  archiveUploadDone = 0;
+  archiveUploadFailed = 0;
+
+  loadDirectory(currentFolderId);
+
+  if (failed === 0) showSuccessModal("Uploaded " + done + " files successfully");
+  else showSuccessModal("Done: " + done + " succeeded, " + failed + " failed", true);
+
+  setTimeout(() => {
+    if (!archiveUploading && !archiveUploadQueue.length) {
+      const progressContainer = document.getElementById("upload-progress-container");
+      const progressPercent = document.getElementById("upload-percentage");
+      const progressFill = document.getElementById("upload-progress-fill");
+      const queueStatus = document.getElementById("upload-queue-status");
+      if (progressContainer) progressContainer.classList.add("hidden");
+      if (progressPercent) progressPercent.style.color = "";
+      if (progressFill) progressFill.style.backgroundColor = "";
+      if (queueStatus) queueStatus.textContent = "";
+    }
+  }, 2500);
+}
+
+function handleUpload(event) {
+  event.preventDefault();
+  const fileInput = document.getElementById("file-input");
+  const folderInput = document.getElementById("folder-input");
+
+  let items = pendingArchiveSelection.slice();
+  if (!items.length && fileInput && fileInput.files && fileInput.files.length) {
+    items = Array.from(fileInput.files).map((file) => ({
+      file,
+      relativePath: file.webkitRelativePath || file.name
+    }));
+  }
+  if (!items.length && folderInput && folderInput.files && folderInput.files.length) {
+    items = Array.from(folderInput.files).map((file) => ({
+      file,
+      relativePath: file.webkitRelativePath || file.name
+    }));
+  }
+
+  if (!items.length) {
+    toast("Select a file or folder first.", "error");
+    return;
+  }
+
+  const destinationFolderId = currentFolderId;
+  archiveUploadQueue.push(...items.map((item) => ({ ...item, destinationFolderId })));
+  toast(items.length + " files added to upload queue.");
+  if (fileInput) fileInput.value = "";
+  if (folderInput) folderInput.value = "";
+  resetFileLabel();
+  processArchiveUploadQueue();
+}
+
+async function deleteItem(fileId, filename) {
+  const ok = await showConfirmDialog({
+    title: "Delete Item",
+    message: "Permanently delete '" + filename + "'? This cannot be undone.",
+    okText: "Delete",
+    danger: true
+  });
+  if (!ok) return;
+  try {
+    const res = await fetch(API_URL + "/api/files/" + fileId, {
+      method: "DELETE",
+      headers: { "Authorization": "Bearer " + authToken }
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.detail || "Failed to delete file.");
+    }
+    showSuccessModal("File permanently deleted successfully.");
+    loadDirectory(currentFolderId);
+  } catch (err) {
+    showSuccessModal(err.message, true);
+  }
+}
+
+function connectGoogleDrive() {
+  fetch(AUTH_URL + "/api/auth/google/login", {
+    headers: { "Authorization": "Bearer " + authToken }
+  }).then(res => res.json()).then(data => {
+    if (data.url) window.open(data.url, "_blank");
+    else showSuccessModal("Failed to start Google Drive connection.", true);
+  }).catch(() => showSuccessModal("Failed to start Google Drive connection.", true));
+}
+
+async function removeStorageAccount(email, button) {
+  const ok = await showConfirmDialog({
+    title: "Remove Drive Account",
+    message: "Remove '" + email + "' from this storage pool? The Google account and its Drive files will not be deleted.",
+    okText: "Remove Account",
+    danger: true
+  });
+  if (!ok) return;
+
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Removing...";
+  }
+
+  try {
+    const res = await fetch(AUTH_URL + "/api/storage/accounts/" + encodeURIComponent(email), {
+      method: "DELETE",
+      headers: { Authorization: "Bearer " + authToken }
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      clearExpiredSession();
+      throw new Error("Session expired. Please sign in again.");
+    }
+    if (!res.ok) throw new Error(data.detail || "Failed to remove account.");
+    toast("Account removed from the storage pool.");
+    loadStoragePoolQuota();
+  } catch (err) {
+    toast(err.message || "Failed to remove account.", "error");
+    if (button) {
+      button.disabled = false;
+      button.textContent = "Remove";
+    }
+  }
+}
+
+function switchMainTab(tab) {
+  const filesTab = document.getElementById("tab-btn-files");
+  const storageTab = document.getElementById("tab-btn-storage");
+  const fileManagerPane = document.getElementById("file-manager-pane");
+  const adminPanel = document.getElementById("admin-panel");
+  const storagePane = document.getElementById("storage-pool-pane");
+
+  if (tab === "files") {
+    filesTab.classList.add("is-active");
+    storageTab.classList.remove("is-active");
+    filesTab.setAttribute("aria-selected", "true");
+    storageTab.setAttribute("aria-selected", "false");
+    filesTab.tabIndex = 0;
+    storageTab.tabIndex = -1;
+    adminPanel?.classList.remove("hidden");
+    fileManagerPane?.classList.remove("hidden");
+    storagePane?.classList.add("hidden");
+  } else if (tab === "storage") {
+    filesTab.classList.remove("is-active");
+    storageTab.classList.add("is-active");
+    filesTab.setAttribute("aria-selected", "false");
+    storageTab.setAttribute("aria-selected", "true");
+    filesTab.tabIndex = -1;
+    storageTab.tabIndex = 0;
+    adminPanel?.classList.add("hidden");
+    fileManagerPane?.classList.add("hidden");
+    storagePane?.classList.remove("hidden");
+    loadStoragePoolQuota();
+  }
+}
+
+async function loadStoragePoolQuota() {
+  const quotaContainer = document.getElementById("app-quota-container");
+  quotaContainer.replaceChildren(createArchiveState("Reading storage pool capacity"));
+  try {
+    // Requires an admin token — the endpoint is no longer gated by Host alone.
+    const res = await fetch(AUTH_URL + "/api/storage/status", {
+      headers: { Authorization: "Bearer " + authToken }
+    });
+    if (res.status === 401) {
+      clearExpiredSession();
+      throw new Error("Session expired. Please sign in again.");
+    }
+    if (!res.ok) throw new Error("Failed to fetch quota status.");
+    const data = await res.json();
+    quotaContainer.replaceChildren();
+    if (data.length === 0) { quotaContainer.appendChild(createArchiveState("No active storage pool")); return; }
+
+    data.forEach(quota => {
+      const usedPercent = quota.limit > 0 ? ((quota.usage / quota.limit) * 100).toFixed(1) : 0;
+      const parsedPercent = parseFloat(usedPercent);
+      let progressColor = "var(--success)";
+      if (parsedPercent > 90) progressColor = "var(--danger)";
+      else if (parsedPercent > 75) progressColor = "var(--warning)";
+
+      const card = document.createElement("article");
+      card.className = "quota-card";
+
+      const header = document.createElement("div");
+      header.className = "quota-card-header";
+      const email = document.createElement("h3");
+      email.className = "quota-email";
+      email.textContent = quota.email;
+      header.appendChild(email);
+
+      if (quota.removable) {
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "btn quota-remove-btn";
+        remove.textContent = "Remove";
+        header.appendChild(remove);
+      }
+
+      const info = document.createElement("div");
+      info.className = "quota-info";
+      const used = document.createElement("span");
+      used.textContent = "Used: " + formatBytes(quota.usage);
+      const limit = document.createElement("span");
+      limit.textContent = "Limit: " + formatBytes(quota.limit);
+      info.append(used, limit);
+
+      const track = document.createElement("div");
+      track.className = "progress-bar-bg";
+      const fill = document.createElement("div");
+      fill.className = "progress-bar-fill";
+      fill.style.width = Math.min(parsedPercent, 100) + "%";
+      fill.style.background = progressColor;
+      track.appendChild(fill);
+
+      const footer = document.createElement("div");
+      footer.className = "quota-footer";
+      const free = document.createElement("span");
+      free.textContent = "Free: " + formatBytes(quota.free);
+      const percent = document.createElement("span");
+      percent.className = "quota-used-label";
+      percent.style.color = progressColor;
+      percent.textContent = usedPercent + "% used";
+      footer.append(free, percent);
+      card.append(header, info, track, footer);
+
+      const removeButton = card.querySelector(".quota-remove-btn");
+      removeButton?.setAttribute("aria-label", "Remove " + quota.email + " from storage pool");
+      removeButton?.addEventListener("click", () => removeStorageAccount(quota.email, removeButton));
+      quotaContainer.appendChild(card);
+    });
+  } catch (err) {
+    quotaContainer.replaceChildren(createArchiveState("Failed to fetch storage status: " + err.message, true));
+  }
+}

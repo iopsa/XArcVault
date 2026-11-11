@@ -1,0 +1,11 @@
+# State
+*.log
+archive-go
+archive-go.bak-*
+upload_*
+*.tmp-*
+*.bak
+
+# Kredensial tidak boleh masuk VCS
+credentials/
+oauth_config.json

@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#000000">
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <link rel="alternate icon" href="/favicon.svg">
+    <meta name="description" content="Administrative control surface for Xinu Archive.">
+    <title>Xinu Archive — Operations</title>
+    <link rel="stylesheet" href="/style.css?v=8">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Space+Grotesk:wght@400;500;600&amp;display=swap" rel="stylesheet">
+</head>
+<body class="admin-page">
+    <a class="skip-link" href="#workspace">Skip to workspace</a>
+    <div class="site-shell">
+        <header class="site-header">
+            <a class="brand" href="/" aria-label="Xinu Archive operations home">
+                <span class="brand-mark" aria-hidden="true">蔵</span>
+                <span class="brand-word">ARCHIVE</span>
+            </a>
+            <div class="auth-panel">
+                <button id="settings-btn" class="btn btn-compact hidden" type="button">Settings</button>
+                <button id="auth-btn" class="btn btn-compact" type="button">Admin login</button>
+            </div>
+        </header>
+
+        <main id="workspace">
+            <section class="console-hero" aria-labelledby="console-title">
+                <div class="hero-kicker">
+                    <span>蔵 · OPERATIONS DOSSIER</span>
+                    <span>RESTRICTED CONTROL SURFACE</span>
+                </div>
+                <div class="console-title-row">
+                    <div>
+                        <p class="eyebrow">POOL / ROUTE / MAINTAIN</p>
+                        <h1 id="console-title">Archive<br><em>operations.</em></h1>
+                    </div>
+                    <p>Move files through the storage pool, shape the directory tree, and inspect account capacity from one controlled interface.</p>
+                </div>
+            </section>
+
+            <nav id="admin-tabs" class="hidden admin-tabs" role="tablist" aria-label="Admin workspace">
+                <button id="tab-btn-files" class="tab-btn is-active" data-tab="files" type="button" role="tab" aria-selected="true" aria-controls="file-manager-pane">
+                    <span>01</span> File manager
+                </button>
+                <button id="tab-btn-storage" class="tab-btn" data-tab="storage" type="button" role="tab" aria-selected="false" aria-controls="storage-pool-pane" tabindex="-1">
+                    <span>02</span> Storage pool
+                </button>
+            </nav>
+
+            <section id="admin-panel" class="hidden control-section" aria-labelledby="controls-title">
+                <div class="section-heading compact-heading">
+                    <div>
+                        <p class="section-index">CONTROL // WRITE ACCESS</p>
+                        <h2 id="controls-title">Transfer and organize.</h2>
+                    </div>
+                    <span class="security-label">JWT · 120 MIN</span>
+                </div>
+
+                <div class="admin-grid">
+                    <article class="admin-card upload-card">
+                        <div class="card-number">01</div>
+                        <div class="card-copy">
+                            <p class="card-kicker">INGEST</p>
+                            <h3>Upload files</h3>
+                            <p>Files are queued in order, staged on the server, then routed to the drive with the most free space.</p>
+                        </div>
+                        <form id="upload-form">
+                            <label class="upload-dropzone" id="upload-dropzone" for="file-input">
+                                <svg class="line-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+                                    <path d="M12 16V3m0 0L7 8m5-5 5 5M4 15v5h16v-5"/>
+                                </svg>
+                                <span id="file-input-label">Drop files here or choose from disk</span>
+                                <small>MULTIPLE FILES SUPPORTED</small>
+                                <input type="file" id="file-input" accept="*/*" multiple>
+                            </label>
+                            <input type="file" id="folder-input" accept="*/*" webkitdirectory directory multiple class="hidden">
+                            <div class="upload-btn-row">
+                                <button type="button" class="btn btn-picker" id="pick-files-btn">
+                                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 2H6v20h12V6zM14 2v4h4"/></svg>
+                                    Choose files
+                                </button>
+                                <button type="button" class="btn btn-picker" id="pick-folder-btn">
+                                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 5h7l2 3h9v11H3z"/></svg>
+                                    Choose folder
+                                </button>
+                                <button type="submit" class="btn btn-primary btn-upload-submit">Start upload</button>
+                            </div>
+                        </form>
+                    </article>
+
+                    <article class="admin-card action-card">
+                        <div class="card-number">02</div>
+                        <div class="card-copy">
+                            <p class="card-kicker">STRUCTURE</p>
+                            <h3>Manage archive</h3>
+                            <p>Create a directory at the current path or authorize another Google Drive account for the pool.</p>
+                        </div>
+                        <div class="actions-grid">
+                            <button id="create-folder-btn" class="btn btn-action" type="button">
+                                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 5h7l2 3h9v11H3zM12 11v6m-3-3h6"/></svg>
+                                <span><strong>Create folder</strong><small>Inside the current directory</small></span>
+                            </button>
+                            <button id="connect-drive-btn" class="btn btn-action" type="button">
+                                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M8 12h8M12 8v8M5 3h14v18H5z"/></svg>
+                                <span><strong>Connect Drive</strong><small>Add capacity through OAuth</small></span>
+                            </button>
+                        </div>
+                    </article>
+                </div>
+
+                <div id="upload-progress-container" class="hidden upload-progress-card" aria-live="polite">
+                    <div class="upload-progress-meta">
+                        <div>
+                            <span class="card-kicker">ACTIVE TRANSFER</span>
+                            <strong id="upload-filename">Waiting</strong>
+                        </div>
+                        <strong id="upload-percentage">0%</strong>
+                    </div>
+                    <div id="upload-progress-bar" class="progress-bar-bg upload-progress-track" role="progressbar" aria-label="Upload progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                        <div id="upload-progress-fill" class="progress-bar-fill"></div>
+                    </div>
+                    <div class="upload-progress-footer">
+                        <span id="upload-speed">0 MB/s</span>
+                        <span id="upload-target-drive">Determining target drive</span>
+                    </div>
+                    <div id="upload-queue-status" class="upload-queue-status"></div>
+                </div>
+            </section>
+
+            <section id="file-manager-pane" class="archive-section" role="tabpanel" aria-labelledby="tab-btn-files">
+                <div class="section-heading">
+                    <div>
+                        <p class="section-index">03 // DIRECTORY</p>
+                        <h2 id="archive-title">Index of /</h2>
+                    </div>
+                    <div class="section-note">
+                        <span id="item-count">SYNCING</span>
+                        <span>LIVE INDEX</span>
+                    </div>
+                </div>
+                <div class="directory-frame admin-directory" role="table" aria-label="Archive directory">
+                    <div id="directory-head" class="directory-head" role="row">
+                        <span role="columnheader">TYPE</span>
+                        <span role="columnheader">NAME</span>
+                        <span role="columnheader">LAST MODIFIED</span>
+                        <span role="columnheader">SIZE</span>
+                        <span class="admin-column" role="columnheader">OWNER</span>
+                        <span class="admin-column" role="columnheader">ACTION</span>
+                    </div>
+                    <div id="directory-list" class="directory-list" aria-live="polite" aria-busy="true">
+                        <div class="state-row loading-state">
+                            <span class="state-mark" aria-hidden="true">···</span>
+                            <span>Reading archive index</span>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <section id="storage-pool-pane" class="hidden storage-pool-pane" role="tabpanel" aria-labelledby="tab-btn-storage">
+                <div class="section-heading">
+                    <div>
+                        <p class="section-index">02 // CAPACITY</p>
+                        <h2 id="storage-pool-title">Google Drive pool.</h2>
+                    </div>
+                    <p class="heading-description">Inspect available capacity or detach OAuth accounts. Removing an account never deletes its Drive files.</p>
+                </div>
+                <div id="app-quota-container" class="quota-grid" aria-live="polite"></div>
+            </section>
+        </main>
+
+        <footer class="site-footer">
+            <div><span class="footer-mark" aria-hidden="true">蔵</span><p>Order is a form of care.</p></div>
+            <div class="footer-meta"><span>XINU ARCHIVER</span><span>ADMIN SURFACE</span></div>
+        </footer>
+    </div>
+
+    <div id="auth-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+        <div class="modal-content" tabindex="-1">
+            <p class="modal-index">AUTH // 01</p>
+            <h3 id="auth-modal-title">Enter operations.</h3>
+            <p class="modal-sub">Authenticate to upload, organize files, and manage the storage pool.</p>
+            <form id="auth-form">
+                <div class="form-group">
+                    <label for="login-username">Admin username</label>
+                    <input type="text" id="login-username" required maxlength="64" autocomplete="username" placeholder="admin">
+                </div>
+                <div class="form-group">
+                    <label for="password">Admin password</label>
+                    <input type="password" id="password" required placeholder="Enter password" autocomplete="current-password">
+                </div>
+                <div class="modal-actions">
+                    <button type="button" class="btn" id="auth-cancel-btn">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Sign in</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <div id="folder-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="folder-modal-title">
+        <div class="modal-content" tabindex="-1">
+            <p class="modal-index">DIRECTORY // NEW</p>
+            <h3 id="folder-modal-title">Create a folder.</h3>
+            <p class="modal-sub">The new folder will be placed inside the directory currently on screen.</p>
+            <form id="folder-form">
+                <div class="form-group">
+                    <label for="folder-name-input">Folder name</label>
+                    <input type="text" id="folder-name-input" required maxlength="180" placeholder="e.g. Season 1" autocomplete="off">
+                </div>
+                <div class="modal-actions">
+                    <button type="button" class="btn" id="folder-cancel-btn">Cancel</button>
+                    <button type="submit" id="folder-submit-btn" class="btn btn-primary">Create folder</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <div id="confirm-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+        <div class="modal-content" tabindex="-1">
+            <p class="modal-index">CAUTION // PERMANENT</p>
+            <h3 id="confirm-modal-title">Delete item?</h3>
+            <p id="confirm-modal-message" class="modal-sub">This action cannot be undone.</p>
+            <div class="modal-actions">
+                <button type="button" class="btn" id="confirm-cancel-btn">Cancel</button>
+                <button type="button" class="btn btn-danger" id="confirm-ok-btn">Delete</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+        <div class="modal-content modal-content-wide" tabindex="-1">
+            <p class="modal-index">CONFIG // RUNTIME</p>
+            <h3 id="settings-modal-title">Settings.</h3>
+            <p class="modal-sub">Adjust the archive backend. Saved values apply immediately without a restart and persist to the server config file.</p>
+            <form id="settings-form">
+                <p class="settings-group">Storage</p>
+                <div class="form-group">
+                    <label for="setting-root-folder">Root folder ID</label>
+                    <input type="text" id="setting-root-folder" required maxlength="256" autocomplete="off" spellcheck="false" placeholder="Google Drive folder ID">
+                    <small class="field-hint">The shared Drive folder that anchors the archive tree.</small>
+                </div>
+                <div class="form-group">
+                    <label for="setting-primary-account">Primary download account</label>
+                    <input type="email" id="setting-primary-account" maxlength="320" autocomplete="off" spellcheck="false" placeholder="Optional account email">
+                    <small class="field-hint">Preferred account for serving downloads. Leave empty for automatic selection.</small>
+                </div>
+                <div class="form-group">
+                    <label for="setting-cap-gib">Account storage cap (GiB)</label>
+                    <input type="number" id="setting-cap-gib" required min="0" max="1048576" step="0.1" placeholder="13">
+                    <small class="field-hint">Each pooled account stops receiving new uploads above this. Use 0 for no cap.</small>
+                </div>
+
+                <p class="settings-group">Admin access</p>
+                <div class="form-group">
+                    <label for="setting-admin-username">Admin username</label>
+                    <input type="text" id="setting-admin-username" required maxlength="64" autocomplete="off" spellcheck="false" placeholder="admin">
+                </div>
+                <div class="form-group">
+                    <label for="setting-admin-password">New admin password</label>
+                    <input type="password" id="setting-admin-password" maxlength="72" autocomplete="new-password" placeholder="Leave blank to keep current">
+                    <small class="field-hint">Minimum 8 characters. Leave blank to keep the current password.</small>
+                </div>
+
+                <p class="settings-group">Google OAuth</p>
+                <div class="form-group">
+                    <label for="setting-client-id">Client ID</label>
+                    <input type="text" id="setting-client-id" maxlength="512" autocomplete="off" spellcheck="false" placeholder="xxxxxxxx.apps.googleusercontent.com">
+                </div>
+                <div class="form-group">
+                    <label for="setting-client-secret">Client secret</label>
+                    <input type="password" id="setting-client-secret" maxlength="256" autocomplete="new-password" placeholder="Leave blank to keep current">
+                    <small class="field-hint">Leave blank to keep the stored secret.</small>
+                </div>
+                <div class="form-group">
+                    <label for="setting-redirect-uri">Redirect URI</label>
+                    <input type="url" id="setting-redirect-uri" maxlength="1024" autocomplete="off" spellcheck="false" placeholder="https://">
+                </div>
+
+                <p class="settings-group">Endpoints</p>
+                <div class="form-group">
+                    <label for="setting-backend-url">Backend URL</label>
+                    <input type="url" id="setting-backend-url" maxlength="1024" autocomplete="off" spellcheck="false" placeholder="https://api.example.com:8065">
+                    <small class="field-hint">Receives uploads and downloads. Leave empty for the default API host.</small>
+                </div>
+                <div class="form-group">
+                    <label for="setting-auth-url">Auth URL</label>
+                    <input type="url" id="setting-auth-url" maxlength="1024" autocomplete="off" spellcheck="false" placeholder="https://upload.example.com">
+                    <small class="field-hint">Receives login and API requests. Leave empty to use this page's origin.</small>
+                </div>
+
+                <div class="modal-actions">
+                    <button type="button" class="btn" id="settings-cancel-btn">Cancel</button>
+                    <button type="submit" class="btn btn-primary" id="settings-submit-btn">Save settings</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <div id="toast-container" aria-live="polite" aria-atomic="true"></div>
+    <script src="/config.js"></script>
+    <script src="/app-admin.js?v=10"></script>
+</body>
+</html>
