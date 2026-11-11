@@ -15,8 +15,8 @@ import (
 // isWithinArchiveRootChecked wraps Pool.IsWithinArchiveRoot so callers can
 // mirror server.js try/catch: an unexpected Drive failure is a 500, while a
 // negative verdict is a 403 handled by the caller.
-func isWithinArchiveRootChecked(ctx context.Context, pool *drive.Pool, client *gdrive.Service, id string) (bool, error) {
-	return pool.IsWithinArchiveRoot(ctx, client, id), nil
+func isWithinArchiveRootChecked(ctx context.Context, pool *drive.Pool, client *gdrive.Service, id, email string) (bool, error) {
+	return pool.IsWithinArchiveRoot(ctx, client, id, email), nil
 }
 
 // CreateFolder mirrors POST /api/folder (server.js:995-1042): auth at route,
@@ -53,7 +53,7 @@ func CreateFolder(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		allowed, _ := isWithinArchiveRootChecked(r.Context(), pool, client, target)
+		allowed, _ := isWithinArchiveRootChecked(r.Context(), pool, client, target, pool.PrimaryEmail())
 		if !allowed {
 			writeErr(w, http.StatusForbidden, "Folder induk di luar arsip.")
 			return
@@ -108,7 +108,7 @@ func DeleteFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 
 		// Only files inside the archive subtree may be deleted.
-		allowed, _ := isWithinArchiveRootChecked(r.Context(), pool, found.Service, fileID)
+		allowed, _ := isWithinArchiveRootChecked(r.Context(), pool, found.Service, fileID, found.Email)
 		if !allowed {
 			writeErr(w, http.StatusForbidden, "Berkas di luar arsip.")
 			return

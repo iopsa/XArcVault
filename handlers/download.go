@@ -45,7 +45,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 
 		// Only files inside the archive subtree may be downloaded.
-		if !pool.IsWithinArchiveRoot(r.Context(), found.Service, fileID) {
+		if !pool.IsWithinArchiveRoot(r.Context(), found.Service, fileID, found.Email) {
 			writeErr(w, http.StatusForbidden, "Berkas di luar arsip.")
 			return
 		}
@@ -89,6 +89,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 		resp, err := call.Download()
 		if err != nil {
+			pool.HandleAuthError(found.Email, err)
 			log.Printf("Gagal mengunduh file %s: %v", fileID, err)
 			writeErr(w, http.StatusInternalServerError, "Gagal mengunduh file: "+err.Error())
 			return

@@ -3,7 +3,9 @@ package handlers
 import (
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
+	"time"
 
 	"archive-go/config"
 	"archive-go/drive"
@@ -28,6 +30,15 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 		if len(email) > 320 || !emailRe.MatchString(email) {
 			writeErr(w, http.StatusBadRequest, "Invalid account email.")
 			return
+		}
+
+		// Best-effort revoke at Google before dropping the local copy, so the
+		// grant does not outlive the pool membership.
+		for key, rec := range pool.ReadTokens() {
+			if strings.ToLower(key) == email {
+				revokeOAuthToken(rec.RefreshToken, rec.Token)
+				break
+			}
 		}
 
 		err := pool.MutateTokens(func(data map[string]drive.TokenRecord) error {
@@ -64,3 +75,27 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 type accountNotFound struct{}
 
 func (e *accountNotFound) Error() string { return "OAuth account not found in the storage pool." }
+
+// revokeOAuthToken asks Google to invalidate the grant. The refresh token is
+// preferred (revoking it drops the whole grant); the access token is the
+// fallback. Failures are logged only: the local token is removed regardless,
+// so a token Google already discarded cannot block the admin action.
+func revokeOAuthToken(refreshToken, accessToken string) {
+	token := refreshToken
+	if token == "" {
+		token = accessToken
+	}
+	if token == "" {
+		return
+	}
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.PostForm("https://oauth2.googleapis.com/revoke", url.Values{"token": {token}})
+	if err != nil {
+		log.Printf("Gagal merevoke token Google: %v", err)
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		log.Printf("Google menolak revoke token (status %d); token lokal tetap dihapus.", resp.StatusCode)
+	}
+}

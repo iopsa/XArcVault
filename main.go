@@ -151,6 +151,7 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	// Files & folders.
 	mux.Handle("GET /api/files", readLimiter.Wrap(auth(handlers.ListFiles(cfg, pool))))
 	mux.Handle("POST /api/folder", auth(handlers.CreateFolder(cfg, pool)))
+	mux.Handle("PATCH /api/files/{file_id}", auth(handlers.RenameMoveFile(cfg, pool)))
 	mux.Handle("DELETE /api/files/{file_id}", auth(handlers.DeleteFile(cfg, pool)))
 
 	// Downloads (ticket + streaming proxy with ranges).

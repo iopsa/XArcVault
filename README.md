@@ -39,10 +39,16 @@ optionally restrict it to the domain only.
 - **Add Drive accounts via Google (OAuth)** — accounts can be disconnected at
   any time; files on the account's Drive are not deleted.
 - **Delete files** from the pool.
+- **Rename & move items** — change a file/folder name or move it to another
+  folder inside the archive, from the row actions in the file manager.
 - **Settings panel** — change the root folder, per-account quota, admin
   username/password, Google OAuth credentials, and endpoints from a form,
   **live without a restart**, saved automatically to the config file.
 - **Secure login** — JWT token (120-minute expiry) + login attempt throttling.
+- **Encrypted token storage** — OAuth access/refresh tokens are sealed with
+  AES-256-GCM before they are written to `credentials/oauth_tokens.json`.
+- **Safer OAuth flow** — PKCE (S256) plus a state cookie, and Google grants are
+  revoked when an account is disconnected.
 - **Flexible access** — open the panel from a domain host or localhost, and
   optionally block localhost/IP with one setting.
 
@@ -142,6 +148,7 @@ Fill in your data:
 | `admin_username` | Admin login username (default `admin`) |
 | `admin_domain_only` | `false` = allow domain + localhost; `true` = domain only |
 | `secret_key` | **Leave empty** — generated automatically on first run |
+| `token_encryption_key` | **Leave empty** — generated automatically on first run |
 
 Do **not** fill in `admin_password_hash` manually — use the command in Step 5.
 
@@ -330,6 +337,20 @@ Known environment variables: `PORT`, `APP_DOMAIN`, `ADMIN_DOMAIN_ONLY`,
 - Always use **HTTPS** — the admin password is sent from the browser.
 - `secret_key` is generated automatically on first run. Changing it invalidates
   all active login sessions.
+- `token_encryption_key` is generated automatically on first run and used to
+  encrypt the OAuth tokens stored in `credentials/oauth_tokens.json`
+  (AES-256-GCM, values written as `enc:v1:<base64(nonce+ciphertext)>`).
+  **Keep a backup of it together with the token file** — if the key is lost, the
+  stored tokens can no longer be decrypted and the accounts must be connected
+  again. A legacy plaintext token file is migrated to encrypted form on the
+  first start after the upgrade.
+- OAuth logins use **PKCE (S256)**: the code verifier is held in an HttpOnly
+  cookie, so a leaked authorization code cannot be exchanged without it. The
+  OAuth `state` is bound to the same cookie.
+- Disconnecting a Drive account **revokes its Google grant** (best effort) before
+  the local token is deleted, and a token Google already revoked is detected
+  (`invalid_grant` / "token has been revoked") and dropped from the pool
+  automatically.
 - Change the admin password regularly via the **Settings** panel.
 - The app listens on `127.0.0.1` only — do not expose the port to the internet
   without nginx/a tunnel in front of it.
@@ -342,7 +363,12 @@ Known environment variables: `PORT`, `APP_DOMAIN`, `ADMIN_DOMAIN_ONLY`,
 - **Packages**: `config` (env + `oauth_config.json`), `crypto` (JWT HS256 +
   bcrypt), `middleware` (CORS allowlist, security headers + CSP, host check,
   auth, per-IP rate limit), `drive` (account pool, quota, cache, parallel
-  lookup), `handlers` (HTTP endpoints).
+  lookup, AES-256-GCM token encryption, revoked-token detection),
+  `handlers` (HTTP endpoints).
+- **File operations**: `PATCH /api/files/:id` renames and/or moves an item
+  (body `{"name": "..."}`, `{"parent_id": "..."}` or both); the destination
+  must be inside the archive and only the owning account may change an item.
+  `DELETE /api/files/:id` permanently deletes.
 - **Flow**: login (bcrypt + 120-minute JWT) → admin panel → upload via
   `POST /api/upload` (disk staging → resumable to Drive), download via
   `GET /api/download/:id` (streaming proxy, range supported).

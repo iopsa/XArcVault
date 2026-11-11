@@ -167,6 +167,11 @@ func (p *Pool) Load(ctx context.Context) error {
 	p.emails = emails
 	p.oauthSet = oauthSet
 	p.mu.Unlock()
+
+	// Migrate a legacy plaintext token store in place (no-op once encrypted).
+	if err := p.EnsureTokensEncrypted(); err != nil {
+		logErr("Gagal mengenkripsi token OAuth:", err)
+	}
 	return nil
 }
 

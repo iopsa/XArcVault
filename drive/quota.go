@@ -14,6 +14,7 @@ import (
 func (p *Pool) CheckAccountQuota(ctx context.Context, email string, svc *gdrive.Service) AccountQuota {
 	about, err := svc.About.Get().Fields("storageQuota").Context(ctx).Do()
 	if err != nil {
+		p.HandleAuthError(email, err)
 		log.Printf("Gagal mengecek kuota untuk %s: %v", email, err)
 		return AccountQuota{Email: email, Limit: 0, Usage: 0, Free: -1}
 	}

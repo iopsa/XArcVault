@@ -104,6 +104,10 @@ function showSuccessModal(message, isError = false) {
 
 let currentFolderId = null;
 let folderHistory = [];
+let renameTargetId = null;
+let moveTargetId = null;
+let moveFolderHistory = [];
+let moveFolderId = null;
 let authToken = localStorage.getItem("authToken") || null;
 let confirmResolver = null;
 let activeGlassModalId = null;
@@ -233,13 +237,15 @@ function bindGlassModalChrome() {
   cancelBtn?.addEventListener("click", () => resolveConfirm(false));
   okBtn?.addEventListener("click", () => resolveConfirm(true));
 
-  ["auth-modal", "folder-modal", "confirm-modal", "settings-modal"].forEach((id) => {
+  ["auth-modal", "folder-modal", "rename-modal", "move-modal", "confirm-modal", "settings-modal"].forEach((id) => {
     const modal = document.getElementById(id);
     modal?.addEventListener("click", (e) => {
       if (e.target !== modal) return;
       if (id === "confirm-modal") resolveConfirm(false);
       else if (id === "folder-modal") closeFolderModal();
       else if (id === "settings-modal") closeSettingsModal();
+      else if (id === "rename-modal") closeRenameModal();
+      else if (id === "move-modal") closeMoveModal();
       else closeGlassModal(id);
     });
   });
@@ -264,6 +270,8 @@ function bindGlassModalChrome() {
     if (activeGlassModalId === "confirm-modal") resolveConfirm(false);
     else if (activeGlassModalId === "folder-modal") closeFolderModal();
     else if (activeGlassModalId === "settings-modal") closeSettingsModal();
+    else if (activeGlassModalId === "rename-modal") closeRenameModal();
+    else if (activeGlassModalId === "move-modal") closeMoveModal();
     else if (activeGlassModalId === "auth-modal") closeGlassModal("auth-modal");
   });
 }
@@ -280,6 +288,12 @@ function bindUiHandlers() {
 
   document.getElementById("folder-form")?.addEventListener("submit", handleCreateFolder);
   document.getElementById("folder-cancel-btn")?.addEventListener("click", closeFolderModal);
+
+  document.getElementById("rename-form")?.addEventListener("submit", handleRenameSubmit);
+  document.getElementById("rename-cancel-btn")?.addEventListener("click", closeRenameModal);
+  document.getElementById("move-up-btn")?.addEventListener("click", handleMoveUp);
+  document.getElementById("move-cancel-btn")?.addEventListener("click", closeMoveModal);
+  document.getElementById("move-here-btn")?.addEventListener("click", handleMoveHere);
 
   document.getElementById("settings-btn")?.addEventListener("click", openSettingsModal);
   document.getElementById("settings-form")?.addEventListener("submit", handleSaveSettings);
@@ -601,13 +615,34 @@ function createAdminDirectoryRow(file) {
     ownerCell.textContent = file.owner || "—";
     ownerCell.title = file.owner || "Owner unavailable";
     const actionCell = createArchiveCell("action-cell");
+    const actionGroup = document.createElement("div");
+    actionGroup.className = "row-action-group";
+
+    const renameButton = document.createElement("button");
+    renameButton.className = "row-action-btn";
+    renameButton.type = "button";
+    renameButton.textContent = "Rename";
+    renameButton.setAttribute("aria-label", "Rename " + file.name);
+    renameButton.addEventListener("click", () => showRenameModal(file));
+    actionGroup.appendChild(renameButton);
+
+    const moveButton = document.createElement("button");
+    moveButton.className = "row-action-btn";
+    moveButton.type = "button";
+    moveButton.textContent = "Move";
+    moveButton.setAttribute("aria-label", "Move " + file.name);
+    moveButton.addEventListener("click", () => showMoveModal(file));
+    actionGroup.appendChild(moveButton);
+
     const deleteButton = document.createElement("button");
     deleteButton.className = "btn-delete";
     deleteButton.type = "button";
     deleteButton.textContent = "Delete";
     deleteButton.setAttribute("aria-label", "Delete " + file.name);
     deleteButton.addEventListener("click", () => deleteItem(file.id, file.name));
-    actionCell.appendChild(deleteButton);
+    actionGroup.appendChild(deleteButton);
+
+    actionCell.appendChild(actionGroup);
     row.append(ownerCell, actionCell);
   }
   return row;
@@ -1013,6 +1048,186 @@ async function deleteItem(fileId, filename) {
     loadDirectory(currentFolderId);
   } catch (err) {
     showSuccessModal(err.message, true);
+  }
+}
+
+function closeRenameModal() {
+  closeGlassModal("rename-modal");
+  const input = document.getElementById("rename-name-input");
+  const btn = document.getElementById("rename-submit-btn");
+  if (input) input.value = "";
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = "Rename";
+  }
+}
+
+function showRenameModal(file) {
+  renameTargetId = file.id;
+  document.getElementById("rename-modal-title").textContent = "Rename '" + file.name + "'";
+  openGlassModal("rename-modal");
+  const input = document.getElementById("rename-name-input");
+  if (input) {
+    input.value = file.name;
+    setTimeout(() => {
+      input.focus();
+      input.select();
+    }, 30);
+  }
+}
+
+async function handleRenameSubmit(event) {
+  event.preventDefault();
+  const input = document.getElementById("rename-name-input");
+  const btn = document.getElementById("rename-submit-btn");
+  const name = (input?.value || "").trim();
+  if (!name) {
+    toast("Name cannot be empty.", "error");
+    input?.focus();
+    return;
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Renaming...";
+  }
+  try {
+    const res = await fetch(API_URL + "/api/files/" + renameTargetId, {
+      method: "PATCH",
+      headers: {
+        Authorization: "Bearer " + authToken,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ name })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      clearExpiredSession();
+      throw new Error("Your admin session expired. Sign in again.");
+    }
+    if (!res.ok) throw new Error(data.detail || "Failed to rename item.");
+    closeRenameModal();
+    toast("Item renamed.");
+    loadDirectory(currentFolderId);
+  } catch (err) {
+    toast(err.message || "Failed to rename item.", "error");
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Rename";
+    }
+  }
+}
+
+function closeMoveModal() {
+  closeGlassModal("move-modal");
+  const btn = document.getElementById("move-here-btn");
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = "Move here";
+  }
+}
+
+function showMoveModal(file) {
+  moveTargetId = file.id;
+  moveFolderHistory = [];
+  moveFolderId = null;
+  document.getElementById("move-modal-title").textContent = "Move '" + file.name + "'";
+  openGlassModal("move-modal");
+  loadMoveFolder(null);
+}
+
+async function loadMoveFolder(folderId) {
+  const list = document.getElementById("move-folder-list");
+  const title = document.getElementById("move-folder-title");
+  const upBtn = document.getElementById("move-up-btn");
+  list.replaceChildren(createArchiveState("Reading folders..."));
+  if (upBtn) upBtn.disabled = true;
+  try {
+    const url = new URL(API_URL + "/api/files");
+    if (folderId) url.searchParams.set("folder_id", folderId);
+    const res = await fetch(url, { headers: { Authorization: "Bearer " + authToken } });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      clearExpiredSession();
+      throw new Error("Your admin session expired. Sign in again.");
+    }
+    if (!res.ok) throw new Error(data.detail || "Failed to read folders.");
+
+    moveFolderId = data.current_folder || null;
+    const path = moveFolderHistory.map((entry) => entry.name).join(" / ");
+    title.textContent = path ? "Move to: " + path : "Move to: Root";
+    if (upBtn) upBtn.disabled = moveFolderHistory.length === 0;
+
+    list.replaceChildren();
+    const folders = (Array.isArray(data.files) ? data.files : []).filter(
+      (folder) => folder.is_folder && folder.id !== moveTargetId
+    );
+    if (folders.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "move-folder-empty";
+      empty.textContent = "No subfolders here";
+      list.appendChild(empty);
+      return;
+    }
+    folders.forEach((folder) => {
+      const row = document.createElement("div");
+      row.className = "move-folder-row";
+      const button = document.createElement("button");
+      button.className = "folder-button";
+      button.type = "button";
+      button.textContent = folder.name;
+      button.setAttribute("aria-label", "Open folder " + folder.name);
+      button.addEventListener("click", () => {
+        moveFolderHistory.push({ id: moveFolderId, name: folder.name });
+        loadMoveFolder(folder.id);
+      });
+      row.appendChild(button);
+      list.appendChild(row);
+    });
+  } catch (err) {
+    list.replaceChildren(createArchiveState(err.message || "Failed to read folders.", true));
+  }
+}
+
+function handleMoveUp() {
+  if (moveFolderHistory.length === 0) return;
+  const parent = moveFolderHistory.pop();
+  loadMoveFolder(parent.id);
+}
+
+async function handleMoveHere() {
+  if (!moveFolderId) {
+    toast("Choose a destination folder first.", "error");
+    return;
+  }
+  const btn = document.getElementById("move-here-btn");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Moving...";
+  }
+  try {
+    const res = await fetch(API_URL + "/api/files/" + moveTargetId, {
+      method: "PATCH",
+      headers: {
+        Authorization: "Bearer " + authToken,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ parent_id: moveFolderId })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      clearExpiredSession();
+      throw new Error("Your admin session expired. Sign in again.");
+    }
+    if (!res.ok) throw new Error(data.detail || "Failed to move item.");
+    closeMoveModal();
+    toast("Item moved.");
+    loadDirectory(currentFolderId);
+  } catch (err) {
+    toast(err.message || "Failed to move item.", "error");
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Move here";
+    }
   }
 }
 

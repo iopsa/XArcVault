@@ -8,7 +8,7 @@
     <link rel="alternate icon" href="/favicon.svg">
     <meta name="description" content="Administrative control surface for Xinu Archive.">
     <title>Xinu Archive — Operations</title>
-    <link rel="stylesheet" href="/style.css?v=9">
+    <link rel="stylesheet" href="/style.css?v=10">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Space+Grotesk:wght@400;500;600&amp;display=swap" rel="stylesheet">
@@ -218,6 +218,39 @@
         </div>
     </div>
 
+    <div id="rename-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="rename-modal-title">
+        <div class="modal-content" tabindex="-1">
+            <p class="modal-index">ORGANIZE // RENAME</p>
+            <h3 id="rename-modal-title">Rename item.</h3>
+            <p class="modal-sub">Enter a new name for this item.</p>
+            <form id="rename-form">
+                <div class="form-group">
+                    <label for="rename-name-input">New name</label>
+                    <input type="text" id="rename-name-input" required maxlength="180" placeholder="New name" autocomplete="off">
+                </div>
+                <div class="modal-actions">
+                    <button type="button" class="btn" id="rename-cancel-btn">Cancel</button>
+                    <button type="submit" id="rename-submit-btn" class="btn btn-primary">Rename</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <div id="move-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="move-modal-title">
+        <div class="modal-content" tabindex="-1">
+            <p class="modal-index">ORGANIZE // MOVE</p>
+            <h3 id="move-modal-title">Move item.</h3>
+            <p class="modal-sub">Choose the destination folder.</p>
+            <div id="move-folder-title" class="move-folder-title">Move to: Root</div>
+            <div id="move-folder-list" class="move-folder-list" aria-live="polite"></div>
+            <div class="modal-actions">
+                <button type="button" class="btn" id="move-up-btn">Up one level</button>
+                <button type="button" class="btn" id="move-cancel-btn">Cancel</button>
+                <button type="button" class="btn btn-primary" id="move-here-btn">Move here</button>
+            </div>
+        </div>
+    </div>
+
     <div id="confirm-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
         <div class="modal-content" tabindex="-1">
             <p class="modal-index">CAUTION // PERMANENT</p>
@@ -308,6 +341,6 @@
 
     <div id="toast-container" aria-live="polite" aria-atomic="true"></div>
     <script src="/config.js"></script>
-    <script src="/app-admin.js?v=11"></script>
+    <script src="/app-admin.js?v=12"></script>
 </body>
 </html>

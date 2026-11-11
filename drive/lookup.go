@@ -28,7 +28,7 @@ func (p *Pool) FindFile(ctx context.Context, fileID string) *Found {
 		return hit
 	}
 	snap := p.snapshot()
-	found := scanPool(ctx, snap, "name, mimeType, size, parents", fileID)
+	found := p.scanPool(ctx, snap, "name, mimeType, size, parents", fileID)
 	if found != nil {
 		findCacheStore(fileID, found)
 	} else {
@@ -63,6 +63,9 @@ func (p *Pool) FindFileOwner(ctx context.Context, fileID string) *Found {
 			defer func() { <-sem }()
 			f, err := svc.Files.Get(fileID).Fields("name, mimeType, size, parents, owners(emailAddress)").Context(ctx).Do()
 			if err != nil || f == nil {
+				if err != nil {
+					p.HandleAuthError(email, err)
+				}
 				return
 			}
 			results[i] = &result{f: f, email: email, svc: svc}
@@ -129,7 +132,7 @@ func (p *Pool) snapshot() poolSnapshot {
 
 // scanPool runs files.get against every account in parallel and returns the
 // first successful hit in snapshot order (primary first).
-func scanPool(ctx context.Context, snap poolSnapshot, fields googleapi.Field, fileID string) *Found {
+func (p *Pool) scanPool(ctx context.Context, snap poolSnapshot, fields googleapi.Field, fileID string) *Found {
 	hits := make([](*Found), len(snap.emails))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, parallelScanLimit)
@@ -142,6 +145,9 @@ func scanPool(ctx context.Context, snap poolSnapshot, fields googleapi.Field, fi
 			defer func() { <-sem }()
 			f, err := svc.Files.Get(fileID).Fields(fields).Context(ctx).Do()
 			if err != nil || f == nil {
+				if err != nil {
+					p.HandleAuthError(email, err)
+				}
 				return
 			}
 			hits[idx] = &Found{Service: svc, Email: email, File: f}

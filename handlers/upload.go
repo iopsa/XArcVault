@@ -197,7 +197,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				reject(http.StatusInternalServerError, "Gagal memproses persiapan unggah: akun upload tidak lagi tersedia.")
 				return
 			}
-			if !pool.IsWithinArchiveRoot(ctx, svc, uploadFolder) {
+			if !pool.IsWithinArchiveRoot(ctx, svc, uploadFolder, bestEmail) {
 				// Part paused by backpressure while the check runs — the same
 				// effect as fileStream.pause() in server.js:1351.
 				reject(http.StatusForbidden, "Folder tujuan di luar arsip.")
@@ -271,6 +271,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 					if isQuotaExceeded(uerr) {
 						pool.InvalidateQuota(bestEmail)
 					}
+					pool.HandleAuthError(bestEmail, uerr)
 					removeTmp()
 					log.Printf("[Upload] Gagal upload ke Google Drive: %v", uerr)
 					fail(http.StatusInternalServerError, uerr.Error())

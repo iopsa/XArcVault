@@ -72,7 +72,7 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 
 		// The folder must be inside the archive subtree (server.js:949-956).
-		allowed, err := isWithinArchiveRootChecked(r.Context(), pool, client, target)
+		allowed, err := isWithinArchiveRootChecked(r.Context(), pool, client, target, pool.PrimaryEmail())
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "Gagal memverifikasi folder: "+err.Error())
 			return
@@ -100,6 +100,7 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 			res, err := call.Do()
 			if err != nil {
+				pool.HandleAuthError(pool.PrimaryEmail(), err)
 				writeErr(w, http.StatusInternalServerError, "Gagal memuat file: "+err.Error())
 				return
 			}

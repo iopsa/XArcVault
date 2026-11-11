@@ -106,12 +106,13 @@ func ClearFindCache() {
 }
 
 // cachedParents fetches & caches the parents of a file via one account.
-func (p *Pool) cachedParents(ctx context.Context, svc *gdrive.Service, id string) ([]string, error) {
+func (p *Pool) cachedParents(ctx context.Context, svc *gdrive.Service, id, email string) ([]string, error) {
 	if hit, ok := p.metaGet(id); ok {
 		return hit, nil
 	}
 	f, err := svc.Files.Get(id).Fields("parents").Context(ctx).Do()
 	if err != nil {
+		p.HandleAuthError(email, err)
 		return nil, err
 	}
 	p.metaSet(id, f.Parents)
@@ -121,7 +122,7 @@ func (p *Pool) cachedParents(ctx context.Context, svc *gdrive.Service, id string
 // IsWithinArchiveRoot mirrors isWithinArchiveRoot() server.js:490-536,
 // honoring the subtree constraint with a TTL cache. Google errors are treated
 // as "outside the archive", exactly like the catch fallback in server.js.
-func (p *Pool) IsWithinArchiveRoot(ctx context.Context, svc *gdrive.Service, id string) bool {
+func (p *Pool) IsWithinArchiveRoot(ctx context.Context, svc *gdrive.Service, id, email string) bool {
 	root := p.cfg.RootFolderID()
 	if !isValidDriveIDLocal(id) || len(id) > 256 {
 		return false
@@ -149,7 +150,7 @@ func (p *Pool) IsWithinArchiveRoot(ctx context.Context, svc *gdrive.Service, id 
 			markAll(cached)
 			return cached
 		}
-		parents, err := p.cachedParents(ctx, svc, current)
+		parents, err := p.cachedParents(ctx, svc, current, email)
 		if err != nil || len(parents) == 0 {
 			// Invisible to this account -> outside the archive.
 			p.ancestrySet(current, false)

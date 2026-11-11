@@ -22,6 +22,7 @@ type Config struct {
 	mu *sync.RWMutex
 
 	secretKey              string
+	tokenKey               string
 	rootFolderID           string
 	clientID               string
 	clientSecret           string
@@ -105,7 +106,7 @@ func Load(cfgPath string) (*Config, error) {
 		}
 
 		cfg.loadConfigFile()
-		_ = cfg.RegenerateSecretKeyIfNeeded()
+		_ = cfg.ensureSecrets()
 		instance = *cfg
 	})
 	return &instance, nil
@@ -148,6 +149,12 @@ func (c *Config) loadConfigFile() {
 
 	c.clientID = getStr("client_id")
 	c.clientSecret = getStr("client_secret")
+	// Key for encrypting OAuth tokens at rest (drive/tokens.go). Derived from
+	// this value; rotating it makes stored tokens undecryptable.
+	c.tokenKey = getStr("token_encryption_key")
+	if env := os.Getenv("TOKEN_ENCRYPTION_KEY"); env != "" {
+		c.tokenKey = env
+	}
 	c.redirectURI = getStr("redirect_uri")
 	c.secretKey = getStr("secret_key")
 	c.adminPasswordHash = getStr("admin_password_hash")
@@ -212,27 +219,46 @@ func (c *Config) loadConfigFile() {
 	}
 }
 
-// RegenerateSecretKeyIfNeeded writes a fresh SECRET_KEY to oauth_config.json
-// (same survive-restart semantics as server.js lines 105-122). Atomic via
-// temp-file rename, file stays 0600.
-func (c *Config) RegenerateSecretKeyIfNeeded() error {
-	if c.secretKey != "" && c.secretKey != "SUPER_SECRET_SECURITY_KEY_CHANGE_ME" {
+// ensureSecrets writes a fresh SECRET_KEY and TOKEN_ENCRYPTION_KEY to
+// oauth_config.json when either is missing (same survive-restart semantics as
+// server.js lines 105-122). Atomic via temp-file rename, file stays 0600.
+// The token key encrypts the OAuth tokens in oauth_tokens.json; losing it
+// makes those tokens undecryptable, so it is persisted alongside secret_key.
+func (c *Config) ensureSecrets() error {
+	secretOK := c.secretKey != "" && c.secretKey != "SUPER_SECRET_SECURITY_KEY_CHANGE_ME"
+	tokenOK := c.tokenKey != ""
+	if secretOK && tokenOK {
 		return nil
 	}
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		return fmt.Errorf("gagal membuat secret key: %w", err)
+	if !secretOK {
+		b := make([]byte, 32)
+		if _, err := rand.Read(b); err != nil {
+			return fmt.Errorf("gagal membuat secret key: %w", err)
+		}
+		c.secretKey = fmt.Sprintf("%x", b)
 	}
-	c.secretKey = fmt.Sprintf("%x", b)
+	if !tokenOK {
+		b := make([]byte, 32)
+		if _, err := rand.Read(b); err != nil {
+			return fmt.Errorf("gagal membuat token encryption key: %w", err)
+		}
+		c.tokenKey = fmt.Sprintf("%x", b)
+	}
+
+	raw := map[string]interface{}{}
 	data, err := os.ReadFile(c.path)
-	if err != nil {
-		return err
-	}
-	var raw map[string]interface{}
-	if err := json.Unmarshal(data, &raw); err != nil {
+	switch {
+	case err == nil:
+		if uerr := json.Unmarshal(data, &raw); uerr != nil {
+			return uerr
+		}
+	case os.IsNotExist(err):
+		// Fresh install: create the file with both keys.
+	default:
 		return err
 	}
 	raw["secret_key"] = c.secretKey
+	raw["token_encryption_key"] = c.tokenKey
 	out, err := json.MarshalIndent(raw, "", "  ")
 	if err != nil {
 		return err
@@ -251,6 +277,7 @@ func (c *Config) RegenerateSecretKeyIfNeeded() error {
 		return err
 	}
 	fmt.Println("SECRET_KEY baru berhasil dibuat secara otomatis demi keamanan token JWT.")
+	fmt.Println("Token encryption key dibuat untuk enkripsi token OAuth di oauth_tokens.json.")
 	return nil
 }
 
@@ -275,6 +302,15 @@ func (c *Config) SecretKey() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.secretKey
+}
+
+// TokenKey returns the secret used to encrypt OAuth tokens at rest. It is
+// persisted in oauth_config.json and must survive restarts; losing it makes
+// the stored tokens undecryptable.
+func (c *Config) TokenKey() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.tokenKey
 }
 
 func (c *Config) RootFolderID() string {
@@ -490,6 +526,9 @@ func (c *Config) persistLocked() error {
 	raw["redirect_uri"] = c.redirectURI
 	raw["backend_url"] = c.backendURL
 	raw["auth_url"] = c.authURL
+	if c.tokenKey != "" {
+		raw["token_encryption_key"] = c.tokenKey
+	}
 
 	out, err := json.MarshalIndent(raw, "", "  ")
 	if err != nil {

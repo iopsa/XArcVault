@@ -25,14 +25,22 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 		// CSRF: state must match the oauth_state cookie set by /login.
 		cookieState := ""
+		cookieVerifier := ""
 		for _, c := range r.Cookies() {
-			if c.Name == "oauth_state" {
+			switch c.Name {
+			case "oauth_state":
 				cookieState = c.Value
+			case "oauth_verifier":
+				cookieVerifier = c.Value
 			}
 		}
 		state := r.URL.Query().Get("state")
 		if state == "" || cookieState == "" || state != cookieState {
 			htmlError(w, http.StatusBadRequest, "OAuth security verification failed.")
+			return
+		}
+		if cookieVerifier == "" {
+			htmlError(w, http.StatusBadRequest, "OAuth PKCE verification failed.")
 			return
 		}
 		cbHost := hostHeader(r)
@@ -43,6 +51,9 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 		http.SetCookie(w, &http.Cookie{
 			Name: "oauth_state", Value: "", Path: "/", Domain: cbDomain, MaxAge: -1,
 		})
+		http.SetCookie(w, &http.Cookie{
+			Name: "oauth_verifier", Value: "", Path: "/", Domain: cbDomain, MaxAge: -1,
+		})
 
 		ctx := context.WithoutCancel(r.Context())
 		conf := &oauth2.Config{
@@ -51,7 +62,7 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 			RedirectURL:  cfg.RedirectURI(),
 			Endpoint:     google.Endpoint,
 		}
-		tokens, err := conf.Exchange(ctx, code)
+		tokens, err := conf.Exchange(ctx, code, oauth2.SetAuthURLParam("code_verifier", cookieVerifier))
 		if err != nil {
 			renderOauthPage(w, false, escapeHTML(err.Error()), "*")
 			return

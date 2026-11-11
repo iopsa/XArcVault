@@ -312,7 +312,7 @@ a {
 
 .admin-directory.is-authenticated .directory-head,
 .admin-directory.is-authenticated .directory-row {
-    grid-template-columns: 68px minmax(220px, 1fr) 160px 100px minmax(150px, 0.55fr) 100px;
+    grid-template-columns: 68px minmax(220px, 1fr) 160px 100px minmax(150px, 0.55fr) minmax(190px, 0.45fr);
 }
 
 .admin-directory:not(.is-authenticated) .admin-column {
@@ -856,6 +856,64 @@ a {
     border-color: var(--danger);
     background: var(--danger);
     color: var(--paper);
+}
+
+.row-action-group {
+    display: flex;
+    justify-content: flex-end;
+    gap: 0.3rem;
+}
+
+.row-action-btn {
+    min-height: 32px;
+    padding: 0.3rem 0.5rem;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius);
+    background: transparent;
+    color: var(--ink-mid);
+    font: 500 0.58rem var(--font-mono);
+    letter-spacing: 0.04em;
+    cursor: pointer;
+}
+
+.row-action-btn:hover {
+    border-color: var(--ink);
+    color: var(--ink-bright);
+}
+
+.move-folder-title {
+    margin-bottom: 0.6rem;
+    color: var(--ink-dim);
+    font: 500 0.62rem var(--font-mono);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+}
+
+.move-folder-list {
+    max-height: 320px;
+    margin-bottom: 1.25rem;
+    border-top: 1px solid var(--line);
+    overflow-y: auto;
+}
+
+.move-folder-row {
+    display: flex;
+    align-items: center;
+    min-height: 48px;
+    border-bottom: 1px solid var(--line);
+}
+
+.move-folder-row .folder-button {
+    min-height: 40px;
+    font-size: 0.86rem;
+}
+
+.move-folder-empty {
+    padding: 1.25rem 0.25rem;
+    color: var(--ink-dim);
+    font: 500 0.7rem var(--font-mono);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
 }
 
 .modal {
