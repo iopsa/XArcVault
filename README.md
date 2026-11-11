@@ -125,8 +125,8 @@ go build -o archive-go .
 # Option B: use the release binary (no Go install)
 cd /opt
 sudo mkdir -p archive-go && cd archive-go
-# download Archive-GO_1.0.0_linux_amd64.tar.gz from the Releases page, then:
-sudo tar -xzf ~/Archive-GO_1.0.0_linux_amd64.tar.gz
+# download Archive-GO_1.1.0_linux_amd64.tar.gz from the Releases page, then:
+sudo tar -xzf ~/Archive-GO_1.1.0_linux_amd64.tar.gz
 sudo chmod +x archive-go
 ```
 
