@@ -68,7 +68,7 @@ optionally restrict it to the domain only.
 
 > A separate `api.` host is **optional**. It is only needed if you put an nginx
 > proxy in front of the app for large uploads (see
-> [Step 8](#step-8--https--nginx-optional)). Without it, the app serves
+> [Step 9](#step-9--optional-nginx-upload-proxy)). Without it, the app serves
 > everything from the same host.
 
 ---
@@ -191,7 +191,7 @@ sudo systemctl status archive-go      # should be "active (running)"
 journalctl -u archive-go -f           # live logs
 ```
 
-### Step 8 — HTTPS + nginx (optional)
+### Step 8 — HTTPS (recommended)
 
 HTTPS is recommended for any host reachable from the internet. The example below
 serves the whole app from one host (`example.com`) with a certificate from
@@ -215,9 +215,14 @@ server {
 }
 ```
 
-**Optional upload proxy.** If your admin host sits behind a tunnel/proxy that
-limits request body size (for example a free Cloudflare Tunnel), put a second
-nginx server on a separate host for uploads and downloads:
+### Step 9 — Optional: nginx upload proxy
+
+> **You can skip this step.** It is only needed when the panel host sits behind
+> a tunnel/proxy that limits request body size (for example a free Cloudflare
+> Tunnel) and you want large uploads. Otherwise, leave **Backend URL** empty and
+> the app serves uploads from the same host as the panel.
+
+Put a second nginx server on a separate host for uploads and downloads:
 
 ```nginx
 server {
@@ -315,7 +320,7 @@ Known environment variables: `PORT`, `APP_DOMAIN`, `ADMIN_DOMAIN_ONLY`,
 | Service fails to start | `journalctl -u archive-go -e` — usually a wrong `BASE_DIR` / `CONFIG_PATH`. |
 | Connect Drive button fails / OAuth error | The `redirect_uri` in the config must match the one registered in Google Cloud **exactly** (including `https`). |
 | Upload fails with "storage full" | Check the **Storage pool** tab; raise the storage cap in Settings or add a Drive account. |
-| Upload too large through a tunnel/proxy | Set **Backend URL** to an nginx host with a larger `client_max_body_size` (see Step 8). |
+| Upload too large through a tunnel/proxy | Set **Backend URL** to an nginx host with a larger `client_max_body_size` (see Step 9). |
 | Newly uploaded file does not appear | Wait ~30 seconds (cache) or delete another file in the same folder and reload. |
 
 ## Security
