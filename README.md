@@ -9,6 +9,10 @@ built as a **single lightweight Go binary** (RAM ~10–20 MB), a replacement for
 the old Node.js app with the same feature set plus a new **Settings panel** for
 changing configuration without a restart.
 
+The app is a **full admin panel with no viewer mode** — every page requires the
+admin login. You can open it from a domain host or from localhost, and you can
+optionally restrict it to the domain only.
+
 ---
 
 ## Table of contents
@@ -16,6 +20,7 @@ changing configuration without a restart.
 - [Features](#features)
 - [What you need](#what-you-need)
 - [Step-by-step installation](#step-by-step-installation)
+- [Access modes](#access-modes)
 - [Settings panel](#settings-panel)
 - [CLI commands](#cli-commands)
 - [Troubleshooting](#troubleshooting)
@@ -35,24 +40,24 @@ changing configuration without a restart.
   any time; files on the account's Drive are not deleted.
 - **Delete files** from the pool.
 - **Settings panel** — change the root folder, per-account quota, admin
-  username/password, Google OAuth credentials, and backend URLs from a form,
+  username/password, Google OAuth credentials, and endpoints from a form,
   **live without a restart**, saved automatically to the config file.
 - **Secure login** — JWT token (120-minute expiry) + login attempt throttling.
+- **Flexible access** — open the panel from a domain host or localhost, and
+  optionally block localhost/IP with one setting.
 
 ---
 
 ## What you need
 
 1. **A Linux VPS** — Ubuntu 22.04+ or Debian 12+, at least 512 MB RAM.
-2. **A domain** — with DNS A records pointing to your VPS's public IP. You can
-   use the apex domain and any subdomains you like; the examples below use:
-   - `upload1.example.com` — admin panel
-   - `api.example.com` — file upload/download (through nginx)
+2. **A domain** (recommended, not mandatory) — with a DNS A record pointing to
+   your VPS's public IP. Any host under it works for the admin panel:
+   - `https://example.com/admin` (the apex domain), or
+   - `https://anything.example.com/admin` (any subdomain).
 
-   > These hostnames are **optional examples, not requirements**. The app
-   > accepts the apex domain and every subdomain of the domain you configure in
-   > `APP_DOMAIN`; `upload1.` and `api.` are simply the built-in defaults used
-   > for the admin panel and the upload backend.
+   Without a domain, the panel is reachable at `http://localhost:3098/admin` or
+   `http://<VPS_IP>:3098/admin`.
 3. **A Google Cloud project + OAuth client** — free, takes about 5 minutes (see
    [Step 2](#step-2--create-an-oauth-client-in-google-cloud)).
 4. **One Google Drive folder** — the "root" where all archived files are stored
@@ -60,6 +65,11 @@ changing configuration without a restart.
 5. **Go 1.22+** — *or* just download the binary from the
    [Releases](https://github.com/x-inu/Archive-GO/releases) page (no Go
    installation needed).
+
+> A separate `api.` host is **optional**. It is only needed if you put an nginx
+> proxy in front of the app for large uploads (see
+> [Step 8](#step-8--https--nginx-optional)). Without it, the app serves
+> everything from the same host.
 
 ---
 
@@ -90,8 +100,8 @@ changing configuration without a restart.
 4. Go to **APIs & Services → Credentials** → **Create Credentials → OAuth
    client ID** → type **Web application**.
    - **Authorized redirect URI**: enter
-     `https://upload1.example.com/api/auth/google/callback`
-     (adjust to your domain — it must match **exactly**, including
+     `https://example.com/api/auth/google/callback`
+     (use any host under your domain — it must match **exactly**, including
      upper/lowercase).
    - Click **Create** — the **Client ID** and **Client Secret** appear. Copy
      both.
@@ -130,6 +140,7 @@ Fill in your data:
 | `client_secret` | Client Secret from Step 2 |
 | `redirect_uri` | The redirect URL you registered in Step 2 |
 | `admin_username` | Admin login username (default `admin`) |
+| `admin_domain_only` | `false` = allow domain + localhost; `true` = domain only |
 | `secret_key` | **Leave empty** — generated automatically on first run |
 
 Do **not** fill in `admin_password_hash` manually — use the command in Step 5.
@@ -150,14 +161,16 @@ APP_DOMAIN=example.com ./archive-go
 ```
 
 Wait for the line `GDrive Pooling Admin Backend (Go) running on
-127.0.0.1:3098`. Then open `http://VPS_IP:3098/admin` in a browser
-(temporarily via IP, before nginx is set up) and log in with your username +
-password.
+127.0.0.1:3098`. Then open the panel in a browser:
 
-> Panel access **must** go through a host under your `APP_DOMAIN` (for example
-> `upload1.example.com` or `api.example.com`, or the apex domain itself). If
-> opened via IP or another domain, the app answers `403 Access denied` — this
-> is a security measure, not a malfunction.
+- `http://localhost:3098/admin` or `http://<VPS_IP>:3098/admin` (local access),
+  or
+- `https://example.com/admin` (once your domain points at the VPS, see Step 8).
+
+Log in with your username + password.
+
+> If the request host is not under `APP_DOMAIN` (and is not localhost), the app
+> answers `403 Access denied` — this is a security measure, not a malfunction.
 
 ### Step 7 — Run it as a systemd service (so it starts automatically)
 
@@ -168,7 +181,8 @@ sudo nano /etc/systemd/system/archive-go.service
 
 Adjust `APP_DOMAIN=example.com` to your domain, and make sure
 `WorkingDirectory` / `BASE_DIR` / `CONFIG_PATH` / `CREDENTIALS_DIR` point to
-your installation. Then:
+your installation. `ADMIN_DOMAIN_ONLY=1` blocks localhost/IP access (optional).
+Then:
 
 ```bash
 sudo systemctl daemon-reload
@@ -177,16 +191,16 @@ sudo systemctl status archive-go      # should be "active (running)"
 journalctl -u archive-go -f           # live logs
 ```
 
-### Step 8 — Set up domains + HTTPS (nginx)
+### Step 8 — HTTPS + nginx (optional)
 
-Example nginx configuration (certificate from [Certbot](https://certbot.eff.org/)
-/ Let's Encrypt):
+HTTPS is recommended for any host reachable from the internet. The example below
+serves the whole app from one host (`example.com`) with a certificate from
+[Certbot](https://certbot.eff.org/) / Let's Encrypt:
 
 ```nginx
-# Admin panel
 server {
     listen 443 ssl;
-    server_name upload1.example.com;
+    server_name example.com;
     ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
 
@@ -196,10 +210,16 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_request_buffering off;
     }
 }
+```
 
-# Upload/download backend (body size capped at 16 GB)
+**Optional upload proxy.** If your admin host sits behind a tunnel/proxy that
+limits request body size (for example a free Cloudflare Tunnel), put a second
+nginx server on a separate host for uploads and downloads:
+
+```nginx
 server {
     listen 8065 ssl;
     server_name api.example.com;
@@ -218,20 +238,34 @@ server {
 }
 ```
 
-> **Cloudflare Tunnel note:** if you use a Cloudflare Tunnel instead of direct
-> nginx, the `backend_url` in the Settings panel is pointed at
-> `https://api.example.com:8065` — uploads/downloads still go through nginx
-> because the Tunnel caps request body size.
+Then set **Backend URL** to `https://api.example.com:8065` in the Settings
+panel. Leave it empty to serve uploads from the same host as the panel.
 
 Final verification:
 
 ```bash
-curl https://upload1.example.com/api/health
+curl https://example.com/api/health
 # {"status":"Google Drive Pooling API is running"}
 ```
 
-Then open `https://upload1.example.com/admin`, log in, and add your first Drive
-account via the **Connect Drive** button.
+Then open `https://example.com/admin`, log in, and add your first Drive account
+via the **Connect Drive** button.
+
+---
+
+## Access modes
+
+The admin panel can be opened from:
+
+| Mode | URL | Notes |
+|---|---|---|
+| Local | `http://localhost:3098/admin`, `http://<VPS_IP>:3098/admin` | Works out of the box; no domain needed. |
+| Domain | `https://example.com/admin`, `https://<any>.example.com/admin` | Any host under `APP_DOMAIN` is accepted. |
+| Domain only | same as Domain | Enable **Restrict admin panel to domain** in Settings to block localhost/IP. |
+
+The `APP_DOMAIN` environment variable decides which domain hosts are accepted.
+Every host under it (apex and subdomains) is allowed; there is no fixed admin
+subdomain.
 
 ---
 
@@ -248,9 +282,11 @@ are saved automatically to `oauth_config.json` (with a `.bak` backup).
 | Account storage cap (GiB) | Per-account limit; `0` = unlimited |
 | Admin username | Admin login username |
 | New admin password | Leave empty to keep the current one (min. 8 characters) |
+| Restrict admin panel to domain | Block localhost/IP access. Applies immediately. |
 | Google OAuth Client ID / Secret | Leave the secret empty to keep the current one |
 | Redirect URI | OAuth callback URL (must be HTTPS) |
-| Backend URL / Auth URL | Leave empty for the default values |
+| Backend URL | Optional nginx proxy for uploads/downloads. Leave empty to use this page's origin. |
+| Auth URL | Leave empty to use this page's origin. |
 
 After saving, the page reloads automatically **only if** the backend/auth URL
 or the admin username changed.
@@ -265,19 +301,21 @@ or the admin username changed.
 | `go build -o archive-go .` | Build the binary from source |
 | `./scripts/build.sh` | Production build (static, small size) |
 
-Known environment variables: `PORT`, `APP_DOMAIN`, `BASE_DIR`, `CONFIG_PATH`,
-`CREDENTIALS_DIR`, `UPLOAD_TMP_DIR`, `MAX_UPLOAD_BYTES`,
-`ACCOUNT_STORAGE_CAP_BYTES`, `BACKEND_URL`, `AUTH_URL`.
+Known environment variables: `PORT`, `APP_DOMAIN`, `ADMIN_DOMAIN_ONLY`,
+`BASE_DIR`, `CONFIG_PATH`, `CREDENTIALS_DIR`, `UPLOAD_TMP_DIR`,
+`MAX_UPLOAD_BYTES`, `ACCOUNT_STORAGE_CAP_BYTES`, `BACKEND_URL`, `AUTH_URL`.
 
 ## Troubleshooting
 
 | Symptom | Cause / fix |
 |---|---|
-| `403 Access denied` when opening `/admin` | The panel may only be opened via a host under your `APP_DOMAIN`. Open it via that URL. |
-| Login always rejected | Make sure the password is set (`set-password`), the username matches, and you log in via the admin host. |
+| `403 Access denied` when opening `/admin` | The host is not under `APP_DOMAIN` (and is not localhost). Open it via a domain host or localhost. |
+| `403` from localhost after enabling "Restrict admin panel to domain" | That is the setting working — open the panel from a domain host, or turn the setting off from the server shell. |
+| Login always rejected | Make sure the password is set (`set-password`), the username matches, and the host is allowed. |
 | Service fails to start | `journalctl -u archive-go -e` — usually a wrong `BASE_DIR` / `CONFIG_PATH`. |
 | Connect Drive button fails / OAuth error | The `redirect_uri` in the config must match the one registered in Google Cloud **exactly** (including `https`). |
 | Upload fails with "storage full" | Check the **Storage pool** tab; raise the storage cap in Settings or add a Drive account. |
+| Upload too large through a tunnel/proxy | Set **Backend URL** to an nginx host with a larger `client_max_body_size` (see Step 8). |
 | Newly uploaded file does not appear | Wait ~30 seconds (cache) or delete another file in the same folder and reload. |
 
 ## Security
@@ -290,6 +328,7 @@ Known environment variables: `PORT`, `APP_DOMAIN`, `BASE_DIR`, `CONFIG_PATH`,
 - Change the admin password regularly via the **Settings** panel.
 - The app listens on `127.0.0.1` only — do not expose the port to the internet
   without nginx/a tunnel in front of it.
+- Enable **Restrict admin panel to domain** if you do not need localhost access.
 
 ## Architecture & development
 

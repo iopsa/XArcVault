@@ -33,10 +33,12 @@ func ConfigJS(cfg *config.Config) http.Handler {
 	})
 }
 
-// adminGate returns 403 unless the request targets the admin host
-// (mirrors serveAdmin server.js:675-685).
+// adminGate returns 403 only when the admin panel is restricted to domain
+// hosts (admin_domain_only) and the request comes from localhost/IP. The
+// hostCheck middleware already limits every request to the app domain or
+// loopback, so any other host is allowed here.
 func adminGate(cfg *config.Config, w http.ResponseWriter, r *http.Request) bool {
-	if hostHeader(r) != cfg.AdminHost() {
+	if cfg.AdminDomainOnly() && isLocalHost(hostHeader(r)) {
 		writeErr(w, http.StatusForbidden, "Access denied.")
 		return false
 	}

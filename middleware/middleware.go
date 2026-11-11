@@ -25,7 +25,6 @@ func New(cfg *config.Config) *M {
 		allowedOrigins: map[string]bool{
 			"https://" + cfg.APIHost():           true,
 			"https://" + cfg.APIHost() + ":8065": true,
-			"https://" + cfg.AdminHost():         true,
 			"https://" + cfg.AppDomain():         true,
 			"http://localhost":                   true,
 			"http://127.0.0.1":                   true,
@@ -89,7 +88,14 @@ func (m *M) originAllowed(r *http.Request, origin string) bool {
 	if i := strings.LastIndex(bare, ":"); i != -1 {
 		bare = bare[:i]
 	}
-	return bare == "localhost" || bare == "127.0.0.1"
+	if bare == "localhost" || bare == "127.0.0.1" {
+		return true
+	}
+	// Any host under the configured app domain is allowed: the admin panel
+	// may be served from the apex or any subdomain.
+	domain := strings.ToLower(m.cfg.AppDomain())
+	bare = strings.ToLower(bare)
+	return bare == domain || strings.HasSuffix(bare, "."+domain)
 }
 
 // securityHeaders mirrors the app.use middleware at server.js:351.
@@ -101,7 +107,7 @@ func (m *M) securityHeaders(next http.Handler) http.Handler {
 		"style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
 		"font-src 'self' https://fonts.gstatic.com",
 		"script-src 'self'",
-		"connect-src 'self' https://" + m.cfg.APIHost() + " https://" + m.cfg.APIHost() + ":8065 https://" + m.cfg.AdminHost() +
+		"connect-src 'self' https://" + m.cfg.APIHost() + " https://" + m.cfg.APIHost() + ":8065" +
 			" https://*." + m.cfg.AppDomain() + " https://*." + m.cfg.AppDomain() + ":8065",
 		"frame-ancestors 'none'",
 		"base-uri 'self'",

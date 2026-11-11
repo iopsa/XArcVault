@@ -53,7 +53,7 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		tokens, err := conf.Exchange(ctx, code)
 		if err != nil {
-			renderOauthPage(w, false, escapeHTML(err.Error()), escapeHTML("https://"+cfg.AdminHost()))
+			renderOauthPage(w, false, escapeHTML(err.Error()), "*")
 			return
 		}
 
@@ -81,12 +81,12 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 			data[email] = rec
 			return nil
 		}); err != nil {
-			renderOauthPage(w, false, escapeHTML("Gagal menyimpan token OAuth: "+err.Error()), escapeHTML("https://"+cfg.AdminHost()))
+			renderOauthPage(w, false, escapeHTML("Gagal menyimpan token OAuth: "+err.Error()), "*")
 			return
 		}
 
 		if err := pool.Load(ctx); err != nil {
-			renderOauthPage(w, false, escapeHTML(err.Error()), escapeHTML("https://"+cfg.AdminHost()))
+			renderOauthPage(w, false, escapeHTML(err.Error()), "*")
 			return
 		}
 		renderOauthPage(w, true, "", "")
@@ -102,7 +102,10 @@ func htmlError(w http.ResponseWriter, status int, message string) {
 
 // renderOauthPage serves the callback HTML: success ("Drive connected.") or
 // the red failure card, using a fresh nonce for the inline script
-// (parity with the CSP override in server.js:824-863).
+// (parity with the CSP override in server.js:824-863). openerTarget is the
+// postMessage target origin for the success page: "*" because the admin panel
+// may live on any host under the app domain, and the receiving page filters
+// the sender origin itself.
 func renderOauthPage(w http.ResponseWriter, success bool, message, openerTarget string) {
 	nonce := randomHex(16)
 	w.Header().Set("Content-Security-Policy",

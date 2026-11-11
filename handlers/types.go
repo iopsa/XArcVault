@@ -181,6 +181,12 @@ func hostHeader(r *http.Request) string {
 	return middleware.HostOnly(r.Host)
 }
 
+// isLocalHost reports whether the host is a loopback/empty host (localhost or
+// an IP), as opposed to a domain host under APP_DOMAIN.
+func isLocalHost(host string) bool {
+	return host == "" || host == "localhost" || host == "127.0.0.1"
+}
+
 // oauthURLHost parses the origin of a URL (used for /config.js).
 func oauthURLHost(rawURL string) string {
 	u, err := url.Parse(rawURL)

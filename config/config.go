@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -42,8 +43,8 @@ type Config struct {
 	port                   string
 	bindAddr               string
 	appDomain              string
-	adminHost              string
 	apiHost                string
+	adminDomainOnly        bool
 }
 
 // defaultString returns s if non-empty, else def.
@@ -71,7 +72,9 @@ func Load(cfgPath string) (*Config, error) {
 		}
 
 		cfg.apiHost = "api." + cfg.appDomain
-		cfg.adminHost = "upload1." + cfg.appDomain
+		if env := os.Getenv("ADMIN_DOMAIN_ONLY"); env != "" {
+			cfg.adminDomainOnly = parseBoolLoose(env)
+		}
 
 		cfg.path, _ = filepath.Abs(cfgPath)
 		// BaseDir mirrors server.js __dirname: static/, static_admin/ and the
@@ -152,6 +155,15 @@ func (c *Config) loadConfigFile() {
 	c.rootFolderID = getStr("root_folder_id")
 	c.primaryDownloadAccount = getStr("primary_download_account")
 
+	// admin_domain_only: localhost/IP access to the admin panel is allowed by
+	// default; when true, only hosts under APP_DOMAIN can open it.
+	switch v := raw["admin_domain_only"].(type) {
+	case bool:
+		c.adminDomainOnly = v
+	case string:
+		c.adminDomainOnly = parseBoolLoose(v)
+	}
+
 	// Cap storage per-akun: env menang atas config; 0 = tanpa batas.
 	// Default (tidak configured di env atau config): 13 GiB — mirip server.js.
 	if v, ok := getInt64("account_storage_cap_bytes"); ok {
@@ -180,13 +192,11 @@ func (c *Config) loadConfigFile() {
 	}
 	c.uploadTmpDir = defaultString(os.Getenv("UPLOAD_TMP_DIR"), "/tmp")
 
+	// Backend URL is optional: empty means the frontend uses its own origin,
+	// so a separate API host (nginx proxy) is only needed when you want one.
 	c.backendURL = getStr("backend_url")
-	if c.backendURL == "" {
-		if env := os.Getenv("BACKEND_URL"); env != "" {
-			c.backendURL = env
-		} else {
-			c.backendURL = "https://" + c.apiHost + ":8065"
-		}
+	if env := os.Getenv("BACKEND_URL"); env != "" {
+		c.backendURL = env
 	}
 
 	c.authURL = getStr("auth_url")
@@ -325,19 +335,31 @@ func (c *Config) ConfigPath() string     { return c.path }
 func (c *Config) Port() string           { return c.port }
 func (c *Config) BindAddr() string       { return c.bindAddr }
 func (c *Config) AppDomain() string      { return c.appDomain }
-func (c *Config) AdminHost() string      { return c.adminHost }
 func (c *Config) APIHost() string        { return c.apiHost }
 
-// BackendURL returns the effective backend origin: the stored value, or the
-// api-host default when it is empty (mirrors the loadConfigFile fallback).
+// AdminDomainOnly reports whether the admin panel may only be opened from a
+// host under APP_DOMAIN (localhost/IP are blocked).
+func (c *Config) AdminDomainOnly() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.adminDomainOnly
+}
+
+// BackendURL returns the stored backend URL. It may be empty: the frontend
+// then falls back to its own origin, so a separate API host is optional.
 func (c *Config) BackendURL() string {
 	c.mu.RLock()
-	stored := c.backendURL
-	c.mu.RUnlock()
-	if stored != "" {
-		return stored
+	defer c.mu.RUnlock()
+	return c.backendURL
+}
+
+// parseBoolLoose accepts the common truthy spellings used in env/config files.
+func parseBoolLoose(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "1", "true", "yes", "on":
+		return true
 	}
-	return "https://" + c.apiHost + ":8065"
+	return false
 }
 
 func (c *Config) AuthURL() string {
@@ -358,6 +380,7 @@ type Settings struct {
 	AccountStorageCapBytes int64
 	AdminUsername          string
 	AdminPasswordHash      string
+	AdminDomainOnly        bool
 	ClientID               string
 	ClientSecret           string
 	RedirectURI            string
@@ -375,6 +398,7 @@ func (c *Config) SettingsSnapshot() Settings {
 		AccountStorageCapBytes: c.accountStorageCapBytes,
 		AdminUsername:          c.adminUsername,
 		AdminPasswordHash:      c.adminPasswordHash,
+		AdminDomainOnly:        c.adminDomainOnly,
 		ClientID:               c.clientID,
 		ClientSecret:           c.clientSecret,
 		RedirectURI:            c.redirectURI,
@@ -396,6 +420,7 @@ func (c *Config) ApplySettings(s Settings) error {
 		AccountStorageCapBytes: c.accountStorageCapBytes,
 		AdminUsername:          c.adminUsername,
 		AdminPasswordHash:      c.adminPasswordHash,
+		AdminDomainOnly:        c.adminDomainOnly,
 		ClientID:               c.clientID,
 		ClientSecret:           c.clientSecret,
 		RedirectURI:            c.redirectURI,
@@ -407,6 +432,7 @@ func (c *Config) ApplySettings(s Settings) error {
 	c.accountStorageCapBytes = s.AccountStorageCapBytes
 	c.adminUsername = s.AdminUsername
 	c.adminPasswordHash = s.AdminPasswordHash
+	c.adminDomainOnly = s.AdminDomainOnly
 	c.clientID = s.ClientID
 	c.clientSecret = s.ClientSecret
 	c.redirectURI = s.RedirectURI
@@ -419,6 +445,7 @@ func (c *Config) ApplySettings(s Settings) error {
 		c.accountStorageCapBytes = prev.AccountStorageCapBytes
 		c.adminUsername = prev.AdminUsername
 		c.adminPasswordHash = prev.AdminPasswordHash
+		c.adminDomainOnly = prev.AdminDomainOnly
 		c.clientID = prev.ClientID
 		c.clientSecret = prev.ClientSecret
 		c.redirectURI = prev.RedirectURI
@@ -457,6 +484,7 @@ func (c *Config) persistLocked() error {
 	raw["account_storage_cap_bytes"] = c.accountStorageCapBytes
 	raw["admin_username"] = c.adminUsername
 	raw["admin_password_hash"] = c.adminPasswordHash
+	raw["admin_domain_only"] = c.adminDomainOnly
 	raw["client_id"] = c.clientID
 	raw["client_secret"] = c.clientSecret
 	raw["redirect_uri"] = c.redirectURI

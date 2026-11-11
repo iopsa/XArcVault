@@ -925,6 +925,28 @@ a {
     color: var(--ink-dim);
 }
 
+.checkbox-row {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    margin-bottom: 0.5rem;
+    color: var(--ink-mid);
+    font: 500 0.62rem var(--font-mono);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    cursor: pointer;
+}
+
+.checkbox-row input {
+    width: 18px;
+    min-height: 0;
+    height: 18px;
+    margin: 0;
+    padding: 0;
+    accent-color: var(--ink);
+    cursor: pointer;
+}
+
 .form-group {
     margin-bottom: 1.15rem;
 }

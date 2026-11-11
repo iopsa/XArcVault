@@ -450,6 +450,7 @@ async function openSettingsModal() {
     document.getElementById("setting-cap-gib").value = parseFloat(gib.toFixed(2)) || 0;
     document.getElementById("setting-admin-username").value = data.admin_username || "";
     document.getElementById("setting-admin-password").value = "";
+    document.getElementById("setting-admin-domain-only").checked = !!data.admin_domain_only;
     document.getElementById("setting-client-id").value = data.client_id || "";
     document.getElementById("setting-client-secret").value = "";
     document.getElementById("setting-client-secret").placeholder = data.client_secret_set
@@ -475,6 +476,7 @@ async function handleSaveSettings(event) {
     account_storage_cap_gib: document.getElementById("setting-cap-gib").value,
     admin_username: document.getElementById("setting-admin-username").value.trim(),
     admin_password: document.getElementById("setting-admin-password").value,
+    admin_domain_only: document.getElementById("setting-admin-domain-only").checked ? "true" : "false",
     client_id: document.getElementById("setting-client-id").value.trim(),
     client_secret: document.getElementById("setting-client-secret").value,
     redirect_uri: document.getElementById("setting-redirect-uri").value.trim(),

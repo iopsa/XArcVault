@@ -19,8 +19,9 @@ import (
 // bcrypt compare, 120m JWT. Failure responds 400 after a 1500ms delay.
 func Login(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host := hostHeader(r)
-		if host != cfg.AdminHost() && host != cfg.APIHost() {
+		// The hostCheck middleware already limits the host to the app domain
+		// or loopback; admin_domain_only additionally blocks loopback access.
+		if cfg.AdminDomainOnly() && isLocalHost(hostHeader(r)) {
 			writeErr(w, http.StatusForbidden, "Access denied.")
 			return
 		}

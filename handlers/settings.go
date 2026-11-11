@@ -20,6 +20,7 @@ type settingsResponse struct {
 	PrimaryDownloadAccount string `json:"primary_download_account"`
 	AccountStorageCapBytes int64  `json:"account_storage_cap_bytes"`
 	AdminUsername          string `json:"admin_username"`
+	AdminDomainOnly        bool   `json:"admin_domain_only"`
 	ClientID               string `json:"client_id"`
 	ClientSecretSet        bool   `json:"client_secret_set"`
 	RedirectURI            string `json:"redirect_uri"`
@@ -36,6 +37,7 @@ func GetSettings(cfg *config.Config) http.Handler {
 			PrimaryDownloadAccount: s.PrimaryDownloadAccount,
 			AccountStorageCapBytes: s.AccountStorageCapBytes,
 			AdminUsername:          s.AdminUsername,
+			AdminDomainOnly:        s.AdminDomainOnly,
 			ClientID:               s.ClientID,
 			ClientSecretSet:        s.ClientSecret != "",
 			RedirectURI:            s.RedirectURI,
@@ -131,6 +133,16 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		next.PrimaryDownloadAccount = primary
 		next.AccountStorageCapBytes = capBytes
 		next.AdminUsername = username
+		// Absent keeps the stored value, so API clients that do not send the
+		// field do not silently reset the setting.
+		if raw, ok := body["admin_domain_only"]; ok {
+			switch strings.ToLower(strings.TrimSpace(raw)) {
+			case "1", "true", "yes", "on":
+				next.AdminDomainOnly = true
+			case "0", "false", "no", "off":
+				next.AdminDomainOnly = false
+			}
+		}
 		next.ClientID = clientID
 		next.RedirectURI = redirectURI
 		next.BackendURL = backendURL
