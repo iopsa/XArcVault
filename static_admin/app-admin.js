@@ -304,7 +304,6 @@ function bindUiHandlers() {
     closeSettingsModal();
     openWizard();
   });
-  document.getElementById("oauth-setup-btn")?.addEventListener("click", openWizard);
 
   document.getElementById("wizard-cancel-1")?.addEventListener("click", () => closeGlassModal("oauth-wizard-modal"));
   document.getElementById("wizard-prepare-check")?.addEventListener("change", (e) => {

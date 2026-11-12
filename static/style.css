@@ -544,6 +544,19 @@ a {
     text-transform: uppercase;
 }
 
+.wizard-launch {
+    width: 100%;
+    min-height: 52px;
+    justify-content: flex-start;
+    text-align: left;
+}
+
+.wizard-launch svg {
+    width: 19px;
+    height: 19px;
+    flex: 0 0 auto;
+}
+
 .btn-danger {
     border-color: var(--danger);
     background: var(--danger);

@@ -97,10 +97,10 @@ optionally restrict it to the domain only.
 > The OAuth client lets the **Connect Drive** button request access to your
 > Google accounts. You only need to do this **once**.
 
-> **Shortcut:** after installing, open the panel and click **OAuth setup** — the
-> wizard shows these steps in the browser, prefills the redirect URI, and
-> validates the credentials against Google before saving. The manual steps below
-> are still useful if you prefer the console directly.
+> **Shortcut:** after installing, open the panel, click **Settings**, then
+> **Launch setup wizard** — the wizard shows these steps in the browser, prefills
+> the redirect URI, and validates the credentials against Google before saving.
+> The manual steps below are still useful if you prefer the console directly.
 
 1. Open [console.cloud.google.com](https://console.cloud.google.com) and create
    a new project (e.g. `archive`), or use an existing one.
