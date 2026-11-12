@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"archive-go/crypto"
 )
 
 var instance Config
@@ -157,6 +159,23 @@ func (c *Config) loadConfigFile() {
 	}
 	c.redirectURI = getStr("redirect_uri")
 	c.secretKey = getStr("secret_key")
+	// client_secret is stored encrypted at rest (AES-256-GCM, same key as the
+	// token store). Legacy plaintext is readable as-is and re-encrypted on the
+	// next write, so an existing install migrates itself in place.
+	if c.clientSecret != "" {
+		aead, aerr := crypto.NewSecretAEAD(c.secretKeyForEncryption())
+		if aerr != nil {
+			fmt.Fprintf(os.Stderr, "Gagal menyiapkan enkripsi client_secret: %v\n", aerr)
+		} else if strings.HasPrefix(c.clientSecret, crypto.EncPrefix) {
+			dec, derr := crypto.DecryptSecret(aead, c.clientSecret)
+			if derr != nil {
+				fmt.Fprintf(os.Stderr, "Gagal mendekripsi client_secret (kunci enkripsi tidak cocok): %v\n", derr)
+				c.clientSecret = ""
+			} else {
+				c.clientSecret = dec
+			}
+		}
+	}
 	c.adminPasswordHash = getStr("admin_password_hash")
 	c.adminUsername = getStr("admin_username")
 	c.rootFolderID = getStr("root_folder_id")
@@ -227,9 +246,6 @@ func (c *Config) loadConfigFile() {
 func (c *Config) ensureSecrets() error {
 	secretOK := c.secretKey != "" && c.secretKey != "SUPER_SECRET_SECURITY_KEY_CHANGE_ME"
 	tokenOK := c.tokenKey != ""
-	if secretOK && tokenOK {
-		return nil
-	}
 	if !secretOK {
 		b := make([]byte, 32)
 		if _, err := rand.Read(b); err != nil {
@@ -257,8 +273,33 @@ func (c *Config) ensureSecrets() error {
 	default:
 		return err
 	}
-	raw["secret_key"] = c.secretKey
-	raw["token_encryption_key"] = c.tokenKey
+
+	changed := false
+	if !secretOK {
+		raw["secret_key"] = c.secretKey
+		changed = true
+	}
+	if !tokenOK {
+		raw["token_encryption_key"] = c.tokenKey
+		changed = true
+	}
+	// Migrate a legacy plaintext client_secret to encrypted at rest.
+	if c.clientSecret != "" && !strings.HasPrefix(c.clientSecret, crypto.EncPrefix) {
+		aead, aerr := crypto.NewSecretAEAD(c.secretKeyForEncryption())
+		if aerr != nil {
+			return aerr
+		}
+		enc, eerr := crypto.EncryptSecret(aead, c.clientSecret)
+		if eerr != nil {
+			return eerr
+		}
+		raw["client_secret"] = enc
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+
 	out, err := json.MarshalIndent(raw, "", "  ")
 	if err != nil {
 		return err
@@ -276,9 +317,21 @@ func (c *Config) ensureSecrets() error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	fmt.Println("SECRET_KEY baru berhasil dibuat secara otomatis demi keamanan token JWT.")
-	fmt.Println("Token encryption key dibuat untuk enkripsi token OAuth di oauth_tokens.json.")
+	if !secretOK || !tokenOK {
+		fmt.Println("SECRET_KEY baru berhasil dibuat secara otomatis demi keamanan token JWT.")
+		fmt.Println("Token encryption key dibuat untuk enkripsi token OAuth di oauth_tokens.json.")
+	}
 	return nil
+}
+
+// secretKeyForEncryption returns the key used to encrypt secrets at rest:
+// token_encryption_key when set, otherwise secret_key (the same derivation the
+// Drive token store uses, so one key protects every stored secret).
+func (c *Config) secretKeyForEncryption() string {
+	if c.tokenKey != "" {
+		return c.tokenKey
+	}
+	return c.secretKey
 }
 
 // formatBytes mirrors server.js formatBytesServer (binary units, 1 decimal).
@@ -515,6 +568,10 @@ func (c *Config) persistLocked() error {
 		return fmt.Errorf("gagal membaca oauth_config.json: %w", err)
 	}
 
+	encSecret, err := c.encryptedSecretLocked(c.clientSecret)
+	if err != nil {
+		return fmt.Errorf("gagal mengenkripsi client_secret: %w", err)
+	}
 	raw["root_folder_id"] = c.rootFolderID
 	raw["primary_download_account"] = c.primaryDownloadAccount
 	raw["account_storage_cap_bytes"] = c.accountStorageCapBytes
@@ -522,7 +579,7 @@ func (c *Config) persistLocked() error {
 	raw["admin_password_hash"] = c.adminPasswordHash
 	raw["admin_domain_only"] = c.adminDomainOnly
 	raw["client_id"] = c.clientID
-	raw["client_secret"] = c.clientSecret
+	raw["client_secret"] = encSecret
 	raw["redirect_uri"] = c.redirectURI
 	raw["backend_url"] = c.backendURL
 	raw["auth_url"] = c.authURL
@@ -545,6 +602,47 @@ func (c *Config) persistLocked() error {
 	}
 	if err := os.Rename(tmp, c.path); err != nil {
 		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// encryptedSecretLocked seals a secret for storage. Values that are already
+// encrypted or empty are returned unchanged. Must be called with c.mu held.
+func (c *Config) encryptedSecretLocked(plain string) (string, error) {
+	if plain == "" || strings.HasPrefix(plain, crypto.EncPrefix) {
+		return plain, nil
+	}
+	aead, err := crypto.NewSecretAEAD(c.secretKeyForEncryption())
+	if err != nil {
+		return "", err
+	}
+	return crypto.EncryptSecret(aead, plain)
+}
+
+// ApplyOAuthCredentials updates only the Google OAuth client settings and
+// persists them. The setup wizard uses it so saving credentials cannot disturb
+// any other setting. An empty clientSecret keeps the stored secret.
+func (c *Config) ApplyOAuthCredentials(clientID, clientSecret, redirectURI string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	prev := Settings{
+		ClientID:     c.clientID,
+		ClientSecret: c.clientSecret,
+		RedirectURI:  c.redirectURI,
+	}
+	if clientSecret == "" {
+		clientSecret = c.clientSecret
+	}
+	c.clientID = clientID
+	c.clientSecret = clientSecret
+	c.redirectURI = redirectURI
+
+	if err := c.persistLocked(); err != nil {
+		c.clientID = prev.ClientID
+		c.clientSecret = prev.ClientSecret
+		c.redirectURI = prev.RedirectURI
 		return err
 	}
 	return nil

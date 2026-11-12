@@ -148,6 +148,10 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	mux.Handle("GET /api/admin/settings", auth(handlers.GetSettings(cfg)))
 	mux.Handle("POST /api/admin/settings", auth(handlers.UpdateSettings(cfg, pool)))
 
+	// Guided Google OAuth setup (wizard validation + credential storage).
+	mux.Handle("POST /api/admin/oauth/validate", auth(handlers.ValidateOAuth(cfg)))
+	mux.Handle("POST /api/admin/oauth/credentials", auth(handlers.UpdateOAuthCredentials(cfg)))
+
 	// Files & folders.
 	mux.Handle("GET /api/files", readLimiter.Wrap(auth(handlers.ListFiles(cfg, pool))))
 	mux.Handle("POST /api/folder", auth(handlers.CreateFolder(cfg, pool)))

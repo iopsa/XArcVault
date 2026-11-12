@@ -108,6 +108,10 @@
                                 <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M8 12h8M12 8v8M5 3h14v18H5z"/></svg>
                                 <span><strong>Connect Drive</strong><small>Add capacity through OAuth</small></span>
                             </button>
+                            <button id="oauth-setup-btn" class="btn btn-action" type="button">
+                                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3l7 4v5c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V7z"/></svg>
+                                <span><strong>OAuth setup</strong><small>Create your Google Cloud client</small></span>
+                            </button>
                         </div>
                     </article>
                 </div>
@@ -318,6 +322,10 @@
                     <label for="setting-redirect-uri">Redirect URI</label>
                     <input type="url" id="setting-redirect-uri" maxlength="1024" autocomplete="off" spellcheck="false" placeholder="https://">
                 </div>
+                <div class="form-group">
+                    <button type="button" class="btn btn-compact" id="launch-wizard-btn">Launch setup wizard</button>
+                    <small class="field-hint">Step-by-step guide to create your own Google Cloud OAuth client with automatic validation.</small>
+                </div>
 
                 <p class="settings-group">Endpoints</p>
                 <div class="form-group">
@@ -336,6 +344,91 @@
                     <button type="submit" class="btn btn-primary" id="settings-submit-btn">Save settings</button>
                 </div>
             </form>
+        </div>
+    </div>
+
+    <div id="oauth-wizard-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="oauth-wizard-title">
+        <div class="modal-content modal-content-wide" tabindex="-1">
+            <p class="modal-index">SETUP // GOOGLE OAUTH</p>
+            <h3 id="oauth-wizard-title">Google Drive setup.</h3>
+            <p class="modal-sub">Create your own Google Cloud OAuth client and connect it to this archive. Each step is checked automatically.</p>
+
+            <div id="wizard-steps" class="wizard-steps" aria-label="Setup progress">
+                <div class="wizard-step is-active" data-step="1"><span>1</span>Prepare</div>
+                <div class="wizard-step" data-step="2"><span>2</span>Credentials</div>
+                <div class="wizard-step" data-step="3"><span>3</span>Validate</div>
+                <div class="wizard-step" data-step="4"><span>4</span>Connect</div>
+            </div>
+
+            <div class="wizard-pane is-active" id="wizard-pane-1">
+                <p class="wizard-lead">You need a Google Cloud project with the Drive API enabled and an OAuth consent screen. Complete the steps below, then confirm.</p>
+                <ol class="wizard-list">
+                    <li>Open the <a href="https://console.cloud.google.com/projectcreate" target="_blank" rel="noopener">Google Cloud Console</a> and create a project (or select an existing one).</li>
+                    <li>Go to <strong>APIs &amp; Services &rarr; Library</strong>, search for <strong>Google Drive API</strong>, and click <strong>Enable</strong>.</li>
+                    <li>Open <strong>APIs &amp; Services &rarr; OAuth consent screen</strong>, choose <strong>External</strong>, and fill in the app name and a support email.</li>
+                    <li>Under <strong>Scopes</strong>, add <code>https://www.googleapis.com/auth/drive</code>. This scope is required so every pooled account can see the shared archive folder.</li>
+                    <li>Under <strong>Test users</strong>, add the Google accounts you plan to pool. Publishing the app is only needed for users outside your organization.</li>
+                </ol>
+                <div class="form-group">
+                    <label class="checkbox-row" for="wizard-prepare-check">
+                        <input type="checkbox" id="wizard-prepare-check">
+                        <span>I have enabled the Drive API and configured the consent screen</span>
+                    </label>
+                </div>
+                <div class="modal-actions">
+                    <button type="button" class="btn" id="wizard-cancel-1">Cancel</button>
+                    <button type="button" class="btn btn-primary" id="wizard-next-1" disabled>Next</button>
+                </div>
+            </div>
+
+            <div class="wizard-pane hidden" id="wizard-pane-2">
+                <p class="wizard-lead">Create the OAuth client, then paste the credentials below.</p>
+                <ol class="wizard-list">
+                    <li>Open <strong>APIs &amp; Services &rarr; Credentials</strong> and click <strong>Create Credentials &rarr; OAuth client ID</strong>.</li>
+                    <li>Choose <strong>Web application</strong>.</li>
+                    <li>Under <strong>Authorized redirect URIs</strong>, add this exact address:
+                        <span class="wizard-redirect">
+                            <code id="wizard-redirect-suggestion"></code>
+                            <button type="button" class="btn btn-compact" id="wizard-copy-redirect">Copy</button>
+                        </span>
+                    </li>
+                    <li>Click <strong>Create</strong> and copy the <strong>Client ID</strong> and <strong>Client secret</strong>.</li>
+                </ol>
+                <div class="form-group">
+                    <label for="wizard-client-id">Client ID</label>
+                    <input type="text" id="wizard-client-id" maxlength="512" autocomplete="off" spellcheck="false" placeholder="xxxxxxxx.apps.googleusercontent.com">
+                </div>
+                <div class="form-group">
+                    <label for="wizard-client-secret">Client secret</label>
+                    <input type="password" id="wizard-client-secret" maxlength="256" autocomplete="new-password" placeholder="GOCSPX-...">
+                </div>
+                <div class="form-group">
+                    <label for="wizard-redirect-uri">Redirect URI</label>
+                    <input type="url" id="wizard-redirect-uri" maxlength="1024" autocomplete="off" spellcheck="false" placeholder="https://">
+                    <small class="field-hint">Must match the authorized redirect URI in the console exactly.</small>
+                </div>
+                <div class="modal-actions">
+                    <button type="button" class="btn" id="wizard-back-2">Back</button>
+                    <button type="button" class="btn btn-primary" id="wizard-validate-btn">Validate credentials</button>
+                </div>
+            </div>
+
+            <div class="wizard-pane hidden" id="wizard-pane-3">
+                <p class="wizard-lead">The panel checks the format and asks Google whether the credentials work.</p>
+                <div id="wizard-validation-results" class="wizard-results" aria-live="polite"></div>
+                <div class="modal-actions">
+                    <button type="button" class="btn" id="wizard-back-3">Back</button>
+                    <button type="button" class="btn btn-primary" id="wizard-save-btn" disabled>Save credentials</button>
+                </div>
+            </div>
+
+            <div class="wizard-pane hidden" id="wizard-pane-4">
+                <p class="wizard-lead">Credentials saved. Test the connection by signing in with a Google account &mdash; this is the real end-to-end check.</p>
+                <div class="modal-actions">
+                    <button type="button" class="btn" id="wizard-finish-btn">Finish</button>
+                    <button type="button" class="btn btn-primary" id="wizard-test-btn">Test connection</button>
+                </div>
+            </div>
         </div>
     </div>
 
