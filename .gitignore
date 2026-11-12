@@ -1,7 +1,7 @@
 # State
 *.log
-archive-go
-archive-go.bak-*
+xarchive
+xarchive.bak-*
 upload_*
 *.tmp-*
 *.bak

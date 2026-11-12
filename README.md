@@ -1,8 +1,8 @@
-# Archive-GO
+# XArchive
 
 **A web panel that pools many Google Drive accounts into one storage pool.**
 
-Archive-GO is an administration interface for managing a pool of Google Drive
+XArchive is an administration interface for managing a pool of Google Drive
 accounts: upload files, browse folder contents, monitor per-account quota, add
 accounts via Google login, and delete files — all from a single web page. It is
 built as a **single lightweight Go binary** (RAM ~10–20 MB), a replacement for
@@ -72,7 +72,7 @@ optionally restrict it to the domain only.
 4. **One Google Drive folder** — the "root" where all archived files are stored
    (a personal folder or a Shared Drive).
 5. **Go 1.22+** — *or* just download the binary from the
-   [Releases](https://github.com/x-inu/Archive-GO/releases) page (no Go
+   [Releases](https://github.com/x-inu/XArchive/releases) page (no Go
    installation needed).
 
 > A separate `api.` host is **optional**. It is only needed if you put an nginx
@@ -107,7 +107,7 @@ optionally restrict it to the domain only.
 2. Go to **APIs & Services → Library** → search for **Google Drive API** →
    **Enable**.
 3. Go to **APIs & Services → OAuth consent screen** → choose **External** →
-   fill in the app name (e.g. `Archive-GO`) and your email → **Save**.
+   fill in the app name (e.g. `XArchive`) and your email → **Save**.
    - To avoid Google's verification process, keep the consent screen in
      **Testing** mode and add the emails of the accounts you will use as
      **test users** (max 100 users).
@@ -120,22 +120,22 @@ optionally restrict it to the domain only.
    - Click **Create** — the **Client ID** and **Client Secret** appear. Copy
      both.
 
-### Step 3 — Install Archive-GO on the VPS
+### Step 3 — Install XArchive on the VPS
 
 ```bash
 # Option A: from source (needs Go 1.22+)
 sudo apt update && sudo apt install -y git golang-go   # example for Debian/Ubuntu
 cd /opt
-sudo git clone https://github.com/x-inu/Archive-GO.git archive-go
-cd archive-go
-go build -o archive-go .
+sudo git clone https://github.com/x-inu/XArchive.git xarchive
+cd xarchive
+go build -o xarchive .
 
 # Option B: use the release binary (no Go install)
 cd /opt
-sudo mkdir -p archive-go && cd archive-go
-# download Archive-GO_1.1.0_linux_amd64.tar.gz from the Releases page, then:
-sudo tar -xzf ~/Archive-GO_1.1.0_linux_amd64.tar.gz
-sudo chmod +x archive-go
+sudo mkdir -p xarchive && cd xarchive
+# download XArchive_1.1.0_linux_amd64.tar.gz from the Releases page, then:
+sudo tar -xzf ~/XArchive_1.1.0_linux_amd64.tar.gz
+sudo chmod +x xarchive
 ```
 
 ### Step 4 — Create the config file
@@ -163,7 +163,7 @@ Do **not** fill in `admin_password_hash` manually — use the command in Step 5.
 ### Step 5 — Set the admin password
 
 ```bash
-./archive-go set-password 'yourStrongPassword'
+./xarchive set-password 'yourStrongPassword'
 ```
 
 This command creates the password hash automatically and saves it to
@@ -172,7 +172,7 @@ This command creates the password hash automatically and saves it to
 ### Step 6 — Try running it
 
 ```bash
-APP_DOMAIN=example.com ./archive-go
+APP_DOMAIN=example.com ./xarchive
 ```
 
 Wait for the line `GDrive Pooling Admin Backend (Go) running on
@@ -190,8 +190,8 @@ Log in with your username + password.
 ### Step 7 — Run it as a systemd service (so it starts automatically)
 
 ```bash
-sudo cp deploy/archive-go.service /etc/systemd/system/archive-go.service
-sudo nano /etc/systemd/system/archive-go.service
+sudo cp deploy/xarchive.service /etc/systemd/system/xarchive.service
+sudo nano /etc/systemd/system/xarchive.service
 ```
 
 Adjust `APP_DOMAIN=example.com` to your domain, and make sure
@@ -201,9 +201,9 @@ Then:
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl enable --now archive-go
-sudo systemctl status archive-go      # should be "active (running)"
-journalctl -u archive-go -f           # live logs
+sudo systemctl enable --now xarchive
+sudo systemctl status xarchive      # should be "active (running)"
+journalctl -u xarchive -f           # live logs
 ```
 
 ### Step 8 — HTTPS (recommended)
@@ -318,10 +318,10 @@ or the admin username changed.
 
 | Command | Purpose |
 |---|---|
-| `./archive-go` | Run the server (normal mode) |
-| `./archive-go set-password 'password'` | Set the admin password (fresh install) |
-| `./archive-go set-password` | Same, but the password is read from input (not shown in shell history) |
-| `go build -o archive-go .` | Build the binary from source |
+| `./xarchive` | Run the server (normal mode) |
+| `./xarchive set-password 'password'` | Set the admin password (fresh install) |
+| `./xarchive set-password` | Same, but the password is read from input (not shown in shell history) |
+| `go build -o xarchive .` | Build the binary from source |
 | `./scripts/build.sh` | Production build (static, small size) |
 
 Known environment variables: `PORT`, `APP_DOMAIN`, `ADMIN_DOMAIN_ONLY`,
@@ -335,7 +335,7 @@ Known environment variables: `PORT`, `APP_DOMAIN`, `ADMIN_DOMAIN_ONLY`,
 | `403 Access denied` when opening `/admin` | The host is not under `APP_DOMAIN` (and is not localhost). Open it via a domain host or localhost. |
 | `403` from localhost after enabling "Restrict admin panel to domain" | That is the setting working — open the panel from a domain host, or turn the setting off from the server shell. |
 | Login always rejected | Make sure the password is set (`set-password`), the username matches, and the host is allowed. |
-| Service fails to start | `journalctl -u archive-go -e` — usually a wrong `BASE_DIR` / `CONFIG_PATH`. |
+| Service fails to start | `journalctl -u xarchive -e` — usually a wrong `BASE_DIR` / `CONFIG_PATH`. |
 | Connect Drive button fails / OAuth error | The `redirect_uri` in the config must match the one registered in Google Cloud **exactly** (including `https`). |
 | Wizard: "Google rejected the client ID or client secret" | The pair is wrong, or the client is not a **Web application**. Recreate the OAuth client and re-enter both values. |
 | Wizard: "redirect URI is not registered" | Add the exact redirect URI shown in the wizard to **Authorized redirect URIs** in Google Cloud, then validate again. |

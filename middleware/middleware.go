@@ -9,7 +9,7 @@ import (
 	"net/url"
 	"strings"
 
-	"archive-go/config"
+	"xarchive/config"
 )
 
 // M holds middleware state derived from config.

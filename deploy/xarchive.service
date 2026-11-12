@@ -1,13 +1,13 @@
 [Unit]
-Description=Archive-GO — Google Drive Pooling Archive Backend
+Description=XArchive — Google Drive Pooling Archive Backend
 After=network.target
 
 [Service]
 Type=simple
 # WorkingDirectory, BASE_DIR, CONFIG_PATH, CREDENTIALS_DIR: sesuaikan dengan
-# lokasi instalasi Anda (standar: semua di /opt/archive-go).
-WorkingDirectory=/opt/archive-go
-ExecStart=/opt/archive-go/archive-go
+# lokasi instalasi Anda (standar: semua di /opt/xarchive).
+WorkingDirectory=/opt/xarchive
+ExecStart=/opt/xarchive/xarchive
 Restart=on-failure
 RestartSec=3
 
@@ -20,7 +20,7 @@ TasksMax=256
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ReadWritePaths=/opt/archive-go
+ReadWritePaths=/opt/xarchive
 RestrictSUIDSGID=yes
 ProtectHome=read-only
 
@@ -31,9 +31,9 @@ ProtectHome=read-only
 Environment=PORT=3098
 Environment=APP_DOMAIN=example.com
 Environment=ADMIN_DOMAIN_ONLY=0
-Environment=BASE_DIR=/opt/archive-go
-Environment=CONFIG_PATH=/opt/archive-go/oauth_config.json
-Environment=CREDENTIALS_DIR=/opt/archive-go/credentials
+Environment=BASE_DIR=/opt/xarchive
+Environment=CONFIG_PATH=/opt/xarchive/oauth_config.json
+Environment=CREDENTIALS_DIR=/opt/xarchive/credentials
 
 [Install]
 WantedBy=multi-user.target

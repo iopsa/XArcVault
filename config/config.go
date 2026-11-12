@@ -11,7 +11,7 @@ import (
 	"strings"
 	"sync"
 
-	"archive-go/crypto"
+	"xarchive/crypto"
 )
 
 var instance Config

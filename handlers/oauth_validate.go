@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"archive-go/config"
+	"xarchive/config"
 )
 
 const googleTokenURL = "https://oauth2.googleapis.com/token"
@@ -88,7 +88,7 @@ func ValidateOAuth(cfg *config.Config) http.Handler {
 func probeGoogleCredentials(clientID, clientSecret, redirectURI string) (bool, string) {
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
-	form.Set("code", "archive-go-setup-validation")
+	form.Set("code", "xarchive-setup-validation")
 	form.Set("redirect_uri", redirectURI)
 	form.Set("client_id", clientID)
 	form.Set("client_secret", clientSecret)

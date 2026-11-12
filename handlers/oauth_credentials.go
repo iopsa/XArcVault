@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"strings"
 
-	"archive-go/config"
+	"xarchive/config"
 )
 
 // UpdateOAuthCredentials mirrors POST /api/admin/oauth/credentials: validates

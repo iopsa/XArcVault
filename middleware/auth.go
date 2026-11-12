@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"strings"
 
-	"archive-go/config"
-	"archive-go/crypto"
+	"xarchive/config"
+	"xarchive/crypto"
 )
 
 type userKey struct{}

@@ -1,4 +1,4 @@
-// Command archive-go is the Go rebuild of the original Node.js server —
+// Command xarchive is the Go rebuild of the original Node.js server —
 // the Google Drive Pooling Archive Web Manager anti-backend.
 package main
 
@@ -12,11 +12,11 @@ import (
 	"strings"
 	"time"
 
-	"archive-go/config"
-	"archive-go/crypto"
-	"archive-go/drive"
-	"archive-go/handlers"
-	"archive-go/middleware"
+	"xarchive/config"
+	"xarchive/crypto"
+	"xarchive/drive"
+	"xarchive/handlers"
+	"xarchive/middleware"
 )
 
 func main() {
@@ -62,7 +62,7 @@ func main() {
 	}
 }
 
-// runSetPassword implements `archive-go set-password [password]` — the
+// runSetPassword implements `xarchive set-password [password]` — the
 // bootstrap step for fresh installs: bcrypt-hashes the password into
 // oauth_config.json (atomically, every other key preserved) so the admin can
 // sign in. A fresh install has no password, and login stays disabled until

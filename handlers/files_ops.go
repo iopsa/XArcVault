@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"strings"
 
-	"archive-go/config"
-	"archive-go/drive"
+	"xarchive/config"
+	"xarchive/drive"
 
 	gdrive "google.golang.org/api/drive/v3"
 )

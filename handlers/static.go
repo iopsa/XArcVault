@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"path/filepath"
 
-	"archive-go/config"
+	"xarchive/config"
 )
 
 // configJS mirrors GET /config.js (server.js:700-711): runtime config for the

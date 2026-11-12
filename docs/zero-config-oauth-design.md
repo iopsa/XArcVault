@@ -6,7 +6,7 @@ validasi kredensial otomatis (format + probe Google), dan enkripsi
 `client_secret` saat disimpan. Zero-config penuh (opsi A / relay) **tidak**
 diterapkan.
 **Tanggal:** 11 Nov 2026
-**Repo:** `/home/archive-go` @ `main` (`5862d56`, release `v1.1.0`)
+**Repo:** `/home/xarchive` @ `main` (`5862d56`, release `v1.1.0`)
 **Sumber:** dokumen resmi Google (tautan di setiap bagian).
 
 ---
@@ -156,7 +156,7 @@ yang resmi dan aman.
 ### 5.1 Alur
 
 ```
-Browser user        Archive-GO user           Relay developer          Google
+Browser user        XArchive user             Relay developer          Google
      |                       |                        |                    |
   1. Klik "Connect Drive"    |                        |                    |
      |---------------------->|                        |                    |
@@ -184,7 +184,7 @@ Browser user        Archive-GO user           Relay developer          Google
 | Built-in client ID/secret | binary | Identitas OAuth ke Google |
 | Relay server | infrastructure developer | Menerima callback Google, memvalidasi state, meneruskan `code` |
 | Instance registration | relay DB | `instance_id` ↔ `return_url` ↔ `inst_secret` |
-| State bertanda tangan | Archive-GO | Mengikat instalasi + return URL + expiry |
+| State bertanda tangan | XArchive | Mengikat instalasi + return URL + expiry |
 | PKCE verifier | cookie HttpOnly | Membuktikan client yang sama menukar code |
 
 ### 5.3 Keamanan
@@ -258,7 +258,7 @@ besar untuk menggagalkan verifikasi.
 
 1. Buat project di [console.cloud.google.com](https://console.cloud.google.com).
 2. **APIs & Services → Library** → cari **Google Drive API** → Enable.
-3. **OAuth consent screen** → External → isi nama app (mis. "Archive-GO"),
+3. **OAuth consent screen** → External → isi nama app (mis. "XArchive"),
    support email, home page, **privacy policy URL**.
 4. **Scopes for Google APIs** → tambahkan
    `https://www.googleapis.com/auth/drive`.

@@ -7,9 +7,9 @@ import (
 	"strconv"
 	"strings"
 
-	"archive-go/config"
-	"archive-go/crypto"
-	"archive-go/drive"
+	"xarchive/config"
+	"xarchive/crypto"
+	"xarchive/drive"
 )
 
 // settingsResponse is the GET /api/admin/settings payload. Secrets (the bcrypt

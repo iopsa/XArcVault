@@ -1,4 +1,4 @@
-module archive-go
+module xarchive
 
 go 1.26.0
 

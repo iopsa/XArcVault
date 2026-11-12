@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"archive-go/config"
-	"archive-go/drive"
+	"xarchive/config"
+	"xarchive/drive"
 )
 
 // StorageStatus mirrors GET /api/storage/status (server.js:871-883): quota

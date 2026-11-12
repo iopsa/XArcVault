@@ -3,8 +3,8 @@ package handlers
 import (
 	"net/http"
 
-	"archive-go/config"
-	"archive-go/drive"
+	"xarchive/config"
+	"xarchive/drive"
 
 	gdrive "google.golang.org/api/drive/v3"
 )
