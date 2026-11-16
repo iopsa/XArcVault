@@ -33,7 +33,7 @@ func Login(cfg *config.Config) http.Handler {
 		password := body["password"]
 		credentialsOk := crypto.CompareHashPassword(cfg.AdminPasswordHash(), password) &&
 			username == cfg.AdminUsername()
-		if os.Getenv("ARCHIVE_GO_DEBUG") == "1" {
+		if os.Getenv("XARCHIVE_DEBUG") == "1" {
 			log.Printf("[debug] login user=%q pwLen=%d hashSet=%v ok=%v userMatch=%v",
 				username, len(password), cfg.AdminPasswordHash() != "", credentialsOk, username == cfg.AdminUsername())
 		}
