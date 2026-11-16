@@ -70,7 +70,7 @@ func Load(cfgPath string) (*Config, error) {
 			maxUploadBytes:    16 * 1024 * 1024 * 1024, // 16 GiB, the server.js default
 			uploadTmpDir:      "/tmp",
 			port:              defaultString(os.Getenv("PORT"), "3098"),
-			bindAddr:          "127.0.0.1",
+			bindAddr:          defaultString(os.Getenv("BIND_ADDR"), "127.0.0.1"),
 			appDomain:         defaultString(os.Getenv("APP_DOMAIN"), "example.com"),
 		}
 
