@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"xarchive/config"
+	"xarchive/internal/app/config"
 )
 
 const googleTokenURL = "https://oauth2.googleapis.com/token"

@@ -14,7 +14,7 @@ import (
 	"strconv"
 	"strings"
 
-	"xarchive/middleware"
+	"xarchive/internal/app/middleware"
 )
 
 var (

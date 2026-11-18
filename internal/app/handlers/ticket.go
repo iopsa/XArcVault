@@ -4,8 +4,8 @@ import (
 	"net/http"
 	"time"
 
-	"xarchive/config"
-	"xarchive/crypto"
+	"xarchive/internal/app/config"
+	"xarchive/internal/app/crypto"
 )
 
 // DownloadTicket mirrors POST /api/download/:file_id/ticket (server.js:1130-1142):

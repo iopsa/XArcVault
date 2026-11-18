@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"time"
 
-	"xarchive/config"
-	"xarchive/drive"
+	"xarchive/internal/app/config"
+	"xarchive/internal/app/drive"
 )
 
 // Download mirrors GET /api/download/:file_id (server.js:1161-1248): locate

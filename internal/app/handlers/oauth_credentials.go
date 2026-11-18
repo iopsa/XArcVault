@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"strings"
 
-	"xarchive/config"
+	"xarchive/internal/app/config"
 )
 
 // UpdateOAuthCredentials mirrors POST /api/admin/oauth/credentials: validates

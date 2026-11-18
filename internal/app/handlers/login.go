@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"xarchive/config"
-	"xarchive/crypto"
+	"xarchive/internal/app/config"
+	"xarchive/internal/app/crypto"
 )
 
 // Login mirrors POST /api/auth/login (server.js:725-747): host gate,

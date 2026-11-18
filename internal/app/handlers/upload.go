@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"xarchive/config"
-	"xarchive/drive"
+	"xarchive/internal/app/config"
+	"xarchive/internal/app/drive"
 
 	gdrive "google.golang.org/api/drive/v3"
 	"google.golang.org/api/googleapi"

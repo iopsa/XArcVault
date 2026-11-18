@@ -310,13 +310,9 @@ a {
     align-items: center;
 }
 
-.admin-directory.is-authenticated .directory-head,
-.admin-directory.is-authenticated .directory-row {
+.admin-directory .directory-head,
+.admin-directory .directory-row {
     grid-template-columns: 68px minmax(220px, 1fr) 160px 100px minmax(150px, 0.55fr) minmax(190px, 0.45fr);
-}
-
-.admin-directory:not(.is-authenticated) .admin-column {
-    display: none;
 }
 
 .directory-head {
@@ -1148,8 +1144,8 @@ a {
         overflow-x: auto;
     }
 
-    .admin-directory.is-authenticated .directory-head,
-    .admin-directory.is-authenticated .directory-row {
+    .admin-directory .directory-head,
+    .admin-directory .directory-row {
         min-width: 1040px;
     }
 }
@@ -1229,20 +1225,20 @@ a {
         padding: 0.75rem 0;
     }
 
-    .admin-directory.is-authenticated {
+    .admin-directory {
         overflow: hidden;
     }
 
-    .admin-directory.is-authenticated .directory-head {
+    .admin-directory .directory-head {
         display: none;
     }
 
-    .admin-directory.is-authenticated .directory-list,
-    .admin-directory.is-authenticated .directory-row {
+    .admin-directory .directory-list,
+    .admin-directory .directory-row {
         min-width: 0;
     }
 
-    .admin-directory.is-authenticated .directory-row {
+    .admin-directory .directory-row {
         min-height: 122px;
         grid-template-columns: 48px minmax(0, 1fr) auto;
         grid-template-areas:
@@ -1260,19 +1256,19 @@ a {
     .date-cell { grid-area: date; }
     .size-cell { grid-area: size; }
 
-    .admin-directory.is-authenticated .size-cell {
+    .admin-directory .size-cell {
         display: none;
     }
 
-    .admin-directory.is-authenticated .owner-cell {
+    .admin-directory .owner-cell {
         grid-area: owner;
     }
 
-    .admin-directory.is-authenticated .owner-cell::before {
+    .admin-directory .owner-cell::before {
         content: "OWNER ";
     }
 
-    .admin-directory.is-authenticated .action-cell {
+    .admin-directory .action-cell {
         grid-area: action;
     }
 

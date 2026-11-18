@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"strings"
 
-	"xarchive/config"
-	"xarchive/drive"
+	"xarchive/internal/app/config"
+	"xarchive/internal/app/drive"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"

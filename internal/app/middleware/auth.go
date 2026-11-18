@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"strings"
 
-	"xarchive/config"
-	"xarchive/crypto"
+	"xarchive/internal/app/config"
+	"xarchive/internal/app/crypto"
 )
 
 type userKey struct{}

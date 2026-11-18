@@ -10,7 +10,7 @@ import (
 	"sync"
 	"testing"
 
-	"xarchive/config"
+	"xarchive/internal/app/config"
 
 	"golang.org/x/oauth2"
 	"google.golang.org/api/googleapi"

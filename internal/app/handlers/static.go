@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"path/filepath"
 
-	"xarchive/config"
+	"xarchive/internal/app/config"
 )
 
 // configJS mirrors GET /config.js (server.js:700-711): runtime config for the
@@ -33,11 +33,11 @@ func ConfigJS(cfg *config.Config) http.Handler {
 	})
 }
 
-// adminGate returns 403 only when the admin panel is restricted to domain
-// hosts (admin_domain_only) and the request comes from localhost/IP. The
-// hostCheck middleware already limits every request to the app domain or
-// loopback, so any other host is allowed here.
-func adminGate(cfg *config.Config, w http.ResponseWriter, r *http.Request) bool {
+// panelGate returns 403 only when the panel is restricted to domain hosts
+// (admin_domain_only) and the request comes from localhost/IP. The hostCheck
+// middleware already limits every request to the app domain or loopback, so
+// any other host is allowed here.
+func panelGate(cfg *config.Config, w http.ResponseWriter, r *http.Request) bool {
 	if cfg.AdminDomainOnly() && isLocalHost(hostHeader(r)) {
 		writeErr(w, http.StatusForbidden, "Access denied.")
 		return false
@@ -45,23 +45,23 @@ func adminGate(cfg *config.Config, w http.ResponseWriter, r *http.Request) bool 
 	return true
 }
 
-// AdminHTML mirrors serveAdmin for /admin, /admin.html, /admin/, /.
-func AdminHTML(cfg *config.Config) http.Handler {
+// PanelHTML serves the only UI page at /admin, /admin.html, /admin/, and /.
+func PanelHTML(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !adminGate(cfg, w, r) {
+		if !panelGate(cfg, w, r) {
 			return
 		}
-		http.ServeFile(w, r, filepath.Join(cfg.StaticAdminDir(), "admin.html"))
+		http.ServeFile(w, r, filepath.Join(cfg.StaticDir(), "index.html"))
 	})
 }
 
-// AdminJS mirrors GET /app-admin.js host-gated asset.
-func AdminJS(cfg *config.Config) http.Handler {
+// AppJS serves the panel script from the same static directory as the page.
+func AppJS(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !adminGate(cfg, w, r) {
+		if !panelGate(cfg, w, r) {
 			return
 		}
-		http.ServeFile(w, r, filepath.Join(cfg.StaticAdminDir(), "app-admin.js"))
+		http.ServeFile(w, r, filepath.Join(cfg.StaticDir(), "app.js"))
 	})
 }
 

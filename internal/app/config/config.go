@@ -11,7 +11,7 @@ import (
 	"strings"
 	"sync"
 
-	"xarchive/crypto"
+	"xarchive/internal/app/crypto"
 )
 
 var instance Config
@@ -38,7 +38,6 @@ type Config struct {
 	uploadTmpDir           string
 	credentialsDir         string
 	staticDir              string
-	staticAdminDir         string
 	baseDir                string
 	path                   string
 	backendURL             string
@@ -80,16 +79,14 @@ func Load(cfgPath string) (*Config, error) {
 		}
 
 		cfg.path, _ = filepath.Abs(cfgPath)
-		// BaseDir mirrors server.js __dirname: static/, static_admin/ and the
-		// default credentials/ live next to the running app. In Go they live
+		// BaseDir mirrors server.js __dirname: the single static/ directory and
+		// the default credentials/ live next to the running app. In Go they live
 		// next to the binary (or $BASE_DIR), not next to the config file.
 		cfg.baseDir = os.Getenv("BASE_DIR")
 		if cfg.baseDir == "" {
 			if exe, eerr := os.Executable(); eerr == nil {
 				exeDir := filepath.Dir(exe)
 				if _, serr := os.Stat(filepath.Join(exeDir, "static")); serr == nil {
-					cfg.baseDir = exeDir
-				} else if _, serr2 := os.Stat(filepath.Join(exeDir, "static_admin")); serr2 == nil {
 					cfg.baseDir = exeDir
 				} else {
 					cwd, _ := os.Getwd()
@@ -101,7 +98,6 @@ func Load(cfgPath string) (*Config, error) {
 			}
 		}
 		cfg.staticDir = filepath.Join(cfg.baseDir, "static")
-		cfg.staticAdminDir = filepath.Join(cfg.baseDir, "static_admin")
 		cfg.credentialsDir = os.Getenv("CREDENTIALS_DIR")
 		if cfg.credentialsDir == "" {
 			cfg.credentialsDir = filepath.Join(cfg.baseDir, "credentials")
@@ -418,7 +414,6 @@ func (c *Config) MaxUploadBytes() int64  { return c.maxUploadBytes }
 func (c *Config) UploadTmpDir() string   { return c.uploadTmpDir }
 func (c *Config) CredentialsDir() string { return c.credentialsDir }
 func (c *Config) StaticDir() string      { return c.staticDir }
-func (c *Config) StaticAdminDir() string { return c.staticAdminDir }
 func (c *Config) BaseDir() string        { return c.baseDir }
 func (c *Config) ConfigPath() string     { return c.path }
 func (c *Config) Port() string           { return c.port }

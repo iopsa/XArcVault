@@ -9,7 +9,7 @@ import (
 	"net/url"
 	"strings"
 
-	"xarchive/config"
+	"xarchive/internal/app/config"
 )
 
 // M holds middleware state derived from config.

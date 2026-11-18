@@ -1,4 +1,4 @@
-// Admin UI — full features. Served ONLY from the configured ADMIN_HOST.
+// Single full-admin panel — no separate viewer page or admin-only asset set.
 // Portable config: the backend serves /config.js which sets
 // window.ARCHIVE_CONFIG (backendUrl / authUrl) before this script runs, so no
 // domain is hardcoded here. Upload & download go to backendUrl because that
@@ -376,7 +376,6 @@ function checkAuthStatus() {
   const authBtn = document.getElementById("auth-btn");
   const adminPanel = document.getElementById("admin-panel");
   const adminTabs = document.getElementById("admin-tabs");
-  const directoryFrame = document.querySelector(".admin-directory");
 
   if (authToken && !tokenIsCurrent(authToken)) {
     authToken = null;
@@ -388,13 +387,11 @@ function checkAuthStatus() {
     authBtn.textContent = "Logout";
     adminPanel?.classList.remove("hidden");
     adminTabs?.classList.remove("hidden");
-    directoryFrame?.classList.add("is-authenticated");
   } else {
     settingsBtn?.classList.add("hidden");
     authBtn.textContent = "Admin login";
     adminPanel?.classList.add("hidden");
     adminTabs?.classList.add("hidden");
-    directoryFrame?.classList.remove("is-authenticated");
     document.getElementById("storage-pool-pane")?.classList.add("hidden");
     document.getElementById("file-manager-pane")?.classList.remove("hidden");
     document.getElementById("tab-btn-files")?.classList.add("is-active");
@@ -705,7 +702,7 @@ async function loadDirectory(folderId = null) {
     const url = new URL(API_URL + "/api/files");
     if (folderId) url.searchParams.set("folder_id", folderId);
     if (!authToken) {
-      directoryList.replaceChildren(createArchiveState("Sign in to browse the archive"));
+      directoryList.replaceChildren(createArchiveState("Sign in to open the admin panel"));
       itemCount.textContent = "AUTH REQUIRED";
       return;
     }
@@ -714,7 +711,7 @@ async function loadDirectory(folderId = null) {
     if (res.status === 401 && authToken) {
       clearExpiredSession();
       toast("Your admin session expired. Sign in again.", "error");
-      directoryList.replaceChildren(createArchiveState("Sign in to browse the archive"));
+      directoryList.replaceChildren(createArchiveState("Sign in to open the admin panel"));
       itemCount.textContent = "AUTH REQUIRED";
       return;
     }

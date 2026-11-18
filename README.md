@@ -374,11 +374,13 @@ Known environment variables: `PORT`, `APP_DOMAIN`, `ADMIN_DOMAIN_ONLY`,
 
 - **Binary**: Go 1.22+, CGO disabled, 4 direct dependencies (`jwt/v5`,
   `x/crypto`, `x/oauth2`, `google-api-go-client`), everything else stdlib.
-- **Packages**: `config` (env + `oauth_config.json`), `crypto` (JWT HS256 +
-  bcrypt), `middleware` (CORS allowlist, security headers + CSP, host check,
-  auth, per-IP rate limit), `drive` (account pool, quota, cache, parallel
-  lookup, AES-256-GCM token encryption, revoked-token detection),
-  `handlers` (HTTP endpoints).
+- **Layout**: `main.go` is a thin entry point calling `app.Run()`; all server
+  code lives under `internal/app/` — `app` (router, server, CLI helper),
+  `config` (env + `oauth_config.json`), `crypto` (JWT HS256 + bcrypt),
+  `middleware` (CORS allowlist, security headers + CSP, host check, auth,
+  per-IP rate limit), `drive` (account pool, quota, cache, parallel lookup,
+  AES-256-GCM token encryption, revoked-token detection), `handlers` (HTTP
+  endpoints). Tests live beside the code they cover.
 - **File operations**: `PATCH /api/files/:id` renames and/or moves an item
   (body `{"name": "..."}`, `{"parent_id": "..."}` or both); the destination
   must be inside the archive and only the owning account may change an item.
@@ -387,8 +389,8 @@ Known environment variables: `PORT`, `APP_DOMAIN`, `ADMIN_DOMAIN_ONLY`,
   `POST /api/upload` (disk staging → resumable to Drive), download via
   `GET /api/download/:id` (streaming proxy, range supported).
 - **Data layout**: `credentials/` (service accounts & OAuth tokens),
-  `static/` + `static_admin/` (frontend assets), `oauth_config.json` (runtime
-  configuration).
+  `static/` (single frontend asset directory: `index.html`, `app.js`,
+  `style.css`, `favicon.svg`), `oauth_config.json` (runtime configuration).
 
 ---
 

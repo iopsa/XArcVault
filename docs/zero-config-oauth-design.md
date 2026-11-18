@@ -207,12 +207,12 @@ Browser user        XArchive user             Relay developer          Google
 
 | File | Perubahan |
 |---|---|
-| `config/config.go` | built-in client ID/secret + prioritas (built-in → env → config); `instance_id`/`inst_secret` otomatis; field `relay_url` |
-| `handlers/oauth.go` | `redirect_uri` = relay; state = HMAC payload; return URL instance ikut di state |
-| `handlers/oauth_callback.go` | terima `code` dari relay; verifikasi HMAC + nonce + exp; sisanya sama (exchange, email, simpan token) |
-| `handlers/settings.go` | jangan tampilkan secret bawaan; sembunyikan field client bila mode bawaan |
-| `main.go` | rute callback tambahan bila perlu (mis. `/api/auth/google/relay`) |
-| `static_admin/app-admin.js` | pesan "memakai kredensial bawaan" + status relay |
+| `internal/app/config/config.go` | built-in client ID/secret + prioritas (built-in → env → config); `instance_id`/`inst_secret` otomatis; field `relay_url` |
+| `internal/app/handlers/oauth.go` | `redirect_uri` = relay; state = HMAC payload; return URL instance ikut di state |
+| `internal/app/handlers/oauth_callback.go` | terima `code` dari relay; verifikasi HMAC + nonce + exp; sisanya sama (exchange, email, simpan token) |
+| `internal/app/handlers/settings.go` | jangan tampilkan secret bawaan; sembunyikan field client bila mode bawaan |
+| `internal/app/server.go` | rute callback tambahan bila perlu (mis. `/api/auth/google/relay`) |
+| `static/app.js` | pesan "memakai kredensial bawaan" + status relay |
 | `oauth_config.example.json` | dokumentasi `relay_url`, `instance_id`, `inst_secret` |
 
 ---
