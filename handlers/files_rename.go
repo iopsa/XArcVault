@@ -11,8 +11,6 @@ import (
 	gdrive "google.golang.org/api/drive/v3"
 )
 
-const folderMimeType = "application/vnd.google-apps.folder"
-
 // RenameMoveFile handles PATCH /api/files/:file_id: rename and/or move one item
 // inside the archive subtree. Auth is attached at the route.
 //
