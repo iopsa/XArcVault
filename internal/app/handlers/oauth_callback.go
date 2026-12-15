@@ -118,7 +118,11 @@ func htmlError(w http.ResponseWriter, status int, message string) {
 // may live on any host under the app domain, and the receiving page filters
 // the sender origin itself.
 func renderOauthPage(w http.ResponseWriter, success bool, message, openerTarget string) {
-	nonce := randomHex(16)
+	nonce, err := randomHex(16)
+	if err != nil {
+		http.Error(w, "failed to generate page nonce", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Security-Policy",
 		"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-"+nonce+"'; frame-ancestors 'none'")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

@@ -154,11 +154,14 @@ func parseRange(header string, total int64) (rng byteRange, present, invalid boo
 	return
 }
 
-// randomHex mirrors crypto.randomBytes(n).toString('hex').
-func randomHex(n int) string {
+// randomHex returns n random bytes as hex. Callers must handle the error:
+// these values are OAuth state and CSP nonces, never predictable fallbacks.
+func randomHex(n int) (string, error) {
 	b := make([]byte, n)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
 }
 
 // writeJSON mirrors res.json (Content-Type set by Express).

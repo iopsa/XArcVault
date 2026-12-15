@@ -12,7 +12,8 @@ import (
 )
 
 // ReadTokens parses oauth_tokens.json and decrypts every stored secret (empty
-// map if missing/corrupt). Records whose ciphertext cannot be opened with the
+// map if missing; a corrupt or unreadable store is logged loudly, never
+// silently treated as "no accounts"). Records whose ciphertext cannot be opened with the
 // configured key are skipped: the account simply stays unusable until the key
 // is restored, instead of failing the whole pool load.
 func (p *Pool) ReadTokens() map[string]TokenRecord {
@@ -21,9 +22,15 @@ func (p *Pool) ReadTokens() map[string]TokenRecord {
 	out := map[string]TokenRecord{}
 	data, err := os.ReadFile(p.tokensPath())
 	if err != nil {
+		if !os.IsNotExist(err) {
+			logErr("Gagal membaca oauth_tokens.json:", err)
+		}
 		return out
 	}
-	_ = json.Unmarshal(data, &out)
+	if err := json.Unmarshal(data, &out); err != nil {
+		logErr("oauth_tokens.json rusak, tidak ada akun yang dimuat:", err)
+		return map[string]TokenRecord{}
+	}
 	aead, err := p.tokenAEAD()
 	if err != nil {
 		logErr("Kunci enkripsi token tidak tersedia:", err)
@@ -65,8 +72,8 @@ func (p *Pool) EnsureTokensEncrypted() error {
 	}
 	tokens := map[string]TokenRecord{}
 	if err := json.Unmarshal(data, &tokens); err != nil {
-		// Corrupt store: leave it alone so MutateTokens can report it.
-		return nil
+		// Corrupt store: report it; never overwrite it silently.
+		return fmt.Errorf("parsing oauth_tokens.json: %w", err)
 	}
 	if tokensFullyEncrypted(tokens) {
 		return nil
@@ -150,8 +157,12 @@ func (p *Pool) tokensPath() string {
 	return filepath.Join(p.cfg.CredentialsDir(), "oauth_tokens.json")
 }
 
+// randHex is only used to uniquify temp file names, so a time/pid fallback
+// is acceptable if the system RNG ever fails.
 func randHex(n int) string {
 	b := make([]byte, n)
-	_, _ = rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%x-%d", time.Now().UnixNano(), os.Getpid())
+	}
 	return hex.EncodeToString(b)
 }

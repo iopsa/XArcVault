@@ -72,3 +72,64 @@ func TestClientSecretEncryptedAtRest(t *testing.T) {
 		t.Fatalf("empty secret should keep the stored one, got %q", got)
 	}
 }
+
+func writeConfig(t *testing.T, content string) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("BASE_DIR", dir)
+	t.Setenv("CREDENTIALS_DIR", filepath.Join(dir, "credentials"))
+	path := filepath.Join(dir, "oauth_config.json")
+	if content != "" {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return path
+}
+
+func TestLoadCorruptConfigFails(t *testing.T) {
+	path := writeConfig(t, "{not json")
+	if _, err := Load(path); err == nil {
+		t.Fatal("Load(corrupt config) succeeded, want fail-fast error")
+	}
+}
+
+func TestLoadMissingConfigCreatesSecretsAndKeepsDefaults(t *testing.T) {
+	path := writeConfig(t, "")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AdminUsername() != "admin" {
+		t.Fatalf("AdminUsername() = %q, want default admin", cfg.AdminUsername())
+	}
+	if cfg.SecretKey() == "" || cfg.SecretKey() == "SUPER_SECRET_SECURITY_KEY_CHANGE_ME" {
+		t.Fatal("secret key was not generated")
+	}
+	stored, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("config file was not created: %v", err)
+	}
+	if !strings.Contains(string(stored), "secret_key") ||
+		!strings.Contains(string(stored), "token_encryption_key") {
+		t.Fatalf("generated secrets not persisted: %s", stored)
+	}
+	// A second Load reads the persisted keys back instead of rotating them.
+	cfg2, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg2.SecretKey() != cfg.SecretKey() {
+		t.Fatal("secret key rotated across loads")
+	}
+}
+
+func TestLoadUnwritableConfigFails(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("BASE_DIR", dir)
+	// Parent directory does not exist, so generated secrets cannot persist.
+	path := filepath.Join(dir, "missing", "oauth_config.json")
+	if _, err := Load(path); err == nil {
+		t.Fatal("Load(unwritable config) succeeded, want fail-fast error")
+	}
+}

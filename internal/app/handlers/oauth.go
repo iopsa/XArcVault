@@ -25,8 +25,16 @@ func OAuthLogin(cfg *config.Config, pool *drive.Pool) http.Handler {
 			writeErr(w, http.StatusInternalServerError, "client_id atau client_secret belum dikonfigurasi di oauth_config.json")
 			return
 		}
-		state := randomHex(24)
-		verifier := randomOAuthVerifier()
+		state, err := randomHex(24)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "failed to generate OAuth state")
+			return
+		}
+		verifier, err := randomOAuthVerifier()
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "failed to generate PKCE verifier")
+			return
+		}
 		host := hostHeader(r)
 		cookieDomain := ""
 		if strings.HasSuffix(host, "."+cfg.AppDomain()) {
@@ -78,10 +86,12 @@ func OAuthLogin(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 // randomOAuthVerifier returns a PKCE code_verifier (RFC 7636): 32 random bytes
 // as base64url, which lands inside the 43-128 character range.
-func randomOAuthVerifier() string {
+func randomOAuthVerifier() (string, error) {
 	b := make([]byte, 32)
-	_, _ = rand.Read(b)
-	return base64.RawURLEncoding.EncodeToString(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
 // oauthChallenge returns the S256 code_challenge for a verifier.

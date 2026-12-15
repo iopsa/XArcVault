@@ -14,12 +14,8 @@ import (
 	"xarchive/internal/app/crypto"
 )
 
-var instance Config
-var once sync.Once
-
 // Config holds the entire runtime configuration, mirroring server.js state.
-// Fields mutable through the admin settings panel are guarded by mu; the
-// mutex is a pointer so the one-time `instance = *cfg` copy stays vet-clean.
+// Fields mutable through the admin settings panel are guarded by mu.
 type Config struct {
 	mu *sync.RWMutex
 
@@ -57,81 +53,81 @@ func defaultString(s, def string) string {
 	return s
 }
 
-// Load reads oauth_config.json and env vars, mirroring server.js loadAppConfig().
+// Load reads oauth_config.json and env vars. It fails fast: a corrupt or
+// unreadable config file, an undecryptable client_secret, or secrets that
+// cannot be persisted are startup errors, never silent fallbacks — running
+// with ephemeral keys would make stored OAuth tokens unreadable after the
+// next restart. A missing config file is fine (fresh install); defaults and
+// environment variables apply, and ensureSecrets creates the file.
 func Load(cfgPath string) (*Config, error) {
-	once.Do(func() {
-		cfg := &Config{
-			mu:                &sync.RWMutex{},
-			secretKey:         "SUPER_SECRET_SECURITY_KEY_CHANGE_ME",
-			rootFolderID:      "YOUR_SHARED_ROOT_FOLDER_ID_HERE",
-			adminPasswordHash: "",
-			adminUsername:     "admin",
-			maxUploadBytes:    16 * 1024 * 1024 * 1024, // 16 GiB, the server.js default
-			uploadTmpDir:      "/tmp",
-			port:              defaultString(os.Getenv("PORT"), "3098"),
-			bindAddr:          defaultString(os.Getenv("BIND_ADDR"), "127.0.0.1"),
-			appDomain:         defaultString(os.Getenv("APP_DOMAIN"), "example.com"),
-		}
-
-		cfg.apiHost = "api." + cfg.appDomain
-		if env := os.Getenv("ADMIN_DOMAIN_ONLY"); env != "" {
-			cfg.adminDomainOnly = parseBoolLoose(env)
-		}
-
-		cfg.path, _ = filepath.Abs(cfgPath)
-		// BaseDir mirrors server.js __dirname: the single static/ directory and
-		// the default credentials/ live next to the running app. In Go they live
-		// next to the binary (or $BASE_DIR), not next to the config file.
-		cfg.baseDir = os.Getenv("BASE_DIR")
-		if cfg.baseDir == "" {
-			if exe, eerr := os.Executable(); eerr == nil {
-				exeDir := filepath.Dir(exe)
-				if _, serr := os.Stat(filepath.Join(exeDir, "static")); serr == nil {
-					cfg.baseDir = exeDir
-				} else {
-					cwd, _ := os.Getwd()
-					cfg.baseDir = cwd
-				}
+	cfg := &Config{
+		mu:             &sync.RWMutex{},
+		secretKey:      "SUPER_SECRET_SECURITY_KEY_CHANGE_ME",
+		rootFolderID:   "YOUR_SHARED_ROOT_FOLDER_ID_HERE",
+		adminUsername:  "admin",
+		maxUploadBytes: 16 * 1024 * 1024 * 1024,
+		uploadTmpDir:   "/tmp",
+		port:           defaultString(os.Getenv("PORT"), "3098"),
+		bindAddr:       defaultString(os.Getenv("BIND_ADDR"), "127.0.0.1"),
+		appDomain:      defaultString(os.Getenv("APP_DOMAIN"), "example.com"),
+	}
+	cfg.apiHost = "api." + cfg.appDomain
+	if env := os.Getenv("ADMIN_DOMAIN_ONLY"); env != "" {
+		cfg.adminDomainOnly = parseBoolLoose(env)
+	}
+	abs, err := filepath.Abs(cfgPath)
+	if err != nil {
+		return nil, fmt.Errorf("config path %q: %w", cfgPath, err)
+	}
+	cfg.path = abs
+	// Static assets and the default credentials/ live next to the binary
+	// (or $BASE_DIR), not next to the config file.
+	cfg.baseDir = os.Getenv("BASE_DIR")
+	if cfg.baseDir == "" {
+		if exe, eerr := os.Executable(); eerr == nil {
+			exeDir := filepath.Dir(exe)
+			if _, serr := os.Stat(filepath.Join(exeDir, "static")); serr == nil {
+				cfg.baseDir = exeDir
 			} else {
-				cwd, _ := os.Getwd()
-				cfg.baseDir = cwd
+				cfg.baseDir, _ = os.Getwd()
 			}
+		} else {
+			cfg.baseDir, _ = os.Getwd()
 		}
-		cfg.staticDir = filepath.Join(cfg.baseDir, "static")
-		cfg.credentialsDir = os.Getenv("CREDENTIALS_DIR")
-		if cfg.credentialsDir == "" {
-			cfg.credentialsDir = filepath.Join(cfg.baseDir, "credentials")
-		}
-
-		cfg.loadConfigFile()
-		_ = cfg.ensureSecrets()
-		instance = *cfg
-	})
-	return &instance, nil
+	}
+	cfg.staticDir = filepath.Join(cfg.baseDir, "static")
+	cfg.credentialsDir = os.Getenv("CREDENTIALS_DIR")
+	if cfg.credentialsDir == "" {
+		cfg.credentialsDir = filepath.Join(cfg.baseDir, "credentials")
+	}
+	if err := cfg.loadConfigFile(); err != nil {
+		return nil, err
+	}
+	if err := cfg.ensureSecrets(); err != nil {
+		return nil, fmt.Errorf("persisting generated secrets to %s: %w", cfg.path, err)
+	}
+	return cfg, nil
 }
 
-func (c *Config) loadConfigFile() {
+func (c *Config) loadConfigFile() error {
+	raw := map[string]interface{}{}
 	data, err := os.ReadFile(c.path)
-	if err != nil {
-		// server.js: missing file is not fatal (config stays at defaults);
-		// only a parse failure is logged as an error.
-		if !os.IsNotExist(err) {
-			fmt.Fprintf(os.Stderr, "Gagal memuat oauth_config.json: %v\n", err)
+	switch {
+	case err == nil:
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return fmt.Errorf("parsing %s: %w", c.path, err)
 		}
-		return
+	case os.IsNotExist(err):
+		// Fresh install: defaults + environment apply; ensureSecrets
+		// creates the file with generated keys.
+	default:
+		return fmt.Errorf("reading %s: %w", c.path, err)
 	}
 
-	var raw map[string]interface{}
-	if err := json.Unmarshal(data, &raw); err != nil {
-		fmt.Fprintf(os.Stderr, "Gagal memuat oauth_config.json: %v\n", err)
-		return
-	}
-
-	getStr := func(key string) string {
+	setStr := func(dst *string, key string) {
 		if v, ok := raw[key].(string); ok {
-			return v
+			*dst = v
 		}
-		return ""
 	}
 
 	getInt64 := func(key string) (int64, bool) {
@@ -145,37 +141,38 @@ func (c *Config) loadConfigFile() {
 		return 0, false
 	}
 
-	c.clientID = getStr("client_id")
-	c.clientSecret = getStr("client_secret")
+	setStr(&c.clientID, "client_id")
+	setStr(&c.clientSecret, "client_secret")
 	// Key for encrypting OAuth tokens at rest (drive/tokens.go). Derived from
 	// this value; rotating it makes stored tokens undecryptable.
-	c.tokenKey = getStr("token_encryption_key")
+	setStr(&c.tokenKey, "token_encryption_key")
 	if env := os.Getenv("TOKEN_ENCRYPTION_KEY"); env != "" {
 		c.tokenKey = env
 	}
-	c.redirectURI = getStr("redirect_uri")
-	c.secretKey = getStr("secret_key")
+	setStr(&c.redirectURI, "redirect_uri")
+	setStr(&c.secretKey, "secret_key")
 	// client_secret is stored encrypted at rest (AES-256-GCM, same key as the
 	// token store). Legacy plaintext is readable as-is and re-encrypted on the
 	// next write, so an existing install migrates itself in place.
-	if c.clientSecret != "" {
+	// An encrypted client_secret that cannot be opened means the encryption
+	// key does not match the stored data: fail fast instead of silently
+	// dropping the credential. Plaintext values are left for ensureSecrets
+	// to migrate once keys exist.
+	if strings.HasPrefix(c.clientSecret, crypto.EncPrefix) {
 		aead, aerr := crypto.NewSecretAEAD(c.secretKeyForEncryption())
 		if aerr != nil {
-			fmt.Fprintf(os.Stderr, "Gagal menyiapkan enkripsi client_secret: %v\n", aerr)
-		} else if strings.HasPrefix(c.clientSecret, crypto.EncPrefix) {
-			dec, derr := crypto.DecryptSecret(aead, c.clientSecret)
-			if derr != nil {
-				fmt.Fprintf(os.Stderr, "Gagal mendekripsi client_secret (kunci enkripsi tidak cocok): %v\n", derr)
-				c.clientSecret = ""
-			} else {
-				c.clientSecret = dec
-			}
+			return fmt.Errorf("preparing client_secret decryption: %w", aerr)
 		}
+		dec, derr := crypto.DecryptSecret(aead, c.clientSecret)
+		if derr != nil {
+			return fmt.Errorf("decrypting client_secret (encryption key mismatch?): %w", derr)
+		}
+		c.clientSecret = dec
 	}
-	c.adminPasswordHash = getStr("admin_password_hash")
-	c.adminUsername = getStr("admin_username")
-	c.rootFolderID = getStr("root_folder_id")
-	c.primaryDownloadAccount = getStr("primary_download_account")
+	setStr(&c.adminPasswordHash, "admin_password_hash")
+	setStr(&c.adminUsername, "admin_username")
+	setStr(&c.rootFolderID, "root_folder_id")
+	setStr(&c.primaryDownloadAccount, "primary_download_account")
 
 	// admin_domain_only: localhost/IP access to the admin panel is allowed by
 	// default; when true, only hosts under APP_DOMAIN can open it.
@@ -216,12 +213,12 @@ func (c *Config) loadConfigFile() {
 
 	// Backend URL is optional: empty means the frontend uses its own origin,
 	// so a separate API host (nginx proxy) is only needed when you want one.
-	c.backendURL = getStr("backend_url")
+	setStr(&c.backendURL, "backend_url")
 	if env := os.Getenv("BACKEND_URL"); env != "" {
 		c.backendURL = env
 	}
 
-	c.authURL = getStr("auth_url")
+	setStr(&c.authURL, "auth_url")
 	if env := os.Getenv("AUTH_URL"); env != "" {
 		c.authURL = env
 	}
@@ -232,6 +229,7 @@ func (c *Config) loadConfigFile() {
 	} else {
 		fmt.Println("Batas penyimpanan per akun: nonaktif (memakai kuota asli tiap akun).")
 	}
+	return nil
 }
 
 // ensureSecrets writes a fresh SECRET_KEY and TOKEN_ENCRYPTION_KEY to

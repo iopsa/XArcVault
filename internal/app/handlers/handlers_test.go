@@ -1,0 +1,90 @@
+package handlers
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"xarchive/internal/app/config"
+)
+
+func testConfig(t *testing.T) *config.Config {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("BASE_DIR", dir)
+	t.Setenv("CREDENTIALS_DIR", filepath.Join(dir, "credentials"))
+	path := filepath.Join(dir, "oauth_config.json")
+	content := `{"secret_key":"test-secret","token_encryption_key":"test-token-key","root_folder_id":"abc"}`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func TestHealth(t *testing.T) {
+	rec := httptest.NewRecorder()
+	Health().ServeHTTP(rec, httptest.NewRequest("GET", "/api/health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got %d, want 200", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "running") {
+		t.Fatalf("unexpected body: %s", rec.Body.String())
+	}
+}
+
+func TestDownloadTicketValidation(t *testing.T) {
+	cfg := testConfig(t)
+	handler := DownloadTicket(cfg)
+
+	req := httptest.NewRequest("POST", "/api/download/bad%20id/ticket", nil)
+	req.SetPathValue("file_id", "bad id")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid id: got %d, want 400", rec.Code)
+	}
+
+	req = httptest.NewRequest("POST", "/api/download/file123/ticket", nil)
+	req.SetPathValue("file_id", "file123")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid id: got %d, want 200", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `"ticket"`) {
+		t.Fatalf("no ticket in body: %s", rec.Body.String())
+	}
+}
+
+func TestRandomHex(t *testing.T) {
+	a, err := randomHex(24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a) != 48 {
+		t.Fatalf("len = %d, want 48 hex chars", len(a))
+	}
+	b, err := randomHex(24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a == b {
+		t.Fatal("two random values are identical")
+	}
+}
+
+func TestOAuthLoginWithoutCredentials(t *testing.T) {
+	cfg := testConfig(t)
+	rec := httptest.NewRecorder()
+	OAuthLogin(cfg, nil).ServeHTTP(rec, httptest.NewRequest("GET", "/api/auth/google/login", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("got %d, want 500 when OAuth credentials are unset", rec.Code)
+	}
+}
