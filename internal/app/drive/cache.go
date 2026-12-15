@@ -2,10 +2,14 @@ package drive
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	gdrive "google.golang.org/api/drive/v3"
 )
+
+// FolderMimeType is Drive's folder mime type.
+const FolderMimeType = "application/vnd.google-apps.folder"
 
 // --- ancestry cache (implements lines 469-487) ---
 
@@ -75,8 +79,9 @@ func (p *Pool) metaSet(id string, parents []string) {
 // MetaDelete drops the cached parents of a deleted file.
 func (p *Pool) MetaDelete(id string) {
 	p.metaMu.Lock()
-	defer p.metaMu.Unlock()
 	delete(p.meta, id)
+	p.metaMu.Unlock()
+	nodeMetaDelete(p, id)
 }
 
 // ClearCaches drops every pool cache (ancestry verdicts, parents metadata,
@@ -95,82 +100,280 @@ func (p *Pool) ClearCaches() {
 	p.quota = make(map[string]quotaEntry)
 	p.quotaMu.Unlock()
 
+	nodeMetaClearPool(p)
 	ClearFindCache()
 }
 
-// ClearFindCache resets the package-wide file lookup cache.
+// ClearFindCache resets the package-wide file lookup cache and bumps its
+// generation, so a pool scan that started before the clear cannot store a
+// verdict computed against the old pool/root afterwards.
 func ClearFindCache() {
 	findCacheMu.Lock()
 	findCache = map[string]findCacheEntry{}
+	findCacheGen++
 	findCacheMu.Unlock()
+}
+
+// --- node metadata (parents + trashed + mimeType) ---
+//
+// The parents-only metaEntry lives in pool.go; trashed/mimeType ride in this
+// side cache with a shorter TTL so a file trashed (or restored) outside the
+// panel is noticed within nodeMetaTTL instead of the full ancestry TTL.
+
+const nodeMetaTTL = 30 * time.Second
+
+type nodeMeta struct {
+	parents []string
+	trashed bool
+	mime    string
+	expires time.Time
+}
+
+type nodeMetaKey struct {
+	pool *Pool
+	id   string
+}
+
+var (
+	nodeMetaMu    sync.Mutex
+	nodeMetaCache = map[nodeMetaKey]nodeMeta{}
+)
+
+func nodeMetaGet(p *Pool, id string) (nodeMeta, bool) {
+	nodeMetaMu.Lock()
+	defer nodeMetaMu.Unlock()
+	hit, ok := nodeMetaCache[nodeMetaKey{p, id}]
+	if !ok || time.Now().After(hit.expires) {
+		delete(nodeMetaCache, nodeMetaKey{p, id})
+		return nodeMeta{}, false
+	}
+	return hit, true
+}
+
+func nodeMetaSet(p *Pool, id string, m nodeMeta) {
+	nodeMetaMu.Lock()
+	defer nodeMetaMu.Unlock()
+	if len(nodeMetaCache) > metaMaxSize {
+		nodeMetaCache = map[nodeMetaKey]nodeMeta{}
+	}
+	m.expires = time.Now().Add(nodeMetaTTL)
+	nodeMetaCache[nodeMetaKey{p, id}] = m
+}
+
+func nodeMetaDelete(p *Pool, id string) {
+	nodeMetaMu.Lock()
+	delete(nodeMetaCache, nodeMetaKey{p, id})
+	nodeMetaMu.Unlock()
+}
+
+func nodeMetaClearPool(p *Pool) {
+	nodeMetaMu.Lock()
+	for k := range nodeMetaCache {
+		if k.pool == p {
+			delete(nodeMetaCache, k)
+		}
+	}
+	nodeMetaMu.Unlock()
+}
+
+// cachedNode fetches & caches parents/trashed/mimeType of a file via one
+// account. The per-account lookup deadline applies here too: an ancestry
+// walk must not hang on one dead account.
+func (p *Pool) cachedNode(ctx context.Context, svc *gdrive.Service, id, email string) (nodeMeta, error) {
+	if hit, ok := nodeMetaGet(p, id); ok {
+		return hit, nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, lookupTimeout)
+	defer cancel()
+	f, err := svc.Files.Get(id).Fields("parents, trashed, mimeType").Context(cctx).Do()
+	if err != nil {
+		p.HandleAuthError(email, err)
+		return nodeMeta{}, err
+	}
+	m := nodeMeta{parents: f.Parents, trashed: f.Trashed, mime: f.MimeType}
+	p.metaSet(id, f.Parents)
+	nodeMetaSet(p, id, m)
+	return m, nil
 }
 
 // cachedParents fetches & caches the parents of a file via one account.
 func (p *Pool) cachedParents(ctx context.Context, svc *gdrive.Service, id, email string) ([]string, error) {
-	if hit, ok := p.metaGet(id); ok {
-		return hit, nil
-	}
-	f, err := svc.Files.Get(id).Fields("parents").Context(ctx).Do()
+	m, err := p.cachedNode(ctx, svc, id, email)
 	if err != nil {
-		p.HandleAuthError(email, err)
 		return nil, err
 	}
-	p.metaSet(id, f.Parents)
-	return f.Parents, nil
+	return m.parents, nil
 }
 
-// IsWithinArchiveRoot reports whether id is inside the archive subtree,
-// following ALL parents (multi-parent files) with a TTL cache. A verdict is
-// only cached when it is certain: Google errors yield false for this call
-// but are never cached, so a transient failure or a dead account cannot
-// poison the verdict for the whole TTL.
+// NodeInfo is the exported snapshot of one Drive node used by handlers for
+// trashed / destination-folder checks.
+type NodeInfo struct {
+	Parents  []string
+	Trashed  bool
+	MimeType string
+	IsFolder bool
+}
+
+// NodeInfo fetches (cached) parents/trashed/mimeType for id via svc.
+func (p *Pool) NodeInfo(ctx context.Context, svc *gdrive.Service, id, email string) (NodeInfo, error) {
+	m, err := p.cachedNode(ctx, svc, id, email)
+	if err != nil {
+		return NodeInfo{}, err
+	}
+	return NodeInfo{
+		Parents:  m.parents,
+		Trashed:  m.trashed,
+		MimeType: m.mime,
+		IsFolder: m.mime == FolderMimeType,
+	}, nil
+}
+
+// ArchiveVerdict is the outcome of an archive-subtree check. Trashed is set
+// when the node itself or any ancestor up to the root is in the trash, so
+// handlers can answer 410 instead of a misleading "outside the archive".
+type ArchiveVerdict struct {
+	Allowed bool
+	Trashed bool
+}
+
+// IsWithinArchiveRoot reports whether id is inside the archive subtree and
+// neither it nor any ancestor is trashed, following ALL parents
+// (multi-parent files) with a TTL cache. A verdict is only cached when it
+// is certain: Google errors and trashed verdicts yield false for this call
+// but are never cached as ancestry, so a transient failure, a dead account
+// or a later restore cannot poison the verdict for the whole TTL.
 func (p *Pool) IsWithinArchiveRoot(ctx context.Context, svc *gdrive.Service, id, email string) bool {
-	root := p.cfg.RootFolderID()
-	if !isValidDriveIDLocal(id) || len(id) > 256 {
-		return false
-	}
-	allowed, _ := p.withinRoot(ctx, svc, id, email, root, 0, map[string]bool{})
-	return allowed
+	return p.CheckWithinArchiveRoot(ctx, svc, id, email).Allowed
 }
 
-// withinRoot returns (allowed, certain). certain=false means an error or
-// the depth limit prevented a definitive verdict; such results are not
-// cached.
-func (p *Pool) withinRoot(ctx context.Context, svc *gdrive.Service, id, email, root string, depth int, visiting map[string]bool) (bool, bool) {
-	if id == root {
-		return true, true
+// CheckWithinArchiveRoot is IsWithinArchiveRoot with the trashed reason.
+func (p *Pool) CheckWithinArchiveRoot(ctx context.Context, svc *gdrive.Service, id, email string) ArchiveVerdict {
+	return p.checkWithin(ctx, svc, id, email, false)
+}
+
+// IsWithinArchiveRootAllowTrashed is the restore path: membership in the
+// subtree is required, but a trashed node/ancestor does not block it.
+func (p *Pool) IsWithinArchiveRootAllowTrashed(ctx context.Context, svc *gdrive.Service, id, email string) bool {
+	return p.checkWithin(ctx, svc, id, email, true).Allowed
+}
+
+func (p *Pool) checkWithin(ctx context.Context, svc *gdrive.Service, id, email string, allowTrashed bool) ArchiveVerdict {
+	root := p.cfg.RootFolderID()
+	if root == "" || !isValidDriveIDLocal(id) {
+		return ArchiveVerdict{}
 	}
-	if cached, ok := p.ancestryGet(id); ok {
-		return cached, true
-	}
+	return p.withinRoot(ctx, svc, id, email, root, 0, map[string]bool{}, map[string]withinResult{}, allowTrashed)
+}
+
+type withinResult struct {
+	allowed bool
+	certain bool // definitive enough to cache as an ancestry verdict
+	trashed bool
+}
+
+func (p *Pool) withinRoot(ctx context.Context, svc *gdrive.Service, id, email, root string, depth int, visiting map[string]bool, memo map[string]withinResult, allowTrashed bool) ArchiveVerdict {
+	res := p.withinRootInner(ctx, svc, id, email, root, depth, visiting, memo, allowTrashed)
+	return ArchiveVerdict{Allowed: res.allowed, Trashed: res.trashed}
+}
+
+// withinRootInner walks parents up to the root. Trashed nodes short-circuit
+// with certain=false so the negative verdict is never ancestry-cached (a
+// restore must take effect immediately, not after ancestryTTL).
+func (p *Pool) withinRootInner(ctx context.Context, svc *gdrive.Service, id, email, root string, depth int, visiting map[string]bool, memo map[string]withinResult, allowTrashed bool) withinResult {
 	if depth >= ancestryMaxDepth || visiting[id] {
-		return false, false
+		return withinResult{}
+	}
+	if res, ok := memo[id]; ok {
+		return res
+	}
+	// The walk always runs (nodeMeta caches each node for nodeMetaTTL), so a
+	// trashed ancestor is caught even when an old ancestry verdict exists.
+	// The ancestry cache is still maintained for MarkInArchive/compat.
+	node, err := p.cachedNode(ctx, svc, id, email)
+	if err != nil {
+		if id == root {
+			// Preserve the old root shortcut when this account cannot read
+			// the root node itself: reaching the root ID is membership, and
+			// its trashed state simply cannot be proven from here.
+			return withinResult{allowed: true}
+		}
+		return withinResult{}
+	}
+	if node.trashed && !allowTrashed {
+		res := withinResult{trashed: true}
+		memo[id] = res
+		return res
+	}
+	if id == root {
+		res := withinResult{allowed: true, certain: true}
+		memo[id] = res
+		return res
 	}
 	visiting[id] = true
 	defer delete(visiting, id)
-	parents, err := p.cachedParents(ctx, svc, id, email)
-	if err != nil {
-		return false, false
-	}
-	if len(parents) == 0 {
+	if len(node.parents) == 0 {
 		p.ancestrySet(id, false)
-		return false, true
+		res := withinResult{certain: true}
+		memo[id] = res
+		return res
 	}
 	certain := true
-	for _, parent := range parents {
-		allowed, ok := p.withinRoot(ctx, svc, parent, email, root, depth+1, visiting)
-		if allowed {
-			p.ancestrySet(id, true)
-			return true, true
+	trashed := false
+	for _, parent := range node.parents {
+		res := p.withinRootInner(ctx, svc, parent, email, root, depth+1, visiting, memo, allowTrashed)
+		if res.allowed {
+			if !allowTrashed {
+				p.ancestrySet(id, true)
+			}
+			out := withinResult{allowed: true, certain: true}
+			memo[id] = out
+			return out
 		}
-		if !ok {
+		if res.trashed {
+			trashed = true
+		}
+		if !res.certain {
 			certain = false
 		}
 	}
-	if certain {
+	if certain && !allowTrashed {
 		p.ancestrySet(id, false)
 	}
-	return false, certain
+	out := withinResult{certain: certain, trashed: trashed}
+	memo[id] = out
+	return out
+}
+
+// IsDescendantOrSelf reports whether id is ancestorID itself or sits below
+// it (walking id's parents). Used to reject moving a folder into its own
+// descendant. An error means the walk could not be completed; callers must
+// fail closed.
+func (p *Pool) IsDescendantOrSelf(ctx context.Context, svc *gdrive.Service, ancestorID, id, email string) (bool, error) {
+	visited := map[string]bool{}
+	type frame struct {
+		id    string
+		depth int
+	}
+	stack := []frame{{id, 0}}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur.id == ancestorID {
+			return true, nil
+		}
+		if visited[cur.id] || cur.depth >= ancestryMaxDepth {
+			continue
+		}
+		visited[cur.id] = true
+		node, err := p.cachedNode(ctx, svc, cur.id, email)
+		if err != nil {
+			return false, err
+		}
+		for _, parent := range node.parents {
+			stack = append(stack, frame{parent, cur.depth + 1})
+		}
+	}
+	return false, nil
 }
 
 func isValidDriveIDLocal(id string) bool {

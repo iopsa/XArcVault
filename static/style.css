@@ -1567,3 +1567,23 @@ pre.preview-media {
   color: var(--ink-dim); font: 400 0.75rem var(--font-mono);
 }
 .pool-summary strong { color: var(--ink-bright); text-transform: uppercase; letter-spacing: 0.1em; }
+
+/* Audit log (Settings) */
+.audit-list {
+  margin-top: 0.75rem; max-height: 260px; overflow-y: auto;
+  border: 1px solid var(--line); background: var(--paper);
+}
+.audit-list:empty { display: none; }
+.audit-row {
+  display: grid; grid-template-columns: 150px 130px 1fr; gap: 0.75rem;
+  padding: 0.5rem 0.75rem; border-bottom: 1px solid var(--line);
+  font: 400 0.7rem var(--font-mono); color: var(--ink-dim);
+  overflow-wrap: anywhere;
+}
+.audit-row:last-child { border-bottom: 0; }
+.audit-time { color: var(--ink-dim); white-space: nowrap; }
+.audit-event { color: var(--ink-bright); font-weight: 600; }
+.audit-detail { color: var(--ink-mid); }
+@media (max-width: 640px) {
+  .audit-row { grid-template-columns: 1fr; gap: 0.15rem; }
+}

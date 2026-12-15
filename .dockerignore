@@ -1,6 +1,23 @@
+# VCS / CI metadata
 .git
+.github
+.forgejo
+.gitea
+
+# Secrets and runtime state — never bake these into an image
 oauth_config.json
 credentials/
 *.log
-xarchive
+audit.log*
+.env
+.env.*
 upload_*
+
+# Build outputs and local artifacts
+xarchive
+dist/
+*.tar.gz
+docs/
+*.md
+LICENSE
+oauth_config.example.json

@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -39,6 +40,11 @@ func TOTPSetup(cfg *config.Config) http.Handler {
 
 // TOTPEnable handles POST /api/admin/totp/enable {secret, code}: verifies a
 // code against the candidate secret, then stores it encrypted at rest.
+// Enrollment requires step-up proof with the current password
+// (step_up_password field or X-Step-Up-Password header) so a stolen
+// session cannot enroll an attacker's authenticator. Enabling bumps
+// the session version (revoking other sessions) in the same persist;
+// the caller receives a fresh session cookie.
 func TOTPEnable(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if cfg.TOTPSecret() != "" {
@@ -47,6 +53,9 @@ func TOTPEnable(cfg *config.Config) http.Handler {
 		}
 		body, ok := parseTextBody(cfg, w, r)
 		if !ok {
+			return
+		}
+		if !verifyStepUp(cfg, w, r, body, false) {
 			return
 		}
 		secret := strings.TrimSpace(body["secret"])
@@ -60,17 +69,30 @@ func TOTPEnable(cfg *config.Config) http.Handler {
 			writeErr(w, http.StatusBadRequest, "The two-factor code does not match the secret.")
 			return
 		}
-		if err := cfg.SetTOTPSecretWithCounter(secret, counter); err != nil {
+		sv, err := cfg.EnableTOTP(secret, counter)
+		if errors.Is(err, config.ErrTOTPAlreadyEnabled) {
+			writeErr(w, http.StatusConflict, "Two-factor authentication is already enabled.")
+			return
+		}
+		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "Failed to store the TOTP secret: "+err.Error())
 			return
 		}
 		auditLog(cfg, "totp_enabled", cfg.AdminUsername())
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "totp_enabled": true})
+		if token, err := crypto.SignAdmin(cfg.SecretKey(), 120*time.Minute, sv); err == nil {
+			setSessionCookie(cfg, w, r, token, 120*60)
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"ok": true, "totp_enabled": true, "sessions_revoked": true,
+		})
 	})
 }
 
-// TOTPDisable handles POST /api/admin/totp/disable {password} or {code}:
-// either proof turns 2FA off.
+// TOTPDisable handles POST /api/admin/totp/disable: requires step-up
+// proof (step_up_password / step_up_totp fields or X-Step-Up-*
+// headers; the legacy {password} / {code} fields are accepted as
+// aliases). Disabling bumps the session version in the same persist
+// and reissues the caller's session cookie.
 func TOTPDisable(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if cfg.TOTPSecret() == "" {
@@ -81,19 +103,30 @@ func TOTPDisable(cfg *config.Config) http.Handler {
 		if !ok {
 			return
 		}
-		passwordOK := body["password"] != "" &&
-			crypto.CompareHashPassword(cfg.AdminPasswordHash(), body["password"])
-		counter, valid := crypto.VerifyTOTPCounter(cfg.TOTPSecret(), body["code"], time.Now())
-		codeOK := valid && !passwordOK && cfg.ConsumeTOTPCounter(counter)
-		if !passwordOK && !codeOK {
-			writeErr(w, http.StatusBadRequest, "Enter the admin password or a valid two-factor code.")
+		if body["step_up_password"] == "" && body["password"] != "" {
+			body["step_up_password"] = body["password"]
+		}
+		if body["step_up_totp"] == "" && body["code"] != "" {
+			body["step_up_totp"] = body["code"]
+		}
+		if !verifyStepUp(cfg, w, r, body, true) {
 			return
 		}
-		if err := cfg.SetTOTPSecret(""); err != nil {
+		sv, err := cfg.DisableTOTP()
+		if errors.Is(err, config.ErrTOTPNotEnabled) {
+			writeErr(w, http.StatusConflict, "Two-factor authentication is not enabled.")
+			return
+		}
+		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "Failed to disable two-factor authentication: "+err.Error())
 			return
 		}
 		auditLog(cfg, "totp_disabled", cfg.AdminUsername())
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "totp_enabled": false})
+		if token, err := crypto.SignAdmin(cfg.SecretKey(), 120*time.Minute, sv); err == nil {
+			setSessionCookie(cfg, w, r, token, 120*60)
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"ok": true, "totp_enabled": false, "sessions_revoked": true,
+		})
 	})
 }

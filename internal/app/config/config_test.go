@@ -186,3 +186,176 @@ func TestConsumeTOTPCounterReplay(t *testing.T) {
 		t.Fatal("replay accepted after reload")
 	}
 }
+
+func TestLoadStrictDoesNotMint(t *testing.T) {
+	// Legacy config without token_encryption_key: strict trial load
+	// fails and leaves the file byte-identical (no minted key).
+	content := `{"secret_key":"legacy-secret-key-0123456789abcdef"}`
+	path := writeConfig(t, content)
+	if _, err := LoadStrict(path); err == nil {
+		t.Fatal("LoadStrict without token key succeeded")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != content {
+		t.Fatalf("LoadStrict modified the file: %s", raw)
+	}
+	// With both keys it loads and still writes nothing.
+	content = `{"secret_key":"legacy-secret-key-0123456789abcdef","token_encryption_key":"legacy-token-key-0123456789abcdef"}`
+	path = writeConfig(t, content)
+	if _, err := LoadStrict(path); err != nil {
+		t.Fatalf("LoadStrict valid config: %v", err)
+	}
+	raw, _ = os.ReadFile(path)
+	if string(raw) != content {
+		t.Fatalf("LoadStrict modified valid file: %s", raw)
+	}
+}
+
+func TestEnvPrecedenceAndNonPersistence(t *testing.T) {
+	t.Setenv("ADMIN_DOMAIN_ONLY", "true")
+	t.Setenv("TOKEN_ENCRYPTION_KEY", "env-token-key-0123456789abcdef00")
+	path := writeConfig(t, `{"secret_key":"file-secret","admin_domain_only":false}`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AdminDomainOnly() {
+		t.Fatal("ADMIN_DOMAIN_ONLY env did not win over file")
+	}
+	if cfg.TokenKey() != "env-token-key-0123456789abcdef00" || !cfg.TokenKeyFromEnv() {
+		t.Fatal("env token key not effective")
+	}
+	// Persisting settings must not write env values into the file.
+	s := cfg.SettingsSnapshot()
+	s.RootFolderID = "newroot"
+	if err := cfg.ApplySettings(s); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "env-token-key") {
+		t.Fatalf("env token key persisted to file: %s", raw)
+	}
+	if strings.Contains(string(raw), `"admin_domain_only": true`) {
+		t.Fatalf("env admin_domain_only persisted to file: %s", raw)
+	}
+	if !cfg.AdminDomainOnly() {
+		t.Fatal("env admin_domain_only lost after settings apply")
+	}
+}
+
+func TestLoadTypeConfusedAndUnknownKeys(t *testing.T) {
+	for name, content := range map[string]string{
+		"client_id number":    `{"secret_key":"k","token_encryption_key":"t","client_id":42}`,
+		"admin_domain object": `{"secret_key":"k","token_encryption_key":"t","admin_domain_only":{}}`,
+		"cap negative":        `{"secret_key":"k","token_encryption_key":"t","account_storage_cap_bytes":-5}`,
+		"cap float":           `{"secret_key":"k","token_encryption_key":"t","account_storage_cap_bytes":1.5}`,
+		"top level array":     `[]`,
+		"top level null":      `null`,
+	} {
+		path := writeConfig(t, content)
+		if _, err := Load(path); err == nil {
+			t.Errorf("%s: Load succeeded, want type error", name)
+		}
+	}
+	// Unknown keys with big integers round-trip exactly (UseNumber).
+	path := writeConfig(t, `{"secret_key":"k","token_encryption_key":"t","public_share":9007199254740993}`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := cfg.SettingsSnapshot()
+	s.RootFolderID = "root2"
+	if err := cfg.ApplySettings(s); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "9007199254740993") {
+		t.Fatalf("unknown big-integer key mangled: %s", raw)
+	}
+}
+
+func TestClientSecretEncPrefixPlaintextRoundTrip(t *testing.T) {
+	path := writeConfig(t, `{"secret_key":"k","token_encryption_key":"t"}`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A plaintext secret that itself starts with enc:v1: must be sealed
+	// as plaintext, not stored as-is.
+	if err := cfg.ApplyOAuthCredentials("x.apps.googleusercontent.com", "enc:v1:not-actually-ciphertext", "https://example.com/cb"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "not-actually-ciphertext") {
+		t.Fatalf("enc:v1:-prefixed plaintext stored as-is: %s", raw)
+	}
+	cfg2, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg2.ClientSecret() != "enc:v1:not-actually-ciphertext" {
+		t.Fatalf("round trip = %q", cfg2.ClientSecret())
+	}
+}
+
+func TestApplySettingsCASAndTOTPAtomic(t *testing.T) {
+	path := writeConfig(t, `{"secret_key":"k","token_encryption_key":"t","admin_username":"admin"}`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := cfg.SettingsSnapshot()
+	next := prev
+	next.RootFolderID = "root-a"
+	if _, err := cfg.ApplySettingsCAS(prev, next, false); err != nil {
+		t.Fatal(err)
+	}
+	// Replaying the stale snapshot is a lost-update conflict.
+	stale := prev
+	stale.RootFolderID = "root-b"
+	if _, err := cfg.ApplySettingsCAS(prev, stale, false); err != ErrSettingsConflict {
+		t.Fatalf("stale CAS: err=%v, want ErrSettingsConflict", err)
+	}
+	if cfg.RootFolderID() != "root-a" {
+		t.Fatalf("lost update overwrote root: %q", cfg.RootFolderID())
+	}
+	// Credential bump in the same persist.
+	prev = cfg.SettingsSnapshot()
+	next = prev
+	next.AdminPasswordHash = "$2a$10$abcdefghijklmnopqrstuuVZp6FqJ0J0J0J0J0J0J0J0J0J0J0J0J0J0"
+	sv, err := cfg.ApplySettingsCAS(prev, next, true)
+	if err != nil || sv != 1 || cfg.SessionVersion() != 1 {
+		t.Fatalf("CAS+bump: sv=%d err=%v", sv, err)
+	}
+	// TOTP enable/disable are atomic check-and-set with sv bump.
+	if _, err := cfg.EnableTOTP("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 100); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SessionVersion() != 2 {
+		t.Fatal("EnableTOTP did not bump sv")
+	}
+	if _, err := cfg.EnableTOTP("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 101); err != ErrTOTPAlreadyEnabled {
+		t.Fatalf("second EnableTOTP: err=%v", err)
+	}
+	if _, err := cfg.DisableTOTP(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SessionVersion() != 3 || cfg.TOTPSecret() != "" {
+		t.Fatal("DisableTOTP did not bump sv / clear secret")
+	}
+	if _, err := cfg.DisableTOTP(); err != ErrTOTPNotEnabled {
+		t.Fatalf("second DisableTOTP: err=%v", err)
+	}
+}

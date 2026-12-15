@@ -46,10 +46,12 @@ Every page requires the admin login; there is no public or viewer mode.
 - **Settings panel** — root folder, quota cap, admin credentials, and OAuth
   credentials can be changed live, without a restart.
 - **Hardened by default** — bcrypt passwords, HttpOnly-cookie JWT sessions
-  (revocable), optional TOTP 2FA, login throttling, encrypted secret storage,
-  a size-capped rotating audit log, strict security
-  headers, and file access limited to the archive folder subtree. Corrupt
-  config or unpersistable secrets abort startup instead of running degraded.
+  (revocable), optional TOTP 2FA, per-endpoint rate limiting (strict buckets
+  for TOTP, backup, OAuth validation and settings), request body caps,
+  encrypted secret storage, a size-capped rotating audit log (viewable in
+  Settings), exact-origin CORS, HSTS and strict security headers, and file
+  access limited to the archive folder subtree. Corrupt config or
+  unpersistable secrets abort startup instead of running degraded.
 
 ## Requirements
 
@@ -75,7 +77,10 @@ APP_DOMAIN=example.com ./xarchive
 Then open `http://localhost:3098` and log in. The app binds to
 `127.0.0.1:3098` by default, so for remote access put it behind your HTTPS
 setup of choice and point your domain at it. Any host under `APP_DOMAIN`
-(the apex or any subdomain) is accepted; other hosts get `403`.
+(the apex or any subdomain) may serve the panel same-origin; other hosts
+get `403`. Cross-origin (credentialed CORS) trust is stricter — see the
+trust model under Security. `APP_DOMAIN` should be a bare domain
+(`example.com`); a pasted scheme/port/path is normalised away.
 
 To run it as a service, copy `deploy/xarchive.service` to
 `/etc/systemd/system/`, adjust the domain and paths to your installation,
@@ -83,9 +88,16 @@ create the dedicated user, then enable it:
 
 ```bash
 sudo useradd --system --home /opt/xarchive --shell /usr/sbin/nologin xarchive
-sudo chown -R xarchive:xarchive /opt/xarchive
 sudo systemctl enable --now xarchive
 ```
+
+The unit keeps `/opt/xarchive` (binary + `static/`) read-only for the
+service (`ProtectSystem=strict`); writable state (`oauth_config.json`,
+`credentials/`) lives in the systemd state directory `/var/lib/xarchive`,
+the only `ReadWritePaths` entry. Upgrading an install that kept state in
+`/opt/xarchive`: move `oauth_config.json` and `credentials/` into
+`/var/lib/xarchive/` and `chown -R xarchive:xarchive /var/lib/xarchive`
+before enabling the new unit (the unit file repeats these steps).
 
 Or with Docker (config and credentials persist on the `/data` volume):
 
@@ -115,7 +127,12 @@ Do not fill in `admin_password_hash` by hand; use `./xarchive set-password`.
 Useful environment variables: `PORT`, `BIND_ADDR`, `APP_DOMAIN`,
 `ADMIN_DOMAIN_ONLY`, `BASE_DIR`, `CONFIG_PATH`, `CREDENTIALS_DIR`,
 `UPLOAD_TMP_DIR`, `MAX_UPLOAD_BYTES`, `ACCOUNT_STORAGE_CAP_BYTES`,
-`TOKEN_ENCRYPTION_KEY`, `XARCHIVE_DEBUG`.
+`TOKEN_ENCRYPTION_KEY`, `XARCHIVE_DEBUG`. `BACKEND_URL` / `AUTH_URL`
+(also editable in Settings) name the exact origins used for
+upload/download and login/API; leave both empty for single-origin use.
+If you set them, keep them on the **same host**: the session cookie is
+host-only, so a cookie set by the auth host is not sent to a different
+backend host.
 
 ## Google OAuth setup
 
@@ -144,8 +161,8 @@ accounts you control.
 
 | Mode | URL | Notes |
 |---|---|---|
-| Local | `http://localhost:3098` | No domain needed |
-| Domain | `https://example.com` | Apex and any subdomain of `APP_DOMAIN` |
+| Local | `http://localhost:3098` | No domain needed (`127.0.0.1` / `[::1]` at the same port work too) |
+| Domain | `https://example.com` | Apex recommended; any subdomain of `APP_DOMAIN` may serve the panel same-origin |
 | Domain only | same as above | Enable the restriction in Settings to block localhost |
 
 ## CLI
@@ -159,6 +176,49 @@ accounts you control.
 | `./scripts/build-release.sh` | Release binaries for linux/amd64, linux/arm64, darwin/arm64 into `dist/` with `SHA256SUMS` |
 
 ## Security
+
+### Trust model
+
+- **Exact-origin CORS.** Credentialed cross-origin calls are trusted only
+  from these exact browser origins: `https://<APP_DOMAIN>`,
+  `https://api.<APP_DOMAIN>` and `https://api.<APP_DOMAIN>:8065`, the exact
+  configured `BACKEND_URL` / `AUTH_URL` origins, the panel on loopback at
+  the exact configured `PORT` (`http://localhost:3098`,
+  `http://127.0.0.1:3098`, `http://[::1]:3098`), and the exact same origin
+  as the request. Sibling subdomains (`https://anything.example.com`) and
+  other localhost ports are **not** trusted: another site running there
+  must not be able to spend the admin session cookie. Serve the panel from
+  the apex (or loopback) if you split panel and API hosts.
+- **Host-only session cookie.** The login cookie carries no `Domain`
+  attribute, so it is sent only to the host that set it. Keep
+  `BACKEND_URL` and `AUTH_URL` on one host (or both empty).
+- **Loopback proxy trust.** `X-Forwarded-For` (rate-limit identity) and
+  `X-Forwarded-Proto` (Secure cookie / HSTS) are honoured **only** when
+  the direct peer is loopback — i.e. your reverse proxy runs on the same
+  host and connects to `127.0.0.1:3098`. From any other peer those headers
+  are stripped, so they cannot be spoofed. A proxy on another host (or a
+  Docker bridge gateway) is therefore treated as a single client: rate
+  limits share one bucket and HTTPS must be terminated where the app can
+  see it, or the `Secure` flag will not be set. Prefer host networking /
+  a loopback proxy.
+- **Rate limits & body caps.** Login 5 failures/15 min; reads 120/min;
+  general writes 240/min; downloads 60/min; strict buckets for TOTP proof
+  attempts (10 failures/15 min), backup export/import (10/hour), OAuth
+  credential validation/storage (20/15 min) and settings changes / session
+  revocation (30/15 min). Authenticated limits apply after auth. Uploads
+  additionally allow at most 3 concurrent transfers. JSON/form bodies are
+  capped at 1 MiB (backup import 6 MiB, uploads at `MAX_UPLOAD_BYTES`).
+  There is no whole-request read/write timeout, so large transfers are
+  never cut mid-stream; header timeouts and the caps above bound abuse.
+- **Minimal unauthenticated surface.** `/api/health` answers only
+  `{"status":"ok"}` unless the request carries a valid admin session
+  (then it includes pool detail), and `/config.js` no longer discloses
+  the admin username. API responses are `Cache-Control: no-store`; HSTS
+  is sent on HTTPS responses.
+- **Step-up re-authentication.** Sensitive actions may demand a fresh
+  proof (`403 step_up_required`); the panel prompts for the admin
+  password and/or a TOTP code and retries once with
+  `step_up_password` / `step_up_totp`.
 
 - Always serve the panel over **HTTPS** when it is reachable remotely.
 - `oauth_config.json` and `credentials/` contain secrets — never commit or
@@ -191,8 +251,8 @@ accounts you control.
 - `internal/app/drive` — account pool, quota, caching, token storage
 - `internal/app/handlers` — HTTP endpoints (auth, files, upload, download,
   settings, OAuth wizard)
-- `internal/app/middleware` — CORS allowlist, security headers, host check,
-  auth, rate limiting
+- `internal/app/middleware` — exact-origin CORS, security headers, host
+  check, auth, rate limiting
 - `static/` — the single-page frontend (`index.html`, `app.js`, `style.css`)
 
 Uploads are staged on local disk, then sent to Drive with a resumable
@@ -209,7 +269,10 @@ Tests live next to the code they cover; run them with `go test ./...`.
 | Wizard rejects the credentials | Wrong client ID/secret pair, or the client is not a Web application |
 | Upload fails with "storage full" | Raise the per-account cap in Settings or connect another account |
 | New file does not appear | Listing cache — wait about 30 seconds and reload |
-| "Reconnect required" banner | That account's Google grant was revoked/expired — click Reconnect and sign in with that account again |
+| "Reconnect required" banner | That account's Google grant was revoked/expired — click Reconnect (the account is preselected via `login_hint`) and sign in with that account again |
+| Panel loads but API calls fail cross-origin | The panel origin is not in the exact-origin CORS list — serve it from the apex or loopback at `PORT`, and check `BACKEND_URL`/`AUTH_URL` |
+| `429 Too many requests` | A rate-limit bucket is exhausted (see trust model); wait for the `Retry-After` window |
+| Uploads return `401` only via `BACKEND_URL` | `BACKEND_URL` and `AUTH_URL` are on different hosts, so the host-only session cookie is not sent — use one host |
 | Locked out by 2FA | Delete `totp_secret` from `oauth_config.json` and restart (see Security) |
 
 ## License

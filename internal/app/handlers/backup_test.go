@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,12 +11,51 @@ import (
 	"testing"
 	"time"
 
+	"xarchive/internal/app/config"
 	"xarchive/internal/app/crypto"
 	"xarchive/internal/app/drive"
 )
 
+const testAdminPassword = "correct-horse-battery"
+
+// strongTestConfig builds a config whose keys/hash satisfy backup
+// validation (>=32-char keys, real bcrypt hash with a known password
+// for step-up).
+func strongTestConfig(t *testing.T) *config.Config {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("BASE_DIR", dir)
+	t.Setenv("CREDENTIALS_DIR", filepath.Join(dir, "credentials"))
+	hash, err := crypto.HashPassword(testAdminPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "oauth_config.json")
+	content := fmt.Sprintf(`{"secret_key":"test-secret-key-0123456789abcdef","token_encryption_key":"test-token-key-0123456789abcdef0","root_folder_id":"abc","admin_username":"admin","admin_password_hash":%q}`, hash)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func stepUpReq(method, target, body string) *http.Request {
+	var req *http.Request
+	if body == "" {
+		req = httptest.NewRequest(method, target, nil)
+	} else {
+		req = httptest.NewRequest(method, target, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("X-Step-Up-Password", testAdminPassword)
+	return req
+}
+
 func TestBackupExportImportRoundTrip(t *testing.T) {
-	cfg := testConfig(t)
+	cfg := strongTestConfig(t)
 	pool := drive.NewPool(cfg)
 	tokensPath := filepath.Join(cfg.CredentialsDir(), "oauth_tokens.json")
 	if err := os.MkdirAll(cfg.CredentialsDir(), 0o700); err != nil {
@@ -30,12 +70,19 @@ func TestBackupExportImportRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(tokensPath,
-		[]byte(`{"a@example.com":{"refresh_token":"`+encRefresh+`","scopes":[]}}`), 0o600); err != nil {
+		[]byte(`{"a@example.com":{"refresh_token":"`+encRefresh+`","scopes":["https://www.googleapis.com/auth/drive"]}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
+	// Export without step-up proof is refused.
 	rec := httptest.NewRecorder()
 	ExportBackup(cfg).ServeHTTP(rec, httptest.NewRequest("GET", "/api/admin/backup", nil))
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "step_up_required") {
+		t.Fatalf("export without step-up: got %d (%s), want 403 step_up_required", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	ExportBackup(cfg).ServeHTTP(rec, stepUpReq("GET", "/api/admin/backup", ""))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("export: got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -53,13 +100,19 @@ func TestBackupExportImportRoundTrip(t *testing.T) {
 		t.Fatal("backup config missing secret_key")
 	}
 
-	// Wipe the token store, then restore from the export.
+	// Wipe the token store, then restore from the export. Import
+	// without step-up is refused first.
+	exported := rec.Body.String()
 	if err := os.Remove(tokensPath); err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest("POST", "/api/admin/backup", strings.NewReader(rec.Body.String()))
 	rec = httptest.NewRecorder()
-	ImportBackup(cfg, pool).ServeHTTP(rec, req)
+	ImportBackup(cfg, pool).ServeHTTP(rec, httptest.NewRequest("POST", "/api/admin/backup", strings.NewReader(exported)))
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "step_up_required") {
+		t.Fatalf("import without step-up: got %d (%s), want 403 step_up_required", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	ImportBackup(cfg, pool).ServeHTTP(rec, stepUpReq("POST", "/api/admin/backup", exported))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("import: got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -72,30 +125,114 @@ func TestBackupExportImportRoundTrip(t *testing.T) {
 	}
 }
 
-func TestBackupImportRejectsBadShape(t *testing.T) {
-	cfg := testConfig(t)
-	pool := drive.NewPool(cfg)
-	for name, body := range map[string]string{
-		"not json":      "{nope",
-		"wrong version": `{"version":2,"config":{"secret_key":"x"},"tokens":{}}`,
-		"no keys":       `{"version":1,"config":{},"tokens":{}}`,
-		"bad token":     `{"version":1,"config":{"secret_key":"x","admin_password_hash":"h"},"tokens":{"a@example.com":42}}`,
-		"empty secret":  `{"version":1,"config":{"secret_key":"","admin_password_hash":"h"},"tokens":{}}`,
-		"no password":   `{"version":1,"config":{"secret_key":"x"},"tokens":{}}`,
-		"empty record":  `{"version":1,"config":{"secret_key":"x","admin_password_hash":"h"},"tokens":{"a@example.com":{}}}`,
-		"undecryptable": `{"version":1,"config":{"secret_key":"x","admin_password_hash":"h"},"tokens":{"a@example.com":{"refresh_token":"enc:v1:xyz"}}}`,
-	} {
-		rec := httptest.NewRecorder()
-		req := httptest.NewRequest("POST", "/api/admin/backup", strings.NewReader(body))
-		ImportBackup(cfg, pool).ServeHTTP(rec, req)
-		if rec.Code != http.StatusBadRequest {
-			t.Errorf("%s: got %d, want 400", name, rec.Code)
+// validBackupJSON builds a backup that passes strict validation, with
+// overrides applied to the config object.
+func validBackupJSON(t *testing.T, configOverrides map[string]interface{}, tokens string) string {
+	t.Helper()
+	hash, err := crypto.HashPassword(testAdminPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgObj := map[string]interface{}{
+		"secret_key":           "backup-secret-key-0123456789abcde",
+		"token_encryption_key": "backup-token-key-0123456789abcdef",
+		"admin_username":       "admin",
+		"admin_password_hash":  hash,
+		"session_version":      0,
+	}
+	for k, v := range configOverrides {
+		if v == nil {
+			delete(cfgObj, k)
+		} else {
+			cfgObj[k] = v
 		}
+	}
+	cfgJSON, err := json.Marshal(cfgObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tokens == "" {
+		tokens = "{}"
+	}
+	return fmt.Sprintf(`{"version":1,"config":%s,"tokens":%s}`, cfgJSON, tokens)
+}
+
+func TestBackupImportRejectsBadShape(t *testing.T) {
+	cfg := strongTestConfig(t)
+	pool := drive.NewPool(cfg)
+	cases := map[string]string{
+		"not json":         "{nope",
+		"wrong version":    `{"version":2,"config":{"secret_key":"x"},"tokens":{}}`,
+		"no keys":          `{"version":1,"config":{},"tokens":{}}`,
+		"unknown top key":  `{"version":1,"config":{},"tokens":{},"evil":1}`,
+		"legacy no token":  validBackupJSON(t, map[string]interface{}{"token_encryption_key": nil}, ""),
+		"token equals sec": validBackupJSON(t, map[string]interface{}{"token_encryption_key": "backup-secret-key-0123456789abcde"}, ""),
+		"short secret":     validBackupJSON(t, map[string]interface{}{"secret_key": "short"}, ""),
+		"short token":      validBackupJSON(t, map[string]interface{}{"token_encryption_key": "short"}, ""),
+		"bad bcrypt":       validBackupJSON(t, map[string]interface{}{"admin_password_hash": "h"}, ""),
+		"bcrypt cost 31":   validBackupJSON(t, map[string]interface{}{"admin_password_hash": "$2a$31$abcdefghijklmnopqrstuuVZp6FqJ0J0J0J0J0J0J0J0J0J0J0J0J"}, ""),
+		"no password":      validBackupJSON(t, map[string]interface{}{"admin_password_hash": nil}, ""),
+		"type confused id": validBackupJSON(t, map[string]interface{}{"client_id": 42}, ""),
+		"type confused sv": validBackupJSON(t, map[string]interface{}{"session_version": "corrupt"}, ""),
+		"future totp ctr":  validBackupJSON(t, map[string]interface{}{"totp_last_counter": time.Now().Unix()/30 + 100000}, ""),
+		"bad token record": validBackupJSON(t, nil, `{"a@example.com":42}`),
+		"empty record":     validBackupJSON(t, nil, `{"a@example.com":{}}`),
+		"plaintext refresh": validBackupJSON(t, nil,
+			`{"a@example.com":{"refresh_token":"plain","scopes":["https://www.googleapis.com/auth/drive"]}}`),
+		"undecryptable": validBackupJSON(t, nil,
+			`{"a@example.com":{"refresh_token":"enc:v1:xyz","scopes":["https://www.googleapis.com/auth/drive"]}}`),
+		"no drive scope": validBackupJSON(t, nil,
+			`{"a@example.com":{"refresh_token":"enc:v1:xyz","scopes":[]}}`),
+		"unknown rec field": validBackupJSON(t, nil,
+			`{"a@example.com":{"refresh_token":"enc:v1:xyz","scopes":["https://www.googleapis.com/auth/drive"],"evil":1}}`),
+	}
+	for name, body := range cases {
+		rec := httptest.NewRecorder()
+		ImportBackup(cfg, pool).ServeHTTP(rec, stepUpReq("POST", "/api/admin/backup", body))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: got %d (%s), want 400", name, rec.Code, rec.Body.String())
+		}
+	}
+	// Live config untouched by every rejection.
+	if cfg.SecretKey() != "test-secret-key-0123456789abcdef" {
+		t.Fatalf("live secret changed by rejected backups: %q", cfg.SecretKey())
+	}
+}
+
+// Import sets sv = max(current, backup)+1 in both directions, and a
+// backup that fails trial load leaves live files untouched.
+func TestBackupImportSessionVersionMaxPlusOne(t *testing.T) {
+	cfg := strongTestConfig(t)
+	pool := drive.NewPool(cfg)
+	// Current sv = 5, backup sv = 2 -> 6 (pre-restore sessions stay dead).
+	for i := 0; i < 5; i++ {
+		if _, err := cfg.BumpSessionVersion(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body := validBackupJSON(t, map[string]interface{}{"session_version": 2}, "")
+	rec := httptest.NewRecorder()
+	ImportBackup(cfg, pool).ServeHTTP(rec, stepUpReq("POST", "/api/admin/backup", body))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("import: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if cfg.SessionVersion() != 6 {
+		t.Fatalf("sv after import = %d, want max(5,2)+1=6", cfg.SessionVersion())
+	}
+	// Backup sv = 20, current = 6 -> 21 (backup-resurrected stay dead).
+	body = validBackupJSON(t, map[string]interface{}{"session_version": 20}, "")
+	rec = httptest.NewRecorder()
+	ImportBackup(cfg, pool).ServeHTTP(rec, stepUpReq("POST", "/api/admin/backup", body))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second import: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if cfg.SessionVersion() != 21 {
+		t.Fatalf("sv after second import = %d, want max(6,20)+1=21", cfg.SessionVersion())
 	}
 }
 
 func TestTOTPEnableDisableFlow(t *testing.T) {
-	cfg := testConfig(t)
+	cfg := strongTestConfig(t)
 
 	rec := httptest.NewRecorder()
 	TOTPSetup(cfg).ServeHTTP(rec, httptest.NewRequest("POST", "/api/admin/totp/setup", nil))
@@ -120,18 +257,34 @@ func TestTOTPEnableDisableFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Enable without step-up password is refused.
 	body := `{"secret":"` + setup.Secret + `","code":"` + code + `"}`
 	req := httptest.NewRequest("POST", "/api/admin/totp/enable", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	TOTPEnable(cfg).ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "step_up_required") {
+		t.Fatalf("enable without step-up: got %d (%s), want 403 step_up_required", rec.Code, rec.Body.String())
+	}
+	if cfg.TOTPSecret() != "" {
+		t.Fatal("secret stored without step-up")
+	}
+
+	svBefore := cfg.SessionVersion()
+	rec = httptest.NewRecorder()
+	TOTPEnable(cfg).ServeHTTP(rec, stepUpReq("POST", "/api/admin/totp/enable", body))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("enable: got %d (%s)", rec.Code, rec.Body.String())
 	}
 	if cfg.TOTPSecret() != setup.Secret {
 		t.Fatal("secret not stored after enable")
 	}
-	// Stored form must be encrypted, never plaintext.
+	if cfg.SessionVersion() != svBefore+1 {
+		t.Fatalf("enable did not bump sv: %d -> %d", svBefore, cfg.SessionVersion())
+	}
+	if rec.Header().Get("Set-Cookie") == "" {
+		t.Fatal("enable did not reissue the session cookie")
+	}
 	raw, err := os.ReadFile(cfg.ConfigPath())
 	if err != nil {
 		t.Fatal(err)
@@ -145,17 +298,17 @@ func TestTOTPEnableDisableFlow(t *testing.T) {
 
 	// The enrollment code cannot be replayed to disable.
 	req = httptest.NewRequest("POST", "/api/admin/totp/disable",
-		strings.NewReader(`{"code":"`+code+`"}`))
+		strings.NewReader(`{"step_up_totp":"`+code+`"}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	TOTPDisable(cfg).ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("disable with replayed enrollment code: got %d, want 400", rec.Code)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("disable with replayed enrollment code: got %d, want 403", rec.Code)
 	}
 	// Disable with the next step's code (inside the drift window, fresh counter).
 	code, _ = crypto.TOTPCode(setup.Secret, time.Now().Add(30*time.Second))
 	req = httptest.NewRequest("POST", "/api/admin/totp/disable",
-		strings.NewReader(`{"code":"`+code+`"}`))
+		strings.NewReader(`{"step_up_totp":"`+code+`"}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	TOTPDisable(cfg).ServeHTTP(rec, req)
@@ -165,67 +318,80 @@ func TestTOTPEnableDisableFlow(t *testing.T) {
 	if cfg.TOTPSecret() != "" {
 		t.Fatal("secret still set after disable")
 	}
-}
-
-// A backup that passes shape checks but would fail config load (corrupt
-// session_version) must be rejected with live files untouched; a valid
-// import must bump the session version so old JWTs stay dead.
-func TestBackupImportRollbackAndSessionBump(t *testing.T) {
-	cfg := testConfig(t)
-	pool := drive.NewPool(cfg)
-	before, err := os.ReadFile(cfg.ConfigPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	bad := `{"version":1,"config":{"secret_key":"new-secret","token_encryption_key":"new-token","admin_password_hash":"h","session_version":"corrupt"},"tokens":{}}`
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/api/admin/backup", strings.NewReader(bad))
-	ImportBackup(cfg, pool).ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("corrupt session_version backup: got %d (%s), want 400", rec.Code, rec.Body.String())
-	}
-	after, err := os.ReadFile(cfg.ConfigPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(before) != string(after) {
-		t.Fatal("live config changed by rejected backup")
-	}
-	if cfg.SecretKey() != "test-secret" {
-		t.Fatalf("in-memory secret changed by rejected backup: %q", cfg.SecretKey())
-	}
-
-	good := `{"version":1,"config":{"secret_key":"restored-secret","token_encryption_key":"restored-token","admin_username":"admin","admin_password_hash":"h","session_version":0},"tokens":{}}`
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest("POST", "/api/admin/backup", strings.NewReader(good))
-	ImportBackup(cfg, pool).ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("valid import: got %d (%s)", rec.Code, rec.Body.String())
-	}
-	if cfg.SecretKey() != "restored-secret" {
-		t.Fatalf("secret not restored: %q", cfg.SecretKey())
-	}
-	if cfg.SessionVersion() != 1 {
-		t.Fatalf("session version after import = %d, want 1 (bumped past backup's 0)", cfg.SessionVersion())
+	if cfg.SessionVersion() != svBefore+2 {
+		t.Fatalf("disable did not bump sv: got %d, want %d", cfg.SessionVersion(), svBefore+2)
 	}
 }
 
 func TestTOTPEnableRejectsWeakSecret(t *testing.T) {
-	cfg := testConfig(t)
+	cfg := strongTestConfig(t)
 	weak := "GEZDG===" // "123" — 3 bytes
 	code, err := crypto.TOTPCode(weak, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	body := `{"secret":"` + weak + `","code":"` + code + `"}`
-	req := httptest.NewRequest("POST", "/api/admin/totp/enable", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
-	TOTPEnable(cfg).ServeHTTP(rec, req)
+	TOTPEnable(cfg).ServeHTTP(rec, stepUpReq("POST", "/api/admin/totp/enable", body))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("weak secret enable: got %d, want 400", rec.Code)
 	}
 	if cfg.TOTPSecret() != "" {
 		t.Fatal("weak secret was stored")
+	}
+}
+
+// Password change and OAuth credential change via settings require
+// step-up; a plain settings save does not.
+func TestSettingsStepUp(t *testing.T) {
+	cfg := strongTestConfig(t)
+	pool := drive.NewPool(cfg)
+	base := `{"root_folder_id":"abc","account_storage_cap_gib":"13","admin_username":"admin"}`
+	req := httptest.NewRequest("POST", "/api/admin/settings", strings.NewReader(base))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	UpdateSettings(cfg, pool).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("plain settings save: got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	withPassword := `{"root_folder_id":"abc","account_storage_cap_gib":"13","admin_username":"admin","admin_password":"new-password-123"}`
+	req = httptest.NewRequest("POST", "/api/admin/settings", strings.NewReader(withPassword))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	UpdateSettings(cfg, pool).ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "step_up_required") {
+		t.Fatalf("password change without step-up: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	svBefore := cfg.SessionVersion()
+	rec = httptest.NewRecorder()
+	UpdateSettings(cfg, pool).ServeHTTP(rec, stepUpReq("POST", "/api/admin/settings", withPassword))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("password change with step-up: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if cfg.SessionVersion() != svBefore+1 {
+		t.Fatal("password change did not bump sv in the same persist")
+	}
+	if !crypto.CompareHashPassword(cfg.AdminPasswordHash(), "new-password-123") {
+		t.Fatal("password not changed")
+	}
+
+	// OAuth credential change through settings also requires step-up
+	// (now against the new password).
+	withOAuth := `{"root_folder_id":"abc","account_storage_cap_gib":"13","admin_username":"admin","client_id":"x.apps.googleusercontent.com","redirect_uri":"https://example.com/cb"}`
+	req = httptest.NewRequest("POST", "/api/admin/settings", strings.NewReader(withOAuth))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	UpdateSettings(cfg, pool).ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("oauth change without step-up: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	req = httptest.NewRequest("POST", "/api/admin/settings", strings.NewReader(withOAuth))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Step-Up-Password", "new-password-123")
+	rec = httptest.NewRecorder()
+	UpdateSettings(cfg, pool).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("oauth change with step-up: got %d (%s)", rec.Code, rec.Body.String())
 	}
 }

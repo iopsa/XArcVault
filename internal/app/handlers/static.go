@@ -2,30 +2,35 @@ package handlers
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"xarchive/internal/app/config"
 	"xarchive/internal/app/drive"
+	"xarchive/internal/app/middleware"
 )
 
-// configJS mirrors GET /config.js: runtime config for the
-// admin frontend, generated from env/oauth_config.json, no-store cached.
-// adminUsername lets the login form prefill the current username after it is
-// renamed through the settings panel.
+// ConfigJS serves GET /config.js: runtime config for the admin frontend,
+// generated from env/oauth_config.json, no-store cached. It deliberately
+// does NOT include the admin username: this file is unauthenticated, and
+// disclosing the (possibly renamed) username would hand credential
+// guessers half of the login. The login form defaults to "admin" and the
+// operator types a renamed username themselves.
 func ConfigJS(cfg *config.Config) http.Handler {
 	type cfgJS struct {
-		BackendURL    string `json:"backendUrl"`
-		AuthURL       string `json:"authUrl"`
-		OAuthOrigin   string `json:"oauthOrigin"`
-		AdminUsername string `json:"adminUsername"`
+		BackendURL  string `json:"backendUrl"`
+		AuthURL     string `json:"authUrl"`
+		OAuthOrigin string `json:"oauthOrigin"`
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		payload := cfgJS{
-			BackendURL:    cfg.BackendURL(),
-			AuthURL:       cfg.AuthURL(),
-			OAuthOrigin:   oauthURLHost(cfg.RedirectURI()),
-			AdminUsername: cfg.AdminUsername(),
+			BackendURL:  cfg.BackendURL(),
+			AuthURL:     cfg.AuthURL(),
+			OAuthOrigin: oauthURLHost(cfg.RedirectURI()),
 		}
 		data, _ := json.Marshal(payload)
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
@@ -35,42 +40,88 @@ func ConfigJS(cfg *config.Config) http.Handler {
 }
 
 // panelGate returns 403 only when the panel is restricted to domain hosts
-// (admin_domain_only) and the request comes from localhost/IP. The hostCheck
-// middleware already limits every request to the app domain or loopback, so
-// any other host is allowed here.
+// (admin_domain_only) and the request comes from loopback (localhost,
+// 127.0.0.1 or [::1]). The hostCheck middleware already limits every
+// request to the app domain or loopback, so any other host is allowed here.
 func panelGate(cfg *config.Config, w http.ResponseWriter, r *http.Request) bool {
-	if cfg.AdminDomainOnly() && isLocalHost(hostHeader(r)) {
+	if cfg.AdminDomainOnly() && middleware.IsLoopbackHost(hostHeader(r)) {
 		writeErr(w, http.StatusForbidden, "Access denied.")
 		return false
 	}
 	return true
 }
 
-// PanelHTML serves the only UI page at the root (/).
+// serveStaticFile serves one file from the static directory with an ETag
+// and the given Cache-Control, honouring If-None-Match / If-Modified-Since
+// (via http.ServeContent) so repeat panel loads revalidate cheaply instead
+// of re-downloading app.js/style.css — or, worse, running a stale cached
+// script against a newer API.
+func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl string) {
+	f, err := os.Open(path)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	etag := fmt.Sprintf("\"%x-%x\"", info.Size(), info.ModTime().UnixNano())
+	h := w.Header()
+	h.Set("ETag", etag)
+	h.Set("Cache-Control", cacheControl)
+	if match := r.Header.Get("If-None-Match"); match != "" {
+		for _, candidate := range strings.Split(match, ",") {
+			candidate = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(candidate), "W/"))
+			if candidate == etag || candidate == "*" {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
+	}
+	// ServeContent sets Content-Type from the extension, handles
+	// If-Modified-Since and range requests, and streams the file.
+	http.ServeContent(w, r, filepath.Base(path), info.ModTime(), f)
+}
+
+// PanelHTML serves the only UI page at the root (/). The HTML shell is
+// revalidated on every load (no-cache) so a deployed update — which bumps
+// the ?v= asset URLs — takes effect immediately.
 func PanelHTML(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !panelGate(cfg, w, r) {
 			return
 		}
-		http.ServeFile(w, r, filepath.Join(cfg.StaticDir(), "index.html"))
+		serveStaticFile(w, r, filepath.Join(cfg.StaticDir(), "index.html"), "no-cache")
 	})
 }
 
 // AppJS serves the panel script from the same static directory as the page.
+// It is referenced with a ?v= cache-buster, so a short shared-cache
+// lifetime plus ETag revalidation is safe.
 func AppJS(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !panelGate(cfg, w, r) {
 			return
 		}
-		http.ServeFile(w, r, filepath.Join(cfg.StaticDir(), "app.js"))
+		serveStaticFile(w, r, filepath.Join(cfg.StaticDir(), "app.js"),
+			"public, max-age="+strconv.Itoa(3600)+", must-revalidate")
 	})
 }
 
-// Health reports liveness plus pool state: "degraded" when no Drive account
-// is connected or the archive root is not configured yet, so monitoring can
-// tell a fresh install from a working pool. Always 200 while serving.
+// Health reports liveness. Unauthenticated callers (Docker healthcheck,
+// uptime monitors) learn only that the process is serving — account
+// counts, reconnect state and root configuration are operational detail
+// disclosed solely to a request carrying a valid admin session. Always
+// 200 while serving so healthchecks do not flap on a degraded pool.
 func Health(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !middleware.IsAdminRequest(cfg, r) {
+			writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok"})
+			return
+		}
 		accounts := pool.Size()
 		needingReconnect := pool.AccountsNeedingReconnect()
 		rootConfigured := cfg.RootFolderID() != "" && cfg.RootFolderID() != rootPlaceholder
@@ -113,9 +164,11 @@ func safePath(r *http.Request) string {
 	return p
 }
 
-// StaticFile serves the shared /static assets (style.css, favicon.svg).
+// StaticFile serves the shared static assets (style.css, favicon.svg) with
+// ETag revalidation; style.css is referenced with a ?v= cache-buster.
 func StaticFile(cfg *config.Config, name string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFile(w, r, filepath.Join(cfg.StaticDir(), name))
+		serveStaticFile(w, r, filepath.Join(cfg.StaticDir(), name),
+			"public, max-age=3600, must-revalidate")
 	})
 }

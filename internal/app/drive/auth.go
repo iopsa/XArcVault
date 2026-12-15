@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 
 	"golang.org/x/oauth2"
 	"google.golang.org/api/googleapi"
@@ -128,4 +129,62 @@ func (p *Pool) PrimaryEmail() string {
 		}
 	}
 	return emails[0]
+}
+
+// ClearHealth drops the recorded health of one account (fresh reconnect:
+// the new grant gets a clean slate instead of the old dead-grant mark).
+func (p *Pool) ClearHealth(email string) {
+	p.healthMu.Lock()
+	defer p.healthMu.Unlock()
+	delete(p.health, email)
+}
+
+// persistingTokenSource wraps an oauth2 token source and persists any
+// rotated refresh token Google returns, so rotation survives restarts
+// instead of the stored (now-invalid) refresh token being reused until
+// the grant dies. Persistence failure is logged loudly but does not
+// fail the API call that triggered the refresh.
+type persistingTokenSource struct {
+	pool  *Pool
+	email string
+	inner oauth2.TokenSource
+
+	mu      sync.Mutex
+	current string // last refresh token known to be persisted
+}
+
+func (s *persistingTokenSource) Token() (*oauth2.Token, error) {
+	tok, err := s.inner.Token()
+	if err != nil || tok == nil || tok.RefreshToken == "" {
+		return tok, err
+	}
+	s.mu.Lock()
+	rotated := tok.RefreshToken != s.current
+	if rotated {
+		s.current = tok.RefreshToken
+	}
+	s.mu.Unlock()
+	if rotated {
+		refresh := tok.RefreshToken
+		if merr := s.pool.MutateTokens(func(data map[string]TokenRecord) error {
+			for key, rec := range data {
+				if strings.EqualFold(key, s.email) {
+					rec.RefreshToken = refresh
+					data[key] = rec
+					return nil
+				}
+			}
+			// Account was removed while refreshing; do not resurrect it.
+			return nil
+		}); merr != nil {
+			logErr("Failed to persist rotated refresh token for "+s.email+":", merr)
+			// Allow a later refresh to retry persisting.
+			s.mu.Lock()
+			if s.current == refresh {
+				s.current = ""
+			}
+			s.mu.Unlock()
+		}
+	}
+	return tok, nil
 }

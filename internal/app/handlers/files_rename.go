@@ -23,18 +23,22 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			writeErr(w, http.StatusBadRequest, "Invalid file_id.")
 			return
 		}
+		if fileID == cfg.RootFolderID() {
+			writeErr(w, http.StatusForbidden, "The archive root folder cannot be renamed or moved.")
+			return
+		}
 
 		body, ok := parseTextBody(cfg, w, r)
 		if !ok {
 			return
 		}
-		name := trim(body["name"])
+		name := sanitizeName(trim(body["name"]))
 		parentID := trim(body["parent_id"])
 		if name == "" && parentID == "" {
 			writeErr(w, http.StatusBadRequest, "Name atau parent_id wajib diisi.")
 			return
 		}
-		if name != "" && len(name) > 180 {
+		if trim(body["name"]) != "" && name == "" {
 			writeErr(w, http.StatusBadRequest, "Invalid name.")
 			return
 		}
@@ -60,13 +64,36 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			writeErr(w, http.StatusNotFound, "File not found in the storage pool.")
 			return
 		}
-		if !pool.IsWithinArchiveRoot(r.Context(), found.Service, fileID, found.Email) {
+		if found.File != nil && found.File.Trashed {
+			writeErr(w, http.StatusGone, "File is in the trash. Restore it before renaming or moving.")
+			return
+		}
+		verdict := pool.CheckWithinArchiveRoot(r.Context(), found.Service, fileID, found.Email)
+		if verdict.Trashed {
+			writeErr(w, http.StatusGone, "File is in the trash. Restore it before renaming or moving.")
+			return
+		}
+		if !verdict.Allowed {
 			writeErr(w, http.StatusForbidden, "File is outside the archive.")
 			return
 		}
-		if parentID != "" && !pool.IsWithinArchiveRoot(r.Context(), found.Service, parentID, found.Email) {
-			writeErr(w, http.StatusForbidden, "Destination folder is outside the archive.")
-			return
+		if parentID != "" {
+			if status, detail, ok := checkDestFolder(r.Context(), cfg, pool, found.Service, parentID, found.Email); !ok {
+				writeErr(w, status, detail)
+				return
+			}
+			// Moving a folder into itself is rejected above; into its own
+			// descendant would orphan the subtree, so reject that too.
+			descendant, derr := pool.IsDescendantOrSelf(r.Context(), found.Service, fileID, parentID, found.Email)
+			if derr != nil {
+				log.Printf("Failed to verify move destination %s: %v", parentID, derr)
+				writeErr(w, http.StatusInternalServerError, "Failed to verify the destination folder.")
+				return
+			}
+			if descendant {
+				writeErr(w, http.StatusBadRequest, "A folder cannot be moved into itself or its own subfolder.")
+				return
+			}
 		}
 
 		patch := &gdrive.File{}
@@ -96,7 +123,8 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 				writeErr(w, http.StatusForbidden, "This file is owned by an account outside the storage pool, so it cannot be changed here.")
 				return
 			}
-			writeErr(w, http.StatusInternalServerError, "Failed to update the file: "+err.Error())
+			log.Printf("Failed to update %s: %v", fileID, err)
+			writeErr(w, http.StatusInternalServerError, "Failed to update the file.")
 			return
 		}
 
@@ -105,6 +133,7 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		pool.MetaDelete(fileID)
 		drive.FindCacheDelete(fileID)
 		log.Printf("Updated %s on account %s", fileID, found.Email)
+		auditLog(cfg, "rename_move", fileID+" via "+found.Email)
 		writeJSON(w, http.StatusOK, filePatchedResponse{
 			Status: "success",
 			File:   map[string]string{"id": updated.Id, "name": updated.Name},

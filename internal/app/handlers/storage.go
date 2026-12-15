@@ -32,11 +32,19 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		// Best-effort revoke at Google before dropping the local copy, so the
-		// grant does not outlive the pool membership.
-		for key, rec := range pool.ReadTokens() {
+		// Capture the grant for a best-effort revoke, but remove the local
+		// copy FIRST: local removal must never depend on Google's revoke
+		// endpoint being reachable or fast.
+		var revokeRefresh, revokeAccess string
+		tokens, tokErr := pool.ReadTokensErr()
+		if tokErr != nil {
+			log.Printf("Failed to read OAuth credentials for account removal: %v", tokErr)
+			writeErr(w, http.StatusInternalServerError, "Failed to read stored account credentials.")
+			return
+		}
+		for key, rec := range tokens {
 			if strings.ToLower(key) == email {
-				revokeOAuthToken(rec.RefreshToken, rec.Token)
+				revokeRefresh, revokeAccess = rec.RefreshToken, rec.Token
 				break
 			}
 		}
@@ -63,6 +71,9 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 		if err := pool.Load(r.Context()); err != nil {
 			log.Printf("Google Storage pool init FAILED: %v", err)
 		}
+		// Local copy is gone; revoke the grant in the background so a slow
+		// or dead Google endpoint cannot delay or block the removal.
+		go revokeOAuthToken(revokeRefresh, revokeAccess)
 		log.Printf("OAuth account removed from storage pool: %s", email)
 		writeJSON(w, http.StatusOK, map[string]string{
 			"message": "Account removed from the storage pool.",
@@ -94,7 +105,10 @@ func revokeOAuthToken(refreshToken, accessToken string) {
 		log.Printf("Failed to revoke the Google token: %v", err)
 		return
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		drainBounded(resp.Body, 64<<10)
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		log.Printf("Google menolak revoke token (status %d); token lokal tetap dihapus.", resp.StatusCode)
 	}

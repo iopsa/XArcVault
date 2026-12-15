@@ -55,6 +55,18 @@ func (p *Pool) CheckAccountQuota(ctx context.Context, email string, svc *gdrive.
 	}
 }
 
+// quotaErrorTTL caches failed quota probes only briefly: a transient
+// error (or a just-reconnected account) must not stay "full/error" for
+// the full success TTL and starve uploads.
+const quotaErrorTTL = 5 * time.Second
+
+func quotaCacheTTL(q AccountQuota) time.Duration {
+	if q.Health != HealthOK || q.Free < 0 {
+		return quotaErrorTTL
+	}
+	return quotaTTL
+}
+
 // quotaFor returns the cached quota when fresh, otherwise refreshes it.
 func (p *Pool) quotaFor(ctx context.Context, email string, svc *gdrive.Service) AccountQuota {
 	p.quotaMu.Lock()
@@ -65,13 +77,56 @@ func (p *Pool) quotaFor(ctx context.Context, email string, svc *gdrive.Service) 
 	}
 	val := p.CheckAccountQuota(ctx, email, svc)
 	p.quotaMu.Lock()
-	p.quota[email] = quotaEntry{val: val, expires: time.Now().Add(quotaTTL)}
+	if p.quota == nil {
+		p.quota = map[string]quotaEntry{}
+	}
+	p.quota[email] = quotaEntry{val: val, expires: time.Now().Add(quotaCacheTTL(val))}
 	p.quotaMu.Unlock()
 	return val
 }
 
+// storageStatusCall is one in-flight StorageStatus probe round shared
+// by concurrent callers (singleflight).
+type storageStatusCall struct {
+	done    chan struct{}
+	results []AccountQuota
+}
+
 // StorageStatus lists quotas for all pooled accounts in parallel.
+// Concurrent callers share a single probe round (the panel polls this
+// endpoint; each round is one Google call per account). The probe runs
+// on a detached timeout context so one caller disconnecting does not
+// poison the shared result for the others.
 func (p *Pool) StorageStatus(ctx context.Context) []AccountQuota {
+	p.statusMu.Lock()
+	if p.statusCall != nil {
+		call := p.statusCall
+		p.statusMu.Unlock()
+		select {
+		case <-call.done:
+			return call.results
+		case <-ctx.Done():
+			// Caller went away; the shared round continues for others.
+			<-call.done
+			return call.results
+		}
+	}
+	call := &storageStatusCall{done: make(chan struct{})}
+	p.statusCall = call
+	p.statusMu.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
+	call.results = p.storageStatusProbe(probeCtx)
+	cancel()
+
+	p.statusMu.Lock()
+	p.statusCall = nil
+	p.statusMu.Unlock()
+	close(call.done)
+	return call.results
+}
+
+func (p *Pool) storageStatusProbe(ctx context.Context) []AccountQuota {
 	emails := p.Emails()
 	oauth := p.ObservableRemovable()
 	results := make([]AccountQuota, len(emails))
@@ -90,6 +145,14 @@ func (p *Pool) StorageStatus(ctx context.Context) []AccountQuota {
 				return
 			}
 			q := p.CheckAccountQuota(ctx, email, svc)
+			// Feed the upload quota cache so BestUploadAccount does
+			// not immediately re-probe what the panel just learned.
+			p.quotaMu.Lock()
+			if p.quota == nil {
+				p.quota = map[string]quotaEntry{}
+			}
+			p.quota[email] = quotaEntry{val: q, expires: time.Now().Add(quotaCacheTTL(q))}
+			p.quotaMu.Unlock()
 			q.Removable = oauth[email]
 			results[i] = q
 		}(i, email)

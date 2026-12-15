@@ -2,6 +2,8 @@ package drive
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"sync"
 	"time"
 
@@ -16,10 +18,17 @@ type Found struct {
 	File    *gdrive.File
 }
 
+// lookupTimeout bounds one account's files.get during a pool scan, so a
+// single dead/slow account cannot stall the whole lookup (the scan waits
+// for every account to classify a miss as definitive or transient).
+var lookupTimeout = 15 * time.Second
+
 // FindFile locates a file across the whole pool, parallelized and preferring
 // the primary account (parity behavior, achieved faster than the serial loop
 // of the original Node version lines 540-556). A short negative cache prevents abuse of the
-// 404 fallback path.
+// 404 fallback path, but only a definitive 404 from EVERY account is
+// negative-cached: a transient error (5xx, quota, dead grant, timeout) must
+// not make an existing file look missing for the cache TTL.
 func (p *Pool) FindFile(ctx context.Context, fileID string) *Found {
 	if !isValidDriveIDLocal(fileID) {
 		return nil
@@ -27,12 +36,13 @@ func (p *Pool) FindFile(ctx context.Context, fileID string) *Found {
 	if hit, cached := findCacheGet(fileID); cached {
 		return hit // may be nil: cached-missing
 	}
+	gen := findCacheGeneration()
 	snap := p.snapshot()
-	found := p.scanPool(ctx, snap, "name, mimeType, size, parents", fileID)
+	found, definitiveMissing := p.scanPool(ctx, snap, "name, mimeType, size, parents, trashed", fileID)
 	if found != nil {
-		findCacheStore(fileID, found)
-	} else {
-		findCacheStoreMissing(fileID)
+		findCacheStoreGen(fileID, found, false, gen)
+	} else if definitiveMissing {
+		findCacheStoreGen(fileID, nil, true, gen)
 	}
 	return found
 }
@@ -59,9 +69,13 @@ func (p *Pool) FindFileOwner(ctx context.Context, fileID string) *Found {
 		wg.Add(1)
 		go func(i int, email string, svc *gdrive.Service) {
 			defer wg.Done()
-			sem <- struct{}{}
+			if !acquireScanSlot(ctx, sem) {
+				return
+			}
 			defer func() { <-sem }()
-			f, err := svc.Files.Get(fileID).Fields("name, mimeType, size, parents, owners(emailAddress)").Context(ctx).Do()
+			cctx, cancel := context.WithTimeout(ctx, lookupTimeout)
+			defer cancel()
+			f, err := svc.Files.Get(fileID).Fields("name, mimeType, size, parents, trashed, owners(emailAddress)").Context(cctx).Do()
 			if err != nil || f == nil {
 				if err != nil {
 					p.HandleAuthError(email, err)
@@ -100,6 +114,17 @@ func (p *Pool) FindFileOwner(ctx context.Context, fileID string) *Found {
 	return nil
 }
 
+// acquireScanSlot takes a parallel-scan slot or gives up when ctx ends, so
+// queued goroutines cannot outlive the request that spawned them.
+func acquireScanSlot(ctx context.Context, sem chan struct{}) bool {
+	select {
+	case sem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 // poolSnapshot freezes the client map for one parallel scan.
 type poolSnapshot struct {
 	emails  []string
@@ -131,9 +156,12 @@ func (p *Pool) snapshot() poolSnapshot {
 }
 
 // scanPool runs files.get against every account in parallel and returns the
-// first successful hit in snapshot order (primary first).
-func (p *Pool) scanPool(ctx context.Context, snap poolSnapshot, fields googleapi.Field, fileID string) *Found {
+// first successful hit in snapshot order (primary first). definitiveMissing
+// is true only when every account answered a definitive 404 (and at least
+// one account was asked): any transient failure makes the miss unproven.
+func (p *Pool) scanPool(ctx context.Context, snap poolSnapshot, fields googleapi.Field, fileID string) (*Found, bool) {
 	hits := make([](*Found), len(snap.emails))
+	definitive := make([]bool, len(snap.emails))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, parallelScanLimit)
 	for idx, email := range snap.emails {
@@ -141,12 +169,17 @@ func (p *Pool) scanPool(ctx context.Context, snap poolSnapshot, fields googleapi
 		wg.Add(1)
 		go func(idx int, email string, svc *gdrive.Service) {
 			defer wg.Done()
-			sem <- struct{}{}
+			if !acquireScanSlot(ctx, sem) {
+				return
+			}
 			defer func() { <-sem }()
-			f, err := svc.Files.Get(fileID).Fields(fields).Context(ctx).Do()
+			cctx, cancel := context.WithTimeout(ctx, lookupTimeout)
+			defer cancel()
+			f, err := svc.Files.Get(fileID).Fields(fields).Context(cctx).Do()
 			if err != nil || f == nil {
 				if err != nil {
 					p.HandleAuthError(email, err)
+					definitive[idx] = isDefinitiveNotFound(err)
 				}
 				return
 			}
@@ -156,16 +189,39 @@ func (p *Pool) scanPool(ctx context.Context, snap poolSnapshot, fields googleapi
 	wg.Wait()
 	for _, h := range hits {
 		if h != nil {
-			return h
+			return h, false
 		}
 	}
-	return nil
+	if len(snap.emails) == 0 {
+		return nil, false
+	}
+	for _, d := range definitive {
+		if !d {
+			return nil, false
+		}
+	}
+	return nil, true
 }
 
-// findCache stores resolved lookups with a short TTL.
+// isDefinitiveNotFound reports whether err is Drive's definitive "no such
+// file (for this account)" answer. Everything else — 401/403 auth or quota,
+// 429, 5xx, network/timeout — is transient and must not be negative-cached.
+func isDefinitiveNotFound(err error) bool {
+	var gerr *googleapi.Error
+	if errors.As(err, &gerr) {
+		return gerr.Code == http.StatusNotFound
+	}
+	return false
+}
+
+// findCache stores resolved lookups with a short TTL. findCacheGen is bumped
+// by ClearFindCache/FindCacheDelete; a scan stores its result only if the
+// generation is unchanged since the scan started, so a clear/delete racing
+// an in-flight scan cannot be undone by that scan's stale verdict.
 var (
-	findCacheMu sync.Mutex
-	findCache   = map[string]findCacheEntry{}
+	findCacheMu  sync.Mutex
+	findCache    = map[string]findCacheEntry{}
+	findCacheGen uint64
 )
 
 const findTTL = int64(30) // seconds; positive entries refresh via meta cache anyway
@@ -174,6 +230,12 @@ type findCacheEntry struct {
 	found   *Found
 	missing bool
 	expires int64
+}
+
+func findCacheGeneration() uint64 {
+	findCacheMu.Lock()
+	defer findCacheMu.Unlock()
+	return findCacheGen
 }
 
 // findCacheGet returns (found, true) on a cache hit — found is nil for a
@@ -193,25 +255,30 @@ func findCacheGet(fileID string) (*Found, bool) {
 }
 
 func findCacheStore(fileID string, found *Found) {
-	store(fileID, found, false)
+	findCacheStoreGen(fileID, found, false, findCacheGeneration())
 }
 
 func findCacheStoreMissing(fileID string) {
-	store(fileID, nil, true)
+	findCacheStoreGen(fileID, nil, true, findCacheGeneration())
 }
 
 // FindCacheDelete drops cached lookup state for one file. Called after a
 // successful delete so a just-removed file cannot be served from the 30s
 // lookup cache (Node answers 404 immediately; parity requires the same).
+// The generation bump also stops an in-flight scan from resurrecting it.
 func FindCacheDelete(fileID string) {
 	findCacheMu.Lock()
-	defer findCacheMu.Unlock()
 	delete(findCache, fileID)
+	findCacheGen++
+	findCacheMu.Unlock()
 }
 
-func store(fileID string, found *Found, missing bool) {
+func findCacheStoreGen(fileID string, found *Found, missing bool, gen uint64) {
 	findCacheMu.Lock()
 	defer findCacheMu.Unlock()
+	if gen != findCacheGen {
+		return // cleared/deleted while the scan ran; verdict is stale
+	}
 	if len(findCache) > metaMaxSize {
 		findCache = map[string]findCacheEntry{}
 	}

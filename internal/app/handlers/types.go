@@ -104,6 +104,12 @@ func parseRange(header string, total int64) (rng byteRange, present, invalid boo
 	if header == "" {
 		return
 	}
+	if total <= 0 {
+		// Any range of a 0-byte file is unsatisfiable (416), including the
+		// suffix form, which would otherwise yield end=-1.
+		invalid = true
+		return
+	}
 	m := rangeRe.FindStringSubmatch(strings.TrimSpace(header))
 	if m == nil {
 		invalid = true
@@ -197,4 +203,38 @@ func oauthURLHost(rawURL string) string {
 		return ""
 	}
 	return u.Scheme + "://" + u.Host
+}
+
+// maxNameRunes caps file/folder names accepted from clients.
+const maxNameRunes = 180
+
+// sanitizeName strips control characters (C0 + DEL, which have no place in a
+// Drive name and break headers/logs) and caps the length in runes. It does
+// not trim: callers decide whether surrounding space is meaningful.
+func sanitizeName(name string) string {
+	return truncateRunes(stripControl(name), maxNameRunes)
+}
+
+// stripControl removes C0 + DEL control characters.
+func stripControl(s string) string {
+	var sb strings.Builder
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		sb.WriteRune(r)
+	}
+	return sb.String()
+}
+
+// truncateRunes caps s at n runes (audit details, usernames).
+func truncateRunes(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
 }

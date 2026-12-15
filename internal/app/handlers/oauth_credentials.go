@@ -10,10 +10,15 @@ import (
 // UpdateOAuthCredentials mirrors POST /api/admin/oauth/credentials: validates
 // the format and stores the three OAuth fields via config.ApplyOAuthCredentials.
 // An empty client_secret keeps the stored secret, matching the settings panel.
+// Changing OAuth credentials requires step-up proof (step_up_password /
+// step_up_totp body fields or X-Step-Up-* headers; see login.go).
 func UpdateOAuthCredentials(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, ok := parseTextBody(cfg, w, r)
 		if !ok {
+			return
+		}
+		if !verifyStepUp(cfg, w, r, body, true) {
 			return
 		}
 

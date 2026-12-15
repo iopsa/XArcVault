@@ -112,6 +112,15 @@ type Pool struct {
 	refreshMu   sync.Mutex
 	lastRefresh time.Time
 
+	// loadMu serializes Load so two concurrent reloads cannot swap
+	// snapshots out of order (an older snapshot landing last).
+	loadMu sync.Mutex
+
+	// StorageStatus singleflight: concurrent callers share one probe
+	// round instead of stampeding Google per panel poll.
+	statusMu   sync.Mutex
+	statusCall *storageStatusCall
+
 	ancestryMu sync.Mutex
 	ancestry   map[string]ancestryEntry
 
@@ -144,7 +153,30 @@ func NewPool(cfg *config.Config) *Pool {
 
 // Load (re)reads credentials/, mirroring initDrivePool(). It swaps the whole
 // snapshot atomically so in-flight handlers keep using the previous clients.
+//
+// The caller's context is deliberately ignored: token sources capture
+// the context they are built with and reuse it for every future refresh,
+// so building clients on a request context poisons the pool — once that
+// request ends, every refresh fails with context.Canceled. Client
+// construction runs on a Background-derived timeout context, and token
+// sources on plain Background (a timeout context would expire and kill
+// refreshes the same way). Loads are serialized with loadMu.
+//
+// A corrupt or unreadable token store is a loud error and the previous
+// snapshot (clients and health) is kept untouched, rather than swapping
+// in an empty pool that looks like "no accounts connected".
 func (p *Pool) Load(ctx context.Context) error {
+	p.loadMu.Lock()
+	defer p.loadMu.Unlock()
+
+	tokens, err := p.ReadTokensErr()
+	if err != nil {
+		return err
+	}
+
+	constructCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
 	dir := p.cfg.CredentialsDir()
 	clients := map[string]*gdrive.Service{}
 	var emails []string
@@ -156,8 +188,9 @@ func (p *Pool) Load(ctx context.Context) error {
 			if entry.IsDir() || !strings.HasSuffix(name, ".json") || name == "oauth_tokens.json" {
 				continue
 			}
-			svc, email := p.loadServiceAccount(ctx, filepath.Join(dir, name))
+			svc, email := p.loadServiceAccount(constructCtx, filepath.Join(dir, name))
 			if svc != nil {
+				email = strings.ToLower(strings.TrimSpace(email))
 				if _, dup := clients[email]; !dup {
 					emails = append(emails, email)
 				}
@@ -168,14 +201,13 @@ func (p *Pool) Load(ctx context.Context) error {
 		log.Printf("Failed to read the credentials directory: %v", err)
 	}
 
-	tokens := p.ReadTokens()
 	tokenEmails := make([]string, 0, len(tokens))
 	for email := range tokens {
 		tokenEmails = append(tokenEmails, email)
 	}
 	sort.Strings(tokenEmails)
 	for _, email := range tokenEmails {
-		svc := p.loadOAuthClient(ctx, email, tokens[email])
+		svc := p.loadOAuthClient(constructCtx, email, tokens[email])
 		if svc != nil {
 			if _, dup := clients[email]; !dup {
 				emails = append(emails, email)
@@ -190,10 +222,16 @@ func (p *Pool) Load(ctx context.Context) error {
 	p.emails = emails
 	p.oauthSet = oauthSet
 	p.mu.Unlock()
-	// Fresh clients (e.g. after a reconnect) get a clean health slate; the
-	// next quota probe re-marks any account that is still dead.
+	// Preserve last known health for accounts that are still pooled (a
+	// reload must not whitewash a dead grant back to "ok" until the
+	// next quota probe); prune entries for removed accounts. A fresh
+	// reconnect clears its own entry via ClearHealth.
 	p.healthMu.Lock()
-	p.health = map[string]accountHealth{}
+	for email := range p.health {
+		if _, ok := clients[email]; !ok {
+			delete(p.health, email)
+		}
+	}
 	p.healthMu.Unlock()
 	// Account set changed (connect/reconnect/remove): cached quotas,
 	// ancestry verdicts and lookups may reference dead or removed clients.
@@ -229,7 +267,9 @@ func (p *Pool) loadServiceAccount(ctx context.Context, path string) (*gdrive.Ser
 		log.Printf("Skipping template/empty service account: %s", creds.ClientEmail)
 		return nil, ""
 	}
-	googleCreds, err := google.CredentialsFromJSON(ctx, data, gdrive.DriveScope)
+	// Background, not the construction ctx: the credential's token
+	// source captures it for every future refresh.
+	googleCreds, err := google.CredentialsFromJSON(context.Background(), data, gdrive.DriveScope)
 	if err != nil {
 		log.Printf("Failed to build an auth client from the service account: %v", err)
 		return nil, ""
@@ -268,7 +308,16 @@ func (p *Pool) loadOAuthClient(ctx context.Context, email string, rec TokenRecor
 		// Degenerate store entry: best-effort with the bare access token.
 		tok.AccessToken = rec.Token
 	}
-	svc, err := gdrive.NewService(ctx, option.WithTokenSource(conf.TokenSource(ctx, tok)))
+	// Background for the token source (it captures the ctx for future
+	// refreshes); the wrapper persists rotated refresh tokens so a
+	// rotation is never lost when the process restarts.
+	source := &persistingTokenSource{
+		pool:    p,
+		email:   email,
+		inner:   conf.TokenSource(context.Background(), tok),
+		current: rec.RefreshToken,
+	}
+	svc, err := gdrive.NewService(ctx, option.WithTokenSource(source))
 	if err != nil {
 		log.Printf("Failed to load OAuth2 account %s: %v", email, err)
 		return nil

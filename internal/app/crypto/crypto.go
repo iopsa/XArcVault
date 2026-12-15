@@ -4,6 +4,9 @@ package crypto
 
 import (
 	"errors"
+	"math"
+	"regexp"
+	"strconv"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -51,7 +54,11 @@ func SignDownloadTicket(secret, fileID string, ttl time.Duration) (string, error
 	return token.SignedString([]byte(secret))
 }
 
-// Verify parses and validates an HS256 token strictly.
+// Verify parses and validates an HS256 token strictly. Claim typing is
+// fail-closed: a claim that is present with the wrong JSON type (sub as a
+// number, sv as a string or a fractional float, ...) invalidates the token
+// instead of silently reading as the zero value — a type-confused sv must
+// never alias session version 0.
 func Verify(secret, token string) (*Claims, error) {
 	parsed, err := jwt.Parse(token, func(t *jwt.Token) (interface{}, error) {
 		return []byte(secret), nil
@@ -64,25 +71,80 @@ func Verify(secret, token string) (*Claims, error) {
 		return nil, errors.New("invalid token")
 	}
 	c := &Claims{}
-	if sub, ok := mc["sub"].(string); ok {
-		c.Sub = sub
+	sub, present := mc["sub"]
+	if !present {
+		return nil, errors.New("invalid token")
 	}
-	if scope, ok := mc["scope"].(string); ok {
-		c.Scope = scope
+	subStr, ok := sub.(string)
+	if !ok || subStr == "" {
+		return nil, errors.New("invalid token")
 	}
-	if fid, ok := mc["fileId"].(string); ok {
-		c.FileID = fid
+	c.Sub = subStr
+	if scope, present := mc["scope"]; present {
+		scopeStr, ok := scope.(string)
+		if !ok || (scopeStr != "" && scopeStr != "download") {
+			return nil, errors.New("invalid token")
+		}
+		c.Scope = scopeStr
 	}
-	if sv, ok := mc["sv"].(float64); ok {
-		c.SessionVersion = int64(sv)
+	if fid, present := mc["fileId"]; present {
+		fidStr, ok := fid.(string)
+		if !ok {
+			return nil, errors.New("invalid token")
+		}
+		c.FileID = fidStr
+	}
+	if c.Scope == "download" && c.FileID == "" {
+		return nil, errors.New("invalid token")
+	}
+	if sv, present := mc["sv"]; present {
+		svFloat, ok := sv.(float64)
+		if !ok || svFloat < 0 || svFloat > 1<<53-1 || svFloat != math.Trunc(svFloat) {
+			return nil, errors.New("invalid token")
+		}
+		c.SessionVersion = int64(svFloat)
 	}
 	return c, nil
 }
 
+// dummyBcryptHash is compared against when the stored hash is missing or
+// malformed, so login/step-up timing does not reveal whether a usable
+// password hash is configured. It is a cost-10 hash of a random string.
+const dummyBcryptHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+
+var bcryptHashRe = regexp.MustCompile(`^\$2[aby]\$(\d{2})\$[./A-Za-z0-9]{53}$`)
+
+// BcryptCost parses a bcrypt hash strictly (format and cost) and returns
+// its cost. Backup validation uses it to reject hashes that are malformed
+// or carry a cost outside the sane range (a cost-31 hash would make every
+// login attempt burn minutes of CPU; cost <4 is trivially crackable).
+func BcryptCost(hash string) (int, bool) {
+	m := bcryptHashRe.FindStringSubmatch(hash)
+	if m == nil {
+		return 0, false
+	}
+	cost, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0, false
+	}
+	if _, err := bcrypt.Cost([]byte(hash)); err != nil {
+		return 0, false
+	}
+	return cost, true
+}
+
 // CompareHashPassword wraps bcrypt comparison. A malformed or empty hash
-// never panics — it simply returns false (mirrors the guarded compareSync).
+// never panics and never matches — but still burns a dummy comparison so
+// the response time does not leak that the stored hash is unusable.
+// Passwords over bcrypt's 72-byte limit never match (settings caps new
+// passwords at 72) and are not fed to bcrypt unbounded.
 func CompareHashPassword(hash, password string) bool {
-	if hash == "" {
+	if len(password) > 72 {
+		_ = bcrypt.CompareHashAndPassword([]byte(dummyBcryptHash), []byte(password[:72]))
+		return false
+	}
+	if _, ok := BcryptCost(hash); !ok {
+		_ = bcrypt.CompareHashAndPassword([]byte(dummyBcryptHash), []byte(password))
 		return false
 	}
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil

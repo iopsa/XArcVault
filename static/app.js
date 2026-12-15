@@ -3,9 +3,13 @@
 // window.ARCHIVE_CONFIG (backendUrl / authUrl) before this script runs, so no
 // domain is hardcoded here. Upload & download go to backendUrl because that
 // path must bypass the tunnel's request body limit.
-const API_URL = window.location.origin;
 const ARCHIVE_CONFIG = window.ARCHIVE_CONFIG || {};
 const AUTH_URL = ARCHIVE_CONFIG.authUrl || window.location.origin;
+// API calls go to the same host that set the (host-only) session cookie at
+// login; calling a different host would not carry the cookie. Upload and
+// download use BACKEND_URL, which should therefore be the same host as
+// AUTH_URL (or both left empty for single-origin, the recommended setup).
+const API_URL = AUTH_URL;
 const BACKEND_URL = ARCHIVE_CONFIG.backendUrl || window.location.origin;
 
 // All API calls carry the HttpOnly session cookie.
@@ -107,29 +111,237 @@ let isAuthenticated = false; // session lives in an HttpOnly cookie
 let currentListing = null; // {files, isRoot, truncated}
 let pendingTOTPSecret = null;
 let confirmResolver = null;
-let activeGlassModalId = null;
-let modalReturnFocus = null;
+let stepUpResolver = null;
+// Modal stack: confirm/step-up dialogs open OVER settings/wizard, so a
+// single "active modal" variable loses the one underneath (Escape/backdrop
+// then close the wrong dialog and focus/body scroll state break). The top
+// of the stack is the only modal that answers Escape, backdrop clicks and
+// the Tab trap; closing it returns focus to the modal below.
+const modalStack = []; // [{id, returnFocus}]
+let activeGlassModalId = null; // top of modalStack, kept in sync below
+// Async sequence guards: every loader captures its counter and drops its
+// result if a newer call (or logout/expiry) superseded it, so a slow
+// response can never repaint emails/files after sign-out or navigation.
+let authEpoch = 0;
+let directorySeq = 0;
+let storageSeq = 0;
+let moveSeq = 0;
+let previewSeq = 0;
+let settingsSeq = 0;
+let wizardSeq = 0;
+let auditSeq = 0;
+
+function syncModalState() {
+  activeGlassModalId = modalStack.length ? modalStack[modalStack.length - 1].id : null;
+  document.body.classList.toggle("modal-open", modalStack.length > 0);
+}
 
 function openGlassModal(id) {
   const el = document.getElementById(id);
   if (!el) return;
-  modalReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const existing = modalStack.findIndex((entry) => entry.id === id);
+  if (existing !== -1) modalStack.splice(existing, 1);
+  modalStack.push({
+    id,
+    returnFocus: document.activeElement instanceof HTMLElement ? document.activeElement : null
+  });
   el.classList.remove("hidden");
-  activeGlassModalId = id;
-  document.body.classList.add("modal-open");
+  el.style.zIndex = String(1000 + modalStack.length * 10);
+  syncModalState();
   el.querySelector(".modal-content")?.focus();
 }
 
 function closeGlassModal(id) {
   const el = document.getElementById(id);
   if (!el) return;
+  const idx = modalStack.findIndex((entry) => entry.id === id);
+  const entry = idx !== -1 ? modalStack.splice(idx, 1)[0] : null;
   el.classList.add("hidden");
-  if (activeGlassModalId === id) activeGlassModalId = null;
-  if (!activeGlassModalId) {
-    document.body.classList.remove("modal-open");
-    modalReturnFocus?.focus();
-    modalReturnFocus = null;
+  el.style.zIndex = "";
+  syncModalState();
+  if (entry) {
+    const top = modalStack[modalStack.length - 1];
+    if (top) {
+      document.getElementById(top.id)?.querySelector(".modal-content")?.focus();
+    } else if (entry.returnFocus && document.contains(entry.returnFocus)) {
+      entry.returnFocus.focus();
+    }
   }
+}
+
+// closeModalById runs each modal's own cleanup (secret clearing, media
+// stop, promise resolution) instead of just hiding the element.
+function closeModalById(id) {
+  if (id === "confirm-modal") resolveConfirm(false);
+  else if (id === "folder-modal") closeFolderModal();
+  else if (id === "settings-modal") closeSettingsModal();
+  else if (id === "oauth-wizard-modal") closeWizardModal();
+  else if (id === "rename-modal") closeRenameModal();
+  else if (id === "move-modal") closeMoveModal();
+  else if (id === "preview-modal") closePreview();
+  else if (id === "auth-modal") closeAuthModal();
+  else if (id === "stepup-modal") resolveStepUp(null);
+  else closeGlassModal(id);
+}
+
+function closeTopModal() {
+  const top = modalStack[modalStack.length - 1];
+  if (top) closeModalById(top.id);
+}
+
+function closeAllModals() {
+  while (modalStack.length) closeModalById(modalStack[modalStack.length - 1].id);
+}
+
+function clearFieldValue(id) {
+  const el = document.getElementById(id);
+  if (el) el.value = "";
+}
+
+// Secrets must not linger in the DOM after their dialog closes or the
+// session ends: anyone with the unlocked browser (or a future XSS) could
+// read them back out of the inputs / TOTP setup text.
+function clearTOTPSecretDom() {
+  pendingTOTPSecret = null;
+  const secret = document.getElementById("totp-secret-value");
+  if (secret) secret.textContent = "";
+  const uri = document.getElementById("totp-uri-value");
+  if (uri) uri.textContent = "";
+  clearFieldValue("totp-enable-code");
+  document.getElementById("totp-setup-area")?.classList.add("hidden");
+}
+
+function clearSecretFields() {
+  ["password", "login-totp", "setting-admin-password", "setting-client-secret",
+   "wizard-client-secret", "totp-disable-proof", "stepup-password", "stepup-totp"]
+    .forEach(clearFieldValue);
+  clearTOTPSecretDom();
+}
+
+function clearAuditDom() {
+  auditSeq++;
+  document.getElementById("audit-list")?.replaceChildren();
+}
+
+// resetAuthedUi returns the panel to a signed-out state with no trace of
+// the admin session in the DOM: health banner (account emails), pool
+// summary, quota cards, directory listing, folder history, audit entries,
+// secrets, upload queue and every open modal are cleared, and in-flight
+// loaders are invalidated via the sequence counters. Used on logout,
+// session expiry, session revocation and backup import.
+function resetAuthedUi() {
+  authEpoch++;
+  directorySeq++;
+  storageSeq++;
+  moveSeq++;
+  previewSeq++;
+  settingsSeq++;
+  wizardSeq++;
+  isAuthenticated = false;
+  closeAllModals();
+  clearSecretFields();
+  clearAuditDom();
+  const banner = document.getElementById("account-health-banner");
+  if (banner) {
+    banner.replaceChildren();
+    banner.classList.add("hidden");
+  }
+  const summary = document.getElementById("pool-summary");
+  if (summary) {
+    summary.replaceChildren();
+    summary.classList.add("hidden");
+  }
+  document.getElementById("app-quota-container")?.replaceChildren();
+  currentListing = null;
+  currentFolderId = null;
+  folderHistory = [];
+  try { history.replaceState({ folderHistory: [], currentFolderId: null }, ""); } catch (error) {}
+  const directoryList = document.getElementById("directory-list");
+  if (directoryList) {
+    directoryList.replaceChildren(createArchiveState("Sign in to open the admin panel"));
+    directoryList.setAttribute("aria-busy", "false");
+  }
+  const itemCount = document.getElementById("item-count");
+  if (itemCount) itemCount.textContent = "AUTH REQUIRED";
+  const title = document.getElementById("archive-title");
+  if (title) title.textContent = "Index of /";
+  archiveFolderCache.clear();
+  archiveUploadQueue.length = 0;
+  resetFileLabel();
+  checkAuthStatus();
+}
+
+// ---- Step-up re-authentication ----
+// Sensitive endpoints may answer 403 {"code":"step_up_required"} when the
+// session is too old for the operation. The panel then prompts for the
+// admin password and/or a TOTP code and retries ONCE, sending
+// step_up_password / step_up_totp in the JSON body (or as
+// X-Step-Up-Password / X-Step-Up-Totp headers for bodyless requests).
+function isStepUpRequired(status, data) {
+  if (status !== 403 || !data) return false;
+  return data.code === "step_up_required" || data.error === "step_up_required" ||
+    /step_up_required/.test(String(data.detail || ""));
+}
+
+function promptStepUp() {
+  return new Promise((resolve) => {
+    if (stepUpResolver) stepUpResolver(null);
+    stepUpResolver = resolve;
+    clearFieldValue("stepup-password");
+    clearFieldValue("stepup-totp");
+    openGlassModal("stepup-modal");
+    setTimeout(() => document.getElementById("stepup-password")?.focus(), 30);
+  });
+}
+
+function resolveStepUp(result) {
+  closeGlassModal("stepup-modal");
+  clearFieldValue("stepup-password");
+  clearFieldValue("stepup-totp");
+  if (stepUpResolver) {
+    const resolve = stepUpResolver;
+    stepUpResolver = null;
+    resolve(result);
+  }
+}
+
+function submitStepUp(event) {
+  event.preventDefault();
+  const password = document.getElementById("stepup-password")?.value || "";
+  const totp = document.getElementById("stepup-totp")?.value.trim() || "";
+  if (!password && !totp) {
+    toast("Enter your admin password or a two-factor code.", "error");
+    return;
+  }
+  const stepUp = {};
+  if (password) stepUp.step_up_password = password;
+  if (totp) stepUp.step_up_totp = totp;
+  resolveStepUp(stepUp);
+}
+
+// fetchWithStepUp(url, options, jsonBody): when jsonBody is an object it is
+// sent as the JSON body (step-up fields merged in on retry); when null the
+// request is sent as-is and step-up proof travels in headers. Cancelling
+// the prompt returns the original 403 so callers surface its detail.
+async function fetchWithStepUp(url, options = {}, jsonBody = null) {
+  const build = (stepUp) => {
+    const opts = { ...options, headers: { ...(options.headers || {}) } };
+    if (jsonBody !== null) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(stepUp ? { ...jsonBody, ...stepUp } : jsonBody);
+    } else if (stepUp) {
+      if (stepUp.step_up_password) opts.headers["X-Step-Up-Password"] = stepUp.step_up_password;
+      if (stepUp.step_up_totp) opts.headers["X-Step-Up-Totp"] = stepUp.step_up_totp;
+    }
+    return opts;
+  };
+  const res = await apiFetch(url, build(null));
+  if (res.status !== 403) return res;
+  const data = await res.clone().json().catch(() => ({}));
+  if (!isStepUpRequired(res.status, data)) return res;
+  const stepUp = await promptStepUp();
+  if (!stepUp) return res;
+  return apiFetch(url, build(stepUp));
 }
 
 function closeFolderModal() {
@@ -233,17 +445,13 @@ function bindGlassModalChrome() {
   cancelBtn?.addEventListener("click", () => resolveConfirm(false));
   okBtn?.addEventListener("click", () => resolveConfirm(true));
 
-  ["auth-modal", "folder-modal", "rename-modal", "move-modal", "confirm-modal", "settings-modal", "oauth-wizard-modal", "preview-modal"].forEach((id) => {
+  ["auth-modal", "folder-modal", "rename-modal", "move-modal", "confirm-modal", "settings-modal", "oauth-wizard-modal", "preview-modal", "stepup-modal"].forEach((id) => {
     const modal = document.getElementById(id);
     modal?.addEventListener("click", (e) => {
-      if (e.target !== modal) return;
-      if (id === "confirm-modal") resolveConfirm(false);
-      else if (id === "folder-modal") closeFolderModal();
-      else if (id === "settings-modal") closeSettingsModal();
-      else if (id === "oauth-wizard-modal") closeGlassModal("oauth-wizard-modal");
-      else if (id === "rename-modal") closeRenameModal();
-      else if (id === "move-modal") closeMoveModal();
-      else closeGlassModal(id);
+      // Backdrop clicks act only on the top modal of the stack; clicking
+      // the dimmed settings backdrop behind a confirm must not close both.
+      if (e.target !== modal || activeGlassModalId !== id) return;
+      closeModalById(id);
     });
   });
 
@@ -264,14 +472,7 @@ function bindGlassModalChrome() {
       }
     }
     if (e.key !== "Escape") return;
-    if (activeGlassModalId === "confirm-modal") resolveConfirm(false);
-    else if (activeGlassModalId === "folder-modal") closeFolderModal();
-    else if (activeGlassModalId === "settings-modal") closeSettingsModal();
-    else if (activeGlassModalId === "oauth-wizard-modal") closeGlassModal("oauth-wizard-modal");
-    else if (activeGlassModalId === "rename-modal") closeRenameModal();
-    else if (activeGlassModalId === "move-modal") closeMoveModal();
-    else if (activeGlassModalId === "auth-modal") closeGlassModal("auth-modal");
-    else if (activeGlassModalId === "preview-modal") closePreview();
+    closeTopModal();
   });
 }
 
@@ -302,7 +503,7 @@ function bindUiHandlers() {
     openWizard();
   });
 
-  document.getElementById("wizard-cancel-1")?.addEventListener("click", () => closeGlassModal("oauth-wizard-modal"));
+  document.getElementById("wizard-cancel-1")?.addEventListener("click", closeWizardModal);
   document.getElementById("wizard-prepare-check")?.addEventListener("change", (e) => {
     document.getElementById("wizard-next-1").disabled = !e.target.checked;
   });
@@ -311,9 +512,9 @@ function bindUiHandlers() {
   document.getElementById("wizard-validate-btn")?.addEventListener("click", validateWizardCredentials);
   document.getElementById("wizard-back-3")?.addEventListener("click", () => goWizardStep(2));
   document.getElementById("wizard-save-btn")?.addEventListener("click", saveWizardCredentials);
-  document.getElementById("wizard-finish-btn")?.addEventListener("click", () => closeGlassModal("oauth-wizard-modal"));
+  document.getElementById("wizard-finish-btn")?.addEventListener("click", closeWizardModal);
   document.getElementById("wizard-test-btn")?.addEventListener("click", () => {
-    closeGlassModal("oauth-wizard-modal");
+    closeWizardModal();
     connectGoogleDrive();
   });
   document.getElementById("wizard-copy-redirect")?.addEventListener("click", copyWizardRedirect);
@@ -328,6 +529,10 @@ function bindUiHandlers() {
       document.getElementById("tab-btn-" + nextTab)?.focus();
     });
   });
+
+  document.getElementById("stepup-form")?.addEventListener("submit", submitStepUp);
+  document.getElementById("stepup-cancel-btn")?.addEventListener("click", () => resolveStepUp(null));
+  document.getElementById("audit-load-btn")?.addEventListener("click", loadAuditLog);
 
   document.getElementById("revoke-sessions-btn")?.addEventListener("click", handleRevokeSessions);
   document.getElementById("totp-setup-btn")?.addEventListener("click", handleTOTPSetup);
@@ -366,7 +571,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     })();
     if (event.origin !== allowedOrigin || event.data?.type !== "archive-oauth-complete") return;
     toast("Google Drive account connected.");
-    loadStoragePoolQuota();
+    if (isAuthenticated) loadStoragePoolQuota();
   });
   bindGlassModalChrome();
   bindUiHandlers();
@@ -398,6 +603,10 @@ function checkAuthStatus() {
     authBtn.textContent = "Admin login";
     adminPanel?.classList.add("hidden");
     adminTabs?.classList.add("hidden");
+    const banner = document.getElementById("account-health-banner");
+    if (banner) { banner.replaceChildren(); banner.classList.add("hidden"); }
+    const summary = document.getElementById("pool-summary");
+    if (summary) { summary.replaceChildren(); summary.classList.add("hidden"); }
     document.getElementById("storage-pool-pane")?.classList.add("hidden");
     document.getElementById("file-manager-pane")?.classList.remove("hidden");
     document.getElementById("tab-btn-files")?.classList.add("is-active");
@@ -410,8 +619,14 @@ function checkAuthStatus() {
 }
 
 function clearExpiredSession() {
-  isAuthenticated = false;
-  checkAuthStatus();
+  resetAuthedUi();
+}
+
+function closeAuthModal() {
+  clearFieldValue("password");
+  clearFieldValue("login-totp");
+  document.getElementById("totp-login-group")?.classList.add("hidden");
+  closeGlassModal("auth-modal");
 }
 
 function toggleAuthModal() {
@@ -420,12 +635,13 @@ function toggleAuthModal() {
   if (modal.classList.contains("hidden")) {
     const usernameInput = document.getElementById("login-username");
     if (usernameInput && !usernameInput.value) {
-      usernameInput.value = ARCHIVE_CONFIG.adminUsername || "admin";
+      // /config.js no longer discloses the admin username; default only.
+      usernameInput.value = "admin";
     }
     openGlassModal("auth-modal");
     setTimeout(() => document.getElementById("password")?.focus(), 30);
   } else {
-    closeGlassModal("auth-modal");
+    closeAuthModal();
   }
 }
 
@@ -433,7 +649,7 @@ async function handleLogin(event) {
   event.preventDefault();
   const password = document.getElementById("password").value;
   const usernameInput = document.getElementById("login-username");
-  const username = (usernameInput?.value || "").trim() || (ARCHIVE_CONFIG.adminUsername || "admin");
+  const username = (usernameInput?.value || "").trim() || "admin";
   try {
     const formData = new FormData();
     formData.append("username", username);
@@ -450,35 +666,44 @@ async function handleLogin(event) {
       toast("Enter the two-factor code from your authenticator app.", "info");
       return;
     }
+    authEpoch++;
     isAuthenticated = true;
     checkAuthStatus();
-    toggleAuthModal();
-    document.getElementById("password").value = "";
-    const totpInput = document.getElementById("login-totp");
-    if (totpInput) totpInput.value = "";
-    document.getElementById("totp-login-group")?.classList.add("hidden");
+    closeAuthModal();
+    clearSecretFields();
     showSuccessModal("Admin session started.");
     loadDirectory(currentFolderId);
     loadStoragePoolQuota();
   } catch (err) {
+    clearFieldValue("login-totp");
     showSuccessModal(err.message, true);
   }
 }
 
 async function handleLogout() {
   try { await apiFetch(AUTH_URL + "/api/auth/logout", { method: "POST" }); } catch (error) {}
-  isAuthenticated = false;
-  checkAuthStatus();
+  resetAuthedUi();
   showSuccessModal("Logged out successfully.");
-  loadDirectory(currentFolderId);
+  loadDirectory(null);
 }
 
 function closeSettingsModal() {
+  settingsSeq++;
+  clearSecretFields();
+  clearAuditDom();
   closeGlassModal("settings-modal");
 }
 
+// Settings cap precision: the input shows GiB rounded for display, but
+// saving an untouched field must send the exact original bytes back
+// (full-precision GiB string; the backend rounds gib*2^30 to bytes), or
+// every settings save would silently drift the cap by up to ~5 MiB.
+let settingsCapOriginalBytes = null;
+let settingsCapDisplayed = "";
+
 async function openSettingsModal() {
   if (!isAuthenticated) return;
+  const seq = ++settingsSeq;
   try {
     const res = await apiFetch(AUTH_URL + "/api/admin/settings", {
     });
@@ -491,11 +716,14 @@ async function openSettingsModal() {
       throw new Error(err.detail || "Failed to load settings.");
     }
     const data = await res.json();
+    if (seq !== settingsSeq || !isAuthenticated) return;
 
     document.getElementById("setting-root-folder").value = data.root_folder_id || "";
     document.getElementById("setting-primary-account").value = data.primary_download_account || "";
-    const gib = Number(data.account_storage_cap_bytes || 0) / 1073741824;
-    document.getElementById("setting-cap-gib").value = parseFloat(gib.toFixed(2)) || 0;
+    const capBytes = Number(data.account_storage_cap_bytes || 0);
+    settingsCapOriginalBytes = Number.isFinite(capBytes) && capBytes > 0 ? capBytes : 0;
+    settingsCapDisplayed = String(parseFloat((settingsCapOriginalBytes / 1073741824).toFixed(6)) || 0);
+    document.getElementById("setting-cap-gib").value = settingsCapDisplayed;
     document.getElementById("setting-admin-username").value = data.admin_username || "";
     document.getElementById("setting-admin-password").value = "";
     document.getElementById("setting-admin-domain-only").checked = !!data.admin_domain_only;
@@ -511,6 +739,7 @@ async function openSettingsModal() {
 
     openGlassModal("settings-modal");
     setTimeout(() => document.getElementById("setting-root-folder")?.focus(), 30);
+    loadAuditLog();
   } catch (err) {
     toast(err.message || "Failed to load settings.", "error");
   }
@@ -519,10 +748,15 @@ async function openSettingsModal() {
 async function handleSaveSettings(event) {
   event.preventDefault();
   const btn = document.getElementById("settings-submit-btn");
+  const capInput = document.getElementById("setting-cap-gib").value.trim();
   const payload = {
     root_folder_id: document.getElementById("setting-root-folder").value.trim(),
     primary_download_account: document.getElementById("setting-primary-account").value.trim(),
-    account_storage_cap_gib: document.getElementById("setting-cap-gib").value,
+    // Untouched cap field: resend exact bytes at full precision (see
+    // settingsCapOriginalBytes) instead of the rounded display value.
+    account_storage_cap_gib: (settingsCapOriginalBytes !== null && capInput === settingsCapDisplayed)
+      ? String(settingsCapOriginalBytes / 1073741824)
+      : capInput,
     admin_username: document.getElementById("setting-admin-username").value.trim(),
     admin_password: document.getElementById("setting-admin-password").value,
     admin_domain_only: document.getElementById("setting-admin-domain-only").checked ? "true" : "false",
@@ -539,13 +773,7 @@ async function handleSaveSettings(event) {
   }
 
   try {
-    const res = await apiFetch(AUTH_URL + "/api/admin/settings", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify(payload)
-    });
+    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/settings", { method: "POST" }, payload);
     if (res.status === 401) {
       clearExpiredSession();
       throw new Error("Your admin session expired. Sign in again.");
@@ -574,6 +802,51 @@ async function handleSaveSettings(event) {
     if (btn) {
       btn.disabled = false;
       btn.textContent = "Save settings";
+    }
+  }
+}
+
+// Audit log (Settings): newest entries from GET /api/admin/audit, rendered
+// with textContent only — details can contain account emails/file names.
+async function loadAuditLog() {
+  const list = document.getElementById("audit-list");
+  if (!list || !isAuthenticated) return;
+  const seq = ++auditSeq;
+  list.replaceChildren(createArchiveState("Reading audit log"));
+  try {
+    const res = await apiFetch(AUTH_URL + "/api/admin/audit");
+    if (seq !== auditSeq) return;
+    if (res.status === 401) {
+      clearExpiredSession();
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (seq !== auditSeq) return;
+    if (!res.ok) throw new Error(data.detail || "Failed to load the audit log.");
+    const entries = Array.isArray(data.entries) ? data.entries : [];
+    list.replaceChildren();
+    if (entries.length === 0) {
+      list.appendChild(createArchiveState("No audit entries yet"));
+      return;
+    }
+    entries.slice(0, 50).forEach((entry) => {
+      const row = document.createElement("div");
+      row.className = "audit-row";
+      const time = document.createElement("span");
+      time.className = "audit-time";
+      time.textContent = entry.time || "";
+      const event = document.createElement("strong");
+      event.className = "audit-event";
+      event.textContent = entry.event || "";
+      const detail = document.createElement("span");
+      detail.className = "audit-detail";
+      detail.textContent = entry.detail || "";
+      row.append(time, event, detail);
+      list.appendChild(row);
+    });
+  } catch (err) {
+    if (seq === auditSeq) {
+      list.replaceChildren(createArchiveState(err.message || "Failed to load the audit log.", true));
     }
   }
 }
@@ -733,6 +1006,7 @@ function renderDirectory() {
 }
 
 async function loadDirectory(folderId = null) {
+  const seq = ++directorySeq;
   const directoryList = document.getElementById("directory-list");
   const itemCount = document.getElementById("item-count");
   directoryList.replaceChildren(createArchiveState("Reading archive index"));
@@ -749,6 +1023,7 @@ async function loadDirectory(folderId = null) {
     }
     const res = await apiFetch(url);
     const data = await res.json().catch(() => ({}));
+    if (seq !== directorySeq) return; // superseded by navigation/logout
     if (res.status === 401 && isAuthenticated) {
       clearExpiredSession();
       toast("Your admin session expired. Sign in again.", "error");
@@ -776,10 +1051,11 @@ async function loadDirectory(folderId = null) {
     renderDirectory();
     itemCount.textContent = files.length + (files.length === 1 ? " ITEM" : " ITEMS") + (data.truncated ? "+" : "");
   } catch (err) {
+    if (seq !== directorySeq) return;
     directoryList.replaceChildren(createArchiveState(err.message || "Failed to load the archive.", true));
     itemCount.textContent = "LOAD ERROR";
   } finally {
-    directoryList.setAttribute("aria-busy", "false");
+    if (seq === directorySeq) directoryList.setAttribute("aria-busy", "false");
   }
 }
 
@@ -789,12 +1065,20 @@ function handleParentNavigation() {
 }
 
 function formatBytes(bytes, decimals = 2) {
-  if (bytes == null) return "—";
-  if (Number(bytes) === 0) return "0 Bytes";
+  const n = Number(bytes);
+  if (bytes == null || !Number.isFinite(n) || n < 0) return "—";
+  if (n === 0) return "0 Bytes";
   const k = 1024, dm = decimals < 0 ? 0 : decimals;
-  const sizes = ["Bytes", "KB", "MB", "GB", "TB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + " " + sizes[i];
+  const sizes = ["Bytes", "KB", "MB", "GB", "TB", "PB"];
+  const i = Math.min(sizes.length - 1, Math.max(0, Math.floor(Math.log(n) / Math.log(k))));
+  return parseFloat((n / Math.pow(k, i)).toFixed(dm)) + " " + sizes[i];
+}
+
+// finiteNumber coerces API quota fields; non-numeric/NaN becomes 0 so
+// storage math can never render "NaN% used" or a NaN-width progress bar.
+function finiteNumber(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
 // Multi-file / folder upload queue (admin)
@@ -1007,11 +1291,18 @@ function uploadSingleArchiveFile(file, folderId) {
 async function processArchiveUploadQueue() {
   if (archiveUploading) return;
   if (!archiveUploadQueue.length) return;
+  const epoch = authEpoch;
 
   archiveUploading = true;
   updateArchiveQueueStatus();
 
   while (archiveUploadQueue.length) {
+    if (epoch !== authEpoch || !isAuthenticated) {
+      // Signed out mid-queue: drop the rest instead of uploading (or
+      // erroring) under a dead session.
+      archiveUploadQueue.length = 0;
+      break;
+    }
     const item = archiveUploadQueue.shift();
     updateArchiveQueueStatus(item.file.name);
     try {
@@ -1030,6 +1321,12 @@ async function processArchiveUploadQueue() {
   }
 
   archiveUploading = false;
+  if (epoch !== authEpoch) {
+    archiveUploadDone = 0;
+    archiveUploadFailed = 0;
+    document.getElementById("upload-progress-container")?.classList.add("hidden");
+    return;
+  }
   const done = archiveUploadDone;
   const failed = archiveUploadFailed;
   archiveUploadDone = 0;
@@ -1181,6 +1478,7 @@ async function handleRenameSubmit(event) {
 }
 
 function closeMoveModal() {
+  moveSeq++;
   closeGlassModal("move-modal");
   const btn = document.getElementById("move-here-btn");
   if (btn) {
@@ -1199,6 +1497,7 @@ function showMoveModal(file) {
 }
 
 async function loadMoveFolder(folderId) {
+  const seq = ++moveSeq;
   const list = document.getElementById("move-folder-list");
   const title = document.getElementById("move-folder-title");
   const upBtn = document.getElementById("move-up-btn");
@@ -1209,6 +1508,7 @@ async function loadMoveFolder(folderId) {
     if (folderId) url.searchParams.set("folder_id", folderId);
     const res = await apiFetch(url);
     const data = await res.json().catch(() => ({}));
+    if (seq !== moveSeq) return;
     if (res.status === 401) {
       clearExpiredSession();
       throw new Error("Your admin session expired. Sign in again.");
@@ -1247,7 +1547,9 @@ async function loadMoveFolder(folderId) {
       list.appendChild(row);
     });
   } catch (err) {
-    list.replaceChildren(createArchiveState(err.message || "Failed to read folders.", true));
+    if (seq === moveSeq) {
+      list.replaceChildren(createArchiveState(err.message || "Failed to read folders.", true));
+    }
   }
 }
 
@@ -1293,9 +1595,17 @@ async function handleMoveHere() {
   }
 }
 
-function connectGoogleDrive() {
-  apiFetch(AUTH_URL + "/api/auth/google/login", {
-  }).then(res => res.json()).then(data => {
+// connectGoogleDrive starts the OAuth flow. For a reconnect, loginHint is
+// the dead account's email: it is forwarded as ?login_hint= so Google
+// preselects that account instead of whichever one the browser defaults
+// to (connecting the wrong account would not heal the dead grant). The
+// backend must pass it through as the OAuth login_hint parameter.
+function connectGoogleDrive(loginHint) {
+  const url = new URL(AUTH_URL + "/api/auth/google/login");
+  if (typeof loginHint === "string" && loginHint) {
+    url.searchParams.set("login_hint", loginHint);
+  }
+  fetchWithStepUp(url.toString(), {}).then(res => res.json()).then(data => {
     if (data.url) window.open(data.url, "_blank");
     else showSuccessModal("Failed to start Google Drive connection.", true);
   }).catch(() => showSuccessModal("Failed to start Google Drive connection.", true));
@@ -1304,12 +1614,19 @@ function connectGoogleDrive() {
 const WIZARD_STEP_COUNT = 4;
 let wizardStep = 1;
 
+function closeWizardModal() {
+  wizardSeq++;
+  clearFieldValue("wizard-client-secret");
+  closeGlassModal("oauth-wizard-modal");
+}
+
 function suggestedRedirectURI() {
   return window.location.origin + "/api/auth/google/callback";
 }
 
 async function openWizard() {
   if (!isAuthenticated) return;
+  const seq = ++wizardSeq;
   wizardStep = 1;
   renderWizardStep();
 
@@ -1333,6 +1650,7 @@ async function openWizard() {
   try {
     const res = await apiFetch(AUTH_URL + "/api/admin/settings", {
     });
+    if (seq !== wizardSeq) return; // wizard closed/reopened meanwhile
     if (res.ok) {
       const data = await res.json();
       if (data.client_id) document.getElementById("wizard-client-id").value = data.client_id;
@@ -1390,19 +1708,15 @@ async function validateWizardCredentials() {
     redirect_uri: document.getElementById("wizard-redirect-uri").value.trim()
   };
 
+  const seq = wizardSeq;
   btn.disabled = true;
   btn.textContent = "Validating...";
   saveBtn.disabled = true;
   results.replaceChildren(createArchiveState("Checking credentials with Google"));
 
   try {
-    const res = await apiFetch(AUTH_URL + "/api/admin/oauth/validate", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify(payload)
-    });
+    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/oauth/validate", { method: "POST" }, payload);
+    if (seq !== wizardSeq) return;
     if (res.status === 401) {
       clearExpiredSession();
       throw new Error("Your admin session expired. Sign in again.");
@@ -1437,22 +1751,19 @@ async function saveWizardCredentials() {
     redirect_uri: document.getElementById("wizard-redirect-uri").value.trim()
   };
 
+  const seq = wizardSeq;
   btn.disabled = true;
   btn.textContent = "Saving...";
   try {
-    const res = await apiFetch(AUTH_URL + "/api/admin/oauth/credentials", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify(payload)
-    });
+    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/oauth/credentials", { method: "POST" }, payload);
+    if (seq !== wizardSeq) return;
     if (res.status === 401) {
       clearExpiredSession();
       throw new Error("Your admin session expired. Sign in again.");
     }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || "Failed to save credentials.");
+    clearFieldValue("wizard-client-secret");
     toast("Google OAuth credentials saved.");
     goWizardStep(4);
   } catch (err) {
@@ -1507,9 +1818,8 @@ async function removeStorageAccount(email, button) {
   }
 
   try {
-    const res = await apiFetch(AUTH_URL + "/api/storage/accounts/" + encodeURIComponent(email), {
-      method: "DELETE",
-    });
+    const res = await fetchWithStepUp(
+      AUTH_URL + "/api/storage/accounts/" + encodeURIComponent(email), { method: "DELETE" });
     const data = await res.json().catch(() => ({}));
     if (res.status === 401) {
       clearExpiredSession();
@@ -1574,7 +1884,7 @@ function renderAccountHealthBanner(data) {
   btn.type = "button";
   btn.className = "btn btn-compact";
   btn.textContent = "Reconnect";
-  btn.addEventListener("click", connectGoogleDrive);
+  btn.addEventListener("click", () => connectGoogleDrive(dead.length === 1 ? dead[0].email : null));
   banner.append(text, btn);
   banner.classList.remove("hidden");
 }
@@ -1590,7 +1900,12 @@ function renderPoolSummary(data) {
   }
   let used = 0, limit = 0, free = 0;
   rows.forEach((q) => {
-    if (q.limit > 0) { used += q.usage || 0; limit += q.limit; free += Math.max(q.free || 0, 0); }
+    const qLimit = finiteNumber(q.limit);
+    if (qLimit > 0) {
+      used += finiteNumber(q.usage);
+      limit += qLimit;
+      free += finiteNumber(q.free);
+    }
   });
   const pct = limit > 0 ? ((used / limit) * 100).toFixed(1) : "0.0";
   summary.replaceChildren();
@@ -1605,26 +1920,32 @@ function renderPoolSummary(data) {
 }
 
 async function loadStoragePoolQuota() {
+  const seq = ++storageSeq;
   const quotaContainer = document.getElementById("app-quota-container");
   quotaContainer.replaceChildren(createArchiveState("Reading storage pool capacity"));
   try {
     // Requires an admin token — the endpoint is no longer gated by Host alone.
     const res = await apiFetch(AUTH_URL + "/api/storage/status", {
     });
+    if (seq !== storageSeq) return; // superseded, or signed out meanwhile
     if (res.status === 401) {
       clearExpiredSession();
-      throw new Error("Session expired. Please sign in again.");
+      return;
     }
     if (!res.ok) throw new Error("Failed to fetch quota status.");
     const data = await res.json();
+    if (seq !== storageSeq || !isAuthenticated) return;
     quotaContainer.replaceChildren();
     renderAccountHealthBanner(data);
     renderPoolSummary(data);
     if (data.length === 0) { quotaContainer.appendChild(createArchiveState("No active storage pool")); return; }
 
     data.forEach(quota => {
-      const usedPercent = quota.limit > 0 ? ((quota.usage / quota.limit) * 100).toFixed(1) : 0;
-      const parsedPercent = parseFloat(usedPercent);
+      const usage = finiteNumber(quota.usage);
+      const limit = finiteNumber(quota.limit);
+      const free = finiteNumber(quota.free);
+      const parsedPercent = limit > 0 ? Math.min(100, Math.max(0, (usage / limit) * 100)) : 0;
+      const usedPercent = parsedPercent.toFixed(1);
       let progressColor = "var(--success)";
       if (parsedPercent > 90) progressColor = "var(--danger)";
       else if (parsedPercent > 75) progressColor = "var(--warning)";
@@ -1653,7 +1974,7 @@ async function loadStoragePoolQuota() {
         reconnect.className = "btn quota-reconnect-btn";
         reconnect.textContent = "Reconnect";
         reconnect.setAttribute("aria-label", "Reconnect " + quota.email);
-        reconnect.addEventListener("click", connectGoogleDrive);
+        reconnect.addEventListener("click", () => connectGoogleDrive(quota.email));
         header.appendChild(reconnect);
       }
 
@@ -1668,28 +1989,28 @@ async function loadStoragePoolQuota() {
       const info = document.createElement("div");
       info.className = "quota-info";
       const used = document.createElement("span");
-      used.textContent = "Used: " + formatBytes(quota.usage);
-      const limit = document.createElement("span");
-      limit.textContent = "Limit: " + formatBytes(quota.limit);
-      info.append(used, limit);
+      used.textContent = "Used: " + formatBytes(usage);
+      const limitEl = document.createElement("span");
+      limitEl.textContent = "Limit: " + formatBytes(limit);
+      info.append(used, limitEl);
 
       const track = document.createElement("div");
       track.className = "progress-bar-bg";
       const fill = document.createElement("div");
       fill.className = "progress-bar-fill";
-      fill.style.width = Math.min(parsedPercent, 100) + "%";
+      fill.style.width = parsedPercent + "%";
       fill.style.background = progressColor;
       track.appendChild(fill);
 
       const footer = document.createElement("div");
       footer.className = "quota-footer";
-      const free = document.createElement("span");
-      free.textContent = "Free: " + formatBytes(quota.free);
+      const freeEl = document.createElement("span");
+      freeEl.textContent = "Free: " + formatBytes(free);
       const percent = document.createElement("span");
       percent.className = "quota-used-label";
       percent.style.color = progressColor;
       percent.textContent = usedPercent + "% used";
-      footer.append(free, percent);
+      footer.append(freeEl, percent);
       card.append(header, info, track, footer);
 
       const removeButton = card.querySelector(".quota-remove-btn");
@@ -1698,7 +2019,9 @@ async function loadStoragePoolQuota() {
       quotaContainer.appendChild(card);
     });
   } catch (err) {
-    quotaContainer.replaceChildren(createArchiveState("Failed to fetch storage status: " + err.message, true));
+    if (seq === storageSeq) {
+      quotaContainer.replaceChildren(createArchiveState("Failed to fetch storage status: " + err.message, true));
+    }
   }
 }
 
@@ -1751,14 +2074,17 @@ function isPreviewable(file) {
 }
 
 async function previewFile(file) {
+  const seq = ++previewSeq;
   const body = document.getElementById("preview-body");
   document.getElementById("preview-title").textContent = file.name;
   body.replaceChildren(createArchiveState("Loading preview"));
   openGlassModal("preview-modal");
   try {
     const res = await apiFetch(API_URL + file.download_url + "/ticket", { method: "POST" });
+    if (seq !== previewSeq) return; // closed or another preview opened
     if (!res.ok) throw new Error("Failed to authorize preview.");
     const data = await res.json().catch(() => ({}));
+    if (seq !== previewSeq) return;
     if (!data.ticket) throw new Error("Failed to authorize preview.");
     const url = new URL(BACKEND_URL + file.download_url);
     url.searchParams.set("ticket", data.ticket);
@@ -1783,19 +2109,33 @@ async function previewFile(file) {
       el.src = url;
     } else {
       const textRes = await apiFetch(url);
+      if (seq !== previewSeq) return;
       if (!textRes.ok) throw new Error("Failed to load preview.");
       el = document.createElement("pre");
       el.textContent = (await textRes.text()).slice(0, 200000);
     }
+    if (seq !== previewSeq) return;
     el.className = "preview-media";
     body.replaceChildren(el);
   } catch (err) {
-    body.replaceChildren(createArchiveState(err.message || "Preview failed.", true));
+    if (seq === previewSeq) {
+      body.replaceChildren(createArchiveState(err.message || "Preview failed.", true));
+    }
   }
 }
 
 
 function closePreview() {
+  previewSeq++;
+  // Stop playback and release the stream: hiding the modal alone would
+  // keep audio/video playing (and downloading) behind the panel.
+  document.querySelectorAll("#preview-body video, #preview-body audio").forEach((media) => {
+    try {
+      media.pause();
+      media.removeAttribute("src");
+      media.load();
+    } catch (error) { /* already detached */ }
+  });
   closeGlassModal("preview-modal");
   document.getElementById("preview-body")?.replaceChildren();
 }
@@ -1813,17 +2153,14 @@ async function handleRevokeSessions() {
   });
   if (!ok) return;
   try {
-    const res = await apiFetch(AUTH_URL + "/api/auth/revoke-sessions", { method: "POST" });
+    const res = await fetchWithStepUp(AUTH_URL + "/api/auth/revoke-sessions", { method: "POST" }, {});
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       throw new Error(data.detail || "Failed to revoke sessions.");
     }
-    closeSettingsModal();
-    isAuthenticated = false;
-    checkAuthStatus();
-    renderAccountHealthBanner([]);
+    resetAuthedUi();
     toast("All sessions revoked. Sign in again.");
-    loadDirectory(currentFolderId);
+    loadDirectory(null);
   } catch (err) {
     toast(err.message || "Failed to revoke sessions.", "error");
   }
@@ -1843,7 +2180,7 @@ function renderTOTPSettings(enabled) {
 
 async function handleTOTPSetup() {
   try {
-    const res = await apiFetch(AUTH_URL + "/api/admin/totp/setup", { method: "POST" });
+    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/totp/setup", { method: "POST" }, {});
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || "Failed to start two-factor setup.");
     pendingTOTPSecret = data.secret;
@@ -1863,15 +2200,11 @@ async function handleTOTPEnable() {
     return;
   }
   try {
-    const res = await apiFetch(AUTH_URL + "/api/admin/totp/enable", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ secret: pendingTOTPSecret, code })
-    });
+    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/totp/enable",
+      { method: "POST" }, { secret: pendingTOTPSecret, code });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || "Failed to enable two-factor authentication.");
-    pendingTOTPSecret = null;
-    document.getElementById("totp-enable-code").value = "";
+    clearTOTPSecretDom();
     renderTOTPSettings(true);
     toast("Two-factor authentication enabled.");
   } catch (err) {
@@ -1888,14 +2221,10 @@ async function handleTOTPDisable() {
   // A 6-digit numeric proof is treated as a code, anything else as password.
   const payload = /^\d{6}$/.test(proof.trim()) ? { code: proof.trim() } : { password: proof };
   try {
-    const res = await apiFetch(AUTH_URL + "/api/admin/totp/disable", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    });
+    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/totp/disable", { method: "POST" }, payload);
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || "Failed to disable two-factor authentication.");
-    document.getElementById("totp-disable-proof").value = "";
+    clearFieldValue("totp-disable-proof");
     renderTOTPSettings(false);
     toast("Two-factor authentication disabled.");
   } catch (err) {
@@ -1905,7 +2234,7 @@ async function handleTOTPDisable() {
 
 async function handleBackupExport() {
   try {
-    const res = await apiFetch(AUTH_URL + "/api/admin/backup");
+    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/backup", {});
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       throw new Error(data.detail || "Failed to export backup.");
@@ -1941,17 +2270,18 @@ async function handleBackupImport() {
   }
   try {
     const text = await file.text();
-    const res = await apiFetch(AUTH_URL + "/api/admin/backup", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: text
-    });
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch (error) { /* backend reports it */ }
+    const res = (parsed && typeof parsed === "object")
+      ? await fetchWithStepUp(AUTH_URL + "/api/admin/backup", { method: "POST" }, parsed)
+      : await fetchWithStepUp(AUTH_URL + "/api/admin/backup", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: text
+        });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || "Failed to import backup.");
-    closeSettingsModal();
-    isAuthenticated = false;
-    checkAuthStatus();
-    renderAccountHealthBanner([]);
+    resetAuthedUi();
     toast(data.message || "Backup restored. Sign in again.");
     loadDirectory(null);
   } catch (err) {

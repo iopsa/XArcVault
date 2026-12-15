@@ -7,8 +7,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"xarchive/internal/app/config"
+	"xarchive/internal/app/crypto"
 	"xarchive/internal/app/drive"
 )
 
@@ -36,10 +38,23 @@ func TestHealth(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("got %d, want 200", rec.Code)
 	}
-	// Empty pool + configured root = degraded, and the body says so.
+	// Unauthenticated health is minimal: no account counts leaked.
+	if strings.Contains(rec.Body.String(), `"accounts"`) ||
+		!strings.Contains(rec.Body.String(), `"status":"ok"`) {
+		t.Fatalf("unexpected unauthenticated body: %s", rec.Body.String())
+	}
+	// Authenticated health is detailed: empty pool = degraded.
+	token, err := crypto.SignAdmin(cfg.SecretKey(), time.Hour, cfg.SessionVersion())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "/api/health", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	Health(cfg, drive.NewPool(cfg)).ServeHTTP(rec, req)
 	if !strings.Contains(rec.Body.String(), `"degraded"`) ||
 		!strings.Contains(rec.Body.String(), `"accounts":0`) {
-		t.Fatalf("unexpected body: %s", rec.Body.String())
+		t.Fatalf("unexpected authenticated body: %s", rec.Body.String())
 	}
 }
 

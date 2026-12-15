@@ -31,6 +31,13 @@ func auditPath(cfg *config.Config) string {
 	return filepath.Join(cfg.CredentialsDir(), "audit.log")
 }
 
+// Caps for audit fields: details often embed a client-supplied username or
+// filename, which must not bloat (or log-inject into) the audit file.
+const (
+	auditMaxEventRunes  = 64
+	auditMaxDetailRunes = 512
+)
+
 func auditLog(cfg *config.Config, event, detail string) {
 	auditMu.Lock()
 	defer auditMu.Unlock()
@@ -39,8 +46,8 @@ func auditLog(cfg *config.Config, event, detail string) {
 	}
 	line, err := json.Marshal(auditEntry{
 		Time:   time.Now().UTC().Format(time.RFC3339),
-		Event:  event,
-		Detail: detail,
+		Event:  truncateRunes(stripControl(event), auditMaxEventRunes),
+		Detail: truncateRunes(stripControl(detail), auditMaxDetailRunes),
 	})
 	if err != nil {
 		return

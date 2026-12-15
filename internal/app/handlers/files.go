@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"log"
 	"net/http"
 
 	"xarchive/internal/app/config"
@@ -72,14 +73,13 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		// The folder must be inside the archive subtree.
-		allowed, err := isWithinArchiveRootChecked(r.Context(), pool, client, target, pool.PrimaryEmail())
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "Failed to verify the folder: "+err.Error())
-			return
-		}
-		if !allowed {
-			writeErr(w, http.StatusForbidden, "Folder is outside the archive.")
+		// The folder must be inside the archive subtree, not trashed, and
+		// actually a folder.
+		if status, detail, ok := checkDestFolder(r.Context(), cfg, pool, client, target, pool.PrimaryEmail()); !ok {
+			if status == http.StatusForbidden {
+				detail = "Folder is outside the archive."
+			}
+			writeErr(w, status, detail)
 			return
 		}
 
@@ -103,7 +103,8 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			res, err := call.Do()
 			if err != nil {
 				pool.HandleAuthError(pool.PrimaryEmail(), err)
-				writeErr(w, http.StatusInternalServerError, "Failed to load files: "+err.Error())
+				log.Printf("Failed to list folder %s: %v", target, err)
+				writeErr(w, http.StatusInternalServerError, "Failed to load files.")
 				return
 			}
 			for _, f := range res.Files {
@@ -129,7 +130,7 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 // toFileItem mirrors the map in the original implementation.
 func toFileItem(f *gdrive.File) fileItem {
-	isFolder := f.MimeType == "application/vnd.google-apps.folder"
+	isFolder := f.MimeType == drive.FolderMimeType
 	item := fileItem{
 		ID:       f.Id,
 		Name:     f.Name,

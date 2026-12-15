@@ -2,8 +2,10 @@ package handlers
 
 import (
 	"context"
+	"crypto/subtle"
 	"net/http"
 	"strings"
+	"time"
 
 	"xarchive/internal/app/config"
 	"xarchive/internal/app/drive"
@@ -13,49 +15,63 @@ import (
 )
 
 // OAuthCallback mirrors GET /api/auth/google/callback:
-// state/cookie CSRF check, code exchange, email lookup, persist tokens,
-// reload pool, respond the nonce-CSP HTML page.
+// admin-session check, signed state/cookie CSRF check, code exchange,
+// granted-scope verification, email lookup, persist tokens, reload
+// pool, respond the nonce-CSP HTML page. The route is not wrapped in
+// RequireAuth (Google redirects here), so the handler verifies the
+// admin session itself: without it, anyone holding a Google auth code
+// plus planted state/verifier cookies could inject their Drive account
+// into the pool through the admin's browser.
 func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sessionToken, ok := adminSessionToken(cfg, r)
+		if !ok {
+			htmlError(w, http.StatusUnauthorized,
+				"Sign in to the admin panel first, then connect the Drive account again.")
+			return
+		}
+		if errParam := r.URL.Query().Get("error"); errParam != "" {
+			renderOauthPage(w, false, escapeHTML("Google authorization was not completed ("+errParam+")."), "*")
+			return
+		}
 		code := r.URL.Query().Get("code")
 		if code == "" {
 			htmlError(w, http.StatusBadRequest, "Google authorization code was not found.")
 			return
 		}
 
-		// CSRF: state must match the oauth_state cookie set by /login.
-		cookieState := ""
-		cookieVerifier := ""
+		// CSRF: state must match the signed oauth_state cookie set by
+		// /login, and both cookies must carry a valid MAC bound to
+		// this admin session. The verifier is needed to check the
+		// state MAC and vice versa, so split both first, then verify.
+		signedState := ""
+		signedVerifier := ""
 		for _, c := range r.Cookies() {
 			switch c.Name {
 			case "oauth_state":
-				cookieState = c.Value
+				signedState = c.Value
 			case "oauth_verifier":
-				cookieVerifier = c.Value
+				signedVerifier = c.Value
 			}
 		}
+		rawVerifier, _, _ := strings.Cut(signedVerifier, ".")
+		cookieState, stateOK := verifyOAuthCookie(cfg, sessionToken, "state", signedState, rawVerifier)
+		cookieVerifier, verifierOK := verifyOAuthCookie(cfg, sessionToken, "verifier", signedVerifier, cookieState)
 		state := r.URL.Query().Get("state")
-		if state == "" || cookieState == "" || state != cookieState {
+		if !stateOK || !verifierOK || state == "" ||
+			subtle.ConstantTimeCompare([]byte(state), []byte(cookieState)) != 1 {
 			htmlError(w, http.StatusBadRequest, "OAuth security verification failed.")
 			return
 		}
-		if cookieVerifier == "" {
-			htmlError(w, http.StatusBadRequest, "OAuth PKCE verification failed.")
-			return
-		}
-		cbHost := hostHeader(r)
-		cbDomain := ""
-		if strings.HasSuffix(cbHost, "."+cfg.AppDomain()) {
-			cbDomain = "." + cfg.AppDomain()
-		}
 		http.SetCookie(w, &http.Cookie{
-			Name: "oauth_state", Value: "", Path: "/", Domain: cbDomain, MaxAge: -1,
+			Name: "oauth_state", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode,
 		})
 		http.SetCookie(w, &http.Cookie{
-			Name: "oauth_verifier", Value: "", Path: "/", Domain: cbDomain, MaxAge: -1,
+			Name: "oauth_verifier", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode,
 		})
 
-		ctx := context.WithoutCancel(r.Context())
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 60*time.Second)
+		defer cancel()
 		conf := &oauth2.Config{
 			ClientID:     cfg.ClientID(),
 			ClientSecret: cfg.ClientSecret(),
@@ -68,12 +84,20 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
+		// The granted scope must actually include full Drive access; a
+		// consent downgrade (or a token minted for another scope) must
+		// not enter the pool. Missing scope information fails closed.
+		scopes := oauthGrantedScopes(tokens)
+		if !containsScope(scopes, driveScope) {
+			renderOauthPage(w, false, escapeHTML("Google did not grant the required Drive scope. Nothing was saved; connect again and approve Drive access."), "*")
+			return
+		}
 		if tokens.RefreshToken == "" {
 			renderOauthPage(w, false, escapeHTML("Google did not return a refresh token. Remove XArchive from your Google account permissions and connect again."), "*")
 			return
 		}
 		email := ""
-		var tokenSource = conf.TokenSource(ctx, tokens)
+		var tokenSource = conf.TokenSource(context.Background(), tokens)
 		svc, err := newDriveService(ctx, tokenSource)
 		if err == nil {
 			about, aerr := svc.About.Get().Fields("user(emailAddress)").Do()
@@ -88,6 +112,7 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
+		email = strings.ToLower(strings.TrimSpace(email))
 		clientID := cfg.ClientID()
 		clientSecret := cfg.ClientSecret()
 		rec := drive.TokenRecord{
@@ -96,9 +121,16 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 			TokenURI:     "https://oauth2.googleapis.com/token",
 			ClientID:     clientID,
 			ClientSecret: clientSecret,
-			Scopes:       []string{oauthScopeString(tokens)},
+			Scopes:       scopes,
 		}
 		if err := pool.MutateTokens(func(data map[string]drive.TokenRecord) error {
+			// One canonical lowercase key per account: drop any
+			// case-variant duplicate from older stores.
+			for key := range data {
+				if key != email && strings.EqualFold(key, email) {
+					delete(data, key)
+				}
+			}
 			data[email] = rec
 			return nil
 		}); err != nil {
@@ -110,6 +142,9 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 			renderOauthPage(w, false, escapeHTML(err.Error()), "*")
 			return
 		}
+		// A reconnected account starts with a clean health slate; Load
+		// otherwise preserves the old dead-grant mark.
+		pool.ClearHealth(email)
 		renderOauthPage(w, true, "", "")
 	})
 }
@@ -165,10 +200,21 @@ window.setTimeout(function () { window.close(); }, 700);
 </main></body></html>`))
 }
 
-// oauthScopeString mirrors tokens.scope.split(' ') in the original Node version.
-func oauthScopeString(tokens *oauth2.Token) string {
-	if s, ok := tokens.Extra("scope").(string); ok {
-		return s
+// oauthGrantedScopes splits the token response's scope field. Absent
+// or non-string scope yields nil (fail closed at the caller).
+func oauthGrantedScopes(tokens *oauth2.Token) []string {
+	s, ok := tokens.Extra("scope").(string)
+	if !ok {
+		return nil
 	}
-	return driveScope
+	return strings.Fields(s)
+}
+
+func containsScope(scopes []string, want string) bool {
+	for _, s := range scopes {
+		if s == want {
+			return true
+		}
+	}
+	return false
 }

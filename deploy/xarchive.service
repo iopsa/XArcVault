@@ -4,48 +4,67 @@ After=network.target
 
 [Service]
 Type=simple
-# Dedicated unprivileged user. Create it and hand over the install dir:
+# Dedicated unprivileged user. Create it once:
 #   useradd --system --home /opt/xarchive --shell /usr/sbin/nologin xarchive
-#   chown -R xarchive:xarchive /opt/xarchive
+# The install dir (/opt/xarchive: binary + static/) stays READ-ONLY for
+# the service. All writable state — oauth_config.json and credentials/ —
+# lives in the systemd state directory /var/lib/xarchive, which is the
+# only path in ReadWritePaths. Existing installs: move the state over
+# before enabling this unit, e.g.
+#   install -d -o xarchive -g xarchive -m 0700 /var/lib/xarchive
+#   mv /opt/xarchive/oauth_config.json /opt/xarchive/credentials /var/lib/xarchive/
+#   chown -R xarchive:xarchive /var/lib/xarchive
 User=xarchive
 Group=xarchive
 UMask=0077
-# WorkingDirectory, BASE_DIR, CONFIG_PATH, CREDENTIALS_DIR: sesuaikan dengan
-# lokasi instalasi Anda (standar: semua di /opt/xarchive).
 WorkingDirectory=/opt/xarchive
 ExecStart=/opt/xarchive/xarchive
 Restart=on-failure
 RestartSec=3
+StateDirectory=xarchive
+StateDirectoryMode=0700
 
-# Batas sumber daya untuk VPS spek minimum.
+# Resource limits for minimum-spec VPS hosts.
 MemoryMax=256M
 CPUQuota=50%
 TasksMax=256
+LimitNOFILE=4096
 
-# Keamanan
+# Sandboxing. ProtectSystem=strict makes the whole filesystem read-only
+# except the API dirs and ReadWritePaths below; upload staging uses the
+# private /tmp.
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ReadWritePaths=/opt/xarchive
+ReadWritePaths=/var/lib/xarchive
 RestrictSUIDSGID=yes
 ProtectHome=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectClock=yes
 RestrictNamespaces=yes
 LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
-# PORT: port listen (loopback saja, di depan nginx/tunnel).
-# APP_DOMAIN: domain induk — admin panel & API boleh di apex maupun subdomain.
-# ADMIN_DOMAIN_ONLY: 1 = admin panel hanya bisa lewat domain (localhost/IP diblokir).
-# BACKEND_URL: opsional, host nginx proxy untuk upload/unduh (kosong = origin halaman).
+# PORT: listen port (loopback only, behind nginx/tunnel — the proxy must
+# connect from loopback for X-Forwarded-For/Proto to be trusted).
+# APP_DOMAIN: parent domain — the panel/API may be served from the apex
+# or any subdomain, but credentialed CORS trusts only the exact origins
+# https://<APP_DOMAIN>, https://api.<APP_DOMAIN>[:8065], the configured
+# BACKEND_URL/AUTH_URL origins, and loopback at PORT.
+# ADMIN_DOMAIN_ONLY: 1 = panel only via the domain (loopback blocked).
+# BACKEND_URL/AUTH_URL: optional exact origins for upload/download and
+# login/API (empty = the page origin; single-origin is recommended).
 Environment=PORT=3098
 Environment=APP_DOMAIN=example.com
 Environment=ADMIN_DOMAIN_ONLY=0
 Environment=BASE_DIR=/opt/xarchive
-Environment=CONFIG_PATH=/opt/xarchive/oauth_config.json
-Environment=CREDENTIALS_DIR=/opt/xarchive/credentials
+Environment=CONFIG_PATH=/var/lib/xarchive/oauth_config.json
+Environment=CREDENTIALS_DIR=/var/lib/xarchive/credentials
 
 [Install]
 WantedBy=multi-user.target

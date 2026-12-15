@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"log"
 	"net/http"
 	"time"
 
@@ -17,9 +18,14 @@ func DownloadTicket(cfg *config.Config) http.Handler {
 			writeErr(w, http.StatusBadRequest, "Invalid file_id.")
 			return
 		}
+		if fileID == cfg.RootFolderID() {
+			writeErr(w, http.StatusForbidden, "The archive root folder cannot be downloaded.")
+			return
+		}
 		ticket, err := crypto.SignDownloadTicket(cfg.SecretKey(), fileID, 60*time.Second)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			log.Printf("Failed to sign download ticket: %v", err)
+			writeErr(w, http.StatusInternalServerError, "Failed to create the download ticket.")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"ticket": ticket})

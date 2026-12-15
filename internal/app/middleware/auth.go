@@ -43,6 +43,19 @@ func isAdminClaims(cfg *config.Config, claims *crypto.Claims) bool {
 		claims.SessionVersion == cfg.SessionVersion()
 }
 
+// IsAdminRequest reports whether the request carries a valid full admin
+// session (cookie or Bearer), without writing a response. It lets
+// otherwise-public endpoints (e.g. /api/health) disclose detail only to
+// the signed-in admin. Download tickets do not count.
+func IsAdminRequest(cfg *config.Config, r *http.Request) bool {
+	token := sessionToken(r)
+	if token == "" {
+		return false
+	}
+	claims, err := crypto.Verify(cfg.SecretKey(), token)
+	return err == nil && isAdminClaims(cfg, claims)
+}
+
 // RequireAuth gates admin endpoints on a full admin session JWT (cookie or
 // Bearer). Scoped tokens (download tickets) are rejected.
 func RequireAuth(cfg *config.Config) func(http.Handler) http.Handler {
