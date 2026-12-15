@@ -1807,6 +1807,20 @@ func (c *Config) ensureSecrets() error {
 	}
 
 	changed := false
+	if c.adminPasswordHash == "" {
+		// Fresh install: default admin password so the panel is
+		// reachable immediately; the operator must change it.
+		hash, herr := crypto.HashPassword("ChangeMe")
+		if herr != nil {
+			return herr
+		}
+		c.adminPasswordHash = hash
+		if rawKeyErr == nil {
+			raw["admin_password_hash"] = hash
+			changed = true
+		}
+		c.warnf("no admin password was set; default password \"ChangeMe\" applied — change it immediately in Settings or with set-password")
+	}
 	if mintedSecret {
 		raw["secret_key"] = c.secretKey
 		changed = true

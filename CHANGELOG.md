@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- Fresh installs now start with the default admin password
+  `ChangeMe` (username `admin`) when no password hash is set, so
+  the panel is reachable immediately; a startup warning is logged
+  and the password must be changed right away. Existing installs
+  are untouched.
+
 ## v1.4.1 — 2026-12-15
 
 ### Fixed

@@ -74,11 +74,12 @@ cd XArchive
 go build -o xarchive .
 
 cp oauth_config.example.json oauth_config.json
-./xarchive set-password
 APP_DOMAIN=example.com ./xarchive
 ```
 
-Then open `http://localhost:3098` and log in. The app binds to
+Then open `http://localhost:3098` and log in as `admin` with the
+default password `ChangeMe` — change it immediately in Settings
+(or beforehand with `./xarchive set-password`). The app binds to
 `127.0.0.1:3098` by default, so for remote access put it behind your HTTPS
 setup of choice and point your domain at it. Any host under `APP_DOMAIN`
 (the apex or any subdomain) may serve the panel same-origin; other hosts
