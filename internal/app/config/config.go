@@ -1,4 +1,4 @@
-// Package config mirrors the config loading from server.js (lines 15-133).
+// Package config mirrors the config loading from the original Node version (lines 15-133).
 package config
 
 import (
@@ -14,7 +14,7 @@ import (
 	"xarchive/internal/app/crypto"
 )
 
-// Config holds the entire runtime configuration, mirroring server.js state.
+// Config holds the entire runtime configuration, mirroring the original Node version state.
 // Fields mutable through the admin settings panel are guarded by mu.
 type Config struct {
 	mu *sync.RWMutex
@@ -183,8 +183,8 @@ func (c *Config) loadConfigFile() error {
 		c.adminDomainOnly = parseBoolLoose(v)
 	}
 
-	// Cap storage per-akun: env menang atas config; 0 = tanpa batas.
-	// Default (tidak configured di env atau config): 13 GiB — mirip server.js.
+	// Cap storage per-akun: env menang atas config; 0 = unlimited.
+	// Default (tidak configured di env atau config): 13 GiB — mirip the original Node version.
 	if v, ok := getInt64("account_storage_cap_bytes"); ok {
 		if v >= 0 {
 			c.accountStorageCapBytes = v
@@ -202,8 +202,8 @@ func (c *Config) loadConfigFile() error {
 		c.capConfigured = true
 	}
 
-	// MAX_UPLOAD_BYTES: server.js memakai `parseInt(env) || 16GiB`, jadi env 0
-	// jatuh ke default. 0 bukan "tanpa batas" di mari untuk parity.
+	// MAX_UPLOAD_BYTES: the original Node version memakai `parseInt(env) || 16GiB`, jadi env 0
+	// jatuh ke default. 0 bukan "unlimited" di mari untuk parity.
 	if v := os.Getenv("MAX_UPLOAD_BYTES"); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
 			c.maxUploadBytes = n
@@ -225,16 +225,16 @@ func (c *Config) loadConfigFile() error {
 
 	fmt.Printf("Konfigurasi dimuat. Root Folder ID: %s\n", c.rootFolderID)
 	if c.accountStorageCapBytes > 0 {
-		fmt.Printf("Batas penyimpanan per akun aktif: %s (akun berhenti dipilih untuk upload setelah mencapai batas ini).\n", formatBytes(c.accountStorageCapBytes))
+		fmt.Printf("Per-account storage cap active: %s (accounts stop being picked for uploads at this cap).\n", formatBytes(c.accountStorageCapBytes))
 	} else {
-		fmt.Println("Batas penyimpanan per akun: nonaktif (memakai kuota asli tiap akun).")
+		fmt.Println("Per-account storage cap: off (using each account's real quota).")
 	}
 	return nil
 }
 
 // ensureSecrets writes a fresh SECRET_KEY and TOKEN_ENCRYPTION_KEY to
 // oauth_config.json when either is missing (same survive-restart semantics as
-// server.js lines 105-122). Atomic via temp-file rename, file stays 0600.
+// the original Node version lines 105-122). Atomic via temp-file rename, file stays 0600.
 // The token key encrypts the OAuth tokens in oauth_tokens.json; losing it
 // makes those tokens undecryptable, so it is persisted alongside secret_key.
 func (c *Config) ensureSecrets() error {
@@ -312,7 +312,7 @@ func (c *Config) ensureSecrets() error {
 		return err
 	}
 	if !secretOK || !tokenOK {
-		fmt.Println("SECRET_KEY baru berhasil dibuat secara otomatis demi keamanan token JWT.")
+		fmt.Println("A new SECRET_KEY was generated automatically for JWT security.")
 		fmt.Println("Token encryption key dibuat untuk enkripsi token OAuth di oauth_tokens.json.")
 	}
 	return nil
@@ -328,10 +328,10 @@ func (c *Config) secretKeyForEncryption() string {
 	return c.secretKey
 }
 
-// formatBytes mirrors server.js formatBytesServer (binary units, 1 decimal).
+// formatBytes implements formatBytesServer (binary units, 1 decimal).
 func formatBytes(n int64) string {
 	if n <= 0 {
-		return "tanpa batas"
+		return "unlimited"
 	}
 	units := []string{"B", "KB", "MB", "GB", "TB"}
 	var f float64 = float64(n)
@@ -548,7 +548,7 @@ func (c *Config) persistLocked() error {
 	switch {
 	case err == nil:
 		if uerr := json.Unmarshal(data, &raw); uerr != nil {
-			return fmt.Errorf("gagal membaca oauth_config.json yang ada: %w", uerr)
+			return fmt.Errorf("reading the existing oauth_config.json: %w", uerr)
 		}
 		// Best-effort backup of the pre-change file.
 		_ = os.WriteFile(c.path+".bak", data, 0o600)
@@ -558,12 +558,12 @@ func (c *Config) persistLocked() error {
 			raw["secret_key"] = c.secretKey
 		}
 	default:
-		return fmt.Errorf("gagal membaca oauth_config.json: %w", err)
+		return fmt.Errorf("reading oauth_config.json: %w", err)
 	}
 
 	encSecret, err := c.encryptedSecretLocked(c.clientSecret)
 	if err != nil {
-		return fmt.Errorf("gagal mengenkripsi client_secret: %w", err)
+		return fmt.Errorf("encrypting client_secret: %w", err)
 	}
 	raw["root_folder_id"] = c.rootFolderID
 	raw["primary_download_account"] = c.primaryDownloadAccount

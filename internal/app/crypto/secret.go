@@ -22,7 +22,7 @@ const EncPrefix = "enc:v1:"
 // fresh install and an upgraded one both work without extra configuration.
 func NewSecretAEAD(key string) (cipher.AEAD, error) {
 	if key == "" {
-		return nil, errors.New("kunci enkripsi belum dikonfigurasi")
+		return nil, errors.New("encryption key is not configured")
 	}
 	sum := sha256.Sum256([]byte(key))
 	block, err := aes.NewCipher(sum[:])

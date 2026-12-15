@@ -15,7 +15,7 @@ import (
 	"xarchive/internal/app/crypto"
 )
 
-// Login mirrors POST /api/auth/login (server.js:725-747): host gate,
+// Login mirrors POST /api/auth/login: host gate,
 // bcrypt compare, 120m JWT. Failure responds 400 after a 1500ms delay.
 func Login(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -44,10 +44,13 @@ func Login(cfg *config.Config) http.Handler {
 				writeErr(w, http.StatusInternalServerError, err.Error())
 				return
 			}
+			auditLog(cfg, "login", username)
+			setSessionCookie(cfg, w, r, token, 120*60)
 			writeJSON(w, http.StatusOK, loginResponse{AccessToken: token, TokenType: "bearer"})
 			return
 		}
 
+		auditLog(cfg, "login_failed", username)
 		time.Sleep(1500 * time.Millisecond)
 		writeErr(w, http.StatusBadRequest, "The username or password is incorrect.")
 	})
@@ -58,7 +61,7 @@ type loginResponse struct {
 	TokenType   string `json:"token_type"`
 }
 
-// parseTextBody mirrors parseTextFields (server.js:372-402) plus the Express
+// parseTextBody mirrors parseTextFields plus the Express
 // json/urlencoded parsers: JSON, x-www-form-urlencoded and multipart are all
 // accepted; multipart file parts are drained, never stored.
 func parseTextBody(cfg *config.Config, w http.ResponseWriter, r *http.Request) (map[string]string, bool) {
@@ -69,7 +72,7 @@ func parseTextBody(cfg *config.Config, w http.ResponseWriter, r *http.Request) (
 	case strings.HasPrefix(mt, "multipart/form-data"):
 		mr, err := r.MultipartReader()
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, "Form tidak valid.")
+			writeErr(w, http.StatusBadRequest, "Invalid form.")
 			return nil, false
 		}
 		fields := 0
@@ -79,24 +82,24 @@ func parseTextBody(cfg *config.Config, w http.ResponseWriter, r *http.Request) (
 				break
 			}
 			if err != nil {
-				writeErr(w, http.StatusBadRequest, "Gagal membaca form.")
+				writeErr(w, http.StatusBadRequest, "Failed to read the form.")
 				return nil, false
 			}
 			if part.FileName() == "" {
 				fields++
 				if fields > 20 {
 					part.Close()
-					writeErr(w, http.StatusBadRequest, "Gagal membaca form.")
+					writeErr(w, http.StatusBadRequest, "Failed to read the form.")
 					return nil, false
 				}
 				val, err := io.ReadAll(io.LimitReader(part, 4096+1))
 				part.Close()
 				if err != nil {
-					writeErr(w, http.StatusBadRequest, "Gagal membaca form.")
+					writeErr(w, http.StatusBadRequest, "Failed to read the form.")
 					return nil, false
 				}
 				if len(val) > 4096 {
-					writeErr(w, http.StatusBadRequest, "Gagal membaca form.")
+					writeErr(w, http.StatusBadRequest, "Failed to read the form.")
 					return nil, false
 				}
 				if name := part.FormName(); name != "" {
@@ -142,4 +145,47 @@ func parseTextBody(cfg *config.Config, w http.ResponseWriter, r *http.Request) (
 		}
 	}
 	return out, true
+}
+
+// setSessionCookie writes the admin session as an HttpOnly cookie so the
+// panel JavaScript never handles the token. Secure is set on HTTPS requests
+// (direct or via a trusted reverse proxy header); plain localhost stays
+// usable for development. The cookie is scoped to the app domain when the
+// request host is under it, so panel/API subdomains share the session.
+func setSessionCookie(cfg *config.Config, w http.ResponseWriter, r *http.Request, value string, maxAge int) {
+	host := hostHeader(r)
+	domain := ""
+	if host == cfg.AppDomain() || strings.HasSuffix(host, "."+cfg.AppDomain()) {
+		domain = "." + cfg.AppDomain()
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     "xarchive_session",
+		Value:    value,
+		Path:     "/",
+		Domain:   domain,
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+	})
+}
+
+// Logout clears the session cookie. Idempotent and unauthenticated: clearing
+// a cookie needs no proof, and the JWT itself expires on its own schedule.
+func Logout(cfg *config.Config) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setSessionCookie(cfg, w, r, "", -1)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+}
+
+// Me reports the current session so the panel can render its signed-in state
+// without ever seeing the token. Route attaches RequireAuth.
+func Me(cfg *config.Config) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"authenticated": true,
+			"username":      cfg.AdminUsername(),
+		})
+	})
 }

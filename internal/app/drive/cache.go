@@ -7,7 +7,7 @@ import (
 	gdrive "google.golang.org/api/drive/v3"
 )
 
-// --- ancestry cache (mirrors server.js lines 469-487) ---
+// --- ancestry cache (implements lines 469-487) ---
 
 func (p *Pool) ancestryGet(id string) (bool, bool) {
 	p.ancestryMu.Lock()
@@ -26,7 +26,7 @@ func (p *Pool) ancestryGet(id string) (bool, bool) {
 func (p *Pool) ancestrySet(id string, allowed bool) {
 	p.ancestryMu.Lock()
 	defer p.ancestryMu.Unlock()
-	// Random outside IDs must not balloon the cache (parity with server.js).
+	// Random outside IDs must not balloon the cache (compatibility).
 	if len(p.ancestry) > ancestryMaxSize {
 		p.ancestry = make(map[string]ancestryEntry)
 	}
@@ -46,7 +46,7 @@ func (p *Pool) MarkInArchive(id string) {
 	p.ancestrySet(id, true)
 }
 
-// --- parents metadata cache ( Improvement over server.js: one files.get for
+// --- parents metadata cache ( Improvement over the original Node version: one files.get for
 // both ancestry walk and metadata reuse) ---
 
 func (p *Pool) metaGet(id string) ([]string, bool) {
@@ -119,9 +119,9 @@ func (p *Pool) cachedParents(ctx context.Context, svc *gdrive.Service, id, email
 	return f.Parents, nil
 }
 
-// IsWithinArchiveRoot mirrors isWithinArchiveRoot() server.js:490-536,
+// IsWithinArchiveRoot mirrors isWithinArchiveRoot() the original implementation,
 // honoring the subtree constraint with a TTL cache. Google errors are treated
-// as "outside the archive", exactly like the catch fallback in server.js.
+// as "outside the archive", exactly like the catch fallback in the original Node version.
 func (p *Pool) IsWithinArchiveRoot(ctx context.Context, svc *gdrive.Service, id, email string) bool {
 	root := p.cfg.RootFolderID()
 	if !isValidDriveIDLocal(id) || len(id) > 256 {

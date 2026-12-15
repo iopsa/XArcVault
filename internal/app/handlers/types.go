@@ -1,4 +1,4 @@
-// Package handlers implements the HTTP endpoints mirroring server.js:
+// Package handlers implements the HTTP endpoints mirroring the original Node version:
 // login (725-747), OAuth (750-865), storage (871-914), files (917-1042),
 // download (1091-1248) and upload (1250-1436).
 package handlers
@@ -18,26 +18,26 @@ import (
 )
 
 var (
-	driveIDRe     = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)       // server.js isValidDriveId
-	emailRe       = regexp.MustCompile(`^[^\s@]+@[^\s@]+$`)      // server.js /api/storage/accounts
-	rangeRe       = regexp.MustCompile(`^bytes=(\d*)-(\d*)$`)    // server.js parseRange
+	driveIDRe     = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)       // the original Node version isValidDriveId
+	emailRe       = regexp.MustCompile(`^[^\s@]+@[^\s@]+$`)      // the original Node version /api/storage/accounts
+	rangeRe       = regexp.MustCompile(`^bytes=(\d*)-(\d*)$`)    // the original Node version parseRange
 	encodeNonSafe = regexp.MustCompile(`[^A-Za-z0-9\-_.!~*'()]`) // encodeURIComponent equivalent
 )
 
 const rootPlaceholder = "YOUR_SHARED_ROOT_FOLDER_ID_HERE"
 
-// isValidDriveID mirrors server.js isValidDriveId (length<=256, URL-safe).
+// isValidDriveID implements isValidDriveId (length<=256, URL-safe).
 func isValidDriveID(id string) bool {
 	return id != "" && len(id) <= 256 && driveIDRe.MatchString(id)
 }
 
-// escapeDriveQueryValue mirrors server.js escapeDriveQueryValue.
+// escapeDriveQueryValue implements escapeDriveQueryValue.
 func escapeDriveQueryValue(v string) string {
 	s := strings.ReplaceAll(v, `\`, `\\`)
 	return strings.ReplaceAll(s, `'`, `\'`)
 }
 
-// escapeHTML mirrors server.js escapeHtml (OAuth callback pages).
+// escapeHTML implements escapeHtml (OAuth callback pages).
 func escapeHTML(v string) string {
 	return strings.NewReplacer(
 		`&`, `&amp;`,
@@ -67,10 +67,10 @@ func upperHex(b byte) byte {
 	return 'A' + b - 10
 }
 
-// formatBytes mirrors server.js formatBytesServer (binary units, 1 decimal).
+// formatBytes implements formatBytesServer (binary units, 1 decimal).
 func formatBytes(n int64) string {
 	if n <= 0 {
-		return "tanpa batas"
+		return "unlimited"
 	}
 	units := []string{"B", "KB", "MB", "GB", "TB"}
 	f := float64(n)
@@ -82,7 +82,7 @@ func formatBytes(n int64) string {
 	return fmt.Sprintf("%.1f %s", f, units[i])
 }
 
-// contentDisposition mirrors server.js contentDisposition (RFC 6266/5987).
+// contentDisposition implements contentDisposition (RFC 6266/5987).
 func contentDisposition(filename string) string {
 	var sb strings.Builder
 	for _, r := range filename {

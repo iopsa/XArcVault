@@ -11,23 +11,40 @@ import (
 
 type userKey struct{}
 
+// SessionCookieName is the HttpOnly cookie carrying the admin session JWT.
+// The panel never sees the token in JavaScript; Bearer auth stays available
+// for API clients.
+const SessionCookieName = "xarchive_session"
+
+// sessionToken extracts the session JWT from the Authorization header or,
+// failing that, the session cookie.
+func sessionToken(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	if strings.HasPrefix(h, "Bearer ") {
+		return h[len("Bearer "):]
+	}
+	if c, err := r.Cookie(SessionCookieName); err == nil {
+		return c.Value
+	}
+	return ""
+}
+
 // UserFrom returns the authenticated subject ("admin"), if any.
 func UserFrom(ctx context.Context) (string, bool) {
 	u, ok := ctx.Value(userKey{}).(string)
 	return u, ok
 }
 
-// RequireAuth mirrors server.js requireAuth (line 405-418).
+// RequireAuth implements requireAuth (line 405-418).
 func RequireAuth(cfg *config.Config) func(http.Handler) http.Handler {
-	secret := cfg.SecretKey()
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			h := r.Header.Get("Authorization")
-			if h == "" || !strings.HasPrefix(h, "Bearer ") {
+			token := sessionToken(r)
+			if token == "" {
 				jsonError(w, http.StatusUnauthorized, "Invalid token")
 				return
 			}
-			claims, err := crypto.Verify(secret, h[len("Bearer "):])
+			claims, err := crypto.Verify(cfg.SecretKey(), token)
 			if err != nil {
 				jsonError(w, http.StatusUnauthorized, "Invalid token credentials")
 				return
@@ -38,25 +55,21 @@ func RequireAuth(cfg *config.Config) func(http.Handler) http.Handler {
 	}
 }
 
-// RequireDownloadAuth mirrors server.js requireDownloadAuth (line 1144-1159):
+// RequireDownloadAuth implements requireDownloadAuth (line 1144-1159):
 // Bearer token OR ?ticket= JWT bound to this fileId with scope=download.
 func RequireDownloadAuth(cfg *config.Config) func(http.Handler) http.Handler {
-	secret := cfg.SecretKey()
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			h := r.Header.Get("Authorization")
-			usesTicket := !strings.HasPrefix(h, "Bearer ")
-			var token string
-			if !usesTicket {
-				token = h[len("Bearer "):]
-			} else {
+			token := sessionToken(r)
+			usesTicket := token == ""
+			if usesTicket {
 				token = r.URL.Query().Get("ticket")
 			}
 			if token == "" {
 				jsonError(w, http.StatusUnauthorized, "Invalid token")
 				return
 			}
-			claims, err := crypto.Verify(secret, token)
+			claims, err := crypto.Verify(cfg.SecretKey(), token)
 			if err != nil {
 				jsonError(w, http.StatusUnauthorized, "Invalid token credentials")
 				return

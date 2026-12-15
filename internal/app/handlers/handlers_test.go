@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"xarchive/internal/app/config"
+	"xarchive/internal/app/drive"
 )
 
 func testConfig(t *testing.T) *config.Config {
@@ -29,12 +30,15 @@ func testConfig(t *testing.T) *config.Config {
 }
 
 func TestHealth(t *testing.T) {
+	cfg := testConfig(t)
 	rec := httptest.NewRecorder()
-	Health().ServeHTTP(rec, httptest.NewRequest("GET", "/api/health", nil))
+	Health(cfg, drive.NewPool(cfg)).ServeHTTP(rec, httptest.NewRequest("GET", "/api/health", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("got %d, want 200", rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), "running") {
+	// Empty pool + configured root = degraded, and the body says so.
+	if !strings.Contains(rec.Body.String(), `"degraded"`) ||
+		!strings.Contains(rec.Body.String(), `"accounts":0`) {
 		t.Fatalf("unexpected body: %s", rec.Body.String())
 	}
 }
@@ -86,5 +90,36 @@ func TestOAuthLoginWithoutCredentials(t *testing.T) {
 	OAuthLogin(cfg, nil).ServeHTTP(rec, httptest.NewRequest("GET", "/api/auth/google/login", nil))
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("got %d, want 500 when OAuth credentials are unset", rec.Code)
+	}
+}
+
+func TestSearchValidation(t *testing.T) {
+	cfg := testConfig(t)
+	handler := SearchFiles(cfg, drive.NewPool(cfg))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("GET", "/api/search?q=a", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("short query: got %d, want 400", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("GET", "/api/search?q=report", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("empty pool: got %d, want 503", rec.Code)
+	}
+}
+
+func TestAuditTrail(t *testing.T) {
+	cfg := testConfig(t)
+	auditLog(cfg, "login", "admin")
+	auditLog(cfg, "delete", "file123 via a@example.com")
+	rec := httptest.NewRecorder()
+	AuditTrail(cfg).ServeHTTP(rec, httptest.NewRequest("GET", "/api/admin/audit", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	// Newest first.
+	if strings.Index(body, "delete") > strings.Index(body, "login") {
+		t.Fatalf("entries not newest-first: %s", body)
 	}
 }

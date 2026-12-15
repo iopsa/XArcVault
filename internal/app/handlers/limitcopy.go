@@ -7,7 +7,7 @@ import (
 
 // limitWriter copies up to `limit` bytes; beyond that it keeps draining into
 // discard counters but reports errExceeded once, mirroring busboy's file part
-// 'limit' event (server.js:1366-1373).
+// 'limit' event.
 type limitWriter struct {
 	w       io.Writer
 	written int64

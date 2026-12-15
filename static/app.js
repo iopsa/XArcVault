@@ -8,6 +8,11 @@ const ARCHIVE_CONFIG = window.ARCHIVE_CONFIG || {};
 const AUTH_URL = ARCHIVE_CONFIG.authUrl || window.location.origin;
 const BACKEND_URL = ARCHIVE_CONFIG.backendUrl || window.location.origin;
 
+// All API calls carry the HttpOnly session cookie.
+function apiFetch(url, options = {}) {
+  return fetch(url, { credentials: "include", ...options });
+}
+
 // File names come from Google Drive and are attacker-controlled, so they must
 // never be interpolated into innerHTML unescaped.
 function createArchiveIcon(type) {
@@ -48,16 +53,6 @@ function formatArchiveDate(value) {
     month: "short",
     day: "2-digit"
   }).format(new Date(value));
-}
-
-function tokenIsCurrent(token) {
-  if (!token) return false;
-  try {
-    const payload = JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
-    return !payload.exp || payload.exp * 1000 > Date.now();
-  } catch (error) {
-    return false;
-  }
 }
 
 function ensureToastContainer() {
@@ -108,7 +103,7 @@ let renameTargetId = null;
 let moveTargetId = null;
 let moveFolderHistory = [];
 let moveFolderId = null;
-let authToken = localStorage.getItem("authToken") || null;
+let isAuthenticated = false; // session lives in an HttpOnly cookie
 let confirmResolver = null;
 let activeGlassModalId = null;
 let modalReturnFocus = null;
@@ -175,9 +170,8 @@ async function handleCreateFolder(event) {
     const formData = new FormData();
     formData.append("name", name);
     if (currentFolderId) formData.append("parent_id", currentFolderId);
-    const res = await fetch(API_URL + "/api/folder", {
+    const res = await apiFetch(API_URL + "/api/folder", {
       method: "POST",
-      headers: { Authorization: "Bearer " + authToken },
       body: formData
     });
     if (!res.ok) {
@@ -237,7 +231,7 @@ function bindGlassModalChrome() {
   cancelBtn?.addEventListener("click", () => resolveConfirm(false));
   okBtn?.addEventListener("click", () => resolveConfirm(true));
 
-  ["auth-modal", "folder-modal", "rename-modal", "move-modal", "confirm-modal", "settings-modal", "oauth-wizard-modal"].forEach((id) => {
+  ["auth-modal", "folder-modal", "rename-modal", "move-modal", "confirm-modal", "settings-modal", "oauth-wizard-modal", "preview-modal"].forEach((id) => {
     const modal = document.getElementById(id);
     modal?.addEventListener("click", (e) => {
       if (e.target !== modal) return;
@@ -275,6 +269,7 @@ function bindGlassModalChrome() {
     else if (activeGlassModalId === "rename-modal") closeRenameModal();
     else if (activeGlassModalId === "move-modal") closeMoveModal();
     else if (activeGlassModalId === "auth-modal") closeGlassModal("auth-modal");
+    else if (activeGlassModalId === "preview-modal") closePreview();
   });
 }
 
@@ -282,7 +277,7 @@ function bindGlassModalChrome() {
 // no longer needs script-src 'unsafe-inline'.
 function bindUiHandlers() {
   document.getElementById("auth-btn")?.addEventListener("click", () => {
-    if (authToken) handleLogout();
+    if (isAuthenticated) handleLogout();
     else toggleAuthModal();
   });
   document.getElementById("auth-cancel-btn")?.addEventListener("click", toggleAuthModal);
@@ -344,7 +339,7 @@ function bindUiHandlers() {
   document.getElementById("pick-folder-btn")?.addEventListener("click", () => folderInput?.click());
 }
 
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("DOMContentLoaded", async () => {
   if (!history.state) {
     history.replaceState({ folderHistory: [], currentFolderId: null }, "");
   }
@@ -367,6 +362,12 @@ document.addEventListener("DOMContentLoaded", () => {
   bindGlassModalChrome();
   bindUiHandlers();
   initDropzone();
+  try {
+    const me = await apiFetch(AUTH_URL + "/api/auth/me");
+    isAuthenticated = me.ok;
+  } catch (error) {
+    isAuthenticated = false;
+  }
   checkAuthStatus();
   loadDirectory(history.state.currentFolderId || null);
 });
@@ -377,12 +378,7 @@ function checkAuthStatus() {
   const adminPanel = document.getElementById("admin-panel");
   const adminTabs = document.getElementById("admin-tabs");
 
-  if (authToken && !tokenIsCurrent(authToken)) {
-    authToken = null;
-    localStorage.removeItem("authToken");
-  }
-
-  if (authToken) {
+  if (isAuthenticated) {
     settingsBtn?.classList.remove("hidden");
     authBtn.textContent = "Logout";
     adminPanel?.classList.remove("hidden");
@@ -404,8 +400,7 @@ function checkAuthStatus() {
 }
 
 function clearExpiredSession() {
-  authToken = null;
-  localStorage.removeItem("authToken");
+  isAuthenticated = false;
   checkAuthStatus();
 }
 
@@ -434,11 +429,10 @@ async function handleLogin(event) {
     formData.append("username", username);
     formData.append("password", password);
 
-    const res = await fetch(AUTH_URL + "/api/auth/login", { method: "POST", body: formData });
+    const res = await apiFetch(AUTH_URL + "/api/auth/login", { method: "POST", body: formData });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || "Unable to sign in.");
-    authToken = data.access_token;
-    localStorage.setItem("authToken", authToken);
+    isAuthenticated = true;
     checkAuthStatus();
     toggleAuthModal();
     document.getElementById("password").value = "";
@@ -449,9 +443,9 @@ async function handleLogin(event) {
   }
 }
 
-function handleLogout() {
-  authToken = null;
-  localStorage.removeItem("authToken");
+async function handleLogout() {
+  try { await apiFetch(AUTH_URL + "/api/auth/logout", { method: "POST" }); } catch (error) {}
+  isAuthenticated = false;
   checkAuthStatus();
   showSuccessModal("Logged out successfully.");
   loadDirectory(currentFolderId);
@@ -462,10 +456,9 @@ function closeSettingsModal() {
 }
 
 async function openSettingsModal() {
-  if (!authToken) return;
+  if (!isAuthenticated) return;
   try {
-    const res = await fetch(AUTH_URL + "/api/admin/settings", {
-      headers: { Authorization: "Bearer " + authToken }
+    const res = await apiFetch(AUTH_URL + "/api/admin/settings", {
     });
     if (res.status === 401) {
       clearExpiredSession();
@@ -523,10 +516,9 @@ async function handleSaveSettings(event) {
   }
 
   try {
-    const res = await fetch(AUTH_URL + "/api/admin/settings", {
+    const res = await apiFetch(AUTH_URL + "/api/admin/settings", {
       method: "POST",
       headers: {
-        Authorization: "Bearer " + authToken,
         "Content-Type": "application/json"
       },
       body: JSON.stringify(payload)
@@ -565,9 +557,8 @@ async function handleSaveSettings(event) {
 
 async function downloadAdminFile(file) {
   try {
-    const res = await fetch(API_URL + file.download_url + "/ticket", {
+    const res = await apiFetch(API_URL + file.download_url + "/ticket", {
       method: "POST",
-      headers: { Authorization: "Bearer " + authToken }
     });
     if (res.status === 401) {
       clearExpiredSession();
@@ -629,13 +620,23 @@ function createAdminDirectoryRow(file) {
   sizeCell.textContent = file.is_folder ? "—" : formatBytes(file.size);
   row.append(typeCell, nameCell, dateCell, sizeCell);
 
-  if (authToken) {
+  if (isAuthenticated) {
     const ownerCell = createArchiveCell("owner-cell");
     ownerCell.textContent = file.owner || "—";
     ownerCell.title = file.owner || "Owner unavailable";
     const actionCell = createArchiveCell("action-cell");
     const actionGroup = document.createElement("div");
     actionGroup.className = "row-action-group";
+
+    if (!file.is_folder && isPreviewable(file)) {
+      const previewButton = document.createElement("button");
+      previewButton.className = "row-action-btn";
+      previewButton.type = "button";
+      previewButton.textContent = "Preview";
+      previewButton.setAttribute("aria-label", "Preview " + file.name);
+      previewButton.addEventListener("click", () => previewFile(file));
+      actionGroup.appendChild(previewButton);
+    }
 
     const renameButton = document.createElement("button");
     renameButton.className = "row-action-btn";
@@ -685,7 +686,7 @@ function createAdminParentRow() {
   const sizeCell = createArchiveCell("size-cell");
   sizeCell.textContent = "—";
   row.append(typeCell, nameCell, dateCell, sizeCell);
-  if (authToken) {
+  if (isAuthenticated) {
     row.append(createArchiveCell("owner-cell"), createArchiveCell("action-cell"));
   }
   return row;
@@ -701,14 +702,14 @@ async function loadDirectory(folderId = null) {
   try {
     const url = new URL(API_URL + "/api/files");
     if (folderId) url.searchParams.set("folder_id", folderId);
-    if (!authToken) {
+    if (!isAuthenticated) {
       directoryList.replaceChildren(createArchiveState("Sign in to open the admin panel"));
       itemCount.textContent = "AUTH REQUIRED";
       return;
     }
-    const res = await fetch(url, { headers: { Authorization: "Bearer " + authToken } });
+    const res = await apiFetch(url);
     const data = await res.json().catch(() => ({}));
-    if (res.status === 401 && authToken) {
+    if (res.status === 401 && isAuthenticated) {
       clearExpiredSession();
       toast("Your admin session expired. Sign in again.", "error");
       directoryList.replaceChildren(createArchiveState("Sign in to open the admin panel"));
@@ -732,7 +733,11 @@ async function loadDirectory(folderId = null) {
     const files = Array.isArray(data.files) ? data.files : [];
     files.forEach((file) => directoryList.appendChild(createAdminDirectoryRow(file)));
     if (files.length === 0) directoryList.appendChild(createArchiveState("This directory is empty"));
-    itemCount.textContent = files.length + (files.length === 1 ? " ITEM" : " ITEMS");
+    if (data.truncated) {
+      directoryList.appendChild(createArchiveState(
+        "Showing the first " + files.length + " items — this folder has more. Use search to find the rest."));
+    }
+    itemCount.textContent = files.length + (files.length === 1 ? " ITEM" : " ITEMS") + (data.truncated ? "+" : "");
   } catch (err) {
     directoryList.replaceChildren(createArchiveState(err.message || "Failed to load the archive.", true));
     itemCount.textContent = "LOAD ERROR";
@@ -860,9 +865,8 @@ async function ensureArchiveFolder(parentId, name) {
   formData.append("name", name);
   if (parentId) formData.append("parent_id", parentId);
 
-  const res = await fetch(API_URL + "/api/folder", {
+  const res = await apiFetch(API_URL + "/api/folder", {
     method: "POST",
-    headers: { Authorization: "Bearer " + authToken },
     body: formData
   });
   const data = await res.json().catch(() => ({}));
@@ -958,7 +962,7 @@ function uploadSingleArchiveFile(file, folderId) {
     xhr.addEventListener("abort", () => resolve({ ok: false, error: "Upload canceled." }));
 
     xhr.open("POST", BACKEND_URL + "/api/upload");
-    xhr.setRequestHeader("Authorization", "Bearer " + authToken);
+    xhr.withCredentials = true;
     xhr.send(formData);
   });
 }
@@ -1048,22 +1052,26 @@ function handleUpload(event) {
 
 async function deleteItem(fileId, filename) {
   const ok = await showConfirmDialog({
-    title: "Delete Item",
-    message: "Permanently delete '" + filename + "'? This cannot be undone.",
-    okText: "Delete",
+    title: "Move to Trash",
+    message: "Move '" + filename + "' to the Drive trash? You can undo right after, or restore it later from Google Drive.",
+    okText: "Move to trash",
     danger: true
   });
   if (!ok) return;
   try {
-    const res = await fetch(API_URL + "/api/files/" + fileId, {
+    const res = await apiFetch(API_URL + "/api/files/" + fileId, {
       method: "DELETE",
-      headers: { "Authorization": "Bearer " + authToken }
     });
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
       throw new Error(errData.detail || "Failed to delete file.");
     }
-    showSuccessModal("File permanently deleted successfully.");
+    toastWithAction("Moved to trash: " + filename, "Undo", async () => {
+      const undo = await apiFetch(API_URL + "/api/files/" + fileId + "/restore", { method: "POST" });
+      if (!undo.ok) throw new Error("Restore failed.");
+      toast("Restored: " + filename);
+      loadDirectory(currentFolderId);
+    });
     loadDirectory(currentFolderId);
   } catch (err) {
     showSuccessModal(err.message, true);
@@ -1110,10 +1118,9 @@ async function handleRenameSubmit(event) {
     btn.textContent = "Renaming...";
   }
   try {
-    const res = await fetch(API_URL + "/api/files/" + renameTargetId, {
+    const res = await apiFetch(API_URL + "/api/files/" + renameTargetId, {
       method: "PATCH",
       headers: {
-        Authorization: "Bearer " + authToken,
         "Content-Type": "application/json"
       },
       body: JSON.stringify({ name })
@@ -1163,7 +1170,7 @@ async function loadMoveFolder(folderId) {
   try {
     const url = new URL(API_URL + "/api/files");
     if (folderId) url.searchParams.set("folder_id", folderId);
-    const res = await fetch(url, { headers: { Authorization: "Bearer " + authToken } });
+    const res = await apiFetch(url);
     const data = await res.json().catch(() => ({}));
     if (res.status === 401) {
       clearExpiredSession();
@@ -1224,10 +1231,9 @@ async function handleMoveHere() {
     btn.textContent = "Moving...";
   }
   try {
-    const res = await fetch(API_URL + "/api/files/" + moveTargetId, {
+    const res = await apiFetch(API_URL + "/api/files/" + moveTargetId, {
       method: "PATCH",
       headers: {
-        Authorization: "Bearer " + authToken,
         "Content-Type": "application/json"
       },
       body: JSON.stringify({ parent_id: moveFolderId })
@@ -1251,8 +1257,7 @@ async function handleMoveHere() {
 }
 
 function connectGoogleDrive() {
-  fetch(AUTH_URL + "/api/auth/google/login", {
-    headers: { "Authorization": "Bearer " + authToken }
+  apiFetch(AUTH_URL + "/api/auth/google/login", {
   }).then(res => res.json()).then(data => {
     if (data.url) window.open(data.url, "_blank");
     else showSuccessModal("Failed to start Google Drive connection.", true);
@@ -1267,7 +1272,7 @@ function suggestedRedirectURI() {
 }
 
 async function openWizard() {
-  if (!authToken) return;
+  if (!isAuthenticated) return;
   wizardStep = 1;
   renderWizardStep();
 
@@ -1289,8 +1294,7 @@ async function openWizard() {
 
   // Prefill credentials already stored so a re-run does not start blank.
   try {
-    const res = await fetch(AUTH_URL + "/api/admin/settings", {
-      headers: { Authorization: "Bearer " + authToken }
+    const res = await apiFetch(AUTH_URL + "/api/admin/settings", {
     });
     if (res.ok) {
       const data = await res.json();
@@ -1355,10 +1359,9 @@ async function validateWizardCredentials() {
   results.replaceChildren(createArchiveState("Checking credentials with Google"));
 
   try {
-    const res = await fetch(AUTH_URL + "/api/admin/oauth/validate", {
+    const res = await apiFetch(AUTH_URL + "/api/admin/oauth/validate", {
       method: "POST",
       headers: {
-        Authorization: "Bearer " + authToken,
         "Content-Type": "application/json"
       },
       body: JSON.stringify(payload)
@@ -1400,10 +1403,9 @@ async function saveWizardCredentials() {
   btn.disabled = true;
   btn.textContent = "Saving...";
   try {
-    const res = await fetch(AUTH_URL + "/api/admin/oauth/credentials", {
+    const res = await apiFetch(AUTH_URL + "/api/admin/oauth/credentials", {
       method: "POST",
       headers: {
-        Authorization: "Bearer " + authToken,
         "Content-Type": "application/json"
       },
       body: JSON.stringify(payload)
@@ -1468,9 +1470,8 @@ async function removeStorageAccount(email, button) {
   }
 
   try {
-    const res = await fetch(AUTH_URL + "/api/storage/accounts/" + encodeURIComponent(email), {
+    const res = await apiFetch(AUTH_URL + "/api/storage/accounts/" + encodeURIComponent(email), {
       method: "DELETE",
-      headers: { Authorization: "Bearer " + authToken }
     });
     const data = await res.json().catch(() => ({}));
     if (res.status === 401) {
@@ -1525,8 +1526,7 @@ async function loadStoragePoolQuota() {
   quotaContainer.replaceChildren(createArchiveState("Reading storage pool capacity"));
   try {
     // Requires an admin token — the endpoint is no longer gated by Host alone.
-    const res = await fetch(AUTH_URL + "/api/storage/status", {
-      headers: { Authorization: "Bearer " + authToken }
+    const res = await apiFetch(AUTH_URL + "/api/storage/status", {
     });
     if (res.status === 401) {
       clearExpiredSession();
@@ -1598,3 +1598,158 @@ async function loadStoragePoolQuota() {
     quotaContainer.replaceChildren(createArchiveState("Failed to fetch storage status: " + err.message, true));
   }
 }
+
+// ---- Search, preview, undo toast ----
+
+function toastWithAction(message, actionLabel, onAction) {
+  const container = ensureToastContainer();
+  const el = document.createElement("div");
+  el.className = "glass-toast info";
+  const body = document.createElement("div");
+  body.className = "glass-toast-body";
+  body.textContent = message;
+  const action = document.createElement("button");
+  action.className = "glass-toast-action";
+  action.type = "button";
+  action.textContent = actionLabel;
+  const close = document.createElement("button");
+  close.className = "glass-toast-close";
+  close.type = "button";
+  close.setAttribute("aria-label", "Close");
+  close.textContent = "×";
+  el.append(body, action, close);
+  container.appendChild(el);
+  requestAnimationFrame(() => el.classList.add("show"));
+  const remove = () => {
+    el.classList.add("hide");
+    el.classList.remove("show");
+    setTimeout(() => el.remove(), 220);
+  };
+  const timer = setTimeout(remove, 8000);
+  close.addEventListener("click", () => { clearTimeout(timer); remove(); });
+  action.addEventListener("click", async () => {
+    clearTimeout(timer);
+    action.disabled = true;
+    try {
+      await onAction();
+      remove();
+    } catch (err) {
+      toast(err.message || "Action failed.", "error");
+      remove();
+    }
+  });
+}
+
+function isPreviewable(file) {
+  const mime = file.mime_type || "";
+  return mime.startsWith("image/") || mime.startsWith("video/") ||
+    mime.startsWith("audio/") || mime.startsWith("text/") ||
+    mime === "application/pdf";
+}
+
+async function previewFile(file) {
+  const body = document.getElementById("preview-body");
+  document.getElementById("preview-title").textContent = file.name;
+  body.replaceChildren(createArchiveState("Loading preview"));
+  openGlassModal("preview-modal");
+  try {
+    const res = await apiFetch(API_URL + file.download_url + "/ticket", { method: "POST" });
+    if (!res.ok) throw new Error("Failed to authorize preview.");
+    const data = await res.json().catch(() => ({}));
+    if (!data.ticket) throw new Error("Failed to authorize preview.");
+    const url = new URL(BACKEND_URL + file.download_url);
+    url.searchParams.set("ticket", data.ticket);
+    url.searchParams.set("inline", "1");
+    const mime = file.mime_type || "";
+    let el;
+    if (mime.startsWith("image/")) {
+      el = document.createElement("img");
+      el.alt = file.name;
+      el.src = url;
+    } else if (mime.startsWith("video/")) {
+      el = document.createElement("video");
+      el.controls = true;
+      el.src = url;
+    } else if (mime.startsWith("audio/")) {
+      el = document.createElement("audio");
+      el.controls = true;
+      el.src = url;
+    } else if (mime === "application/pdf") {
+      el = document.createElement("iframe");
+      el.title = file.name;
+      el.src = url;
+    } else {
+      const textRes = await apiFetch(url);
+      if (!textRes.ok) throw new Error("Failed to load preview.");
+      el = document.createElement("pre");
+      el.textContent = (await textRes.text()).slice(0, 200000);
+    }
+    el.className = "preview-media";
+    body.replaceChildren(el);
+  } catch (err) {
+    body.replaceChildren(createArchiveState(err.message || "Preview failed.", true));
+  }
+}
+
+async function runSearch(query) {
+  const directoryList = document.getElementById("directory-list");
+  const itemCount = document.getElementById("item-count");
+  directoryList.replaceChildren(createArchiveState("Searching the archive"));
+  directoryList.setAttribute("aria-busy", "true");
+  try {
+    const res = await apiFetch(API_URL + "/api/search?q=" + encodeURIComponent(query));
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      clearExpiredSession();
+      throw new Error("Your admin session expired. Sign in again.");
+    }
+    if (!res.ok) throw new Error(data.detail || "Search failed.");
+    const files = Array.isArray(data.files) ? data.files : [];
+    document.getElementById("archive-title").textContent = "Search: " + query;
+    directoryList.replaceChildren();
+    files.forEach((file) => directoryList.appendChild(createAdminDirectoryRow(file)));
+    if (files.length === 0) {
+      directoryList.appendChild(createArchiveState("No matches in the archive"));
+    }
+    if (data.truncated) {
+      directoryList.appendChild(createArchiveState(
+        "More matches exist — refine the search to narrow them down."));
+    }
+    itemCount.textContent = files.length + (files.length === 1 ? " MATCH" : " MATCHES") +
+      (data.truncated ? "+" : "");
+    document.getElementById("search-clear")?.classList.remove("hidden");
+  } catch (err) {
+    directoryList.replaceChildren(createArchiveState(err.message || "Search failed.", true));
+    itemCount.textContent = "SEARCH ERROR";
+  } finally {
+    directoryList.setAttribute("aria-busy", "false");
+  }
+}
+
+document.getElementById("search-form")?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const query = document.getElementById("search-input")?.value.trim() || "";
+  if (query.length < 2) {
+    toast("Type at least 2 characters to search.", "error");
+    return;
+  }
+  if (!isAuthenticated) {
+    toast("Sign in to search the archive.", "error");
+    return;
+  }
+  runSearch(query);
+});
+
+document.getElementById("search-clear")?.addEventListener("click", () => {
+  const input = document.getElementById("search-input");
+  if (input) input.value = "";
+  document.getElementById("search-clear")?.classList.add("hidden");
+  loadDirectory(currentFolderId);
+});
+
+function closePreview() {
+  closeGlassModal("preview-modal");
+  document.getElementById("preview-body")?.replaceChildren();
+}
+document.querySelector('[data-close-modal="preview-modal"]')
+  ?.addEventListener("click", closePreview);

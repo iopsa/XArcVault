@@ -1,5 +1,5 @@
 // Package crypto implements JWT sign/verify and bcrypt compare,
-// mirroring server.js (jsonwebtoken + bcryptjs) usage.
+// mirroring the original Node version (jsonwebtoken + bcryptjs) usage.
 package crypto
 
 import (

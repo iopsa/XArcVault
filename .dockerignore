@@ -1,0 +1,6 @@
+.git
+oauth_config.json
+credentials/
+*.log
+xarchive
+upload_*

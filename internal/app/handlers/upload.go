@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"xarchive/internal/app/config"
@@ -21,11 +22,11 @@ import (
 	"google.golang.org/api/googleapi"
 )
 
-// Upload mirrors POST /api/upload (server.js:1250-1436): receive one multipart
+// Upload mirrors POST /api/upload: receive one multipart
 // file, verify the target folder, buffer it into a 0600 temp file, then send
 // a resumable upload to the pooled account with the most free (capped) bytes.
 //
-// Improvements over server.js:
+// Improvements over the original Node version:
 //   - quota probes are parallel and 60s-cached (was a serial per-upload storm)
 //   - a storageQuotaExceeded failure invalidates the cache and retries once
 //   - folder_id is snapshot per file part identically, so later fields cannot
@@ -86,21 +87,44 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 		bestEmail, freeBytes, err := pool.BestUploadAccount(ctx)
 		if err != nil {
-			fail(http.StatusInternalServerError, "Gagal memproses persiapan unggah: "+err.Error())
+			fail(http.StatusInternalServerError, "Upload preparation failed: "+err.Error())
 			return
 		}
 
-		perFileLimit := cfg.MaxUploadBytes() // 0 = unlimited (parity: server.js treats 0 as "tanpa batas")
+		perFileLimit := cfg.MaxUploadBytes() // 0 = unlimited (parity: the original Node version treats 0 as "unlimited")
 		uploadByteLimit := freeBytes
 		if perFileLimit > 0 && perFileLimit < uploadByteLimit {
 			uploadByteLimit = perFileLimit
 		}
 
-		// Early 413 via Content-Length (server.js:1298-1301).
+		// Reserve this upload's bytes against the account quota and check
+		// local staging space before receiving the body, so parallel uploads
+		// and a full disk fail early instead of after a long transfer.
+		var declaredBytes int64
+		if declared := r.Header.Get("Content-Length"); declared != "" {
+			if n, perr := strconv.ParseInt(declared, 10, 64); perr == nil {
+				declaredBytes = n
+			}
+		}
+		if declaredBytes > 0 {
+			if avail, derr := diskFreeBytes(cfg.UploadTmpDir()); derr == nil && declaredBytes > avail {
+				fail(http.StatusInsufficientStorage,
+					"Not enough local disk space to stage this upload.")
+				return
+			}
+			if !pool.ReserveUpload(bestEmail, declaredBytes) {
+				fail(http.StatusRequestEntityTooLarge,
+					"Storage is fully reserved by uploads already in progress. Try again shortly.")
+				return
+			}
+			defer pool.ReleaseUpload(bestEmail, declaredBytes)
+		}
+
+		// Early 413 via Content-Length.
 		if declared := r.Header.Get("Content-Length"); declared != "" {
 			if n, perr := strconv.ParseInt(declared, 10, 64); perr == nil && n > freeBytes {
 				detail := fmt.Sprintf(
-					"Penyimpanan tersisa tidak cukup. Batas penyimpanan per akun %s tercapai; sisa %s.",
+					"Not enough storage left. The per-account cap of %s is reached; %s remains.",
 					formatBytes(cfg.AccountStorageCapBytes()), formatBytes(freeBytes))
 				fail(http.StatusRequestEntityTooLarge, detail)
 				return
@@ -109,7 +133,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 		mr, err := r.MultipartReader()
 		if err != nil {
-			fail(http.StatusBadRequest, "Gagal membaca unggahan: "+err.Error())
+			fail(http.StatusBadRequest, "Failed to read upload: "+err.Error())
 			return
 		}
 
@@ -124,7 +148,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 			if err != nil {
 				if !respondedNow() {
-					fail(http.StatusBadRequest, "Gagal membaca unggahan: "+err.Error())
+					fail(http.StatusBadRequest, "Failed to read upload: "+err.Error())
 				}
 				return
 			}
@@ -132,19 +156,19 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				fieldsSeen++
 				if fieldsSeen > 10 {
 					part.Close()
-					fail(http.StatusBadRequest, "Gagal membaca unggahan: terlalu banyak bidang form.")
+					fail(http.StatusBadRequest, "Failed to read upload: too many form fields.")
 					drainRest(mr)
 					return
 				}
 				val, ferr := io.ReadAll(io.LimitReader(part, 4096+1))
 				part.Close()
 				if ferr != nil {
-					fail(http.StatusBadRequest, "Gagal membaca unggahan: "+ferr.Error())
+					fail(http.StatusBadRequest, "Failed to read upload: "+ferr.Error())
 					drainRest(mr)
 					return
 				}
 				if len(val) > 4096 {
-					fail(http.StatusBadRequest, "Gagal membaca unggahan: bidang terlalu besar.")
+					fail(http.StatusBadRequest, "Failed to read upload: field too large.")
 					drainRest(mr)
 					return
 				}
@@ -180,11 +204,11 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 
 			if uploadFolder == rootPlaceholder || uploadFolder == "" {
-				reject(http.StatusBadRequest, "ROOT_FOLDER_ID belum dikonfigurasi.")
+				reject(http.StatusBadRequest, "ROOT_FOLDER_ID is not configured yet.")
 				return
 			}
 			if !isValidDriveID(uploadFolder) {
-				reject(http.StatusBadRequest, "folder_id tidak valid.")
+				reject(http.StatusBadRequest, "Invalid folder_id.")
 				return
 			}
 			if respondedNow() {
@@ -194,13 +218,13 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 			svc := pool.ClientByEmail(bestEmail)
 			if svc == nil {
-				reject(http.StatusInternalServerError, "Gagal memproses persiapan unggah: akun upload tidak lagi tersedia.")
+				reject(http.StatusInternalServerError, "Upload preparation failed: the upload account is no longer available.")
 				return
 			}
 			if !pool.IsWithinArchiveRoot(ctx, svc, uploadFolder, bestEmail) {
 				// Part paused by backpressure while the check runs — the same
-				// effect as fileStream.pause() in server.js:1351.
-				reject(http.StatusForbidden, "Folder tujuan di luar arsip.")
+				// effect as fileStream.pause() in the original implementation.
+				reject(http.StatusForbidden, "Destination folder is outside the archive.")
 				return
 			}
 			if respondedNow() {
@@ -210,30 +234,30 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 			tmp, terr := os.CreateTemp(cfg.UploadTmpDir(), "upload_*")
 			if terr != nil {
-				reject(http.StatusInternalServerError, "Gagal menulis berkas sementara: "+terr.Error())
+				reject(http.StatusInternalServerError, "Failed to write the temporary file: "+terr.Error())
 				return
 			}
 			stateMu.Lock()
 			tmpPath = tmp.Name()
 			stateMu.Unlock()
 
-			log.Printf("[Upload] Menerima berkas '%s'. Menyimpan ke disk sementara...", filename)
+			log.Printf("[Upload] Receiving '%s', staging to disk...", filename)
 
 			written, cerr := listenCopy(tmp, part, uploadByteLimit)
 			if cerr != nil && !errors.Is(cerr, errExceeded) {
 				tmp.Close()
 				removeTmp()
 				// A read failure while copying means the client dropped off.
-				reject(http.StatusBadRequest, "Gagal menerima berkas: "+cerr.Error())
+				reject(http.StatusBadRequest, "Failed to receive the file: "+cerr.Error())
 				return
 			}
 			if errors.Is(cerr, errExceeded) {
 				tmp.Close()
 				removeTmp()
-				limitMsg := fmt.Sprintf("Berkas melebihi batas %s.", formatBytes(cfg.MaxUploadBytes()))
+				limitMsg := fmt.Sprintf("File exceeds the %s limit.", formatBytes(cfg.MaxUploadBytes()))
 				if uploadByteLimit == freeBytes && freeBytes < perFileLimit {
 					limitMsg = fmt.Sprintf(
-						"Penyimpanan tersisa tidak cukup. Batas penyimpanan per akun %s tercapai; sisa %s.",
+						"Not enough storage left. The per-account cap of %s is reached; %s remains.",
 						formatBytes(cfg.AccountStorageCapBytes()), formatBytes(freeBytes))
 				}
 				reject(http.StatusRequestEntityTooLarge, limitMsg)
@@ -243,7 +267,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 			if err := tmp.Close(); err != nil {
 				removeTmp()
-				reject(http.StatusInternalServerError, "Gagal menulis berkas sementara: "+err.Error())
+				reject(http.StatusInternalServerError, "Failed to write the temporary file: "+err.Error())
 				return
 			}
 			if respondedNow() {
@@ -252,13 +276,13 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				return
 			}
 
-			log.Printf("[Upload] Berkas '%s' sukses disimpan di disk: %s", filename, tmpPath)
-			log.Printf("[Upload] Mulai mengirim '%s' dari VPS ke Google Drive (%s)", filename, bestEmail)
+			log.Printf("[Upload] '%s' staged at %s", filename, tmpPath)
+			log.Printf("[Upload] Sending '%s' to Google Drive (%s)", filename, bestEmail)
 
 			src, oerr := os.Open(tmpPath)
 			if oerr != nil {
 				removeTmp()
-				reject(http.StatusInternalServerError, "Gagal menulis berkas sementara: "+oerr.Error())
+				reject(http.StatusInternalServerError, "Failed to write the temporary file: "+oerr.Error())
 				return
 			}
 			if st, serr := os.Stat(tmpPath); serr == nil {
@@ -273,14 +297,15 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 					}
 					pool.HandleAuthError(bestEmail, uerr)
 					removeTmp()
-					log.Printf("[Upload] Gagal upload ke Google Drive: %v", uerr)
+					log.Printf("[Upload] Google Drive upload failed: %v", uerr)
 					fail(http.StatusInternalServerError, uerr.Error())
 					return
 				}
 
 				pool.MarkInArchive(uploaded.Id)
+				auditLog(cfg, "upload", filename+" -> "+bestEmail)
 				removeTmp()
-				log.Printf("[Upload] Selesai mengirim '%s' (%d bytes) ke %s", filename, st.Size(), bestEmail)
+				log.Printf("[Upload] Finished '%s' (%d bytes) to %s", filename, st.Size(), bestEmail)
 				succeed(uploadResponse{
 					Status:      "success",
 					AccountUsed: bestEmail,
@@ -294,14 +319,14 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			} else {
 				src.Close()
 				removeTmp()
-				fail(http.StatusInternalServerError, "Gagal menulis berkas sementara: "+serr.Error())
+				fail(http.StatusInternalServerError, "Failed to write the temporary file: "+serr.Error())
 			}
 			// Keep draining remaining multipart data so the client finishes
-			// cleanly (server.js continued parsing after responding).
+			// cleanly.
 		}
 
 		if !fileSeen && !respondedNow() {
-			fail(http.StatusBadRequest, "Tidak ada berkas yang diunggah.")
+			fail(http.StatusBadRequest, "No file was uploaded.")
 		}
 	})
 }
@@ -320,7 +345,7 @@ type uploadResponse struct {
 }
 
 // resumeUpload performs a resumable (chunked) upload with known size
-// (mirrors uploadType: 'resumable' in server.js:1394-1399). The Go client
+// (mirrors uploadType: 'resumable' in the original implementation). The Go client
 // requires an io.ReaderAt — os.File satisfies it natively.
 func resumeUpload(ctx context.Context, svc *gdrive.Service, meta gdrive.File, src *os.File, size int64, mimeType, fields string) (*gdrive.File, error) {
 	call := svc.Files.Create(&meta).Fields(googleapi.Field(fields)).Context(ctx)
@@ -374,4 +399,13 @@ func drainRest(mr *multipart.Reader) {
 			part.Close()
 		}
 	}()
+}
+
+// diskFreeBytes reports free bytes on the filesystem holding dir.
+func diskFreeBytes(dir string) (int64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return 0, err
+	}
+	return int64(st.Bavail) * int64(st.Bsize), nil
 }

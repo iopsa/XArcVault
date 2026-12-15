@@ -27,6 +27,7 @@ type filesListResponse struct {
 	CurrentFolder string     `json:"current_folder"`
 	IsRoot        bool       `json:"is_root"`
 	Files         []fileItem `json:"files"`
+	Truncated     bool       `json:"truncated,omitempty"`
 }
 
 // rootUnconfiguredResponse mirrors the unconfigured/no-account early return.
@@ -37,7 +38,7 @@ type rootUnconfiguredResponse struct {
 	Message       string     `json:"message"`
 }
 
-// ListFiles mirrors GET /api/files (server.js:917-992). Route attaches the
+// ListFiles mirrors GET /api/files. Route attaches the
 // read limiter + RequireAuth.
 func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -56,7 +57,7 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		// Validate the shape before it reaches the Drive query (anti-injection).
 		if !isValidDriveID(target) {
-			writeErr(w, http.StatusBadRequest, "folder_id tidak valid.")
+			writeErr(w, http.StatusBadRequest, "Invalid folder_id.")
 			return
 		}
 
@@ -71,23 +72,24 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		// The folder must be inside the archive subtree (server.js:949-956).
+		// The folder must be inside the archive subtree.
 		allowed, err := isWithinArchiveRootChecked(r.Context(), pool, client, target, pool.PrimaryEmail())
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "Gagal memverifikasi folder: "+err.Error())
+			writeErr(w, http.StatusInternalServerError, "Failed to verify the folder: "+err.Error())
 			return
 		}
 		if !allowed {
-			writeErr(w, http.StatusForbidden, "Folder di luar arsip.")
+			writeErr(w, http.StatusForbidden, "Folder is outside the archive.")
 			return
 		}
 
 		query := "'" + escapeDriveQueryValue(target) + "' in parents and trashed = false"
-		// Pagination: server.js returned only the first 1000 entries of a
+		// Pagination: the original Node version returned only the first 1000 entries of a
 		// folder. Continue nextPageToken up to 10 pages (10.000 file).
 		const maxPages = 10
 		items := make([]fileItem, 0, 1000)
 		pageToken := ""
+		truncated := false
 		for page := 0; page < maxPages; page++ {
 			call := client.Files.List().
 				Q(query).
@@ -101,7 +103,7 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			res, err := call.Do()
 			if err != nil {
 				pool.HandleAuthError(pool.PrimaryEmail(), err)
-				writeErr(w, http.StatusInternalServerError, "Gagal memuat file: "+err.Error())
+				writeErr(w, http.StatusInternalServerError, "Failed to load files: "+err.Error())
 				return
 			}
 			for _, f := range res.Files {
@@ -111,17 +113,21 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 				break
 			}
 			pageToken = res.NextPageToken
+			if page == maxPages-1 {
+				truncated = true
+			}
 		}
 		current := target
 		writeJSON(w, http.StatusOK, filesListResponse{
 			CurrentFolder: current,
 			IsRoot:        current == cfg.RootFolderID(),
 			Files:         items,
+			Truncated:     truncated,
 		})
 	})
 }
 
-// toFileItem mirrors the map in server.js:968-982.
+// toFileItem mirrors the map in the original implementation.
 func toFileItem(f *gdrive.File) fileItem {
 	isFolder := f.MimeType == "application/vnd.google-apps.folder"
 	item := fileItem{

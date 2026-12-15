@@ -20,7 +20,7 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fileID := r.PathValue("file_id")
 		if !isValidDriveID(fileID) {
-			writeErr(w, http.StatusBadRequest, "file_id tidak valid.")
+			writeErr(w, http.StatusBadRequest, "Invalid file_id.")
 			return
 		}
 
@@ -35,16 +35,16 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 		if name != "" && len(name) > 180 {
-			writeErr(w, http.StatusBadRequest, "Nama tidak valid.")
+			writeErr(w, http.StatusBadRequest, "Invalid name.")
 			return
 		}
 		if parentID != "" {
 			if !isValidDriveID(parentID) {
-				writeErr(w, http.StatusBadRequest, "parent_id tidak valid.")
+				writeErr(w, http.StatusBadRequest, "Invalid parent_id.")
 				return
 			}
 			if parentID == fileID {
-				writeErr(w, http.StatusBadRequest, "Folder tidak bisa dipindahkan ke dalam dirinya sendiri.")
+				writeErr(w, http.StatusBadRequest, "A folder cannot be moved into itself.")
 				return
 			}
 		}
@@ -57,15 +57,15 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 		if found == nil {
-			writeErr(w, http.StatusNotFound, "File tidak ditemukan di pool penyimpanan.")
+			writeErr(w, http.StatusNotFound, "File not found in the storage pool.")
 			return
 		}
 		if !pool.IsWithinArchiveRoot(r.Context(), found.Service, fileID, found.Email) {
-			writeErr(w, http.StatusForbidden, "Berkas di luar arsip.")
+			writeErr(w, http.StatusForbidden, "File is outside the archive.")
 			return
 		}
 		if parentID != "" && !pool.IsWithinArchiveRoot(r.Context(), found.Service, parentID, found.Email) {
-			writeErr(w, http.StatusForbidden, "Folder tujuan di luar arsip.")
+			writeErr(w, http.StatusForbidden, "Destination folder is outside the archive.")
 			return
 		}
 
@@ -93,10 +93,10 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		if err != nil {
 			pool.HandleAuthError(found.Email, err)
 			if !isOwnerResult(found, fileID, pool) {
-				writeErr(w, http.StatusForbidden, "Berkas dimiliki akun di luar storage pool, jadi tidak bisa diubah dari sini.")
+				writeErr(w, http.StatusForbidden, "This file is owned by an account outside the storage pool, so it cannot be changed here.")
 				return
 			}
-			writeErr(w, http.StatusInternalServerError, "Gagal memperbarui berkas: "+err.Error())
+			writeErr(w, http.StatusInternalServerError, "Failed to update the file: "+err.Error())
 			return
 		}
 
@@ -104,7 +104,7 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		pool.AncestryDelete(fileID)
 		pool.MetaDelete(fileID)
 		drive.FindCacheDelete(fileID)
-		log.Printf("Berhasil memperbarui %s pada akun %s", fileID, found.Email)
+		log.Printf("Updated %s on account %s", fileID, found.Email)
 		writeJSON(w, http.StatusOK, filePatchedResponse{
 			Status: "success",
 			File:   map[string]string{"id": updated.Id, "name": updated.Name},

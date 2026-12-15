@@ -18,7 +18,7 @@ type Found struct {
 
 // FindFile locates a file across the whole pool, parallelized and preferring
 // the primary account (parity behavior, achieved faster than the serial loop
-// of server.js lines 540-556). A short negative cache prevents abuse of the
+// of the original Node version lines 540-556). A short negative cache prevents abuse of the
 // 404 fallback path.
 func (p *Pool) FindFile(ctx context.Context, fileID string) *Found {
 	if !isValidDriveIDLocal(fileID) {
@@ -37,7 +37,7 @@ func (p *Pool) FindFile(ctx context.Context, fileID string) *Found {
 	return found
 }
 
-// FindFileOwner mirrors findFileOwnerInPool() (server.js 561-591): only the
+// FindFileOwner mirrors findFileOwnerInPool(): only the
 // owning account may permanently delete, although every pooled account can
 // see shared files. Owners are probed in parallel; owner selection stays
 // deterministic (insertion order, primary first).

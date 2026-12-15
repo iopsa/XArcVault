@@ -8,13 +8,13 @@ import (
 	"xarchive/internal/app/crypto"
 )
 
-// DownloadTicket mirrors POST /api/download/:file_id/ticket (server.js:1130-1142):
+// DownloadTicket mirrors POST /api/download/:file_id/ticket:
 // a 60s JWT bound to this single file (scope=download, fileId).
 func DownloadTicket(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fileID := r.PathValue("file_id")
 		if !isValidDriveID(fileID) {
-			writeErr(w, http.StatusBadRequest, "file_id tidak valid.")
+			writeErr(w, http.StatusBadRequest, "Invalid file_id.")
 			return
 		}
 		ticket, err := crypto.SignDownloadTicket(cfg.SecretKey(), fileID, 60*time.Second)

@@ -13,13 +13,13 @@ import (
 )
 
 // isWithinArchiveRootChecked wraps Pool.IsWithinArchiveRoot so callers can
-// mirror server.js try/catch: an unexpected Drive failure is a 500, while a
+// implement try/catch: an unexpected Drive failure is a 500, while a
 // negative verdict is a 403 handled by the caller.
 func isWithinArchiveRootChecked(ctx context.Context, pool *drive.Pool, client *gdrive.Service, id, email string) (bool, error) {
 	return pool.IsWithinArchiveRoot(ctx, client, id, email), nil
 }
 
-// CreateFolder mirrors POST /api/folder (server.js:995-1042): auth at route,
+// CreateFolder mirrors POST /api/folder: auth at route,
 // text fields (name, parent_id), subtree verification, files.create.
 func CreateFolder(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -35,15 +35,15 @@ func CreateFolder(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 
 		if target == rootPlaceholder || target == "" {
-			writeErr(w, http.StatusBadRequest, "ROOT_FOLDER_ID belum dikonfigurasi.")
+			writeErr(w, http.StatusBadRequest, "ROOT_FOLDER_ID is not configured yet.")
 			return
 		}
 		if name == "" || len(name) > 180 {
-			writeErr(w, http.StatusBadRequest, "Nama folder tidak valid.")
+			writeErr(w, http.StatusBadRequest, "Invalid folder name.")
 			return
 		}
 		if !isValidDriveID(target) {
-			writeErr(w, http.StatusBadRequest, "parent_id tidak valid.")
+			writeErr(w, http.StatusBadRequest, "Invalid parent_id.")
 			return
 		}
 
@@ -55,7 +55,7 @@ func CreateFolder(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 		allowed, _ := isWithinArchiveRootChecked(r.Context(), pool, client, target, pool.PrimaryEmail())
 		if !allowed {
-			writeErr(w, http.StatusForbidden, "Folder induk di luar arsip.")
+			writeErr(w, http.StatusForbidden, "Parent folder is outside the archive.")
 			return
 		}
 
@@ -65,7 +65,7 @@ func CreateFolder(cfg *config.Config, pool *drive.Pool) http.Handler {
 			Parents:  []string{target},
 		}).Fields("id, name").Context(r.Context()).Do()
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "Gagal membuat folder: "+err.Error())
+			writeErr(w, http.StatusInternalServerError, "Failed to create the folder: "+err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, folderCreatedResponse{
@@ -84,53 +84,57 @@ func trim(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// DeleteFile mirrors DELETE /api/files/:file_id (server.js:1045-1089):
-// owner-scoped permanent delete with pool-refresh fallback (throttled).
+// DeleteFile handles DELETE /api/files/:file_id: owner-scoped move to the
+// Drive trash (recoverable via RestoreFile / Google Drive trash) with
+// pool-refresh fallback (throttled). Nothing is permanently destroyed here.
 func DeleteFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fileID := r.PathValue("file_id")
 		if !isValidDriveID(fileID) {
-			writeErr(w, http.StatusBadRequest, "file_id tidak valid.")
+			writeErr(w, http.StatusBadRequest, "Invalid file_id.")
 			return
 		}
 
 		found := pool.FindFileOwner(r.Context(), fileID)
 		if found == nil {
 			// Fallback: maybe a new account was connected meanwhile.
-			// Throttled to prevent quota amplification (server.js:1052-1061).
+			// Throttled to prevent quota amplification.
 			if pool.ReloadThrottled(r.Context()) {
 				found = pool.FindFileOwner(r.Context(), fileID)
 			}
 		}
 		if found == nil {
-			writeErr(w, http.StatusNotFound, "File tidak ditemukan di pool penyimpanan.")
+			writeErr(w, http.StatusNotFound, "File not found in the storage pool.")
 			return
 		}
 
 		// Only files inside the archive subtree may be deleted.
 		allowed, _ := isWithinArchiveRootChecked(r.Context(), pool, found.Service, fileID, found.Email)
 		if !allowed {
-			writeErr(w, http.StatusForbidden, "Berkas di luar arsip.")
+			writeErr(w, http.StatusForbidden, "File is outside the archive.")
 			return
 		}
 
-		if err := found.Service.Files.Delete(fileID).Context(r.Context()).Do(); err != nil {
+		trash := &gdrive.File{Trashed: true}
+		trash.ForceSendFields = []string{"Trashed"}
+		if _, err := found.Service.Files.Update(fileID, trash).Context(r.Context()).Do(); err != nil {
 			if !isOwnerResult(found, fileID, pool) {
-				writeErr(w, http.StatusForbidden, "Berkas dimiliki akun di luar storage pool, jadi tidak bisa dihapus dari sini.")
+				writeErr(w, http.StatusForbidden, "This file is owned by an account outside the storage pool, so it cannot be deleted here.")
 				return
 			}
-			writeErr(w, http.StatusInternalServerError, "Gagal menghapus: "+err.Error())
+			writeErr(w, http.StatusInternalServerError, "Failed to delete: "+err.Error())
 			return
 		}
 
 		pool.AncestryDelete(fileID)
 		pool.MetaDelete(fileID)
 		drive.FindCacheDelete(fileID)
-		log.Printf("Berhasil menghapus %s dari akun %s", fileID, found.Email)
+		log.Printf("Moved %s to trash on account %s", fileID, found.Email)
+		auditLog(cfg, "delete", fileID+" via "+found.Email)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"status":  "success",
 			"account": found.Email,
-			"message": "File/Folder berhasil dihapus secara permanen",
+			"message": "Moved to trash. It can be restored from here or Google Drive.",
 		})
 	})
 }
@@ -146,4 +150,41 @@ func isOwnerResult(found *drive.Found, fileID string, pool *drive.Pool) bool {
 		return true
 	}
 	return false
+}
+
+// RestoreFile handles POST /api/files/:file_id/restore — undo a trash move.
+func RestoreFile(cfg *config.Config, pool *drive.Pool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fileID := r.PathValue("file_id")
+		if !isValidDriveID(fileID) {
+			writeErr(w, http.StatusBadRequest, "Invalid file_id.")
+			return
+		}
+		found := pool.FindFileOwner(r.Context(), fileID)
+		if found == nil && pool.ReloadThrottled(r.Context()) {
+			found = pool.FindFileOwner(r.Context(), fileID)
+		}
+		if found == nil {
+			writeErr(w, http.StatusNotFound, "File not found in the storage pool.")
+			return
+		}
+		allowed, _ := isWithinArchiveRootChecked(r.Context(), pool, found.Service, fileID, found.Email)
+		if !allowed {
+			writeErr(w, http.StatusForbidden, "File is outside the archive.")
+			return
+		}
+		untrash := &gdrive.File{Trashed: false}
+		untrash.ForceSendFields = []string{"Trashed"}
+		if _, err := found.Service.Files.Update(fileID, untrash).Context(r.Context()).Do(); err != nil {
+			writeErr(w, http.StatusInternalServerError, "Restore failed: "+err.Error())
+			return
+		}
+		drive.FindCacheDelete(fileID)
+		auditLog(cfg, "restore", fileID+" via "+found.Email)
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"status":  "success",
+			"account": found.Email,
+			"message": "Restored from trash.",
+		})
+	})
 }

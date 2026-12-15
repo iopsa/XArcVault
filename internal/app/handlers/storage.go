@@ -11,7 +11,7 @@ import (
 	"xarchive/internal/app/drive"
 )
 
-// StorageStatus mirrors GET /api/storage/status (server.js:871-883): quota
+// StorageStatus mirrors GET /api/storage/status: quota
 // list for the whole pool; requires the admin Bearer token (wired at route).
 func StorageStatus(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -20,7 +20,7 @@ func StorageStatus(cfg *config.Config, pool *drive.Pool) http.Handler {
 	})
 }
 
-// DeleteAccount mirrors DELETE /api/storage/accounts/:email (server.js:887-914):
+// DeleteAccount mirrors DELETE /api/storage/accounts/:email:
 // removes only the locally stored OAuth credentials, never the Google account.
 func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -91,7 +91,7 @@ func revokeOAuthToken(refreshToken, accessToken string) {
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.PostForm("https://oauth2.googleapis.com/revoke", url.Values{"token": {token}})
 	if err != nil {
-		log.Printf("Gagal merevoke token Google: %v", err)
+		log.Printf("Failed to revoke the Google token: %v", err)
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()

@@ -1,4 +1,4 @@
-// Package middleware implements the middleware stack of server.js:
+// Package middleware implements the middleware stack of the original Node version:
 // CORS allowlist (line 252-300), security headers (334-358), host
 // restriction (360-368) and Bearer auth (404-418, 1144-1159).
 package middleware
@@ -32,7 +32,7 @@ func New(cfg *config.Config) *M {
 	}
 }
 
-// Wrap chains middlewares in the same execution order as server.js:
+// Wrap chains middlewares in the same execution order as the original Node version:
 // CORS -> security headers -> host check -> routes.
 func (m *M) Wrap(next http.Handler) http.Handler {
 	return m.cors(m.securityHeaders(m.hostCheck(next)))
@@ -98,7 +98,7 @@ func (m *M) originAllowed(r *http.Request, origin string) bool {
 	return bare == domain || strings.HasSuffix(bare, "."+domain)
 }
 
-// securityHeaders mirrors the app.use middleware at server.js:351.
+// securityHeaders mirrors the app.use middleware at the original implementation.
 func (m *M) securityHeaders(next http.Handler) http.Handler {
 	csp := strings.Join([]string{
 		"default-src 'self'",
@@ -125,7 +125,7 @@ func (m *M) securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-// hostCheck mirrors server.js:362 — block direct IP / foreign-domain access.
+// hostCheck mirrors the original implementation — block direct IP / foreign-domain access.
 func (m *M) hostCheck(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := HostOnly(r.Host)

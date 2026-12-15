@@ -10,7 +10,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"xarchive/internal/app/config"
@@ -37,13 +40,15 @@ func Run() {
 
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		log.Fatalf("Gagal memuat konfigurasi: %v", err)
+		log.Fatalf("Failed to load configuration: %v", err)
 	}
+
+	cleanupStaleUploadTemps(cfg.UploadTmpDir(), 24*time.Hour)
 
 	pool := drive.NewPool(cfg)
 	if err := pool.Load(context.Background()); err != nil {
 		// Non-fatal: the admin can still log in and connect accounts (parity
-		// with server.js, which only logs init failures).
+		// with the original Node version, which only logs init failures).
 		log.Printf("Pool init FAILED: %v", err)
 	}
 
@@ -59,9 +64,50 @@ func Run() {
 		MaxHeaderBytes:    1 << 20,
 	}
 
+	// Graceful shutdown: SIGINT/SIGTERM stop accepting new requests and let
+	// in-flight uploads/downloads finish within the grace window.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		log.Printf("Shutdown signal received, draining connections...")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			log.Printf("Graceful shutdown timed out: %v", err)
+		}
+	}()
+
 	log.Printf("GDrive Pooling Admin Backend (Go) running on %s:%s (admin-only)", cfg.BindAddr(), cfg.Port())
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("Server berhenti: %v", err)
+		log.Fatalf("Server stopped: %v", err)
+	}
+	log.Printf("Server stopped cleanly.")
+}
+
+// cleanupStaleUploadTemps removes orphaned upload staging files older than
+// maxAge (left behind by a crash or kill mid-upload).
+func cleanupStaleUploadTemps(dir string, maxAge time.Duration) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	removed := 0
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "upload_") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err == nil {
+			removed++
+		}
+	}
+	if removed > 0 {
+		log.Printf("Removed %d stale upload temp file(s) from %s", removed, dir)
 	}
 }
 
@@ -79,43 +125,43 @@ func runSetPassword(cfgPath string, args []string) {
 		reader := bufio.NewReader(os.Stdin)
 		line, err := reader.ReadString('\n')
 		if err != nil && line == "" {
-			log.Fatalf("Gagal membaca password: %v", err)
+			log.Fatalf("Failed to read the password: %v", err)
 		}
 		password = strings.TrimRight(line, "\r\n")
 	}
 	if len(password) < 8 {
-		log.Fatalf("Password minimal 8 karakter.")
+		log.Fatalf("Password must be at least 8 characters.")
 	}
 
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		log.Fatalf("Gagal memuat konfigurasi: %v", err)
+		log.Fatalf("Failed to load configuration: %v", err)
 	}
 	s := cfg.SettingsSnapshot()
 	if s.AdminPasswordHash != "" && crypto.CompareHashPassword(s.AdminPasswordHash, password) {
-		fmt.Println("Password sama dengan yang tersimpan; tidak ada perubahan.")
+		fmt.Println("Password is unchanged; nothing to do.")
 		return
 	}
 	hash, err := crypto.HashPassword(password)
 	if err != nil {
-		log.Fatalf("Gagal membuat hash password: %v", err)
+		log.Fatalf("Failed to hash the password: %v", err)
 	}
 	s.AdminPasswordHash = hash
 	if err := cfg.ApplySettings(s); err != nil {
-		log.Fatalf("Gagal menulis konfigurasi: %v", err)
+		log.Fatalf("Failed to write the configuration: %v", err)
 	}
-	fmt.Printf("Password admin berhasil disimpan ke %s\n", cfg.ConfigPath())
-	fmt.Println("Sekarang Anda bisa login di panel admin dengan username dan password ini.")
+	fmt.Printf("Admin password saved to %s\n", cfg.ConfigPath())
+	fmt.Println("You can now sign in to the admin panel with this username and password.")
 }
 
-// NewRouter wires every route the same way server.js did, reusing the
+// NewRouter wires every route the same way the original Node version did, reusing the
 // middleware chain (CORS -> security headers -> host check).
 func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	m := middleware.New(cfg)
 	auth := middleware.RequireAuth(cfg)
 	downloadAuth := middleware.RequireDownloadAuth(cfg)
 
-	// Rate limiters (values mirror server.js:306-332).
+	// Rate limiters (values mirror the original implementation).
 	loginLimiter := middleware.NewLimiter(5, 15*time.Minute, "Too many login attempts. Try again in 15 minutes.", true)
 	readLimiter := middleware.NewLimiter(120, time.Minute, "Too many requests. Try again shortly.", false)
 	downloadLimiter := middleware.NewLimiter(60, time.Minute, "Too many download requests. Try again shortly.", false)
@@ -133,10 +179,12 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	mux.Handle("GET /config.js", handlers.ConfigJS(cfg))
 
 	// Health.
-	mux.Handle("GET /api/health", handlers.Health())
+	mux.Handle("GET /api/health", handlers.Health(cfg, pool))
 
 	// Auth.
 	mux.Handle("POST /api/auth/login", loginLimiter.Wrap(handlers.Login(cfg)))
+	mux.Handle("POST /api/auth/logout", handlers.Logout(cfg))
+	mux.Handle("GET /api/auth/me", auth(handlers.Me(cfg)))
 	mux.Handle("GET /api/auth/google/login", auth(handlers.OAuthLogin(cfg, pool)))
 	mux.Handle("GET /api/auth/google/callback", handlers.OAuthCallback(cfg, pool))
 
@@ -157,6 +205,9 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	mux.Handle("POST /api/folder", auth(handlers.CreateFolder(cfg, pool)))
 	mux.Handle("PATCH /api/files/{file_id}", auth(handlers.RenameMoveFile(cfg, pool)))
 	mux.Handle("DELETE /api/files/{file_id}", auth(handlers.DeleteFile(cfg, pool)))
+	mux.Handle("POST /api/files/{file_id}/restore", auth(handlers.RestoreFile(cfg, pool)))
+	mux.Handle("GET /api/search", readLimiter.Wrap(auth(handlers.SearchFiles(cfg, pool))))
+	mux.Handle("GET /api/admin/audit", auth(handlers.AuditTrail(cfg)))
 
 	// Downloads (ticket + streaming proxy with ranges).
 	mux.Handle("POST /api/download/{file_id}/ticket", auth(handlers.DownloadTicket(cfg)))
@@ -165,7 +216,7 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	// Uploads.
 	mux.Handle("POST /api/upload", auth(handlers.Upload(cfg, pool)))
 
-	// Unknown API paths answer JSON (server.js:1439-1441); everything else
+	// Unknown API paths answer JSON; everything else
 	// keeps the Express-style 404 page.
 	mux.Handle("/api", handlers.NotFoundAPI())
 	mux.Handle("/api/", handlers.NotFoundAPI())

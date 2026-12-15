@@ -14,8 +14,10 @@ Every page requires the admin login; there is no public or viewer mode.
 
 - **Automatic upload routing** — multi-file and whole-folder uploads are
   queued and sent to the account with the most free space.
-- **File manager** — browse folders, download files (range requests, so
-  video seeking works), rename, move, create folders, and delete.
+- **File manager** — browse folders, **search the whole archive**, **preview**
+  images/video/audio/PDF/text inline, download files (range requests, so
+  video seeking works), rename, move, create folders, and delete to the
+  Drive trash with undo.
 - **Per-account quota** — usage and storage caps for every pooled account,
   with an optional per-account cap.
 - **Connect accounts with Google OAuth** — guided setup wizard, PKCE, and
@@ -23,9 +25,10 @@ Every page requires the admin login; there is no public or viewer mode.
   account are not deleted.
 - **Settings panel** — root folder, quota cap, admin credentials, and OAuth
   credentials can be changed live, without a restart.
-- **Hardened by default** — bcrypt passwords, short-lived JWT sessions,
-  login throttling, encrypted secret storage, strict security headers, and
-  file access limited to the archive folder subtree.
+- **Hardened by default** — bcrypt passwords, HttpOnly-cookie JWT sessions,
+  login throttling, encrypted secret storage, an audit log, strict security
+  headers, and file access limited to the archive folder subtree. Corrupt
+  config or unpersistable secrets abort startup instead of running degraded.
 
 ## Requirements
 
@@ -55,7 +58,21 @@ setup of choice and point your domain at it. Any host under `APP_DOMAIN`
 
 To run it as a service, copy `deploy/xarchive.service` to
 `/etc/systemd/system/`, adjust the domain and paths to your installation,
-then enable it with `systemctl enable --now xarchive`.
+create the dedicated user, then enable it:
+
+```bash
+sudo useradd --system --home /opt/xarchive --shell /usr/sbin/nologin xarchive
+sudo chown -R xarchive:xarchive /opt/xarchive
+sudo systemctl enable --now xarchive
+```
+
+Or with Docker (config and credentials persist on the `/data` volume):
+
+```bash
+docker build -t xarchive .
+docker run -d --name xarchive -p 127.0.0.1:3098:3098 \
+  -e APP_DOMAIN=example.com -v xarchive-data:/data xarchive
+```
 
 ## Configuration
 
@@ -128,8 +145,9 @@ accounts you control.
   or the stored secrets cannot be decrypted after a restore.
 - The server binds to loopback by default. Do not expose the port directly
   to the internet.
-- Deleting a file from the panel deletes it permanently from Drive; there
-  is no trash or undo.
+- Deleting from the panel moves items to the Google Drive trash; undo from
+  the toast or restore later from Drive. Permanent deletion happens only
+  when the trash is emptied in Drive.
 - Changing `secret_key` invalidates all active login sessions.
 
 ## Architecture

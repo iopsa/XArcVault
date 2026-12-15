@@ -23,23 +23,23 @@ func (p *Pool) ReadTokens() map[string]TokenRecord {
 	data, err := os.ReadFile(p.tokensPath())
 	if err != nil {
 		if !os.IsNotExist(err) {
-			logErr("Gagal membaca oauth_tokens.json:", err)
+			logErr("Failed to read oauth_tokens.json:", err)
 		}
 		return out
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
-		logErr("oauth_tokens.json rusak, tidak ada akun yang dimuat:", err)
+		logErr("oauth_tokens.json is corrupt, no accounts loaded:", err)
 		return map[string]TokenRecord{}
 	}
 	aead, err := p.tokenAEAD()
 	if err != nil {
-		logErr("Kunci enkripsi token tidak tersedia:", err)
+		logErr("Token encryption key unavailable:", err)
 		return map[string]TokenRecord{}
 	}
 	for email, rec := range out {
 		dec, derr := decryptRecord(aead, rec)
 		if derr != nil {
-			logErr("Melewati akun "+email+" (token tidak bisa didekripsi):", derr)
+			logErr("Skipping account "+email+" (token cannot be decrypted):", derr)
 			delete(out, email)
 			continue
 		}
@@ -48,7 +48,7 @@ func (p *Pool) ReadTokens() map[string]TokenRecord {
 	return out
 }
 
-// MutateTokens mirrors server.js mutateOAuthTokens(): serialized read-modify-
+// MutateTokens implements mutateOAuthTokens(): serialized read-modify-
 // write with atomic 0600 temp-file rename.
 func (p *Pool) MutateTokens(mutator func(map[string]TokenRecord) error) error {
 	p.tokenMu.Lock()
@@ -101,7 +101,7 @@ func (p *Pool) mutateTokensLocked(mutator func(map[string]TokenRecord) error) er
 	tokens := map[string]TokenRecord{}
 	if data, err := os.ReadFile(path); err == nil {
 		if err := json.Unmarshal(data, &tokens); err != nil {
-			return fmt.Errorf("Gagal parse oauth_tokens.json: %w", err)
+			return fmt.Errorf("parsing oauth_tokens.json: %w", err)
 		}
 	}
 	aead, err := p.tokenAEAD()
@@ -114,7 +114,7 @@ func (p *Pool) mutateTokensLocked(mutator func(map[string]TokenRecord) error) er
 	for email, rec := range tokens {
 		dec, derr := decryptRecord(aead, rec)
 		if derr != nil {
-			logErr("Melewati akun "+email+" (token tidak bisa didekripsi):", derr)
+			logErr("Skipping account "+email+" (token cannot be decrypted):", derr)
 			undecryptable[email] = true
 			continue
 		}

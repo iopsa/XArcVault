@@ -66,7 +66,7 @@ func (p *Pool) getPrimary() (*gdrive.Service, error) {
 func (p *Pool) PrimaryClient() (*gdrive.Service, error) { return p.getPrimary() }
 
 // orderedEmails returns pool emails, primary account first (the ordering used
-// by findFileInPool in server.js).
+// by findFileInPool in the original Node version).
 func (p *Pool) orderedEmails() []string {
 	emails := p.Emails()
 	primary := p.cfg.PrimaryDownloadAccount()
@@ -89,7 +89,7 @@ func (p *Pool) ReloadThrottled(ctx context.Context) bool {
 	}
 	p.lastRefresh = time.Now()
 	if err := p.Load(ctx); err != nil {
-		logErr("Gagal memuat ulang pool Google Drive:", err)
+		logErr("Failed to reload the Google Drive pool:", err)
 	}
 	return true
 }

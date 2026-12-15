@@ -6,9 +6,10 @@ import (
 	"path/filepath"
 
 	"xarchive/internal/app/config"
+	"xarchive/internal/app/drive"
 )
 
-// configJS mirrors GET /config.js (server.js:700-711): runtime config for the
+// configJS mirrors GET /config.js: runtime config for the
 // admin frontend, generated from env/oauth_config.json, no-store cached.
 // adminUsername lets the login form prefill the current username after it is
 // renamed through the settings panel.
@@ -65,17 +66,29 @@ func AppJS(cfg *config.Config) http.Handler {
 	})
 }
 
-// Health mirrors GET /api/health.
-func Health() http.Handler {
+// Health reports liveness plus pool state: "degraded" when no Drive account
+// is connected or the archive root is not configured yet, so monitoring can
+// tell a fresh install from a working pool. Always 200 while serving.
+func Health(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "Google Drive Pooling API is running"})
+		accounts := pool.Size()
+		rootConfigured := cfg.RootFolderID() != "" && cfg.RootFolderID() != rootPlaceholder
+		status := "ok"
+		if accounts == 0 || !rootConfigured {
+			status = "degraded"
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"status":          status,
+			"accounts":        accounts,
+			"root_configured": rootConfigured,
+		})
 	})
 }
 
-// NotFoundAPI mirrors app.use('/api', 404 JSON) (server.js:1439-1441).
+// NotFoundAPI mirrors app.use('/api', 404 JSON).
 func NotFoundAPI() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeErr(w, http.StatusNotFound, "Endpoint tidak ditemukan.")
+		writeErr(w, http.StatusNotFound, "Endpoint not found.")
 	})
 }
 

@@ -45,9 +45,9 @@ func (p *Pool) HandleAuthError(email string, err error) {
 	if email == "" || !isTokenRevoked(err) {
 		return
 	}
-	logErr("Token OAuth akun "+email+" tidak valid/dicabut; menghapus dari pool.", err)
+	logErr("OAuth token for account "+email+" is invalid/revoked; removing from the pool.", err)
 	if rerr := p.RemoveAccount(context.Background(), email); rerr != nil {
-		logErr("Gagal menghapus akun "+email+":", rerr)
+		logErr("Failed to remove account "+email+":", rerr)
 	}
 }
 

@@ -12,22 +12,22 @@ import (
 	"xarchive/internal/app/drive"
 )
 
-// Download mirrors GET /api/download/:file_id (server.js:1161-1248): locate
+// Download mirrors GET /api/download/:file_id: locate
 // the file in the pool, verify the archive subtree, then stream Google's
 // media response to the client with 206/partial-content support.
 //
-// Improvement over server.js: pool scan runs in parallel and the lookup is
+// Improvement over the original Node version: pool scan runs in parallel and the lookup is
 // TTL-cached, so repeatable range requests (video seeking) stop re-scanning
 // every account on each request.
 func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fileID := r.PathValue("file_id")
 		if !isValidDriveID(fileID) {
-			writeErr(w, http.StatusBadRequest, "file_id tidak valid.")
+			writeErr(w, http.StatusBadRequest, "Invalid file_id.")
 			return
 		}
 		if pool.Size() == 0 {
-			writeErr(w, http.StatusServiceUnavailable, "Tidak ada akun Google Drive terhubung.")
+			writeErr(w, http.StatusServiceUnavailable, "No Google Drive account is connected.")
 			return
 		}
 
@@ -35,18 +35,18 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		if found == nil {
 			// Fallback: refresh pool (throttled) and retry — mirrors 1174-1180.
 			if pool.ReloadThrottled(r.Context()) {
-				log.Printf("Berkas tidak ditemukan. Memuat ulang pool akun Google Drive dari config...")
+				log.Printf("File not found. Reloading the Google Drive pool from config...")
 				found = pool.FindFile(r.Context(), fileID)
 			}
 		}
 		if found == nil {
-			writeErr(w, http.StatusNotFound, "File tidak ditemukan di seluruh akun Google Drive terhubung.")
+			writeErr(w, http.StatusNotFound, "File not found on any connected Google Drive account.")
 			return
 		}
 
 		// Only files inside the archive subtree may be downloaded.
 		if !pool.IsWithinArchiveRoot(r.Context(), found.Service, fileID, found.Email) {
-			writeErr(w, http.StatusForbidden, "Berkas di luar arsip.")
+			writeErr(w, http.StatusForbidden, "File is outside the archive.")
 			return
 		}
 
@@ -67,13 +67,18 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		rng, present, invalid := parseRange(r.Header.Get("Range"), totalSize)
 		if invalid {
 			w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(totalSize, 10))
-			writeErr(w, http.StatusRequestedRangeNotSatisfiable, "Range tidak valid.")
+			writeErr(w, http.StatusRequestedRangeNotSatisfiable, "Invalid range.")
 			return
 		}
 
+		disposition := contentDisposition(filename)
+		if r.URL.Query().Get("inline") == "1" {
+			// Preview mode: let the browser render it in the panel.
+			disposition = "inline" + disposition[len("attachment"):]
+		}
 		status := http.StatusOK
 		headers := map[string]string{
-			"Content-Disposition": contentDisposition(filename),
+			"Content-Disposition": disposition,
 			"Accept-Ranges":       "bytes",
 			"Content-Type":        mimeType,
 		}
@@ -90,8 +95,8 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		resp, err := call.Download()
 		if err != nil {
 			pool.HandleAuthError(found.Email, err)
-			log.Printf("Gagal mengunduh file %s: %v", fileID, err)
-			writeErr(w, http.StatusInternalServerError, "Gagal mengunduh file: "+err.Error())
+			log.Printf("Failed to download file %s: %v", fileID, err)
+			writeErr(w, http.StatusInternalServerError, "Failed to download the file: "+err.Error())
 			return
 		}
 		defer func() {
@@ -105,7 +110,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 		if _, err := io.Copy(w, resp.Body); err != nil {
 			// Mid-stream error (Google side or client disconnect): destroy the
-			// response the way res.destroy() did in server.js.
+			// response the way res.destroy() did in the original Node version.
 			if rc := http.NewResponseController(w); rc != nil {
 				_ = rc.SetWriteDeadline(pastDeadline())
 			}

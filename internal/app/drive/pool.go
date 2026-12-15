@@ -1,4 +1,4 @@
-// Package drive implements the Google Drive account pool of server.js:
+// Package drive implements the Google Drive account pool of the original Node version:
 // initDrivePool (170-234), pool refresh throttle (239-249), getPrimaryClient
 // (455-463) plus the quota/lookup helpers, with parallelism + TTL caching
 // improvements noted inline.
@@ -26,25 +26,25 @@ import (
 )
 
 const (
-	// Mirror server.js ANCESTRY_TTL_MS etc.
+	// Mirror the original Node version ANCESTRY_TTL_MS etc.
 	ancestryTTL      = 10 * time.Minute
 	ancestryMaxDepth = 25
 	ancestryMaxSize  = 5000
-	// Improvements: metadata + quota caches (not in server.js).
+	// Improvements: metadata + quota caches (not in the original Node version).
 	metaTTL     = 2 * time.Minute
 	metaMaxSize = 10000
 	quotaTTL    = 60 * time.Second
-	// Mirror server.js POOL_REFRESH_COOLDOWN_MS.
+	// Mirror the original Node version POOL_REFRESH_COOLDOWN_MS.
 	refreshCooldown = time.Minute
 	// Improvement: parallel scans are capped at this many accounts at once.
 	parallelScanLimit = 8
 )
 
-// Sentinel errors mirroring the thrown error messages in server.js.
+// Sentinel errors mirroring the thrown error messages in the original Node version.
 var (
-	ErrNoAccounts  = fmt.Errorf("Tidak ada akun Google Drive yang terhubung. Hubungkan akun di panel admin.")
-	ErrPoolEmpty   = fmt.Errorf("Storage pool kosong. Hubungkan akun Google Drive terlebih dahulu.")
-	ErrStorageFull = fmt.Errorf("Semua penyimpanan penuh atau tidak dapat diakses.")
+	ErrNoAccounts  = fmt.Errorf("No Google Drive account is connected. Connect one in the admin panel.")
+	ErrPoolEmpty   = fmt.Errorf("The storage pool is empty. Connect a Google Drive account first.")
+	ErrStorageFull = fmt.Errorf("All storage is full or unreachable.")
 )
 
 // TokenRecord is one OAuth2 account entry of oauth_tokens.json.
@@ -101,8 +101,9 @@ type Pool struct {
 	metaMu sync.Mutex
 	meta   map[string]metaEntry
 
-	quotaMu sync.Mutex
-	quota   map[string]quotaEntry
+	quotaMu  sync.Mutex
+	quota    map[string]quotaEntry
+	reserved map[string]int64 // bytes promised to in-flight uploads, per account
 
 	tokenMu sync.Mutex // serializes oauth_tokens.json mutations
 }
@@ -116,6 +117,7 @@ func NewPool(cfg *config.Config) *Pool {
 		ancestry: map[string]ancestryEntry{},
 		meta:     map[string]metaEntry{},
 		quota:    map[string]quotaEntry{},
+		reserved: map[string]int64{},
 	}
 }
 
@@ -142,7 +144,7 @@ func (p *Pool) Load(ctx context.Context) error {
 			}
 		}
 	} else if !os.IsNotExist(err) {
-		log.Printf("Gagal membaca direktori credentials: %v", err)
+		log.Printf("Failed to read the credentials directory: %v", err)
 	}
 
 	tokens := p.ReadTokens()
@@ -170,7 +172,7 @@ func (p *Pool) Load(ctx context.Context) error {
 
 	// Migrate a legacy plaintext token store in place (no-op once encrypted).
 	if err := p.EnsureTokensEncrypted(); err != nil {
-		logErr("Gagal mengenkripsi token OAuth:", err)
+		logErr("Failed to encrypt OAuth tokens:", err)
 	}
 	return nil
 }
@@ -179,7 +181,7 @@ func (p *Pool) Load(ctx context.Context) error {
 func (p *Pool) loadServiceAccount(ctx context.Context, path string) (*gdrive.Service, string) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		log.Printf("Gagal memuat service account dari %s: %v", filepath.Base(path), err)
+		log.Printf("Failed to load the service account from %s: %v", filepath.Base(path), err)
 		return nil, ""
 	}
 	var creds struct {
@@ -188,27 +190,27 @@ func (p *Pool) loadServiceAccount(ctx context.Context, path string) (*gdrive.Ser
 		ClientEmail string `json:"client_email"`
 	}
 	if err := json.Unmarshal(data, &creds); err != nil {
-		log.Printf("Gagal memuat service account dari %s: %v", filepath.Base(path), err)
+		log.Printf("Failed to load the service account from %s: %v", filepath.Base(path), err)
 		return nil, ""
 	}
 	if creds.Type != "service_account" {
 		return nil, ""
 	}
 	if creds.PrivateKey == "" || strings.Contains(creds.PrivateKey, "YOUR_PRIVATE_KEY") {
-		log.Printf("Menyunting Service Account template/kosong (dilewati): %s", creds.ClientEmail)
+		log.Printf("Skipping template/empty service account: %s", creds.ClientEmail)
 		return nil, ""
 	}
 	googleCreds, err := google.CredentialsFromJSON(ctx, data, gdrive.DriveScope)
 	if err != nil {
-		log.Printf("Gagal membuat auth client dari service account: %v", err)
+		log.Printf("Failed to build an auth client from the service account: %v", err)
 		return nil, ""
 	}
 	svc, err := gdrive.NewService(ctx, option.WithTokenSource(googleCreds.TokenSource))
 	if err != nil {
-		log.Printf("Gagal membuat auth client dari service account: %v", err)
+		log.Printf("Failed to build an auth client from the service account: %v", err)
 		return nil, ""
 	}
-	log.Printf("Berhasil memuat Service Account: %s", creds.ClientEmail)
+	log.Printf("Loaded service account: %s", creds.ClientEmail)
 	return svc, creds.ClientEmail
 }
 
@@ -239,9 +241,9 @@ func (p *Pool) loadOAuthClient(ctx context.Context, email string, rec TokenRecor
 	}
 	svc, err := gdrive.NewService(ctx, option.WithTokenSource(conf.TokenSource(ctx, tok)))
 	if err != nil {
-		log.Printf("Gagal memuat OAuth2 Account %s: %v", email, err)
+		log.Printf("Failed to load OAuth2 account %s: %v", email, err)
 		return nil
 	}
-	log.Printf("Berhasil memuat OAuth2 Account: %s", email)
+	log.Printf("Loaded OAuth2 account: %s", email)
 	return svc
 }

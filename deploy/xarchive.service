@@ -4,6 +4,12 @@ After=network.target
 
 [Service]
 Type=simple
+# Dedicated unprivileged user. Create it and hand over the install dir:
+#   useradd --system --home /opt/xarchive --shell /usr/sbin/nologin xarchive
+#   chown -R xarchive:xarchive /opt/xarchive
+User=xarchive
+Group=xarchive
+UMask=0077
 # WorkingDirectory, BASE_DIR, CONFIG_PATH, CREDENTIALS_DIR: sesuaikan dengan
 # lokasi instalasi Anda (standar: semua di /opt/xarchive).
 WorkingDirectory=/opt/xarchive
@@ -22,7 +28,13 @@ PrivateTmp=yes
 ProtectSystem=strict
 ReadWritePaths=/opt/xarchive
 RestrictSUIDSGID=yes
-ProtectHome=read-only
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
 
 # PORT: port listen (loopback saja, di depan nginx/tunnel).
 # APP_DOMAIN: domain induk — admin panel & API boleh di apex maupun subdomain.

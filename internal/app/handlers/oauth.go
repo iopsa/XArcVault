@@ -16,13 +16,13 @@ import (
 
 const driveScope = "https://www.googleapis.com/auth/drive"
 
-// OAuthLogin mirrors GET /api/auth/google/login (server.js:750-778):
+// OAuthLogin mirrors GET /api/auth/google/login:
 // requireAuth at the route level; generates a CSRF state HttpOnly cookie and
 // returns the Google consent URL: {"url": ...}.
 func OAuthLogin(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if cfg.ClientID() == "" || cfg.ClientSecret() == "" {
-			writeErr(w, http.StatusInternalServerError, "client_id atau client_secret belum dikonfigurasi di oauth_config.json")
+			writeErr(w, http.StatusInternalServerError, "client_id or client_secret is not configured in oauth_config.json")
 			return
 		}
 		state, err := randomHex(24)

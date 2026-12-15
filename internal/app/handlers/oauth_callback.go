@@ -12,7 +12,7 @@ import (
 	"golang.org/x/oauth2/google"
 )
 
-// OAuthCallback mirrors GET /api/auth/google/callback (server.js:781-865):
+// OAuthCallback mirrors GET /api/auth/google/callback:
 // state/cookie CSRF check, code exchange, email lookup, persist tokens,
 // reload pool, respond the nonce-CSP HTML page.
 func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
@@ -92,7 +92,7 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 			data[email] = rec
 			return nil
 		}); err != nil {
-			renderOauthPage(w, false, escapeHTML("Gagal menyimpan token OAuth: "+err.Error()), "*")
+			renderOauthPage(w, false, escapeHTML("Failed to save the OAuth token: "+err.Error()), "*")
 			return
 		}
 
@@ -113,7 +113,7 @@ func htmlError(w http.ResponseWriter, status int, message string) {
 
 // renderOauthPage serves the callback HTML: success ("Drive connected.") or
 // the red failure card, using a fresh nonce for the inline script
-// (parity with the CSP override in server.js:824-863). openerTarget is the
+// (parity with the CSP override in the original implementation). openerTarget is the
 // postMessage target origin for the success page: "*" because the admin panel
 // may live on any host under the app domain, and the receiving page filters
 // the sender origin itself.
@@ -155,7 +155,7 @@ window.setTimeout(function () { window.close(); }, 700);
 </main></body></html>`))
 }
 
-// oauthScopeString mirrors tokens.scope.split(' ') in server.js.
+// oauthScopeString mirrors tokens.scope.split(' ') in the original Node version.
 func oauthScopeString(tokens *oauth2.Token) string {
 	if s, ok := tokens.Extra("scope").(string); ok {
 		return s

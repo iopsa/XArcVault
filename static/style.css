@@ -1528,3 +1528,22 @@ a {
     letter-spacing: 0.08em;
     text-transform: uppercase;
 }
+
+/* Search + preview + undo toast */
+.search-form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.search-form input[type="search"] {
+  min-height: 40px; padding: 8px 12px; border-radius: 10px;
+  border: 1px solid rgba(255,255,255,.18); background: rgba(255,255,255,.06);
+  color: inherit; font: inherit; min-width: min(280px, 70vw);
+}
+.preview-body { display: grid; place-items: center; min-height: 200px; }
+.preview-media { max-width: 100%; max-height: 70vh; border-radius: 10px; }
+iframe.preview-media { width: 100%; height: 70vh; border: 0; }
+pre.preview-media {
+  width: 100%; overflow: auto; text-align: left; white-space: pre-wrap;
+  word-break: break-word; font-size: 13px; line-height: 1.5;
+}
+.glass-toast-action {
+  margin-left: 10px; padding: 4px 10px; border-radius: 8px; cursor: pointer;
+  border: 1px solid currentColor; background: transparent; color: inherit; font: inherit;
+}

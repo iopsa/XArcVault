@@ -91,3 +91,26 @@ func TestRequireDownloadAuthTicketScope(t *testing.T) {
 		t.Fatalf("ticket for other file: got %d, want 401", rec.Code)
 	}
 }
+
+func TestRequireAuthCookie(t *testing.T) {
+	cfg := testConfig(t)
+	handler := RequireAuth(cfg)(okHandler())
+	token, err := crypto.SignAdmin(cfg.SecretKey(), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "/api/files", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: token})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cookie session: got %d, want 200", rec.Code)
+	}
+	req = httptest.NewRequest("GET", "/api/files", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "garbage"})
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("garbage cookie: got %d, want 401", rec.Code)
+	}
+}
