@@ -50,12 +50,22 @@ func (p *Pool) getPrimary() (*gdrive.Service, error) {
 	if len(p.clients) == 0 {
 		return nil, ErrNoAccounts
 	}
+	healthy := func(email string) bool {
+		status, _ := p.AccountHealth(email)
+		return status != HealthReconnectRequired
+	}
 	if primary := p.cfg.PrimaryDownloadAccount(); primary != "" {
-		if svc, ok := p.clients[primary]; ok {
+		if svc, ok := p.clients[primary]; ok && healthy(primary) {
 			return svc, nil
 		}
 	}
-	// First in insertion order honors the service-account load order.
+	// First healthy account in insertion order (service accounts first);
+	// a dead-grant account is only used when nothing else exists.
+	for _, email := range p.emails {
+		if healthy(email) {
+			return p.clients[email], nil
+		}
+	}
 	if len(p.emails) > 0 {
 		return p.clients[p.emails[0]], nil
 	}

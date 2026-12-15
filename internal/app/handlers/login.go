@@ -38,8 +38,24 @@ func Login(cfg *config.Config) http.Handler {
 				username, len(password), cfg.AdminPasswordHash() != "", credentialsOk, username == cfg.AdminUsername())
 		}
 
+		if credentialsOk && cfg.TOTPSecret() != "" {
+			code := body["totp_code"]
+			if code == "" {
+				// Two-step login: password verified, now ask for the
+				// authenticator code. No session is issued yet.
+				writeJSON(w, http.StatusOK, map[string]bool{"totp_required": true})
+				return
+			}
+			if !crypto.VerifyTOTP(cfg.TOTPSecret(), code, time.Now()) {
+				auditLog(cfg, "login_failed", username+" (bad TOTP code)")
+				time.Sleep(1500 * time.Millisecond)
+				writeErr(w, http.StatusBadRequest, "The two-factor code is incorrect.")
+				return
+			}
+		}
+
 		if credentialsOk {
-			token, err := crypto.SignAdmin(cfg.SecretKey(), 120*time.Minute)
+			token, err := crypto.SignAdmin(cfg.SecretKey(), 120*time.Minute, cfg.SessionVersion())
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, err.Error())
 				return
@@ -187,5 +203,21 @@ func Me(cfg *config.Config) http.Handler {
 			"authenticated": true,
 			"username":      cfg.AdminUsername(),
 		})
+	})
+}
+
+// RevokeSessions handles POST /api/auth/revoke-sessions: bumps the persisted
+// session version so every outstanding admin JWT (cookie or Bearer) stops
+// working, including the caller's own — the panel forces a fresh login.
+// Route attaches RequireAuth.
+func RevokeSessions(cfg *config.Config) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := cfg.BumpSessionVersion(); err != nil {
+			writeErr(w, http.StatusInternalServerError, "Failed to revoke sessions: "+err.Error())
+			return
+		}
+		auditLog(cfg, "sessions_revoked", cfg.AdminUsername())
+		setSessionCookie(cfg, w, r, "", -1)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 }

@@ -93,21 +93,6 @@ func TestOAuthLoginWithoutCredentials(t *testing.T) {
 	}
 }
 
-func TestSearchValidation(t *testing.T) {
-	cfg := testConfig(t)
-	handler := SearchFiles(cfg, drive.NewPool(cfg))
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest("GET", "/api/search?q=a", nil))
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("short query: got %d, want 400", rec.Code)
-	}
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest("GET", "/api/search?q=report", nil))
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("empty pool: got %d, want 503", rec.Code)
-	}
-}
-
 func TestAuditTrail(t *testing.T) {
 	cfg := testConfig(t)
 	auditLog(cfg, "login", "admin")

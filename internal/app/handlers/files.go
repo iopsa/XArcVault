@@ -20,6 +20,7 @@ type fileItem struct {
 	ModifiedTime *string `json:"modified_time"`
 	DownloadURL  *string `json:"download_url"`
 	Owner        *string `json:"owner"`
+	ThumbnailURL *string `json:"thumbnail_url,omitempty"`
 }
 
 // filesListResponse mirrors the /api/files success envelope.
@@ -94,7 +95,7 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			call := client.Files.List().
 				Q(query).
 				PageSize(1000).
-				Fields("nextPageToken, files(id, name, mimeType, size, modifiedTime, webContentLink, owners)").
+				Fields("nextPageToken, files(id, name, mimeType, size, modifiedTime, webContentLink, owners, thumbnailLink)").
 				OrderBy("folder, name").
 				Context(r.Context())
 			if pageToken != "" {
@@ -147,6 +148,10 @@ func toFileItem(f *gdrive.File) fileItem {
 	if !isFolder && f.Id != "" {
 		dl := "/api/download/" + f.Id
 		item.DownloadURL = &dl
+	}
+	if f.ThumbnailLink != "" {
+		thumb := f.ThumbnailLink
+		item.ThumbnailURL = &thumb
 	}
 	if len(f.Owners) > 0 && f.Owners[0] != nil && f.Owners[0].EmailAddress != "" {
 		owner := f.Owners[0].EmailAddress

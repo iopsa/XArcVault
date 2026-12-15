@@ -39,16 +39,51 @@ func isTokenRevoked(err error) bool {
 	return strings.Contains(s, "invalid_grant") || strings.Contains(s, "token has been revoked")
 }
 
-// HandleAuthError drops an account from the pool when err shows its OAuth token
-// was revoked. Any other error is ignored so callers can log and continue.
+// HandleAuthError records an account as needing reconnection when err shows
+// its OAuth token was revoked. The account stays in the pool (and in the
+// panel, with a Reconnect action) instead of silently disappearing; quota
+// checks keep failing for it, so uploads already skip it. Any other error is
+// ignored so callers can log and continue.
 func (p *Pool) HandleAuthError(email string, err error) {
 	if email == "" || !isTokenRevoked(err) {
 		return
 	}
-	logErr("OAuth token for account "+email+" is invalid/revoked; removing from the pool.", err)
-	if rerr := p.RemoveAccount(context.Background(), email); rerr != nil {
-		logErr("Failed to remove account "+email+":", rerr)
+	logErr("OAuth token for account "+email+" is invalid/revoked; reconnect required.", err)
+	p.markHealth(email, HealthReconnectRequired,
+		"Google rejected the stored grant (revoked or expired). Reconnect this account.")
+	p.InvalidateQuota(email)
+}
+
+// markHealth records the last known health of one account.
+func (p *Pool) markHealth(email, status, message string) {
+	p.healthMu.Lock()
+	defer p.healthMu.Unlock()
+	if p.health == nil {
+		p.health = map[string]accountHealth{}
 	}
+	p.health[email] = accountHealth{status: status, message: message}
+}
+
+// AccountHealth returns the last known health of one account ("ok" when no
+// failure has been recorded).
+func (p *Pool) AccountHealth(email string) (status, message string) {
+	p.healthMu.Lock()
+	defer p.healthMu.Unlock()
+	if h, ok := p.health[email]; ok {
+		return h.status, h.message
+	}
+	return HealthOK, ""
+}
+
+// AccountsNeedingReconnect counts pooled accounts with a dead OAuth grant.
+func (p *Pool) AccountsNeedingReconnect() int {
+	n := 0
+	for _, email := range p.Emails() {
+		if status, _ := p.AccountHealth(email); status == HealthReconnectRequired {
+			n++
+		}
+	}
+	return n
 }
 
 // RemoveAccount deletes one account's stored token and reloads the pool. It is
@@ -72,17 +107,25 @@ func (p *Pool) RemoveAccount(ctx context.Context, email string) error {
 // callers can attribute a Drive error to an account.
 func (p *Pool) PrimaryEmail() string {
 	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if len(p.clients) == 0 {
+	emails := make([]string, len(p.emails))
+	copy(emails, p.emails)
+	primary := p.cfg.PrimaryDownloadAccount()
+	_, primaryOK := p.clients[primary]
+	p.mu.RUnlock()
+	if len(emails) == 0 {
 		return ""
 	}
-	if primary := p.cfg.PrimaryDownloadAccount(); primary != "" {
-		if _, ok := p.clients[primary]; ok {
-			return primary
+	healthy := func(email string) bool {
+		status, _ := p.AccountHealth(email)
+		return status != HealthReconnectRequired
+	}
+	if primary != "" && primaryOK && healthy(primary) {
+		return primary
+	}
+	for _, email := range emails {
+		if healthy(email) {
+			return email
 		}
 	}
-	if len(p.emails) > 0 {
-		return p.emails[0]
-	}
-	return ""
+	return emails[0]
 }

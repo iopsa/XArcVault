@@ -18,14 +18,19 @@ type Claims struct {
 	Sub    string
 	Scope  string
 	FileID string
+	// SessionVersion is the sv claim. Tokens issued before session
+	// revocation existed have no sv and read as 0, matching a config whose
+	// session_version was never bumped.
+	SessionVersion int64
 }
 
 // SignAdmin creates an admin session JWT
 // (mirrors jwt.sign({sub:'admin'}, SECRET, {algorithm:'HS256', expiresIn:'120m'})).
-func SignAdmin(secret string, ttl time.Duration) (string, error) {
+func SignAdmin(secret string, ttl time.Duration, sessionVersion int64) (string, error) {
 	now := time.Now()
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"sub": "admin",
+		"sv":  sessionVersion,
 		"iat": now.Unix(),
 		"exp": now.Add(ttl).Unix(),
 	})
@@ -67,6 +72,9 @@ func Verify(secret, token string) (*Claims, error) {
 	}
 	if fid, ok := mc["fileId"].(string); ok {
 		c.FileID = fid
+	}
+	if sv, ok := mc["sv"].(float64); ok {
+		c.SessionVersion = int64(sv)
 	}
 	return c, nil
 }

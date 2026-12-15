@@ -27,6 +27,8 @@ type Config struct {
 	redirectURI            string
 	adminPasswordHash      string
 	adminUsername          string
+	sessionVersion         int64
+	totpSecret             string
 	primaryDownloadAccount string
 	accountStorageCapBytes int64
 	capConfigured          bool
@@ -171,6 +173,24 @@ func (c *Config) loadConfigFile() error {
 	}
 	setStr(&c.adminPasswordHash, "admin_password_hash")
 	setStr(&c.adminUsername, "admin_username")
+	if v, ok := getInt64("session_version"); ok && v >= 0 {
+		c.sessionVersion = v
+	}
+	// TOTP secret is stored encrypted at rest like client_secret. Removing
+	// the totp_secret key from oauth_config.json disables 2FA (documented
+	// manual recovery path for a lost authenticator).
+	setStr(&c.totpSecret, "totp_secret")
+	if strings.HasPrefix(c.totpSecret, crypto.EncPrefix) {
+		aead, aerr := crypto.NewSecretAEAD(c.secretKeyForEncryption())
+		if aerr != nil {
+			return fmt.Errorf("preparing totp_secret decryption: %w", aerr)
+		}
+		dec, derr := crypto.DecryptSecret(aead, c.totpSecret)
+		if derr != nil {
+			return fmt.Errorf("decrypting totp_secret (encryption key mismatch?): %w", derr)
+		}
+		c.totpSecret = dec
+	}
 	setStr(&c.rootFolderID, "root_folder_id")
 	setStr(&c.primaryDownloadAccount, "primary_download_account")
 
@@ -288,6 +308,19 @@ func (c *Config) ensureSecrets() error {
 			return eerr
 		}
 		raw["client_secret"] = enc
+		changed = true
+	}
+	// Same migration for a legacy plaintext TOTP secret.
+	if c.totpSecret != "" && !strings.HasPrefix(c.totpSecret, crypto.EncPrefix) {
+		aead, aerr := crypto.NewSecretAEAD(c.secretKeyForEncryption())
+		if aerr != nil {
+			return aerr
+		}
+		enc, eerr := crypto.EncryptSecret(aead, c.totpSecret)
+		if eerr != nil {
+			return eerr
+		}
+		raw["totp_secret"] = enc
 		changed = true
 	}
 	if !changed {
@@ -576,6 +609,16 @@ func (c *Config) persistLocked() error {
 	raw["redirect_uri"] = c.redirectURI
 	raw["backend_url"] = c.backendURL
 	raw["auth_url"] = c.authURL
+	raw["session_version"] = c.sessionVersion
+	encTOTP, err := c.encryptedSecretLocked(c.totpSecret)
+	if err != nil {
+		return fmt.Errorf("encrypting totp_secret: %w", err)
+	}
+	if encTOTP != "" {
+		raw["totp_secret"] = encTOTP
+	} else {
+		delete(raw, "totp_secret")
+	}
 	if c.tokenKey != "" {
 		raw["token_encryption_key"] = c.tokenKey
 	}
@@ -639,4 +682,63 @@ func (c *Config) ApplyOAuthCredentials(clientID, clientSecret, redirectURI strin
 		return err
 	}
 	return nil
+}
+
+// SessionVersion is the current session generation. Admin JWTs carry it as
+// the sv claim; bumping it revokes every outstanding session at once.
+func (c *Config) SessionVersion() int64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.sessionVersion
+}
+
+// BumpSessionVersion increments and persists the session version, revoking
+// all admin sessions (cookie and Bearer alike). Reverts on write failure.
+func (c *Config) BumpSessionVersion() (int64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sessionVersion++
+	if err := c.persistLocked(); err != nil {
+		c.sessionVersion--
+		return 0, err
+	}
+	return c.sessionVersion, nil
+}
+
+// TOTPSecret returns the decrypted TOTP secret, or "" when 2FA is disabled.
+func (c *Config) TOTPSecret() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.totpSecret
+}
+
+// SetTOTPSecret stores (encrypted) or clears ("") the TOTP secret.
+func (c *Config) SetTOTPSecret(secret string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prev := c.totpSecret
+	c.totpSecret = secret
+	if err := c.persistLocked(); err != nil {
+		c.totpSecret = prev
+		return err
+	}
+	return nil
+}
+
+// ReloadFromDisk re-reads oauth_config.json after an external replacement
+// (backup import). Values from the file win; environment overrides still
+// apply inside loadConfigFile.
+func (c *Config) ReloadFromDisk() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Reset file-backed fields so keys absent from the new file do not keep
+	// stale values from the previous configuration.
+	c.clientID, c.clientSecret, c.redirectURI = "", "", ""
+	c.adminPasswordHash, c.primaryDownloadAccount = "", ""
+	c.sessionVersion, c.totpSecret = 0, ""
+	c.backendURL, c.authURL = "", ""
+	if err := c.loadConfigFile(); err != nil {
+		return err
+	}
+	return c.ensureSecrets()
 }

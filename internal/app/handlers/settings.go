@@ -26,6 +26,7 @@ type settingsResponse struct {
 	RedirectURI            string `json:"redirect_uri"`
 	BackendURL             string `json:"backend_url"`
 	AuthURL                string `json:"auth_url"`
+	TOTPEnabled            bool   `json:"totp_enabled"`
 }
 
 // GetSettings mirrors GET /api/admin/settings (Bearer auth at the route).
@@ -43,6 +44,7 @@ func GetSettings(cfg *config.Config) http.Handler {
 			RedirectURI:            s.RedirectURI,
 			BackendURL:             s.BackendURL,
 			AuthURL:                s.AuthURL,
+			TOTPEnabled:            cfg.TOTPSecret() != "",
 		})
 	})
 }

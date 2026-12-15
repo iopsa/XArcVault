@@ -23,6 +23,9 @@ import (
 	"xarchive/internal/app/middleware"
 )
 
+// Version is stamped by release builds via -ldflags -X.
+var Version = "dev"
+
 // Run loads configuration, initialises the storage pool and serves the panel.
 // It also handles `xarchive set-password` before starting the server.
 func Run() {
@@ -78,7 +81,7 @@ func Run() {
 		}
 	}()
 
-	log.Printf("GDrive Pooling Admin Backend (Go) running on %s:%s (admin-only)", cfg.BindAddr(), cfg.Port())
+	log.Printf("GDrive Pooling Admin Backend (Go) %s running on %s:%s (admin-only)", Version, cfg.BindAddr(), cfg.Port())
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("Server stopped: %v", err)
 	}
@@ -184,6 +187,7 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	// Auth.
 	mux.Handle("POST /api/auth/login", loginLimiter.Wrap(handlers.Login(cfg)))
 	mux.Handle("POST /api/auth/logout", handlers.Logout(cfg))
+	mux.Handle("POST /api/auth/revoke-sessions", auth(handlers.RevokeSessions(cfg)))
 	mux.Handle("GET /api/auth/me", auth(handlers.Me(cfg)))
 	mux.Handle("GET /api/auth/google/login", auth(handlers.OAuthLogin(cfg, pool)))
 	mux.Handle("GET /api/auth/google/callback", handlers.OAuthCallback(cfg, pool))
@@ -200,13 +204,19 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	mux.Handle("POST /api/admin/oauth/validate", auth(handlers.ValidateOAuth(cfg)))
 	mux.Handle("POST /api/admin/oauth/credentials", auth(handlers.UpdateOAuthCredentials(cfg)))
 
+	// Two-factor authentication (TOTP) and backup export/import.
+	mux.Handle("POST /api/admin/totp/setup", auth(handlers.TOTPSetup(cfg)))
+	mux.Handle("POST /api/admin/totp/enable", auth(handlers.TOTPEnable(cfg)))
+	mux.Handle("POST /api/admin/totp/disable", auth(handlers.TOTPDisable(cfg)))
+	mux.Handle("GET /api/admin/backup", auth(handlers.ExportBackup(cfg)))
+	mux.Handle("POST /api/admin/backup", auth(handlers.ImportBackup(cfg, pool)))
+
 	// Files & folders.
 	mux.Handle("GET /api/files", readLimiter.Wrap(auth(handlers.ListFiles(cfg, pool))))
 	mux.Handle("POST /api/folder", auth(handlers.CreateFolder(cfg, pool)))
 	mux.Handle("PATCH /api/files/{file_id}", auth(handlers.RenameMoveFile(cfg, pool)))
 	mux.Handle("DELETE /api/files/{file_id}", auth(handlers.DeleteFile(cfg, pool)))
 	mux.Handle("POST /api/files/{file_id}/restore", auth(handlers.RestoreFile(cfg, pool)))
-	mux.Handle("GET /api/search", readLimiter.Wrap(auth(handlers.SearchFiles(cfg, pool))))
 	mux.Handle("GET /api/admin/audit", auth(handlers.AuditTrail(cfg)))
 
 	// Downloads (ticket + streaming proxy with ranges).

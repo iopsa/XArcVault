@@ -16,7 +16,7 @@ Every page requires the admin login; there is no public or viewer mode.
 
 ![XArchive home](docs/screenshot.jpg)
 
-**File manager** — search, preview, rename, move, delete with undo
+**File manager** — preview, rename, move, delete with undo
 
 ![XArchive file manager](docs/screenshot-files.jpg)
 
@@ -28,19 +28,26 @@ Every page requires the admin login; there is no public or viewer mode.
 
 - **Automatic upload routing** — multi-file and whole-folder uploads are
   queued and sent to the account with the most free space.
-- **File manager** — browse folders, **search the whole archive**, **preview**
-  images/video/audio/PDF/text inline, download files (range requests, so
-  video seeking works), rename, move, create folders, and delete to the
-  Drive trash with undo.
-- **Per-account quota** — usage and storage caps for every pooled account,
-  with an optional per-account cap.
+- **File manager** — browse folders in list or **grid view with thumbnails**,
+  **preview** images/video/audio/PDF/text inline, download files (range
+  requests, so video seeking works), rename, move, create folders, and delete
+  to the Drive trash with undo.
+- **Per-account quota and health** — usage, storage caps, and a pool total for
+  every pooled account. An account whose Google grant dies (revoked or
+  expired) is flagged **Reconnect required** with a banner and a one-click
+  reconnect, instead of failing uploads mysteriously.
+- **Two-factor authentication** — optional TOTP (authenticator app) on top of
+  the admin password, plus **Sign out everywhere** to revoke all sessions.
+- **Backup export/import** — download config + connected accounts from
+  Settings and restore them on a fresh install.
 - **Connect accounts with Google OAuth** — guided setup wizard, PKCE, and
   grant revocation when an account is disconnected. Files on a disconnected
   account are not deleted.
 - **Settings panel** — root folder, quota cap, admin credentials, and OAuth
   credentials can be changed live, without a restart.
-- **Hardened by default** — bcrypt passwords, HttpOnly-cookie JWT sessions,
-  login throttling, encrypted secret storage, an audit log, strict security
+- **Hardened by default** — bcrypt passwords, HttpOnly-cookie JWT sessions
+  (revocable), optional TOTP 2FA, login throttling, encrypted secret storage,
+  a size-capped rotating audit log, strict security
   headers, and file access limited to the archive folder subtree. Corrupt
   config or unpersistable secrets abort startup instead of running degraded.
 
@@ -149,6 +156,7 @@ accounts you control.
 | `./xarchive set-password` | Set the admin password (prompted, min. 8 characters) |
 | `go build -o xarchive .` | Build from source |
 | `./scripts/build.sh` | Production build (static, stripped) |
+| `./scripts/build-release.sh` | Release binaries for linux/amd64, linux/arm64, windows/amd64, darwin/arm64 into `dist/` with `SHA256SUMS` |
 
 ## Security
 
@@ -162,7 +170,18 @@ accounts you control.
 - Deleting from the panel moves items to the Google Drive trash; undo from
   the toast or restore later from Drive. Permanent deletion happens only
   when the trash is emptied in Drive.
-- Changing `secret_key` invalidates all active login sessions.
+- Changing `secret_key` invalidates all active login sessions. **Settings →
+  Sign out everywhere** does the same without touching the key.
+- **Two-factor authentication** (Settings → Security): add the shown secret
+  to any authenticator app and verify a code to enable. Lost the
+  authenticator? Stop the server, delete the `totp_secret` key from
+  `oauth_config.json`, and start it again — that disables 2FA (manual
+  recovery; anyone with file access already owns the install).
+- **Backup files are secrets.** A Settings backup contains the keys that
+  decrypt every stored token, which is what makes restore work on a fresh
+  install. Store it like a password and never commit or share it. Importing
+  replaces the current config and accounts (previous files kept as `.bak`)
+  and signs you out.
 
 ## Architecture
 
@@ -190,6 +209,8 @@ Tests live next to the code they cover; run them with `go test ./...`.
 | Wizard rejects the credentials | Wrong client ID/secret pair, or the client is not a Web application |
 | Upload fails with "storage full" | Raise the per-account cap in Settings or connect another account |
 | New file does not appear | Listing cache — wait about 30 seconds and reload |
+| "Reconnect required" banner | That account's Google grant was revoked/expired — click Reconnect and sign in with that account again |
+| Locked out by 2FA | Delete `totp_secret` from `oauth_config.json` and restart (see Security) |
 
 ## License
 

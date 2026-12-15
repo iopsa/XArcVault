@@ -45,7 +45,7 @@ func TestRequireAuth(t *testing.T) {
 		t.Fatalf("no token: got %d, want 401", rec.Code)
 	}
 
-	token, err := crypto.SignAdmin(cfg.SecretKey(), time.Minute)
+	token, err := crypto.SignAdmin(cfg.SecretKey(), time.Minute, cfg.SessionVersion())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +95,7 @@ func TestRequireDownloadAuthTicketScope(t *testing.T) {
 func TestRequireAuthCookie(t *testing.T) {
 	cfg := testConfig(t)
 	handler := RequireAuth(cfg)(okHandler())
-	token, err := crypto.SignAdmin(cfg.SecretKey(), time.Minute)
+	token, err := crypto.SignAdmin(cfg.SecretKey(), time.Minute, cfg.SessionVersion())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,5 +112,38 @@ func TestRequireAuthCookie(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("garbage cookie: got %d, want 401", rec.Code)
+	}
+}
+
+func TestRequireAuthSessionRevocation(t *testing.T) {
+	cfg := testConfig(t)
+	handler := RequireAuth(cfg)(okHandler())
+
+	token, err := crypto.SignAdmin(cfg.SecretKey(), time.Minute, cfg.SessionVersion())
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve := func(tok string) int {
+		req := httptest.NewRequest("GET", "/api/files", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if code := serve(token); code != http.StatusOK {
+		t.Fatalf("before revoke: got %d, want 200", code)
+	}
+	if _, err := cfg.BumpSessionVersion(); err != nil {
+		t.Fatal(err)
+	}
+	if code := serve(token); code != http.StatusUnauthorized {
+		t.Fatalf("after revoke: got %d, want 401", code)
+	}
+	fresh, err := crypto.SignAdmin(cfg.SecretKey(), time.Minute, cfg.SessionVersion())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := serve(fresh); code != http.StatusOK {
+		t.Fatalf("fresh token after revoke: got %d, want 200", code)
 	}
 }

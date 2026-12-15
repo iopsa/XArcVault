@@ -16,8 +16,16 @@ func (p *Pool) CheckAccountQuota(ctx context.Context, email string, svc *gdrive.
 	if err != nil {
 		p.HandleAuthError(email, err)
 		log.Printf("Failed to check quota for %s: %v", email, err)
-		return AccountQuota{Email: email, Limit: 0, Usage: 0, Free: -1}
+		q := AccountQuota{Email: email, Limit: 0, Usage: 0, Free: -1, Health: HealthError,
+			HealthMessage: "Failed to check quota: " + err.Error()}
+		if status, message := p.AccountHealth(email); status == HealthReconnectRequired {
+			q.Health, q.HealthMessage = status, message
+		} else {
+			p.markHealth(email, HealthError, q.HealthMessage)
+		}
+		return q
 	}
+	p.markHealth(email, HealthOK, "")
 	q := about.StorageQuota
 	var limit, usage int64
 	if q != nil {
@@ -43,6 +51,7 @@ func (p *Pool) CheckAccountQuota(ctx context.Context, email string, svc *gdrive.
 		Free:        free,
 		ActualLimit: limit,
 		Cap:         &cap,
+		Health:      HealthOK,
 	}
 }
 
@@ -76,6 +85,8 @@ func (p *Pool) StorageStatus(ctx context.Context) []AccountQuota {
 			defer func() { <-sem }()
 			svc := p.ClientByEmail(email)
 			if svc == nil {
+				results[i] = AccountQuota{Email: email, Free: -1, Health: HealthError,
+					HealthMessage: "Account client unavailable."}
 				return
 			}
 			q := p.CheckAccountQuota(ctx, email, svc)
@@ -134,7 +145,7 @@ func chooseBestAccount(results []AccountQuota, reserved map[string]int64, need i
 	bestEmail := ""
 	var maxFree int64 = -1
 	for _, q := range results {
-		if q.Email == "" || q.Free < 0 {
+		if q.Email == "" || q.Free < 0 || q.Health == HealthReconnectRequired {
 			continue
 		}
 		free := q.Free - reserved[q.Email]

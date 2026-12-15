@@ -9,3 +9,6 @@ upload_*
 # Kredensial tidak boleh masuk VCS
 credentials/
 oauth_config.json
+
+# Release artifacts
+dist/

@@ -8,7 +8,7 @@
     <link rel="alternate icon" href="/favicon.svg">
     <meta name="description" content="Administrative control surface for XArchive.">
     <title>XArchive — Operations</title>
-    <link rel="stylesheet" href="/style.css?v=11">
+    <link rel="stylesheet" href="/style.css?v=12">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Space+Grotesk:wght@400;500;600&amp;display=swap" rel="stylesheet">
@@ -50,6 +50,8 @@
                     <span>02</span> Storage pool
                 </button>
             </nav>
+
+            <div id="account-health-banner" class="health-banner hidden" role="alert"></div>
 
             <section id="admin-panel" class="hidden control-section" aria-labelledby="controls-title">
                 <div class="section-heading compact-heading">
@@ -141,11 +143,10 @@
                         <span id="item-count">SYNCING</span>
                         <span>LIVE INDEX</span>
                     </div>
-                    <form id="search-form" class="search-form" role="search">
-                        <input id="search-input" type="search" placeholder="Search the whole archive…" aria-label="Search the whole archive" minlength="2">
-                        <button type="submit" class="btn btn-action">Search</button>
-                        <button type="button" id="search-clear" class="btn btn-action hidden">Clear</button>
-                    </form>
+                    <div class="view-toggle" role="group" aria-label="Directory view">
+                        <button type="button" id="view-list-btn" class="btn btn-compact is-active" aria-pressed="true">List</button>
+                        <button type="button" id="view-grid-btn" class="btn btn-compact" aria-pressed="false">Grid</button>
+                    </div>
                 </div>
                 <div class="directory-frame admin-directory" role="table" aria-label="Archive directory">
                     <div id="directory-head" class="directory-head" role="row">
@@ -173,6 +174,7 @@
                     </div>
                     <p class="heading-description">Inspect available capacity or detach OAuth accounts. Removing an account never deletes its Drive files.</p>
                 </div>
+                <div id="pool-summary" class="pool-summary hidden" aria-live="polite"></div>
                 <div id="app-quota-container" class="quota-grid" aria-live="polite"></div>
             </section>
         </main>
@@ -207,6 +209,11 @@
                 <div class="form-group">
                     <label for="password">Admin password</label>
                     <input type="password" id="password" required placeholder="Enter password" autocomplete="current-password">
+                </div>
+                <div class="form-group hidden" id="totp-login-group">
+                    <label for="login-totp">Two-factor code</label>
+                    <input type="text" id="login-totp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit code">
+                    <small class="field-hint">Enter the code from your authenticator app.</small>
                 </div>
                 <div class="modal-actions">
                     <button type="button" class="btn" id="auth-cancel-btn">Cancel</button>
@@ -354,6 +361,41 @@
                     <small class="field-hint">Receives login and API requests. Leave empty to use this page's origin.</small>
                 </div>
 
+                <p class="settings-group">Security</p>
+                <div class="form-group">
+                    <button type="button" class="btn" id="revoke-sessions-btn">Sign out everywhere</button>
+                    <small class="field-hint">Revokes every admin session (including this one). You will need to sign in again.</small>
+                </div>
+                <div class="form-group" id="totp-settings-group">
+                    <p class="field-hint" id="totp-status">Two-factor authentication is off.</p>
+                    <div id="totp-setup-area" class="hidden">
+                        <p class="field-hint">Add this secret to your authenticator app (manual entry), then enter a code to enable:</p>
+                        <p><code id="totp-secret-value"></code></p>
+                        <p class="field-hint"><code id="totp-uri-value"></code></p>
+                        <label for="totp-enable-code">Authenticator code</label>
+                        <input type="text" id="totp-enable-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit code">
+                        <button type="button" class="btn" id="totp-enable-btn">Verify and enable</button>
+                    </div>
+                    <button type="button" class="btn" id="totp-setup-btn">Enable two-factor authentication</button>
+                    <div id="totp-disable-area" class="hidden">
+                        <label for="totp-disable-proof">Admin password or authenticator code</label>
+                        <input type="password" id="totp-disable-proof" autocomplete="current-password" placeholder="Password or 6-digit code">
+                        <button type="button" class="btn" id="totp-disable-btn">Disable two-factor authentication</button>
+                    </div>
+                </div>
+
+                <p class="settings-group">Backup</p>
+                <div class="form-group">
+                    <button type="button" class="btn" id="backup-export-btn">Export backup</button>
+                    <small class="field-hint">Downloads config + connected accounts. <strong>Sensitive:</strong> the file contains the keys that decrypt every stored secret — store it like a password.</small>
+                </div>
+                <div class="form-group">
+                    <label for="backup-import-file">Import backup</label>
+                    <input type="file" id="backup-import-file" accept="application/json,.json">
+                    <small class="field-hint">Replaces the current config and connected accounts, then signs you out. You will confirm by typing RESTORE.</small>
+                    <button type="button" class="btn" id="backup-import-btn">Import backup</button>
+                </div>
+
                 <div class="modal-actions">
                     <button type="button" class="btn" id="settings-cancel-btn">Cancel</button>
                     <button type="submit" class="btn btn-primary" id="settings-submit-btn">Save settings</button>
@@ -449,6 +491,6 @@
 
     <div id="toast-container" aria-live="polite" aria-atomic="true"></div>
     <script src="/config.js"></script>
-    <script src="/app.js?v=13"></script>
+    <script src="/app.js?v=14"></script>
 </body>
 </html>

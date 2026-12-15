@@ -104,6 +104,9 @@ let moveTargetId = null;
 let moveFolderHistory = [];
 let moveFolderId = null;
 let isAuthenticated = false; // session lives in an HttpOnly cookie
+let directoryView = localStorage.getItem("xarchive-view") === "grid" ? "grid" : "list";
+let currentListing = null; // {files, isRoot, truncated} for re-render on view toggle
+let pendingTOTPSecret = null;
 let confirmResolver = null;
 let activeGlassModalId = null;
 let modalReturnFocus = null;
@@ -327,6 +330,15 @@ function bindUiHandlers() {
     });
   });
 
+  document.getElementById("view-list-btn")?.addEventListener("click", () => setDirectoryView("list"));
+  document.getElementById("view-grid-btn")?.addEventListener("click", () => setDirectoryView("grid"));
+  document.getElementById("revoke-sessions-btn")?.addEventListener("click", handleRevokeSessions);
+  document.getElementById("totp-setup-btn")?.addEventListener("click", handleTOTPSetup);
+  document.getElementById("totp-enable-btn")?.addEventListener("click", handleTOTPEnable);
+  document.getElementById("totp-disable-btn")?.addEventListener("click", handleTOTPDisable);
+  document.getElementById("backup-export-btn")?.addEventListener("click", handleBackupExport);
+  document.getElementById("backup-import-btn")?.addEventListener("click", handleBackupImport);
+
   document.getElementById("upload-form")?.addEventListener("submit", handleUpload);
   document.getElementById("create-folder-btn")?.addEventListener("click", showCreateFolderPrompt);
   document.getElementById("connect-drive-btn")?.addEventListener("click", connectGoogleDrive);
@@ -361,6 +373,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   bindGlassModalChrome();
   bindUiHandlers();
+  setDirectoryView(directoryView);
   initDropzone();
   try {
     const me = await apiFetch(AUTH_URL + "/api/auth/me");
@@ -370,6 +383,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
   checkAuthStatus();
   loadDirectory(history.state.currentFolderId || null);
+  if (isAuthenticated) loadStoragePoolQuota();
 });
 
 function checkAuthStatus() {
@@ -428,16 +442,28 @@ async function handleLogin(event) {
     const formData = new FormData();
     formData.append("username", username);
     formData.append("password", password);
+    const totpCode = document.getElementById("login-totp")?.value.trim();
+    if (totpCode) formData.append("totp_code", totpCode);
 
     const res = await apiFetch(AUTH_URL + "/api/auth/login", { method: "POST", body: formData });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || "Unable to sign in.");
+    if (data.totp_required) {
+      document.getElementById("totp-login-group")?.classList.remove("hidden");
+      document.getElementById("login-totp")?.focus();
+      toast("Enter the two-factor code from your authenticator app.", "info");
+      return;
+    }
     isAuthenticated = true;
     checkAuthStatus();
     toggleAuthModal();
     document.getElementById("password").value = "";
+    const totpInput = document.getElementById("login-totp");
+    if (totpInput) totpInput.value = "";
+    document.getElementById("totp-login-group")?.classList.add("hidden");
     showSuccessModal("Admin session started.");
     loadDirectory(currentFolderId);
+    loadStoragePoolQuota();
   } catch (err) {
     showSuccessModal(err.message, true);
   }
@@ -485,6 +511,7 @@ async function openSettingsModal() {
     document.getElementById("setting-redirect-uri").value = data.redirect_uri || "";
     document.getElementById("setting-backend-url").value = data.backend_url || "";
     document.getElementById("setting-auth-url").value = data.auth_url || "";
+    renderTOTPSettings(!!data.totp_enabled);
 
     openGlassModal("settings-modal");
     setTimeout(() => document.getElementById("setting-root-folder")?.focus(), 30);
@@ -589,7 +616,19 @@ function createAdminDirectoryRow(file) {
   row.className = "directory-row";
   row.setAttribute("role", "row");
   const typeCell = createArchiveCell("type-cell");
-  typeCell.appendChild(createArchiveIcon(file.is_folder ? "folder" : "file"));
+  const icon = createArchiveIcon(file.is_folder ? "folder" : "file");
+  typeCell.appendChild(icon);
+  if (file.thumbnail_url) {
+    const img = document.createElement("img");
+    img.className = "file-thumb";
+    img.alt = "";
+    img.loading = "lazy";
+    img.referrerPolicy = "no-referrer";
+    img.addEventListener("load", () => icon.classList.add("hidden"));
+    img.addEventListener("error", () => img.remove());
+    img.src = file.thumbnail_url;
+    typeCell.appendChild(img);
+  }
   const nameCell = createArchiveCell("name-cell");
 
   if (file.is_folder) {
@@ -692,6 +731,36 @@ function createAdminParentRow() {
   return row;
 }
 
+function renderDirectory() {
+  const directoryList = document.getElementById("directory-list");
+  if (!directoryList || !currentListing) return;
+  directoryList.classList.toggle("grid-view", directoryView === "grid");
+  document.getElementById("directory-head")?.classList.toggle("hidden", directoryView === "grid");
+  directoryList.replaceChildren();
+  if (!currentListing.isRoot) directoryList.appendChild(createAdminParentRow());
+  currentListing.files.forEach((file) => directoryList.appendChild(createAdminDirectoryRow(file)));
+  if (currentListing.files.length === 0) {
+    directoryList.appendChild(createArchiveState("This directory is empty"));
+  }
+  if (currentListing.truncated) {
+    directoryList.appendChild(createArchiveState(
+      "Showing the first " + currentListing.files.length +
+      " items — this folder has more. Split it into subfolders to see the rest."));
+  }
+}
+
+function setDirectoryView(view) {
+  directoryView = view === "grid" ? "grid" : "list";
+  localStorage.setItem("xarchive-view", directoryView);
+  const listBtn = document.getElementById("view-list-btn");
+  const gridBtn = document.getElementById("view-grid-btn");
+  listBtn?.classList.toggle("is-active", directoryView === "list");
+  gridBtn?.classList.toggle("is-active", directoryView === "grid");
+  listBtn?.setAttribute("aria-pressed", String(directoryView === "list"));
+  gridBtn?.setAttribute("aria-pressed", String(directoryView === "grid"));
+  renderDirectory();
+}
+
 async function loadDirectory(folderId = null) {
   const directoryList = document.getElementById("directory-list");
   const itemCount = document.getElementById("item-count");
@@ -721,22 +790,19 @@ async function loadDirectory(folderId = null) {
     currentFolderId = data.current_folder || null;
     const path = folderHistory.map((entry) => entry.name).join(" / ");
     document.getElementById("archive-title").textContent = path ? "Index / " + path : "Index of /";
-    directoryList.replaceChildren();
-    if (!data.is_root) directoryList.appendChild(createAdminParentRow());
 
     if (data.message) {
+      currentListing = null;
+      directoryList.replaceChildren();
+      if (!data.is_root) directoryList.appendChild(createAdminParentRow());
       directoryList.appendChild(createArchiveState(data.message));
       itemCount.textContent = "UNAVAILABLE";
       return;
     }
 
     const files = Array.isArray(data.files) ? data.files : [];
-    files.forEach((file) => directoryList.appendChild(createAdminDirectoryRow(file)));
-    if (files.length === 0) directoryList.appendChild(createArchiveState("This directory is empty"));
-    if (data.truncated) {
-      directoryList.appendChild(createArchiveState(
-        "Showing the first " + files.length + " items — this folder has more. Use search to find the rest."));
-    }
+    currentListing = { files, isRoot: !!data.is_root, truncated: !!data.truncated };
+    renderDirectory();
     itemCount.textContent = files.length + (files.length === 1 ? " ITEM" : " ITEMS") + (data.truncated ? "+" : "");
   } catch (err) {
     directoryList.replaceChildren(createArchiveState(err.message || "Failed to load the archive.", true));
@@ -1521,6 +1587,52 @@ function switchMainTab(tab) {
   }
 }
 
+function renderAccountHealthBanner(data) {
+  const banner = document.getElementById("account-health-banner");
+  if (!banner) return;
+  const dead = (Array.isArray(data) ? data : []).filter((q) => q.health === "reconnect_required");
+  banner.replaceChildren();
+  if (dead.length === 0 || !isAuthenticated) {
+    banner.classList.add("hidden");
+    return;
+  }
+  const text = document.createElement("span");
+  text.textContent = "Reconnect required: " + dead.map((q) => q.email).join(", ") +
+    " — Google rejected the stored grant, so these accounts cannot serve files until reconnected.";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn btn-compact";
+  btn.textContent = "Reconnect";
+  btn.addEventListener("click", connectGoogleDrive);
+  banner.append(text, btn);
+  banner.classList.remove("hidden");
+}
+
+function renderPoolSummary(data) {
+  const summary = document.getElementById("pool-summary");
+  if (!summary) return;
+  const rows = Array.isArray(data) ? data : [];
+  if (rows.length === 0) {
+    summary.classList.add("hidden");
+    summary.replaceChildren();
+    return;
+  }
+  let used = 0, limit = 0, free = 0;
+  rows.forEach((q) => {
+    if (q.limit > 0) { used += q.usage || 0; limit += q.limit; free += Math.max(q.free || 0, 0); }
+  });
+  const pct = limit > 0 ? ((used / limit) * 100).toFixed(1) : "0.0";
+  summary.replaceChildren();
+  const title = document.createElement("strong");
+  title.textContent = "Pool total";
+  const detail = document.createElement("span");
+  detail.textContent = formatBytes(used) + " used of " + formatBytes(limit) +
+    " (" + pct + "%) · " + formatBytes(free) + " free across " +
+    rows.length + (rows.length === 1 ? " account" : " accounts");
+  summary.append(title, detail);
+  summary.classList.remove("hidden");
+}
+
 async function loadStoragePoolQuota() {
   const quotaContainer = document.getElementById("app-quota-container");
   quotaContainer.replaceChildren(createArchiveState("Reading storage pool capacity"));
@@ -1535,6 +1647,8 @@ async function loadStoragePoolQuota() {
     if (!res.ok) throw new Error("Failed to fetch quota status.");
     const data = await res.json();
     quotaContainer.replaceChildren();
+    renderAccountHealthBanner(data);
+    renderPoolSummary(data);
     if (data.length === 0) { quotaContainer.appendChild(createArchiveState("No active storage pool")); return; }
 
     data.forEach(quota => {
@@ -1553,6 +1667,24 @@ async function loadStoragePoolQuota() {
       email.className = "quota-email";
       email.textContent = quota.email;
       header.appendChild(email);
+
+      const badge = document.createElement("span");
+      const health = quota.health || "ok";
+      badge.className = "health-badge health-" + health;
+      badge.textContent = health === "reconnect_required" ? "Reconnect required"
+        : health === "error" ? "Error" : "OK";
+      if (quota.health_message) badge.title = quota.health_message;
+      header.appendChild(badge);
+
+      if (health === "reconnect_required") {
+        const reconnect = document.createElement("button");
+        reconnect.type = "button";
+        reconnect.className = "btn quota-reconnect-btn";
+        reconnect.textContent = "Reconnect";
+        reconnect.setAttribute("aria-label", "Reconnect " + quota.email);
+        reconnect.addEventListener("click", connectGoogleDrive);
+        header.appendChild(reconnect);
+      }
 
       if (quota.removable) {
         const remove = document.createElement("button");
@@ -1599,7 +1731,7 @@ async function loadStoragePoolQuota() {
   }
 }
 
-// ---- Search, preview, undo toast ----
+// ---- Preview, undo toast ----
 
 function toastWithAction(message, actionLabel, onAction) {
   const container = ensureToastContainer();
@@ -1691,61 +1823,6 @@ async function previewFile(file) {
   }
 }
 
-async function runSearch(query) {
-  const directoryList = document.getElementById("directory-list");
-  const itemCount = document.getElementById("item-count");
-  directoryList.replaceChildren(createArchiveState("Searching the archive"));
-  directoryList.setAttribute("aria-busy", "true");
-  try {
-    const res = await apiFetch(API_URL + "/api/search?q=" + encodeURIComponent(query));
-    const data = await res.json().catch(() => ({}));
-    if (res.status === 401) {
-      clearExpiredSession();
-      throw new Error("Your admin session expired. Sign in again.");
-    }
-    if (!res.ok) throw new Error(data.detail || "Search failed.");
-    const files = Array.isArray(data.files) ? data.files : [];
-    document.getElementById("archive-title").textContent = "Search: " + query;
-    directoryList.replaceChildren();
-    files.forEach((file) => directoryList.appendChild(createAdminDirectoryRow(file)));
-    if (files.length === 0) {
-      directoryList.appendChild(createArchiveState("No matches in the archive"));
-    }
-    if (data.truncated) {
-      directoryList.appendChild(createArchiveState(
-        "More matches exist — refine the search to narrow them down."));
-    }
-    itemCount.textContent = files.length + (files.length === 1 ? " MATCH" : " MATCHES") +
-      (data.truncated ? "+" : "");
-    document.getElementById("search-clear")?.classList.remove("hidden");
-  } catch (err) {
-    directoryList.replaceChildren(createArchiveState(err.message || "Search failed.", true));
-    itemCount.textContent = "SEARCH ERROR";
-  } finally {
-    directoryList.setAttribute("aria-busy", "false");
-  }
-}
-
-document.getElementById("search-form")?.addEventListener("submit", (event) => {
-  event.preventDefault();
-  const query = document.getElementById("search-input")?.value.trim() || "";
-  if (query.length < 2) {
-    toast("Type at least 2 characters to search.", "error");
-    return;
-  }
-  if (!isAuthenticated) {
-    toast("Sign in to search the archive.", "error");
-    return;
-  }
-  runSearch(query);
-});
-
-document.getElementById("search-clear")?.addEventListener("click", () => {
-  const input = document.getElementById("search-input");
-  if (input) input.value = "";
-  document.getElementById("search-clear")?.classList.add("hidden");
-  loadDirectory(currentFolderId);
-});
 
 function closePreview() {
   closeGlassModal("preview-modal");
@@ -1753,3 +1830,160 @@ function closePreview() {
 }
 document.querySelector('[data-close-modal="preview-modal"]')
   ?.addEventListener("click", closePreview);
+
+// ---- Security settings: session revocation, TOTP, backup ----
+
+async function handleRevokeSessions() {
+  const ok = await showConfirmDialog({
+    title: "Sign out everywhere",
+    message: "Revoke every admin session, including this one? You will need to sign in again.",
+    okText: "Sign out everywhere",
+    danger: true
+  });
+  if (!ok) return;
+  try {
+    const res = await apiFetch(AUTH_URL + "/api/auth/revoke-sessions", { method: "POST" });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.detail || "Failed to revoke sessions.");
+    }
+    closeSettingsModal();
+    isAuthenticated = false;
+    checkAuthStatus();
+    renderAccountHealthBanner([]);
+    toast("All sessions revoked. Sign in again.");
+    loadDirectory(currentFolderId);
+  } catch (err) {
+    toast(err.message || "Failed to revoke sessions.", "error");
+  }
+}
+
+function renderTOTPSettings(enabled) {
+  const status = document.getElementById("totp-status");
+  if (status) {
+    status.textContent = enabled
+      ? "Two-factor authentication is ON. Login requires an authenticator code."
+      : "Two-factor authentication is off.";
+  }
+  document.getElementById("totp-setup-btn")?.classList.toggle("hidden", enabled);
+  document.getElementById("totp-disable-area")?.classList.toggle("hidden", !enabled);
+  if (enabled) document.getElementById("totp-setup-area")?.classList.add("hidden");
+}
+
+async function handleTOTPSetup() {
+  try {
+    const res = await apiFetch(AUTH_URL + "/api/admin/totp/setup", { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "Failed to start two-factor setup.");
+    pendingTOTPSecret = data.secret;
+    document.getElementById("totp-secret-value").textContent = data.secret;
+    document.getElementById("totp-uri-value").textContent = data.otpauth_uri;
+    document.getElementById("totp-setup-area")?.classList.remove("hidden");
+    document.getElementById("totp-enable-code")?.focus();
+  } catch (err) {
+    toast(err.message || "Failed to start two-factor setup.", "error");
+  }
+}
+
+async function handleTOTPEnable() {
+  const code = document.getElementById("totp-enable-code")?.value.trim() || "";
+  if (!pendingTOTPSecret) {
+    toast("Start the setup first to get a secret.", "error");
+    return;
+  }
+  try {
+    const res = await apiFetch(AUTH_URL + "/api/admin/totp/enable", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ secret: pendingTOTPSecret, code })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "Failed to enable two-factor authentication.");
+    pendingTOTPSecret = null;
+    document.getElementById("totp-enable-code").value = "";
+    renderTOTPSettings(true);
+    toast("Two-factor authentication enabled.");
+  } catch (err) {
+    toast(err.message || "Failed to enable two-factor authentication.", "error");
+  }
+}
+
+async function handleTOTPDisable() {
+  const proof = document.getElementById("totp-disable-proof")?.value || "";
+  if (!proof) {
+    toast("Enter the admin password or a valid authenticator code.", "error");
+    return;
+  }
+  // A 6-digit numeric proof is treated as a code, anything else as password.
+  const payload = /^\d{6}$/.test(proof.trim()) ? { code: proof.trim() } : { password: proof };
+  try {
+    const res = await apiFetch(AUTH_URL + "/api/admin/totp/disable", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "Failed to disable two-factor authentication.");
+    document.getElementById("totp-disable-proof").value = "";
+    renderTOTPSettings(false);
+    toast("Two-factor authentication disabled.");
+  } catch (err) {
+    toast(err.message || "Failed to disable two-factor authentication.", "error");
+  }
+}
+
+async function handleBackupExport() {
+  try {
+    const res = await apiFetch(AUTH_URL + "/api/admin/backup");
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.detail || "Failed to export backup.");
+    }
+    const blob = await res.blob();
+    const disposition = res.headers.get("Content-Disposition") || "";
+    const match = disposition.match(/filename="([^"]+)"/);
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = match ? match[1] : "xarchive-backup.json";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+    toast("Backup downloaded. Store it like a password.");
+  } catch (err) {
+    toast(err.message || "Failed to export backup.", "error");
+  }
+}
+
+async function handleBackupImport() {
+  const input = document.getElementById("backup-import-file");
+  const file = input?.files?.[0];
+  if (!file) {
+    toast("Choose a backup file first.", "error");
+    return;
+  }
+  const typed = window.prompt(
+    "Importing replaces the current config and connected accounts and signs you out. Type RESTORE to continue:");
+  if (typed !== "RESTORE") {
+    toast("Import canceled.", "info");
+    return;
+  }
+  try {
+    const text = await file.text();
+    const res = await apiFetch(AUTH_URL + "/api/admin/backup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: text
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "Failed to import backup.");
+    closeSettingsModal();
+    isAuthenticated = false;
+    checkAuthStatus();
+    renderAccountHealthBanner([]);
+    toast(data.message || "Backup restored. Sign in again.");
+    loadDirectory(null);
+  } catch (err) {
+    toast(err.message || "Failed to import backup.", "error");
+  }
+}

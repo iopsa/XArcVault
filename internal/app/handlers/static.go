@@ -72,15 +72,17 @@ func AppJS(cfg *config.Config) http.Handler {
 func Health(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		accounts := pool.Size()
+		needingReconnect := pool.AccountsNeedingReconnect()
 		rootConfigured := cfg.RootFolderID() != "" && cfg.RootFolderID() != rootPlaceholder
 		status := "ok"
-		if accounts == 0 || !rootConfigured {
+		if accounts == 0 || !rootConfigured || needingReconnect > 0 {
 			status = "degraded"
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"status":          status,
-			"accounts":        accounts,
-			"root_configured": rootConfigured,
+			"status":                     status,
+			"accounts":                   accounts,
+			"accounts_needing_reconnect": needingReconnect,
+			"root_configured":            rootConfigured,
 		})
 	})
 }

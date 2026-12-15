@@ -49,6 +49,12 @@ func RequireAuth(cfg *config.Config) func(http.Handler) http.Handler {
 				jsonError(w, http.StatusUnauthorized, "Invalid token credentials")
 				return
 			}
+			// Session revocation: a bumped session_version invalidates
+			// every token issued before it (cookie and Bearer alike).
+			if claims.SessionVersion != cfg.SessionVersion() {
+				jsonError(w, http.StatusUnauthorized, "Session revoked. Sign in again.")
+				return
+			}
 			ctx := context.WithValue(r.Context(), userKey{}, claims.Sub)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
@@ -72,6 +78,10 @@ func RequireDownloadAuth(cfg *config.Config) func(http.Handler) http.Handler {
 			claims, err := crypto.Verify(cfg.SecretKey(), token)
 			if err != nil {
 				jsonError(w, http.StatusUnauthorized, "Invalid token credentials")
+				return
+			}
+			if !usesTicket && claims.SessionVersion != cfg.SessionVersion() {
+				jsonError(w, http.StatusUnauthorized, "Session revoked. Sign in again.")
 				return
 			}
 			if usesTicket {

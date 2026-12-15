@@ -17,6 +17,10 @@ import (
 // settings). Best-effort — a failed audit write never blocks the action.
 var auditMu sync.Mutex
 
+// auditMaxBytes caps audit.log; past it the file rotates to audit.log.1
+// (one generation kept) and a fresh file starts. A var so tests can shrink it.
+var auditMaxBytes int64 = 5 << 20
+
 type auditEntry struct {
 	Time   string `json:"time"`
 	Event  string `json:"event"`
@@ -33,11 +37,6 @@ func auditLog(cfg *config.Config, event, detail string) {
 	if err := os.MkdirAll(cfg.CredentialsDir(), 0o700); err != nil {
 		return
 	}
-	f, err := os.OpenFile(auditPath(cfg), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return
-	}
-	defer f.Close()
 	line, err := json.Marshal(auditEntry{
 		Time:   time.Now().UTC().Format(time.RFC3339),
 		Event:  event,
@@ -46,16 +45,39 @@ func auditLog(cfg *config.Config, event, detail string) {
 	if err != nil {
 		return
 	}
-	_, _ = f.Write(append(line, '\n'))
+	line = append(line, '\n')
+	rotateAuditIfNeeded(cfg, int64(len(line)))
+	f, err := os.OpenFile(auditPath(cfg), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(line)
+}
+
+// rotateAuditIfNeeded moves audit.log to audit.log.1 when appending nextBytes
+// would exceed the cap. Caller holds auditMu. Best-effort like the log itself.
+func rotateAuditIfNeeded(cfg *config.Config, nextBytes int64) {
+	info, err := os.Stat(auditPath(cfg))
+	if err != nil || info.Size()+nextBytes <= auditMaxBytes {
+		return
+	}
+	rotated := auditPath(cfg) + ".1"
+	_ = os.Remove(rotated)
+	_ = os.Rename(auditPath(cfg), rotated)
 }
 
 // AuditTrail returns the most recent audit entries, newest first.
 func AuditTrail(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		entries := []auditEntry{}
-		f, err := os.Open(auditPath(cfg))
-		if err == nil {
-			defer f.Close()
+		// Rotated generation first so a fresh audit.log still fills the
+		// 100-entry window with the entries just before rotation.
+		for _, path := range []string{auditPath(cfg) + ".1", auditPath(cfg)} {
+			f, err := os.Open(path)
+			if err != nil {
+				continue
+			}
 			scanner := bufio.NewScanner(f)
 			scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 			for scanner.Scan() {
@@ -64,6 +86,7 @@ func AuditTrail(cfg *config.Config) http.Handler {
 					entries = append(entries, e)
 				}
 			}
+			f.Close()
 		}
 		if len(entries) > 100 {
 			entries = entries[len(entries)-100:]

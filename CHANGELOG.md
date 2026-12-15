@@ -1,5 +1,36 @@
 # Changelog
 
+## v1.3.0 — 2026-12-15
+
+### Added
+- **Account health**: storage status reports per-account `health`
+  (`ok` / `reconnect_required` / `error`); a dead Google grant no longer
+  removes the account silently — the panel shows a warning banner and a
+  Reconnect action, uploads and the primary client skip the account, and
+  `/api/health` reports `accounts_needing_reconnect`.
+- **Session revocation**: persisted `session_version` carried as the JWT
+  `sv` claim; **Settings → Sign out everywhere**
+  (`POST /api/auth/revoke-sessions`) invalidates every session at once.
+- **TOTP two-factor authentication**: setup/enable/disable in Settings
+  (secret stored encrypted), two-step login when enabled.
+- **Backup export/import** in Settings (`GET`/`POST /api/admin/backup`):
+  config + token store as stored, restorable on a fresh install. The file
+  contains decryption keys — treat it as a secret.
+- **Grid view with thumbnails** for the file manager (persisted choice);
+  Drive `thumbnailLink` is exposed as `thumbnail_url`.
+- **Pool total** summary (used/limit/free) above the storage cards.
+- `scripts/build-release.sh` cross-compiles release binaries
+  (linux/amd64, linux/arm64, windows/amd64, darwin/arm64) with `SHA256SUMS`.
+
+### Changed
+- Audit log rotates at ~5 MB (`audit.log.1`, one generation kept) instead
+  of growing without bound.
+
+### Removed
+- **Archive search** (panel search form and `GET /api/search`) removed.
+- Internal design notes (`docs/zero-config-oauth-design.md`) removed from
+  the repository.
+
 ## v1.2.0 — 2026-12-15
 
 ### Added

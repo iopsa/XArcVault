@@ -66,6 +66,23 @@ type AccountQuota struct {
 	ActualLimit int64  `json:"actual_limit"`
 	Cap         *int64 `json:"cap"`
 	Removable   bool   `json:"removable"`
+	// Health is "ok", "reconnect_required" (dead OAuth grant) or "error"
+	// (quota probe failed for another reason). HealthMessage explains
+	// non-ok states for the panel.
+	Health        string `json:"health"`
+	HealthMessage string `json:"health_message,omitempty"`
+}
+
+// Account health states surfaced to the panel.
+const (
+	HealthOK                = "ok"
+	HealthReconnectRequired = "reconnect_required"
+	HealthError             = "error"
+)
+
+type accountHealth struct {
+	status  string
+	message string
 }
 
 type ancestryEntry struct {
@@ -106,6 +123,9 @@ type Pool struct {
 	reserved map[string]int64 // bytes promised to in-flight uploads, per account
 
 	tokenMu sync.Mutex // serializes oauth_tokens.json mutations
+
+	healthMu sync.Mutex
+	health   map[string]accountHealth // last known per-account health
 }
 
 // NewPool creates an empty pool.
@@ -118,6 +138,7 @@ func NewPool(cfg *config.Config) *Pool {
 		meta:     map[string]metaEntry{},
 		quota:    map[string]quotaEntry{},
 		reserved: map[string]int64{},
+		health:   map[string]accountHealth{},
 	}
 }
 
@@ -169,6 +190,11 @@ func (p *Pool) Load(ctx context.Context) error {
 	p.emails = emails
 	p.oauthSet = oauthSet
 	p.mu.Unlock()
+	// Fresh clients (e.g. after a reconnect) get a clean health slate; the
+	// next quota probe re-marks any account that is still dead.
+	p.healthMu.Lock()
+	p.health = map[string]accountHealth{}
+	p.healthMu.Unlock()
 
 	// Migrate a legacy plaintext token store in place (no-op once encrypted).
 	if err := p.EnsureTokensEncrypted(); err != nil {
