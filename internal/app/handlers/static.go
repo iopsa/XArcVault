@@ -45,7 +45,7 @@ func panelGate(cfg *config.Config, w http.ResponseWriter, r *http.Request) bool 
 	return true
 }
 
-// PanelHTML serves the only UI page at /admin, /admin.html, /admin/, and /.
+// PanelHTML serves the only UI page at the root (/).
 func PanelHTML(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !panelGate(cfg, w, r) {

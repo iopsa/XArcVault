@@ -126,11 +126,8 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	mux.Handle("GET /style.css", handlers.StaticFile(cfg, "style.css"))
 	mux.Handle("GET /favicon.svg", handlers.StaticFile(cfg, "favicon.svg"))
 
-	// One full-admin panel — no separate viewer page or admin-only asset set.
+	// One full-admin panel at the root — no viewer page, no /admin path.
 	panelHTML := handlers.PanelHTML(cfg)
-	mux.Handle("GET /admin", panelHTML)
-	mux.Handle("GET /admin.html", panelHTML)
-	mux.Handle("GET /admin/", panelHTML)
 	mux.Handle("GET /{$}", panelHTML)
 	mux.Handle("GET /app.js", handlers.AppJS(cfg))
 	mux.Handle("GET /config.js", handlers.ConfigJS(cfg))
@@ -174,7 +171,7 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	mux.Handle("/api/", handlers.NotFoundAPI())
 
 	// Any unmatched non-API path gets the Express default 404 page
-	// ("Cannot GET /path"); the admin home pattern /{$} stays more specific.
+	// ("Cannot GET /path"); the root panel pattern /{$} stays more specific.
 	mux.Handle("/", handlers.NotFoundExpress())
 
 	return m.Wrap(mux)

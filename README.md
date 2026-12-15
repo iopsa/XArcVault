@@ -48,7 +48,7 @@ cp oauth_config.example.json oauth_config.json
 APP_DOMAIN=example.com ./xarchive
 ```
 
-Then open `http://localhost:3098/admin` and log in. The app binds to
+Then open `http://localhost:3098` and log in. The app binds to
 `127.0.0.1:3098` by default, so for remote access put it behind your HTTPS
 setup of choice and point your domain at it. Any host under `APP_DOMAIN`
 (the apex or any subdomain) is accepted; other hosts get `403`.
@@ -106,8 +106,8 @@ accounts you control.
 
 | Mode | URL | Notes |
 |---|---|---|
-| Local | `http://localhost:3098/admin` | No domain needed |
-| Domain | `https://example.com/admin` | Apex and any subdomain of `APP_DOMAIN` |
+| Local | `http://localhost:3098` | No domain needed |
+| Domain | `https://example.com` | Apex and any subdomain of `APP_DOMAIN` |
 | Domain only | same as above | Enable the restriction in Settings to block localhost |
 
 ## CLI
