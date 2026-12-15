@@ -18,7 +18,7 @@ func testConfig(t *testing.T) *config.Config {
 	t.Setenv("BASE_DIR", dir)
 	t.Setenv("CREDENTIALS_DIR", filepath.Join(dir, "credentials"))
 	path := filepath.Join(dir, "oauth_config.json")
-	content := `{"secret_key":"test-secret","token_encryption_key":"test-token-key","root_folder_id":"abc"}`
+	content := `{"secret_key":"test-secret","token_encryption_key":"test-token-key","root_folder_id":"abc","admin_username":"admin","admin_password_hash":"$2a$10$abcdefghijklmnopqrstuuVZp6FqJ0J0J0J0J0J0J0J0J0J0J0J0J0"}`
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}

@@ -166,3 +166,29 @@ func randHex(n int) string {
 	}
 	return hex.EncodeToString(b)
 }
+
+// ReplaceTokensRaw atomically replaces the whole token store with the given
+// JSON (backup import), serialized under tokenMu so it cannot race account
+// connect/remove mutations. The content is stored exactly as given
+// (secrets already encrypted at rest in the backup).
+func (p *Pool) ReplaceTokensRaw(data []byte) error {
+	p.tokenMu.Lock()
+	defer p.tokenMu.Unlock()
+	path := p.tokensPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp := fmt.Sprintf("%s.tmp-%d-%s", path, os.Getpid(), randHex(4))
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}

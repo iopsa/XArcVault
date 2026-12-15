@@ -119,56 +119,58 @@ func (p *Pool) cachedParents(ctx context.Context, svc *gdrive.Service, id, email
 	return f.Parents, nil
 }
 
-// IsWithinArchiveRoot mirrors isWithinArchiveRoot() the original implementation,
-// honoring the subtree constraint with a TTL cache. Google errors are treated
-// as "outside the archive", exactly like the catch fallback in the original Node version.
+// IsWithinArchiveRoot reports whether id is inside the archive subtree,
+// following ALL parents (multi-parent files) with a TTL cache. A verdict is
+// only cached when it is certain: Google errors yield false for this call
+// but are never cached, so a transient failure or a dead account cannot
+// poison the verdict for the whole TTL.
 func (p *Pool) IsWithinArchiveRoot(ctx context.Context, svc *gdrive.Service, id, email string) bool {
 	root := p.cfg.RootFolderID()
 	if !isValidDriveIDLocal(id) || len(id) > 256 {
 		return false
 	}
+	allowed, _ := p.withinRoot(ctx, svc, id, email, root, 0, map[string]bool{})
+	return allowed
+}
+
+// withinRoot returns (allowed, certain). certain=false means an error or
+// the depth limit prevented a definitive verdict; such results are not
+// cached.
+func (p *Pool) withinRoot(ctx context.Context, svc *gdrive.Service, id, email, root string, depth int, visiting map[string]bool) (bool, bool) {
 	if id == root {
-		return true
+		return true, true
 	}
 	if cached, ok := p.ancestryGet(id); ok {
-		return cached
+		return cached, true
 	}
-
-	visited := make([]string, 0, 8)
-	markAll := func(allowed bool) {
-		for _, v := range visited {
-			p.ancestrySet(v, allowed)
+	if depth >= ancestryMaxDepth || visiting[id] {
+		return false, false
+	}
+	visiting[id] = true
+	defer delete(visiting, id)
+	parents, err := p.cachedParents(ctx, svc, id, email)
+	if err != nil {
+		return false, false
+	}
+	if len(parents) == 0 {
+		p.ancestrySet(id, false)
+		return false, true
+	}
+	certain := true
+	for _, parent := range parents {
+		allowed, ok := p.withinRoot(ctx, svc, parent, email, root, depth+1, visiting)
+		if allowed {
+			p.ancestrySet(id, true)
+			return true, true
+		}
+		if !ok {
+			certain = false
 		}
 	}
-	current := id
-	for depth := 0; depth < ancestryMaxDepth; depth++ {
-		if current == root {
-			markAll(true)
-			return true
-		}
-		if cached, ok := p.ancestryGet(current); ok {
-			markAll(cached)
-			return cached
-		}
-		parents, err := p.cachedParents(ctx, svc, current, email)
-		if err != nil || len(parents) == 0 {
-			// Invisible to this account -> outside the archive.
-			p.ancestrySet(current, false)
-			markAll(false)
-			return false
-		}
-		for _, parent := range parents {
-			if parent == root {
-				p.ancestrySet(current, true)
-				markAll(true)
-				return true
-			}
-		}
-		visited = append(visited, current)
-		current = parents[0]
+	if certain {
+		p.ancestrySet(id, false)
 	}
-	markAll(false)
-	return false
+	return false, certain
 }
 
 func isValidDriveIDLocal(id string) bool {

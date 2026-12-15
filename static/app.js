@@ -104,8 +104,7 @@ let moveTargetId = null;
 let moveFolderHistory = [];
 let moveFolderId = null;
 let isAuthenticated = false; // session lives in an HttpOnly cookie
-let directoryView = localStorage.getItem("xarchive-view") === "grid" ? "grid" : "list";
-let currentListing = null; // {files, isRoot, truncated} for re-render on view toggle
+let currentListing = null; // {files, isRoot, truncated}
 let pendingTOTPSecret = null;
 let confirmResolver = null;
 let activeGlassModalId = null;
@@ -330,8 +329,6 @@ function bindUiHandlers() {
     });
   });
 
-  document.getElementById("view-list-btn")?.addEventListener("click", () => setDirectoryView("list"));
-  document.getElementById("view-grid-btn")?.addEventListener("click", () => setDirectoryView("grid"));
   document.getElementById("revoke-sessions-btn")?.addEventListener("click", handleRevokeSessions);
   document.getElementById("totp-setup-btn")?.addEventListener("click", handleTOTPSetup);
   document.getElementById("totp-enable-btn")?.addEventListener("click", handleTOTPEnable);
@@ -373,7 +370,6 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   bindGlassModalChrome();
   bindUiHandlers();
-  setDirectoryView(directoryView);
   initDropzone();
   try {
     const me = await apiFetch(AUTH_URL + "/api/auth/me");
@@ -618,17 +614,6 @@ function createAdminDirectoryRow(file) {
   const typeCell = createArchiveCell("type-cell");
   const icon = createArchiveIcon(file.is_folder ? "folder" : "file");
   typeCell.appendChild(icon);
-  if (file.thumbnail_url) {
-    const img = document.createElement("img");
-    img.className = "file-thumb";
-    img.alt = "";
-    img.loading = "lazy";
-    img.referrerPolicy = "no-referrer";
-    img.addEventListener("load", () => icon.classList.add("hidden"));
-    img.addEventListener("error", () => img.remove());
-    img.src = file.thumbnail_url;
-    typeCell.appendChild(img);
-  }
   const nameCell = createArchiveCell("name-cell");
 
   if (file.is_folder) {
@@ -734,8 +719,6 @@ function createAdminParentRow() {
 function renderDirectory() {
   const directoryList = document.getElementById("directory-list");
   if (!directoryList || !currentListing) return;
-  directoryList.classList.toggle("grid-view", directoryView === "grid");
-  document.getElementById("directory-head")?.classList.toggle("hidden", directoryView === "grid");
   directoryList.replaceChildren();
   if (!currentListing.isRoot) directoryList.appendChild(createAdminParentRow());
   currentListing.files.forEach((file) => directoryList.appendChild(createAdminDirectoryRow(file)));
@@ -747,18 +730,6 @@ function renderDirectory() {
       "Showing the first " + currentListing.files.length +
       " items — this folder has more. Split it into subfolders to see the rest."));
   }
-}
-
-function setDirectoryView(view) {
-  directoryView = view === "grid" ? "grid" : "list";
-  localStorage.setItem("xarchive-view", directoryView);
-  const listBtn = document.getElementById("view-list-btn");
-  const gridBtn = document.getElementById("view-grid-btn");
-  listBtn?.classList.toggle("is-active", directoryView === "list");
-  gridBtn?.classList.toggle("is-active", directoryView === "grid");
-  listBtn?.setAttribute("aria-pressed", String(directoryView === "list"));
-  gridBtn?.setAttribute("aria-pressed", String(directoryView === "grid"));
-  renderDirectory();
 }
 
 async function loadDirectory(folderId = null) {

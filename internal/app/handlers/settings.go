@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"xarchive/internal/app/config"
 	"xarchive/internal/app/crypto"
@@ -174,10 +175,25 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		if rootChanged && pool != nil {
 			pool.ClearCaches()
 		}
+		// Credential change revokes every other session; the caller gets a
+		// fresh cookie so they are not logged out mid-settings.
+		sessionsRevoked := false
+		if password != "" || prev.AdminUsername != next.AdminUsername {
+			if _, err := cfg.BumpSessionVersion(); err != nil {
+				writeErr(w, http.StatusInternalServerError, "Settings saved, but revoking other sessions failed: "+err.Error())
+				return
+			}
+			sessionsRevoked = true
+			auditLog(cfg, "sessions_revoked", cfg.AdminUsername()+" (credential change)")
+			if token, err := crypto.SignAdmin(cfg.SecretKey(), 120*time.Minute, cfg.SessionVersion()); err == nil {
+				setSessionCookie(cfg, w, r, token, 120*60)
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"status":          "ok",
-			"root_changed":    rootChanged,
-			"reload_required": reloadRequired,
+			"status":           "ok",
+			"root_changed":     rootChanged,
+			"reload_required":  reloadRequired,
+			"sessions_revoked": sessionsRevoked,
 		})
 	})
 }

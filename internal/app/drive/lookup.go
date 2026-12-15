@@ -24,8 +24,8 @@ func (p *Pool) FindFile(ctx context.Context, fileID string) *Found {
 	if !isValidDriveIDLocal(fileID) {
 		return nil
 	}
-	if hit := findCacheGet(fileID); hit != nil {
-		return hit
+	if hit, cached := findCacheGet(fileID); cached {
+		return hit // may be nil: cached-missing
 	}
 	snap := p.snapshot()
 	found := p.scanPool(ctx, snap, "name, mimeType, size, parents", fileID)
@@ -176,18 +176,20 @@ type findCacheEntry struct {
 	expires int64
 }
 
-func findCacheGet(fileID string) *Found {
+// findCacheGet returns (found, true) on a cache hit — found is nil for a
+// cached-missing entry — and (nil, false) when there is no usable entry.
+func findCacheGet(fileID string) (*Found, bool) {
 	findCacheMu.Lock()
 	defer findCacheMu.Unlock()
 	hit, ok := findCache[fileID]
 	if !ok || nowSec() > hit.expires {
 		delete(findCache, fileID)
-		return nil
+		return nil, false
 	}
 	if hit.missing {
-		return nil
+		return nil, true
 	}
-	return hit.found
+	return hit.found, true
 }
 
 func findCacheStore(fileID string, found *Found) {

@@ -61,18 +61,36 @@ func TOTPCode(secret string, t time.Time) (string, error) {
 // VerifyTOTP accepts the current step's code plus one step either side, to
 // tolerate small clock drift between server and authenticator.
 func VerifyTOTP(secret, code string, t time.Time) bool {
+	_, ok := VerifyTOTPCounter(secret, code, t)
+	return ok
+}
+
+// VerifyTOTPCounter is VerifyTOTP plus the matched time-step counter, so
+// callers can persist it and reject replays of the same (or an older) code.
+func VerifyTOTPCounter(secret, code string, t time.Time) (int64, bool) {
 	code = strings.TrimSpace(code)
 	if len(code) != totpDigits {
-		return false
+		return 0, false
 	}
-	for _, drift := range []time.Duration{-totpPeriod * time.Second, 0, totpPeriod * time.Second} {
-		want, err := TOTPCode(secret, t.Add(drift))
+	for _, drift := range []int64{-1, 0, 1} {
+		at := t.Add(time.Duration(drift*totpPeriod) * time.Second)
+		want, err := TOTPCode(secret, at)
 		if err != nil {
-			return false
+			return 0, false
 		}
 		if subtle.ConstantTimeCompare([]byte(want), []byte(code)) == 1 {
-			return true
+			return at.Unix() / totpPeriod, true
 		}
 	}
-	return false
+	return 0, false
+}
+
+// TOTPSecretBytes returns the decoded length of a base32 TOTP secret, so
+// enrollment can reject weak client-supplied secrets.
+func TOTPSecretBytes(secret string) (int, error) {
+	key, err := decodeTOTPSecret(secret)
+	if err != nil {
+		return 0, err
+	}
+	return len(key), nil
 }

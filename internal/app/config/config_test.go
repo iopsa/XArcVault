@@ -133,3 +133,56 @@ func TestLoadUnwritableConfigFails(t *testing.T) {
 		t.Fatal("Load(unwritable config) succeeded, want fail-fast error")
 	}
 }
+
+func TestLoadCorruptSessionVersionFails(t *testing.T) {
+	for name, content := range map[string]string{
+		"string garbage": `{"secret_key":"k","token_encryption_key":"t","session_version":"abc"}`,
+		"negative":       `{"secret_key":"k","token_encryption_key":"t","session_version":-1}`,
+		"float":          `{"secret_key":"k","token_encryption_key":"t","session_version":1.5}`,
+		"bool":           `{"secret_key":"k","token_encryption_key":"t","session_version":true}`,
+	} {
+		path := writeConfig(t, content)
+		if _, err := Load(path); err == nil {
+			t.Errorf("%s: Load succeeded, want fail-fast error", name)
+		}
+	}
+	path := writeConfig(t, `{"secret_key":"k","token_encryption_key":"t","session_version":3}`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SessionVersion() != 3 {
+		t.Fatalf("SessionVersion() = %d, want 3", cfg.SessionVersion())
+	}
+}
+
+func TestConsumeTOTPCounterReplay(t *testing.T) {
+	path := writeConfig(t, `{"secret_key":"k","token_encryption_key":"t"}`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.SetTOTPSecretWithCounter("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 100); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ConsumeTOTPCounter(100) {
+		t.Fatal("enrollment counter replayed")
+	}
+	if cfg.ConsumeTOTPCounter(99) {
+		t.Fatal("older counter accepted")
+	}
+	if !cfg.ConsumeTOTPCounter(101) {
+		t.Fatal("fresh counter rejected")
+	}
+	if cfg.ConsumeTOTPCounter(101) {
+		t.Fatal("same counter accepted twice")
+	}
+	// Persisted across reload.
+	cfg2, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg2.ConsumeTOTPCounter(101) {
+		t.Fatal("replay accepted after reload")
+	}
+}

@@ -1,5 +1,31 @@
 # Changelog
 
+## v1.3.1 — 2026-12-15
+
+### Fixed
+- **Download tickets can no longer act as admin sessions.** A single-file
+  ticket is rejected by every admin endpoint and, however it is presented,
+  only downloads its own file; a stale session cookie no longer blocks a
+  valid ticket.
+- **TOTP hardening**: codes cannot be replayed (the last accepted counter
+  is persisted), brute-forcing the code is rate-limited even with the
+  correct password, and weak client-supplied secrets are rejected.
+- **Backup import** validates the whole backup before touching disk
+  (required keys, decryptability with the backup's own keys, trial config
+  load), rolls back on any failure, and revokes all pre-restore sessions.
+- Changing the admin password or username revokes other sessions.
+- Account connect/reconnect/remove clears stale pool caches; ancestry
+  checks follow all parents and never cache error verdicts; the lookup
+  negative cache works.
+- OAuth callback fails instead of saving an unidentified account when the
+  email or refresh token is missing.
+- A corrupt `session_version` in the config is a startup error instead of
+  silently resurrecting revoked sessions.
+
+### Removed
+- **Grid view** (LIST/GRID toggle and thumbnails); the file manager is
+  list-only again.
+
 ## v1.3.0 — 2026-12-15
 
 ### Added

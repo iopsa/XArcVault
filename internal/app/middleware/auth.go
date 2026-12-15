@@ -35,7 +35,16 @@ func UserFrom(ctx context.Context) (string, bool) {
 	return u, ok
 }
 
-// RequireAuth implements requireAuth (line 405-418).
+// isAdminClaims reports whether verified claims are a full admin session.
+// Download tickets carry scope=download and must never act as admin, even
+// though they share the signing key and sub=admin.
+func isAdminClaims(cfg *config.Config, claims *crypto.Claims) bool {
+	return claims.Scope == "" && claims.Sub == "admin" &&
+		claims.SessionVersion == cfg.SessionVersion()
+}
+
+// RequireAuth gates admin endpoints on a full admin session JWT (cookie or
+// Bearer). Scoped tokens (download tickets) are rejected.
 func RequireAuth(cfg *config.Config) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -45,7 +54,7 @@ func RequireAuth(cfg *config.Config) func(http.Handler) http.Handler {
 				return
 			}
 			claims, err := crypto.Verify(cfg.SecretKey(), token)
-			if err != nil {
+			if err != nil || claims.Scope != "" || claims.Sub != "admin" {
 				jsonError(w, http.StatusUnauthorized, "Invalid token credentials")
 				return
 			}
@@ -61,37 +70,36 @@ func RequireAuth(cfg *config.Config) func(http.Handler) http.Handler {
 	}
 }
 
-// RequireDownloadAuth implements requireDownloadAuth (line 1144-1159):
-// Bearer token OR ?ticket= JWT bound to this fileId with scope=download.
+// RequireDownloadAuth accepts either a full admin session (any file) or a
+// download ticket bound to this fileId with scope=download. The ticket may
+// arrive via ?ticket= or the Authorization header; either way it is only
+// valid for its own file. A stale/invalid session cookie does not block a
+// valid ?ticket=.
 func RequireDownloadAuth(cfg *config.Config) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			token := sessionToken(r)
-			usesTicket := token == ""
-			if usesTicket {
-				token = r.URL.Query().Get("ticket")
-			}
-			if token == "" {
-				jsonError(w, http.StatusUnauthorized, "Invalid token")
-				return
-			}
-			claims, err := crypto.Verify(cfg.SecretKey(), token)
-			if err != nil {
-				jsonError(w, http.StatusUnauthorized, "Invalid token credentials")
-				return
-			}
-			if !usesTicket && claims.SessionVersion != cfg.SessionVersion() {
-				jsonError(w, http.StatusUnauthorized, "Session revoked. Sign in again.")
-				return
-			}
-			if usesTicket {
-				fileID := r.PathValue("file_id")
-				if claims.Scope != "download" || claims.FileID != fileID {
-					jsonError(w, http.StatusUnauthorized, "Invalid download ticket")
+			fileID := r.PathValue("file_id")
+			candidates := []string{sessionToken(r), r.URL.Query().Get("ticket")}
+			seen := map[string]bool{}
+			for _, token := range candidates {
+				if token == "" || seen[token] {
+					continue
+				}
+				seen[token] = true
+				claims, err := crypto.Verify(cfg.SecretKey(), token)
+				if err != nil {
+					continue
+				}
+				if isAdminClaims(cfg, claims) {
+					next.ServeHTTP(w, r)
+					return
+				}
+				if claims.Scope == "download" && claims.FileID == fileID {
+					next.ServeHTTP(w, r)
 					return
 				}
 			}
-			next.ServeHTTP(w, r)
+			jsonError(w, http.StatusUnauthorized, "Invalid token credentials")
 		})
 	}
 }

@@ -29,6 +29,7 @@ type Config struct {
 	adminUsername          string
 	sessionVersion         int64
 	totpSecret             string
+	totpLastCounter        int64
 	primaryDownloadAccount string
 	accountStorageCapBytes int64
 	capConfigured          bool
@@ -143,6 +144,31 @@ func (c *Config) loadConfigFile() error {
 		return 0, false
 	}
 
+	// strictInt64 parses security counters (session_version,
+	// totp_last_counter). A corrupt value is a startup error, never a
+	// silent 0 that would resurrect revoked sessions or replayed codes.
+	strictInt64 := func(key string) (int64, bool, error) {
+		v, present := raw[key]
+		if !present {
+			return 0, false, nil
+		}
+		switch n := v.(type) {
+		case float64:
+			if n < 0 || n != float64(int64(n)) {
+				return 0, true, fmt.Errorf("%s must be a non-negative integer", key)
+			}
+			return int64(n), true, nil
+		case string:
+			parsed, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
+			if err != nil || parsed < 0 {
+				return 0, true, fmt.Errorf("%s must be a non-negative integer", key)
+			}
+			return parsed, true, nil
+		default:
+			return 0, true, fmt.Errorf("%s must be a non-negative integer", key)
+		}
+	}
+
 	setStr(&c.clientID, "client_id")
 	setStr(&c.clientSecret, "client_secret")
 	// Key for encrypting OAuth tokens at rest (drive/tokens.go). Derived from
@@ -173,8 +199,15 @@ func (c *Config) loadConfigFile() error {
 	}
 	setStr(&c.adminPasswordHash, "admin_password_hash")
 	setStr(&c.adminUsername, "admin_username")
-	if v, ok := getInt64("session_version"); ok && v >= 0 {
+	if v, ok, err := strictInt64("session_version"); err != nil {
+		return err
+	} else if ok {
 		c.sessionVersion = v
+	}
+	if v, ok, err := strictInt64("totp_last_counter"); err != nil {
+		return err
+	} else if ok {
+		c.totpLastCounter = v
 	}
 	// TOTP secret is stored encrypted at rest like client_secret. Removing
 	// the totp_secret key from oauth_config.json disables 2FA (documented
@@ -616,8 +649,10 @@ func (c *Config) persistLocked() error {
 	}
 	if encTOTP != "" {
 		raw["totp_secret"] = encTOTP
+		raw["totp_last_counter"] = c.totpLastCounter
 	} else {
 		delete(raw, "totp_secret")
+		delete(raw, "totp_last_counter")
 	}
 	if c.tokenKey != "" {
 		raw["token_encryption_key"] = c.tokenKey
@@ -712,17 +747,44 @@ func (c *Config) TOTPSecret() string {
 	return c.totpSecret
 }
 
-// SetTOTPSecret stores (encrypted) or clears ("") the TOTP secret.
+// SetTOTPSecret stores (encrypted) or clears ("") the TOTP secret,
+// resetting the replay counter.
 func (c *Config) SetTOTPSecret(secret string) error {
+	return c.SetTOTPSecretWithCounter(secret, 0)
+}
+
+// SetTOTPSecretWithCounter stores the TOTP secret with the counter of the
+// code that proved enrollment, so that code cannot be replayed at login.
+func (c *Config) SetTOTPSecretWithCounter(secret string, counter int64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	prev := c.totpSecret
+	prevSecret, prevCounter := c.totpSecret, c.totpLastCounter
 	c.totpSecret = secret
+	c.totpLastCounter = counter
 	if err := c.persistLocked(); err != nil {
-		c.totpSecret = prev
+		c.totpSecret, c.totpLastCounter = prevSecret, prevCounter
 		return err
 	}
 	return nil
+}
+
+// ConsumeTOTPCounter records a successfully verified TOTP counter and
+// reports whether it was fresh. A counter at or below the last accepted
+// one is a replay and is rejected. The update is persisted before
+// returning true, so a restart cannot reopen the replay window.
+func (c *Config) ConsumeTOTPCounter(counter int64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if counter <= c.totpLastCounter {
+		return false
+	}
+	prev := c.totpLastCounter
+	c.totpLastCounter = counter
+	if err := c.persistLocked(); err != nil {
+		c.totpLastCounter = prev
+		return false
+	}
+	return true
 }
 
 // ReloadFromDisk re-reads oauth_config.json after an external replacement
@@ -733,9 +795,18 @@ func (c *Config) ReloadFromDisk() error {
 	defer c.mu.Unlock()
 	// Reset file-backed fields so keys absent from the new file do not keep
 	// stale values from the previous configuration.
+	c.secretKey = "SUPER_SECRET_SECURITY_KEY_CHANGE_ME"
+	c.tokenKey = ""
+	c.rootFolderID = "YOUR_SHARED_ROOT_FOLDER_ID_HERE"
 	c.clientID, c.clientSecret, c.redirectURI = "", "", ""
 	c.adminPasswordHash, c.primaryDownloadAccount = "", ""
-	c.sessionVersion, c.totpSecret = 0, ""
+	c.adminUsername = "admin"
+	c.sessionVersion, c.totpSecret, c.totpLastCounter = 0, "", 0
+	c.accountStorageCapBytes, c.capConfigured = 0, false
+	c.adminDomainOnly = false
+	if env := os.Getenv("ADMIN_DOMAIN_ONLY"); env != "" {
+		c.adminDomainOnly = parseBoolLoose(env)
+	}
 	c.backendURL, c.authURL = "", ""
 	if err := c.loadConfigFile(); err != nil {
 		return err

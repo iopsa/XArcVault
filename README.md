@@ -28,7 +28,7 @@ Every page requires the admin login; there is no public or viewer mode.
 
 - **Automatic upload routing** — multi-file and whole-folder uploads are
   queued and sent to the account with the most free space.
-- **File manager** — browse folders in list or **grid view with thumbnails**,
+- **File manager** — browse folders,
   **preview** images/video/audio/PDF/text inline, download files (range
   requests, so video seeking works), rename, move, create folders, and delete
   to the Drive trash with undo.

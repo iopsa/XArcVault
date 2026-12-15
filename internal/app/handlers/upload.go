@@ -275,16 +275,19 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				return
 			}
 
-			log.Printf("[Upload] '%s' staged at %s", filename, tmpPath)
+			stateMu.Lock()
+			stagedPath := tmpPath
+			stateMu.Unlock()
+			log.Printf("[Upload] '%s' staged at %s", filename, stagedPath)
 			log.Printf("[Upload] Sending '%s' to Google Drive (%s)", filename, bestEmail)
 
-			src, oerr := os.Open(tmpPath)
+			src, oerr := os.Open(stagedPath)
 			if oerr != nil {
 				removeTmp()
 				reject(http.StatusInternalServerError, "Failed to write the temporary file: "+oerr.Error())
 				return
 			}
-			if st, serr := os.Stat(tmpPath); serr == nil {
+			if st, serr := os.Stat(stagedPath); serr == nil {
 				uploaded, uerr := resumeUpload(ctx, svc, gdrive.File{
 					Name:    filename,
 					Parents: []string{uploadFolder},

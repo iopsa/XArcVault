@@ -70,6 +70,10 @@ func rotateAuditIfNeeded(cfg *config.Config, nextBytes int64) {
 // AuditTrail returns the most recent audit entries, newest first.
 func AuditTrail(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Hold auditMu while reading so a concurrent rotation cannot
+		// duplicate or drop entries mid-read.
+		auditMu.Lock()
+		defer auditMu.Unlock()
 		entries := []auditEntry{}
 		// Rotated generation first so a fresh audit.log still fills the
 		// 100-entry window with the entries just before rotation.

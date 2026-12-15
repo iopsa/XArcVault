@@ -46,18 +46,20 @@ func (l *Limiter) Wrap(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		// failuresOnly (login): the full window already means blocked even
-		// before this request; otherwise run it and count only failures.
-		if l.hitCount(ip) >= l.max {
+		// failuresOnly (login): reserve a slot atomically before running
+		// the handler so parallel attempts cannot all slip past the limit.
+		// The reservation becomes a recorded failure unless the handler
+		// reports success or a neutral outcome (e.g. totp_required, which
+		// must neither count as a failure nor erase earlier failures).
+		slot, ok := l.reserve(ip)
+		if !ok {
 			writeBlocked(w, l.message)
 			return
 		}
 		rec := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
 		next.ServeHTTP(rec, r)
-		if rec.code >= 400 {
-			l.record(ip)
-		} else {
-			l.success(ip)
+		if rec.code < 400 {
+			l.release(ip, slot)
 		}
 	})
 }
@@ -83,46 +85,56 @@ func (l *Limiter) allow(key string) bool {
 	return true
 }
 
-// hitCount reports the recorded hits in the window without appending.
-func (l *Limiter) hitCount(key string) int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	arr := l.hits[key]
-	now := time.Now()
-	n := len(arr)
-	i := 0
-	for i < n && now.Sub(arr[i]) > l.window {
-		i++
-	}
-	return n - i
-}
-
 // record appends a hit and returns the hit count inside the window.
 func (l *Limiter) record(key string) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
 	l.gcLocked(now)
-	arr := append(l.hits[key], now)
-	// prune oldest beyond window
-	n := len(arr)
-	i := 0
-	for i < n && now.Sub(arr[i]) > l.window {
-		i++
-	}
-	arr = arr[i:]
+	arr := append(pruneWindow(l.hits[key], now, l.window), now)
 	l.hits[key] = arr
 	return len(arr)
 }
 
-// success decrements the failure count (skipSuccessfulRequests).
-func (l *Limiter) success(key string) {
+// reserve atomically prunes the window and, if below the limit, appends a
+// provisional hit. The returned timestamp identifies the slot so release
+// can remove exactly it. Reserving up front bounds concurrent attempts:
+// in-flight requests already occupy window slots.
+func (l *Limiter) reserve(key string) (time.Time, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	l.gcLocked(now)
+	arr := pruneWindow(l.hits[key], now, l.window)
+	if len(arr) >= l.max {
+		l.hits[key] = arr
+		return time.Time{}, false
+	}
+	arr = append(arr, now)
+	l.hits[key] = arr
+	return now, true
+}
+
+// release removes one reserved slot (successful or neutral outcome). Prior
+// failures stay recorded.
+func (l *Limiter) release(key string, slot time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	arr := l.hits[key]
-	if len(arr) > 0 {
-		l.hits[key] = arr[1:]
+	for i, t := range arr {
+		if t.Equal(slot) {
+			l.hits[key] = append(arr[:i], arr[i+1:]...)
+			return
+		}
 	}
+}
+
+func pruneWindow(arr []time.Time, now time.Time, window time.Duration) []time.Time {
+	i := 0
+	for i < len(arr) && now.Sub(arr[i]) > window {
+		i++
+	}
+	return arr[i:]
 }
 
 func (l *Limiter) gcLocked(now time.Time) {

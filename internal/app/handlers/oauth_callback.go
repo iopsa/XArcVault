@@ -68,14 +68,24 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		email := "unknown"
+		if tokens.RefreshToken == "" {
+			renderOauthPage(w, false, escapeHTML("Google did not return a refresh token. Remove XArchive from your Google account permissions and connect again."), "*")
+			return
+		}
+		email := ""
 		var tokenSource = conf.TokenSource(ctx, tokens)
 		svc, err := newDriveService(ctx, tokenSource)
 		if err == nil {
 			about, aerr := svc.About.Get().Fields("user(emailAddress)").Do()
-			if aerr == nil && about.User != nil && about.User.EmailAddress != "" {
+			if aerr == nil && about.User != nil {
 				email = about.User.EmailAddress
 			}
+		}
+		if email == "" {
+			// Never store an account we cannot identify: it would shadow
+			// other accounts under a placeholder key and report success.
+			renderOauthPage(w, false, escapeHTML("Could not read the Google account email. Nothing was saved; try connecting again."), "*")
+			return
 		}
 
 		clientID := cfg.ClientID()

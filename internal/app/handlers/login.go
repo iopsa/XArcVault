@@ -46,7 +46,8 @@ func Login(cfg *config.Config) http.Handler {
 				writeJSON(w, http.StatusOK, map[string]bool{"totp_required": true})
 				return
 			}
-			if !crypto.VerifyTOTP(cfg.TOTPSecret(), code, time.Now()) {
+			counter, valid := crypto.VerifyTOTPCounter(cfg.TOTPSecret(), code, time.Now())
+			if !valid || !cfg.ConsumeTOTPCounter(counter) {
 				auditLog(cfg, "login_failed", username+" (bad TOTP code)")
 				time.Sleep(1500 * time.Millisecond)
 				writeErr(w, http.StatusBadRequest, "The two-factor code is incorrect.")

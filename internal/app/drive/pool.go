@@ -195,6 +195,9 @@ func (p *Pool) Load(ctx context.Context) error {
 	p.healthMu.Lock()
 	p.health = map[string]accountHealth{}
 	p.healthMu.Unlock()
+	// Account set changed (connect/reconnect/remove): cached quotas,
+	// ancestry verdicts and lookups may reference dead or removed clients.
+	p.ClearCaches()
 
 	// Migrate a legacy plaintext token store in place (no-op once encrypted).
 	if err := p.EnsureTokensEncrypted(); err != nil {

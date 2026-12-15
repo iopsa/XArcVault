@@ -50,11 +50,17 @@ func TOTPEnable(cfg *config.Config) http.Handler {
 			return
 		}
 		secret := strings.TrimSpace(body["secret"])
-		if secret == "" || !crypto.VerifyTOTP(secret, body["code"], time.Now()) {
+		// Reject weak client-supplied secrets: at least 128 bits.
+		if n, err := crypto.TOTPSecretBytes(secret); err != nil || n < 16 {
+			writeErr(w, http.StatusBadRequest, "The two-factor secret is too weak; use the generated secret.")
+			return
+		}
+		counter, valid := crypto.VerifyTOTPCounter(secret, body["code"], time.Now())
+		if !valid {
 			writeErr(w, http.StatusBadRequest, "The two-factor code does not match the secret.")
 			return
 		}
-		if err := cfg.SetTOTPSecret(secret); err != nil {
+		if err := cfg.SetTOTPSecretWithCounter(secret, counter); err != nil {
 			writeErr(w, http.StatusInternalServerError, "Failed to store the TOTP secret: "+err.Error())
 			return
 		}
@@ -77,7 +83,8 @@ func TOTPDisable(cfg *config.Config) http.Handler {
 		}
 		passwordOK := body["password"] != "" &&
 			crypto.CompareHashPassword(cfg.AdminPasswordHash(), body["password"])
-		codeOK := crypto.VerifyTOTP(cfg.TOTPSecret(), body["code"], time.Now())
+		counter, valid := crypto.VerifyTOTPCounter(cfg.TOTPSecret(), body["code"], time.Now())
+		codeOK := valid && !passwordOK && cfg.ConsumeTOTPCounter(counter)
 		if !passwordOK && !codeOK {
 			writeErr(w, http.StatusBadRequest, "Enter the admin password or a valid two-factor code.")
 			return
