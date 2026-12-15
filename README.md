@@ -10,6 +10,8 @@ vanilla HTML/CSS/JS frontend. No database, no build step for the frontend.
 
 Every page requires the admin login; there is no public or viewer mode.
 
+![XArchive admin panel](docs/screenshot.jpg)
+
 ## Features
 
 - **Automatic upload routing** — multi-file and whole-folder uploads are
