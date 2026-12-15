@@ -3,8 +3,11 @@ package handlers
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"math"
@@ -41,7 +44,12 @@ type backupFile struct {
 	ExportedAt string                     `json:"exported_at"`
 	Warning    string                     `json:"warning"`
 	Config     map[string]json.RawMessage `json:"config"`
-	Tokens     map[string]json.RawMessage `json:"tokens"`
+	// Tokens nil on import (field missing or null) means an older
+	// backup without token records: existing OAuth accounts are
+	// kept (re-sealed under the restored token key when it differs)
+	// and the response warns — exactly like ServiceAccounts below.
+	// An explicit empty object replaces them with none.
+	Tokens map[string]json.RawMessage `json:"tokens"`
 	// ServiceAccounts holds credentials/*.json service-account files
 	// by filename. Export always writes it (possibly empty); a nil
 	// value on import means an older backup without the field, in
@@ -1050,6 +1058,7 @@ func validateServiceAccounts(sas map[string]json.RawMessage) error {
 			Type        string `json:"type"`
 			PrivateKey  string `json:"private_key"`
 			ClientEmail string `json:"client_email"`
+			TokenURI    string `json:"token_uri"`
 		}
 		if err := json.Unmarshal(raw, &creds); err != nil {
 			return fmt.Errorf("backup service account %s is invalid JSON", name)
@@ -1079,10 +1088,70 @@ func validateServiceAccounts(sas map[string]json.RawMessage) error {
 			return fmt.Errorf("backup has duplicate service accounts for %s", email)
 		}
 		seen[email] = true
-		if !strings.Contains(creds.PrivateKey, "BEGIN PRIVATE KEY") ||
-			strings.Contains(creds.PrivateKey, "YOUR_PRIVATE_KEY") {
-			return fmt.Errorf("backup service account %s has no usable private_key", name)
+		if err := validateServiceAccountPrivateKey(creds.PrivateKey); err != nil {
+			return fmt.Errorf("backup service account %s has no usable private_key: %w", name, err)
 		}
+		// Pin token_uri to Google's token endpoints: the pool hands
+		// this credential to the Google auth library, which would
+		// otherwise POST a signed JWT assertion (and receive access
+		// tokens) at whatever host a crafted backup named. Both the
+		// current and the legacy Google endpoint spellings are
+		// accepted; anything else — including a missing token_uri,
+		// which Google-issued files always carry — is refused on
+		// import and export alike (export runs this validator).
+		switch creds.TokenURI {
+		case "https://oauth2.googleapis.com/token",
+			"https://www.googleapis.com/oauth2/v4/token":
+		default:
+			return fmt.Errorf("backup service account %s has a token_uri that is not a Google token endpoint; fix token_uri to https://oauth2.googleapis.com/token and try again", name)
+		}
+	}
+	return nil
+}
+
+// validateServiceAccountPrivateKey requires a real PEM-encoded RSA
+// private key (PKCS#8 "PRIVATE KEY" as Google issues, or PKCS#1
+// "RSA PRIVATE KEY"), at least 2048 bits, with no trailing data or
+// extra PEM blocks. A substring check for "BEGIN PRIVATE KEY" let a
+// crafted/truncated key into the pool, where it failed only later at
+// token-exchange time as a clean-looking dead account.
+func validateServiceAccountPrivateKey(pemText string) error {
+	if strings.Contains(pemText, "YOUR_PRIVATE_KEY") {
+		return fmt.Errorf("private_key is a template placeholder")
+	}
+	block, rest := pem.Decode([]byte(pemText))
+	if block == nil {
+		return fmt.Errorf("private_key is not a PEM block")
+	}
+	if len(bytes.TrimSpace(rest)) != 0 {
+		return fmt.Errorf("private_key has trailing data after the PEM block")
+	}
+	var key *rsa.PrivateKey
+	switch block.Type {
+	case "PRIVATE KEY":
+		parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+		if err != nil {
+			return fmt.Errorf("private_key is not a valid PKCS#8 private key")
+		}
+		rsaKey, ok := parsed.(*rsa.PrivateKey)
+		if !ok {
+			return fmt.Errorf("private_key is not an RSA private key")
+		}
+		key = rsaKey
+	case "RSA PRIVATE KEY":
+		parsed, err := x509.ParsePKCS1PrivateKey(block.Bytes)
+		if err != nil {
+			return fmt.Errorf("private_key is not a valid PKCS#1 RSA private key")
+		}
+		key = parsed
+	default:
+		return fmt.Errorf("private_key PEM block type %q is not a private key", block.Type)
+	}
+	if err := key.Validate(); err != nil {
+		return fmt.Errorf("private_key RSA key is invalid")
+	}
+	if key.N.BitLen() < 2048 {
+		return fmt.Errorf("private_key RSA key is %d bits, below the 2048-bit minimum", key.N.BitLen())
 	}
 	return nil
 }
@@ -1229,7 +1298,11 @@ func ExportBackup(cfg *config.Config) http.Handler {
 		}
 		defer unlockAll()
 
-		if !verifyStepUpLocked(cfg, w, r, nil, true) {
+		// Both factors when TOTP is enabled: the export contains
+		// every key that decrypts every stored secret, so neither a
+		// leaked password nor a stolen authenticator code alone
+		// suffices.
+		if _, _, _, ok := verifyStepUpModeLocked(cfg, w, r, nil, stepUpBoth, false); !ok {
 			return
 		}
 		// Fingerprint preflight: never export a config file that
@@ -1299,6 +1372,19 @@ func ExportBackup(cfg *config.Config) http.Handler {
 			Tokens:          tokensRaw,
 			ServiceAccounts: saRaw,
 			Warnings:        warnings,
+		}
+		// Raw-key pre-check on the assembled bytes first, so a
+		// stored duplicate/case-variant secret key is refused
+		// naming the stored file to fix (validateBackup's generic
+		// record error would mask which key/file is at fault).
+		if preliminary, merr := json.Marshal(backup); merr == nil {
+			if kerr := checkExportBackupRawKeys(preliminary); kerr != nil {
+				writeJSON(w, http.StatusConflict, map[string]interface{}{
+					"detail": "Backup would not be restorable, so it was not exported: " + kerr.Error() + ". Fix the stored configuration first (see the server log / set-password), then export again.",
+					"code":   "backup_not_restorable",
+				})
+				return
+			}
 		}
 		if _, err := validateBackup(&backup); err != nil {
 			writeJSON(w, http.StatusConflict, map[string]interface{}{
@@ -1542,8 +1628,16 @@ func validateBackup(backup *backupFile) (int64, error) {
 	// Drive ID contains it and the loader would placeholder it,
 	// so refuse rather than install a root that silently
 	// unconfigures itself on the next load.
-	if root, present := trimmedField("root_folder_id"); present && strings.Contains(root, "\uFEFF") {
-		return 0, fmt.Errorf("backup config root_folder_id is invalid")
+	if root, present := trimmedField("root_folder_id"); present {
+		// Empty and the placeholder are restorable unconfigured
+		// states; anything else must be a well-formed Drive ID
+		// (the settings validator's shape), so an import cannot
+		// install a root no listing/ancestry check can ever match
+		// (path separators, spaces, overlong values).
+		if strings.Contains(root, "\uFEFF") ||
+			(root != "" && root != rootPlaceholder && !isValidDriveID(root)) {
+			return 0, fmt.Errorf("backup config root_folder_id is invalid")
+		}
 	}
 	if uri, present := backupConfigString(backup.Config, "redirect_uri"); present {
 		canon, err := config.CanonicalRedirectURL(uri)
@@ -1688,7 +1782,7 @@ func validateBackup(backup *backupFile) (int64, error) {
 		}
 		var rec drive.TokenRecord
 		if err := json.Unmarshal(raw, &rec); err != nil {
-			return 0, fmt.Errorf("backup token record for %s is invalid", lower)
+			return 0, fmt.Errorf("backup token record for %s is invalid: %w", lower, err)
 		}
 		if rec.RefreshToken == "" || !strings.HasPrefix(rec.RefreshToken, crypto.EncPrefix) {
 			return 0, fmt.Errorf("backup token record for %s has no encrypted refresh token", lower)
@@ -1740,6 +1834,12 @@ func validateBackup(backup *backupFile) (int64, error) {
 			for _, s := range strings.Fields(scope) {
 				if s == driveScope {
 					hasDrive = true
+				} else {
+					// Least privilege: a grant broader than the
+					// one Drive scope this app requests must not
+					// be installed (or exported) — a leaked
+					// refresh token would carry the extra access.
+					return 0, fmt.Errorf("backup token record for %s includes a non-Drive scope; reconnect the account to grant only Drive access", lower)
 				}
 			}
 		}
@@ -1761,6 +1861,106 @@ func normalizeBackupTokens(tokens map[string]json.RawMessage) map[string]json.Ra
 		out[strings.ToLower(config.TrimIdentifier(email))] = raw
 	}
 	return out
+}
+
+// resealPreservedTokens prepares the existing token store for an
+// import whose backup carries no token records (missing/null
+// "tokens"): the existing accounts are preserved, never deleted.
+// When the restored token key equals the current one the store is
+// kept byte-for-byte (returned bytes nil). When it differs, every
+// secret field is decrypted under the current key and re-sealed
+// under the restored key — keeping the file verbatim would orphan
+// every account the moment the restored config reloads. A field
+// that cannot be decrypted under the current key was already
+// unreadable; its ciphertext is preserved verbatim (plaintext
+// siblings are still sealed) and counted in unreadable so the
+// caller can warn. readable is the number of records that will be
+// readable after the import, for post-load verification.
+func resealPreservedTokens(prevTokens []byte, currentKey, backupKey string) (out []byte, readable, unreadable int, err error) {
+	// Refuse duplicate top-level account keys instead of letting
+	// the map decode collapse one account away.
+	dec := json.NewDecoder(bytes.NewReader(prevTokens))
+	first, derr := dec.Token()
+	if derr != nil {
+		return nil, 0, 0, fmt.Errorf("existing token store is corrupt: %w", derr)
+	}
+	if delim, ok := first.(json.Delim); !ok || delim != '{' {
+		return nil, 0, 0, fmt.Errorf("existing token store is corrupt: top level is not an object")
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		keyToken, kerr := dec.Token()
+		if kerr != nil {
+			return nil, 0, 0, fmt.Errorf("existing token store is corrupt: %w", kerr)
+		}
+		key, _ := keyToken.(string)
+		if seen[key] {
+			return nil, 0, 0, fmt.Errorf("existing token store has a duplicate account key %q; remove the duplicate in oauth_tokens.json and import again", key)
+		}
+		seen[key] = true
+		if serr := skipJSONValue(dec); serr != nil {
+			return nil, 0, 0, fmt.Errorf("existing token store is corrupt: %w", serr)
+		}
+	}
+	var records map[string]drive.TokenRecord
+	if uerr := json.Unmarshal(prevTokens, &records); uerr != nil {
+		return nil, 0, 0, fmt.Errorf("existing token store is corrupt: %w", uerr)
+	}
+	if records == nil {
+		return nil, 0, 0, fmt.Errorf("existing token store is corrupt: top level is not an object")
+	}
+	currentAEAD, cerr := crypto.NewSecretAEAD(currentKey)
+	if cerr != nil {
+		return nil, 0, 0, fmt.Errorf("current token encryption key is unusable")
+	}
+	backupAEAD, berr := crypto.NewSecretAEAD(backupKey)
+	if berr != nil {
+		return nil, 0, 0, fmt.Errorf("backup token encryption key is unusable")
+	}
+	for email, rec := range records {
+		recordReadable := true
+		for _, field := range []*string{&rec.Token, &rec.RefreshToken, &rec.ClientSecret} {
+			v := *field
+			if v == "" {
+				continue
+			}
+			if strings.HasPrefix(v, crypto.EncPrefix) {
+				plain, derr := crypto.DecryptSecret(currentAEAD, v)
+				if derr != nil {
+					recordReadable = false
+					continue // preserve ciphertext verbatim
+				}
+				if currentKey != backupKey {
+					sealed, eerr := crypto.EncryptSecret(backupAEAD, plain)
+					if eerr != nil {
+						return nil, 0, 0, fmt.Errorf("re-sealing preserved account %s failed", email)
+					}
+					*field = sealed
+				}
+			} else if currentKey != backupKey {
+				// Legacy plaintext: seal under the restored key.
+				sealed, eerr := crypto.EncryptSecret(backupAEAD, v)
+				if eerr != nil {
+					return nil, 0, 0, fmt.Errorf("sealing preserved account %s failed", email)
+				}
+				*field = sealed
+			}
+		}
+		if recordReadable {
+			readable++
+		} else {
+			unreadable++
+		}
+		records[email] = rec
+	}
+	if currentKey == backupKey {
+		return nil, readable, unreadable, nil
+	}
+	out, merr := json.MarshalIndent(records, "", "  ")
+	if merr != nil {
+		return nil, 0, 0, merr
+	}
+	return append(out, '\n'), readable, unreadable, nil
 }
 
 // ImportBackup handles POST /api/admin/backup. The config+token locks
@@ -1825,10 +2025,10 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 		// Step-up against the CURRENT credentials, inside the locks,
 		// before any validation work on the uploaded file.
-		if !verifyStepUpLocked(cfg, w, r, map[string]string{
+		if _, _, _, ok := verifyStepUpModeLocked(cfg, w, r, map[string]string{
 			"step_up_password": backup.StepUpPassword,
 			"step_up_totp":     backup.StepUpTOTP,
-		}, true) {
+		}, stepUpBoth, false); !ok {
 			return
 		}
 		// Fingerprint preflight: if the config changed semantically
@@ -1847,7 +2047,8 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			writeErr(w, http.StatusBadRequest, "Unsupported backup format.")
 			return
 		}
-		if backup.Tokens == nil {
+		tokensMissing := backup.Tokens == nil
+		if tokensMissing {
 			backup.Tokens = map[string]json.RawMessage{}
 		}
 		backupSV, err := validateBackup(&backup)
@@ -1926,6 +2127,9 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		if backup.ServiceAccounts == nil {
 			warnings = append(warnings, "this backup contains no service accounts (older backup format); existing service-account files were kept")
+		}
+		if tokensMissing {
+			warnings = append(warnings, "this backup contains no token records (older backup format); existing OAuth accounts were kept")
 		}
 		// Install the target session version INTO the restored
 		// config before it is written/reloaded — never after.
@@ -2015,6 +2219,36 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 				"Failed to read current service accounts before import: "+prevSAErr.Error())
 			return
 		}
+		// Missing/null tokens: preserve the existing accounts
+		// (see resealPreservedTokens) instead of installing an
+		// empty store. Prepared here, before anything is touched,
+		// so a corrupt existing store refuses the import loudly
+		// rather than being silently deleted.
+		expectedAccounts := len(backup.Tokens)
+		writeTokens := true
+		if tokensMissing {
+			writeTokens = false
+			expectedAccounts = 0
+			if prevTokensErr == nil {
+				backupTokenKey, _ := backupConfigString(backup.Config, "token_encryption_key")
+				resealed, readable, unreadable, rerr := resealPreservedTokens(prevTokens, cfg.TokenKey(), backupTokenKey)
+				if rerr != nil {
+					writeJSON(w, http.StatusConflict, map[string]interface{}{
+						"detail": "Backup import refused: " + rerr.Error() + ". Nothing was changed.",
+						"code":   "existing_tokens_unpreservable",
+					})
+					return
+				}
+				expectedAccounts = readable
+				if unreadable > 0 {
+					warnings = append(warnings, fmt.Sprintf("%d existing OAuth account record(s) could not be decrypted with the current token key and were preserved unreadable", unreadable))
+				}
+				if resealed != nil {
+					tokensJSON = resealed
+					writeTokens = true
+				}
+			}
+		}
 
 		// Keep .bak copies of what is being replaced; abort before
 		// mutating anything if they cannot be written.
@@ -2082,12 +2316,16 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			fail("Restored config failed to load: ", err)
 			return
 		}
-		// Token bytes verbatim (already validated sealed): writing
-		// them directly under the token lock cannot re-seal anything
-		// under the wrong key and preserves unknown record fields.
-		if err := writeFileAtomic(tokensPath, tokensJSON); err != nil {
-			fail("Failed to write the restored token store: ", err)
-			return
+		// Token bytes verbatim (already validated sealed, or the
+		// re-sealed preserved store): writing them directly under
+		// the token lock cannot re-seal anything under the wrong
+		// key and preserves unknown record fields. Skipped when a
+		// tokens-missing backup keeps the existing store as-is.
+		if writeTokens {
+			if err := writeFileAtomic(tokensPath, tokensJSON); err != nil {
+				fail("Failed to write the restored token store: ", err)
+				return
+			}
 		}
 		if backup.ServiceAccounts != nil {
 			saFiles := make(map[string][]byte, len(backup.ServiceAccounts))
@@ -2108,9 +2346,9 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// configuration (e.g. an env token key could differ from
 			// the backup's); a short count means accounts would
 			// silently vanish, so roll back instead.
-			if got := len(pool.ReadTokens()); got != len(backup.Tokens) {
+			if got := len(pool.ReadTokens()); got != expectedAccounts {
 				fail("Restored accounts failed verification: ",
-					fmt.Errorf("only %d of %d token records are readable", got, len(backup.Tokens)))
+					fmt.Errorf("only %d of %d token records are readable", got, expectedAccounts))
 				return
 			}
 		}
@@ -2127,11 +2365,11 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		if pool != nil {
 			pool.ClearAllHealth()
 		}
-		auditLog(cfg, "backup_imported", fmt.Sprintf("%d account(s)", len(backup.Tokens)))
+		auditLog(cfg, "backup_imported", fmt.Sprintf("%d account(s)", expectedAccounts))
 		setSessionCookie(cfg, w, r, "", -1)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"ok":               true,
-			"accounts":         len(backup.Tokens),
+			"accounts":         expectedAccounts,
 			"service_accounts": len(backup.ServiceAccounts),
 			"warnings":         warnings,
 			"message":          "Backup restored. Sign in again with the restored credentials.",

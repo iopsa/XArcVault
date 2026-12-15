@@ -230,6 +230,15 @@ func parseTextBody(cfg *config.Config, w http.ResponseWriter, r *http.Request) (
 	return out, true
 }
 
+// parseOptionalTextBody is parseTextBody for step-up endpoints the
+// panel may call with headers only and no body at all.
+func parseOptionalTextBody(cfg *config.Config, w http.ResponseWriter, r *http.Request) (map[string]string, bool) {
+	if r.ContentLength == 0 {
+		return map[string]string{}, true
+	}
+	return parseTextBody(cfg, w, r)
+}
+
 // setSessionCookie writes the admin session as an HttpOnly cookie so the
 // panel JavaScript never handles the token. Secure is set on HTTPS requests
 // (direct or via a trusted reverse proxy header); plain localhost stays
@@ -303,10 +312,25 @@ func Me(cfg *config.Config) http.Handler {
 // RevokeSessions handles POST /api/auth/revoke-sessions: bumps the persisted
 // session version so every outstanding admin JWT (cookie or Bearer) stops
 // working, including the caller's own — the panel forces a fresh login.
-// Route attaches RequireAuth.
+// Requires step-up proof. Route attaches RequireAuth.
 func RevokeSessions(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, err := cfg.BumpSessionVersion(); err != nil {
+		body, ok := parseOptionalTextBody(cfg, w, r)
+		if !ok {
+			return
+		}
+		// Step-up proof (either factor) inside the write lock, so a
+		// stolen session alone cannot lock the admin out by
+		// revoking every session, and the proof cannot be separated
+		// from the bump by a concurrent credential change.
+		unlockWrites := cfg.LockWrites()
+		if !verifyStepUpLocked(cfg, w, r, body, true) {
+			unlockWrites()
+			return
+		}
+		_, err := cfg.BumpSessionVersionLocked()
+		unlockWrites()
+		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "Failed to revoke sessions: "+err.Error())
 			return
 		}
@@ -319,8 +343,9 @@ func RevokeSessions(cfg *config.Config) http.Handler {
 // --- Step-up authentication -------------------------------------------------
 //
 // Sensitive actions (any auth/routing/pool-affecting settings change,
-// OAuth credential change, backup export/import, TOTP enroll/disable,
-// pool account connect/delete) require fresh proof beyond the session
+// OAuth credential change/validate, backup export/import, TOTP
+// setup/enroll/disable, session revocation, pool account
+// connect/delete) require fresh proof beyond the session
 // cookie, so a stolen session alone cannot take over the account.
 // The client sends the current admin password and/or a fresh TOTP
 // code as body fields "step_up_password" / "step_up_totp", or as
@@ -335,9 +360,10 @@ func RevokeSessions(cfg *config.Config) http.Handler {
 // always sends the B64 form; the legacy raw "X-Step-Up-Password"
 // header is still accepted for API clients with ASCII passwords.
 // Either proof suffices for
-// most actions; password change and TOTP disable require BOTH when
-// TOTP is enabled; enrollment requires the password (no TOTP secret
-// exists yet).
+// most actions; backup export/import, routing/credential settings
+// fields, OAuth credential change, password change and TOTP disable
+// require BOTH when TOTP is enabled; enrollment requires the
+// password (no TOTP secret exists yet).
 //
 // Responses: missing proof -> 403 {"detail":..., "code":
 // "step_up_required", "step_up_required": true} (counted against no

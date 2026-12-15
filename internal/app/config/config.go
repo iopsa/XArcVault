@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"xarchive/internal/app/crypto"
 )
@@ -648,8 +649,9 @@ func LoadStrict(cfgPath string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cfg.secretKey == "" || cfg.secretKey == "SUPER_SECRET_SECURITY_KEY_CHANGE_ME" {
-		return nil, fmt.Errorf("config has no usable secret_key")
+	if cfg.secretKey == "" || cfg.secretKey == "SUPER_SECRET_SECURITY_KEY_CHANGE_ME" ||
+		len(cfg.secretKey) < 32 {
+		return nil, fmt.Errorf("config has no usable secret_key (minimum 32 characters)")
 	}
 	if cfg.tokenKey == "" {
 		return nil, fmt.Errorf("config has no token_encryption_key")
@@ -837,6 +839,151 @@ func decodeRawObject(data []byte) (map[string]interface{}, error) {
 	return raw, nil
 }
 
+// checkConfigRawKeys refuses config file bytes whose object keys —
+// at any depth — a map decode would silently collapse or rename:
+// duplicate keys (including escaped spellings of the same key),
+// keys that are not valid UTF-8, and keys carrying unpaired
+// surrogate escapes (both repaired to U+FFFD by the decoder, so the
+// entry would be rewritten under a different name, and two such
+// keys collapse into one). persistLocked rewrites the whole file
+// from the decoded map, so without this check the first settings
+// save after a hand edit with such keys would silently drop or
+// rename entries (unknown keys included). Loading stays tolerant
+// (backup export refuses such a file with its own message); the
+// persist itself refuses loudly and leaves the file untouched.
+func checkConfigRawKeys(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	return checkConfigValueKeys(dec, data)
+}
+
+// checkConfigValueKeys consumes one JSON value, checking every
+// object key inside it.
+func checkConfigValueKeys(dec *json.Decoder, data []byte) error {
+	token, err := dec.Token()
+	if err != nil {
+		return nil // syntax errors are the caller's decode to report
+	}
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for dec.More() {
+			keyToken, err := dec.Token()
+			if err != nil {
+				return nil
+			}
+			key, ok := keyToken.(string)
+			if !ok {
+				return nil
+			}
+			if raw := rawConfigKeyToken(data, dec.InputOffset()); raw != nil {
+				if !utf8.Valid(raw) {
+					return fmt.Errorf("oauth_config.json key %q is not valid UTF-8; refusing to persist because JSON decoding would repair it to U+FFFD and rewrite the entry under a different name — rename the key in oauth_config.json to a valid UTF-8 name and retry", string(raw))
+				}
+				if hasUnpairedSurrogateEscape(raw) {
+					return fmt.Errorf("oauth_config.json key %s contains an unpaired surrogate escape; refusing to persist because JSON decoding would repair it to U+FFFD and rewrite the entry under a different name — rename the key in oauth_config.json and retry", string(raw))
+				}
+			}
+			if seen[key] {
+				return fmt.Errorf("oauth_config.json has a duplicate key %q; refusing to persist because decoding would collapse the duplicates into a single entry and silently drop one — remove or rename the duplicate key in oauth_config.json and retry", key)
+			}
+			seen[key] = true
+			if err := checkConfigValueKeys(dec, data); err != nil {
+				return err
+			}
+		}
+		_, _ = dec.Token() // closing '}'
+	case '[':
+		for dec.More() {
+			if err := checkConfigValueKeys(dec, data); err != nil {
+				return err
+			}
+		}
+		_, _ = dec.Token() // closing ']'
+	}
+	return nil
+}
+
+// rawConfigKeyToken returns the raw bytes of the JSON string token
+// ending at offset end (just past its closing quote), or nil.
+func rawConfigKeyToken(data []byte, end int64) []byte {
+	if end < 2 || end > int64(len(data)) || data[end-1] != '"' {
+		return nil
+	}
+	for i := end - 2; i >= 0; i-- {
+		if data[i] != '"' {
+			continue
+		}
+		backslashes := int64(0)
+		for j := i - 1; j >= 0 && data[j] == '\\'; j-- {
+			backslashes++
+		}
+		if backslashes%2 == 0 {
+			return data[i:end]
+		}
+	}
+	return nil
+}
+
+// hasUnpairedSurrogateEscape reports whether the raw JSON string
+// token contains a \\uXXXX surrogate escape that is not half of a
+// well-formed pair (the decoder repairs each to U+FFFD).
+func hasUnpairedSurrogateEscape(raw []byte) bool {
+	hex4 := func(at int) (int, bool) {
+		if at+4 > len(raw) {
+			return 0, false
+		}
+		value := 0
+		for _, c := range raw[at : at+4] {
+			value <<= 4
+			switch {
+			case '0' <= c && c <= '9':
+				value += int(c - '0')
+			case 'a' <= c && c <= 'f':
+				value += int(c-'a') + 10
+			case 'A' <= c && c <= 'F':
+				value += int(c-'A') + 10
+			default:
+				return 0, false
+			}
+		}
+		return value, true
+	}
+	for i := 0; i < len(raw); {
+		if raw[i] != '\\' || i+1 >= len(raw) {
+			i++
+			continue
+		}
+		if raw[i+1] != 'u' {
+			i += 2
+			continue
+		}
+		code, ok := hex4(i + 2)
+		if !ok {
+			i += 2
+			continue
+		}
+		switch {
+		case 0xD800 <= code && code <= 0xDBFF:
+			if i+12 <= len(raw) && raw[i+6] == '\\' && raw[i+7] == 'u' {
+				if low, ok := hex4(i + 8); ok && 0xDC00 <= low && low <= 0xDFFF {
+					i += 12
+					continue
+				}
+			}
+			return true
+		case 0xDC00 <= code && code <= 0xDFFF:
+			return true
+		default:
+			i += 6
+		}
+	}
+	return false
+}
+
 func (c *Config) loadConfigFile() error {
 	raw := map[string]interface{}{}
 	data, err := os.ReadFile(c.path)
@@ -956,6 +1103,20 @@ func (c *Config) loadConfigFile() error {
 	setStr(&c.authURL, "auth_url")
 	if typeErr != nil {
 		return typeErr
+	}
+	// A short stored secret_key is a startup error, not a silent
+	// weak JWT signing key (backup validation already requires
+	// >=32, so such an install could never export a restorable
+	// backup either). Missing/placeholder keys are minted by
+	// ensureSecrets as before. Recovery (set-password) is exempt:
+	// it must load exactly this broken config, and SetAdminPassword
+	// rotates a short key in the same persist.
+	if c.secretKey != "" && c.secretKey != "SUPER_SECRET_SECURITY_KEY_CHANGE_ME" &&
+		len(c.secretKey) < 32 {
+		if !c.recovery {
+			return fmt.Errorf("secret_key in %s is too short (%d characters, minimum 32); refusing to start with a weak session signing key — run `xarchive set-password` to reset the admin password, which rotates secret_key to a fresh 64-character key (revoking all sessions), or replace secret_key in the config file with a random value of at least 32 characters and restart", c.path, len(c.secretKey))
+		}
+		c.warnf("secret_key is too short (%d characters, minimum 32); set-password will rotate it", len(c.secretKey))
 	}
 	c.fileTokenKey = c.tokenKey
 	// Sanitize identity/routing fields a legacy config may have left
@@ -1488,7 +1649,7 @@ func (c *Config) VerifyConfigFileUnchanged() error {
 func (c *Config) CompleteForReadOnly() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.secretKey != "" && c.secretKey != "SUPER_SECRET_SECURITY_KEY_CHANGE_ME" &&
+	return len(c.secretKey) >= 32 && c.secretKey != "SUPER_SECRET_SECURITY_KEY_CHANGE_ME" &&
 		c.tokenKey != "" && c.adminPasswordHash != ""
 }
 
@@ -1630,8 +1791,10 @@ func (c *Config) ensureSecrets() error {
 
 	raw := map[string]interface{}{}
 	data, err := os.ReadFile(c.path)
+	var rawKeyErr error
 	switch {
 	case err == nil:
+		rawKeyErr = checkConfigRawKeys(data)
 		parsed, perr := decodeRawObject(data)
 		if perr != nil {
 			return perr
@@ -1693,6 +1856,10 @@ func (c *Config) ensureSecrets() error {
 		return nil
 	}
 
+	if rawKeyErr != nil {
+		// Writing would collapse/rename the offending keys.
+		return rawKeyErr
+	}
 	out, err := json.MarshalIndent(raw, "", "  ")
 	if err != nil {
 		return err
@@ -2170,6 +2337,9 @@ func (c *Config) persistLockedMode(requireBak bool) error {
 		return err
 	}
 	if data != nil {
+		if kerr := checkConfigRawKeys(data); kerr != nil {
+			return kerr
+		}
 		parsed, perr := decodeRawObject(data)
 		if perr != nil {
 			return fmt.Errorf("reading the existing oauth_config.json: %w", perr)
@@ -2332,6 +2502,13 @@ func (c *Config) BumpSessionVersion() (int64, error) {
 	return c.bumpSessionVersionLocked()
 }
 
+// BumpSessionVersionLocked is BumpSessionVersion for a caller
+// already holding LockWrites (revoke-sessions verifies step-up
+// inside the same lock).
+func (c *Config) BumpSessionVersionLocked() (int64, error) {
+	return c.bumpSessionVersionLocked()
+}
+
 // bumpSessionVersionLocked assumes writeMu is held.
 func (c *Config) bumpSessionVersionLocked() (int64, error) {
 	c.mu.Lock()
@@ -2407,7 +2584,7 @@ func (c *Config) RevokeJTI(jti string, exp int64) error {
 // SetAdminPassword stores a new admin password hash, bumps the
 // session version (revoking every session) and optionally clears
 // TOTP — one persist, for the set-password recovery CLI. A missing/
-// placeholder secret_key is minted in the same persist so recovery
+// placeholder/short secret_key is minted in the same persist so recovery
 // never leaves sessions signable with the known placeholder. A
 // missing token key is NOT minted here when it could brick sealed
 // tokens; normal startup migration handles that with its
@@ -2421,7 +2598,7 @@ func (c *Config) SetAdminPassword(hash string, clearTOTP, clearClientSecret bool
 	prevTOTP, prevCounter := c.totpSecret, c.totpLastCounter
 	prevUndecryptable := c.totpSecretUndecryptable
 	prevClient, prevClientUndecryptable := c.clientSecret, c.clientSecretUndecryptable
-	if c.secretKey == "" || c.secretKey == "SUPER_SECRET_SECURITY_KEY_CHANGE_ME" {
+	if len(c.secretKey) < 32 || c.secretKey == "SUPER_SECRET_SECURITY_KEY_CHANGE_ME" {
 		b := make([]byte, 32)
 		if _, err := rand.Read(b); err != nil {
 			return 0, fmt.Errorf("generating secret key: %w", err)
@@ -2661,8 +2838,8 @@ func (c *Config) ReloadFromDiskLocked() error {
 	if err := fresh.loadConfigFile(); err != nil {
 		return err
 	}
-	if fresh.secretKey == "" || fresh.secretKey == "SUPER_SECRET_SECURITY_KEY_CHANGE_ME" {
-		return fmt.Errorf("reloaded config has no usable secret_key; refusing to swap it in")
+	if len(fresh.secretKey) < 32 || fresh.secretKey == "SUPER_SECRET_SECURITY_KEY_CHANGE_ME" {
+		return fmt.Errorf("reloaded config has no usable secret_key (minimum 32 characters); refusing to swap it in")
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()

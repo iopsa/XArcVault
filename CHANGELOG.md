@@ -1,5 +1,35 @@
 # Changelog
 
+## v1.4.1 — 2026-12-15
+
+### Fixed
+- Docker image panel readable regardless of checkout umask
+  (`COPY --chown` + `chmod a+rX`); release tarball now includes
+  `deploy/xarchive.service` and `scripts/`, with complete systemd
+  install steps in the README.
+- Backup export/import and routing/credential settings now require
+  both password and TOTP when TOTP is enabled; step-up also covers
+  revoke-sessions, TOTP setup, and OAuth validation.
+- Service-account backup validation parses the RSA private key and
+  pins `token_uri` to Google endpoints.
+- Token-store case-variant keys (e.g. `Refresh_Token`) are refused
+  loudly instead of staying plaintext; config persists refuse
+  duplicate/invalid-UTF8 keys; short `secret_key` fails startup with
+  `set-password` recovery.
+- Import with missing/null `tokens` preserves existing accounts;
+  export refuses duplicate-key collapse and shows warnings in the UI.
+- Upload reservation sweep respects recent activity; concurrent
+  upload disk accounting; ancestry walk bounded and ctx-aware;
+  storage-cap change invalidates quota cache.
+- Download tickets die on logout/revoke/password change; OAuth
+  callback rejects non-Drive scopes.
+- Logout UI only claims success when the server confirms, and resets
+  all DOM traces; text preview capped at 256 KiB via Range; mobile
+  directory action cell placement; Connect Drive single-flight;
+  dropped folders traversed; invalid dates no longer break listing.
+- README: Upgrading/breaking-changes section, Windows builds
+  explicitly dropped, complete environment-variable defaults table.
+
 ## v1.4.0 — 2026-12-15
 
 ### Security

@@ -277,7 +277,7 @@ func TestExportUnrestorableFailsLoudly(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "oauth_config.json")
-	content := fmt.Sprintf(`{"secret_key":"short","token_encryption_key":"short2","root_folder_id":"abc","admin_username":"admin","admin_password_hash":%q}`, hash)
+	content := fmt.Sprintf(`{"secret_key":"test-secret-key-0123456789abcdef","token_encryption_key":"short2","root_folder_id":"abc","admin_username":"admin","admin_password_hash":%q}`, hash)
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +295,7 @@ func TestExportUnrestorableFailsLoudly(t *testing.T) {
 	}
 }
 
-const testServiceAccountJSON = `{"type":"service_account","project_id":"p","private_key":"-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n","client_email":"sa@example.com","token_uri":"https://oauth2.googleapis.com/token"}`
+var testServiceAccountJSON = testServiceAccountJSONFor("sa@example.com")
 
 func TestBackupServiceAccountRoundTrip(t *testing.T) {
 	resetAuthLimitersForTest()
@@ -516,8 +516,9 @@ func TestAdminDomainOnlyIPv6Loopback(t *testing.T) {
 	}
 }
 
-// Step-up with a TOTP code inside the backup locks must not deadlock
-// (ConsumeTOTPCounter vs LockWrites) and the code is consumed.
+// Backup export/import require BOTH step-up factors when TOTP is
+// enabled; the code is consumed inside the backup locks (no
+// deadlock) and cannot be replayed.
 func TestBackupExportImportWithTOTPStepUp(t *testing.T) {
 	resetAuthLimitersForTest()
 	cfg := strongTestConfig(t)
@@ -527,29 +528,59 @@ func TestBackupExportImportWithTOTPStepUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest("GET", "/api/admin/backup", nil)
-	req.Header.Set("X-Step-Up-Totp", code)
-	rec := httptest.NewRecorder()
-	ExportBackup(cfg).ServeHTTP(rec, req)
+	export := func(password, totp string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", "/api/admin/backup", nil)
+		if password != "" {
+			req.Header.Set("X-Step-Up-Password", password)
+		}
+		if totp != "" {
+			req.Header.Set("X-Step-Up-Totp", totp)
+		}
+		rec := httptest.NewRecorder()
+		ExportBackup(cfg).ServeHTTP(rec, req)
+		return rec
+	}
+	// Either factor alone is a step_up_required prompt and does
+	// not consume the code.
+	if rec := export("", code); rec.Code != http.StatusForbidden ||
+		!strings.Contains(rec.Body.String(), "step_up_required") {
+		t.Fatalf("export TOTP-only: got %d (%s), want 403 step_up_required", rec.Code, rec.Body.String())
+	}
+	if rec := export(testAdminPassword, ""); rec.Code != http.StatusForbidden ||
+		!strings.Contains(rec.Body.String(), "step_up_required") {
+		t.Fatalf("export password-only: got %d (%s), want 403 step_up_required", rec.Code, rec.Body.String())
+	}
+	rec := export(testAdminPassword, code)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("export with TOTP step-up: got %d (%s)", rec.Code, rec.Body.String())
+		t.Fatalf("export both factors: got %d (%s)", rec.Code, rec.Body.String())
 	}
 	exported := rec.Body.String()
-	// Replay of the same code for import is refused.
-	req = httptest.NewRequest("POST", "/api/admin/backup", strings.NewReader(exported))
+	// Replay of the same code for import is refused even with the
+	// password.
+	req := httptest.NewRequest("POST", "/api/admin/backup", strings.NewReader(exported))
+	req.Header.Set("X-Step-Up-Password", testAdminPassword)
 	req.Header.Set("X-Step-Up-Totp", code)
 	rec = httptest.NewRecorder()
 	ImportBackup(cfg, pool).ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("import with replayed TOTP: got %d (%s), want 403", rec.Code, rec.Body.String())
 	}
-	// Next step's code works.
+	// Next step's code with the password works; TOTP-only does not.
 	code, _ = crypto.TOTPCode(secret, time.Now().Add(30*time.Second))
 	req = httptest.NewRequest("POST", "/api/admin/backup", strings.NewReader(exported))
 	req.Header.Set("X-Step-Up-Totp", code)
 	rec = httptest.NewRecorder()
 	ImportBackup(cfg, pool).ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden ||
+		!strings.Contains(rec.Body.String(), "step_up_required") {
+		t.Fatalf("import TOTP-only: got %d (%s), want 403 step_up_required", rec.Code, rec.Body.String())
+	}
+	req = httptest.NewRequest("POST", "/api/admin/backup", strings.NewReader(exported))
+	req.Header.Set("X-Step-Up-Password", testAdminPassword)
+	req.Header.Set("X-Step-Up-Totp", code)
+	rec = httptest.NewRecorder()
+	ImportBackup(cfg, pool).ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("import with fresh TOTP: got %d (%s)", rec.Code, rec.Body.String())
+		t.Fatalf("import both factors: got %d (%s)", rec.Code, rec.Body.String())
 	}
 }

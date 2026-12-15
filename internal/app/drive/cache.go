@@ -352,6 +352,27 @@ func (p *Pool) IsWithinArchiveRootAllowTrashed(ctx context.Context, svc *gdrive.
 // not stack those timeouts into minutes.
 var ancestryWalkTimeout = 30 * time.Second
 
+// ancestryMaxNodes caps how many nodes one ancestry/descendant walk
+// may expand. Depth alone does not bound a multi-parent DAG: an
+// uncertain verdict is deliberately not memoized (see
+// withinRootInner), so a wide diamond graph re-walks shared subtrees
+// and expansion is exponential in depth without a node budget. The
+// cap is far above any real folder chain (depth is already capped
+// at ancestryMaxDepth); hitting it yields an uncertain/false-closed
+// verdict, never a cached one. A var so tests can shrink it.
+var ancestryMaxNodes = 1000
+
+// ancestryBudget is the shared node-expansion counter for one walk.
+type ancestryBudget struct{ remaining int }
+
+func (b *ancestryBudget) take() bool {
+	if b.remaining <= 0 {
+		return false
+	}
+	b.remaining--
+	return true
+}
+
 func (p *Pool) checkWithin(ctx context.Context, svc *gdrive.Service, id string, stamp HealthStamp, allowTrashed, fresh bool) ArchiveVerdict {
 	root := p.cfg.RootFolderID()
 	if root == "" || !isValidDriveIDLocal(id) {
@@ -360,7 +381,8 @@ func (p *Pool) checkWithin(ctx context.Context, svc *gdrive.Service, id string, 
 	ctx, cancel := context.WithTimeout(ctx, ancestryWalkTimeout)
 	defer cancel()
 	gen := p.ancestryGeneration()
-	return p.withinRoot(ctx, svc, id, stamp, root, 0, map[string]bool{}, map[string]withinResult{}, allowTrashed, gen, fresh)
+	budget := &ancestryBudget{remaining: ancestryMaxNodes}
+	return p.withinRoot(ctx, svc, id, stamp, root, 0, map[string]bool{}, map[string]withinResult{}, allowTrashed, gen, fresh, budget)
 }
 
 type withinResult struct {
@@ -369,8 +391,8 @@ type withinResult struct {
 	trashed bool
 }
 
-func (p *Pool) withinRoot(ctx context.Context, svc *gdrive.Service, id string, stamp HealthStamp, root string, depth int, visiting map[string]bool, memo map[string]withinResult, allowTrashed bool, gen uint64, fresh bool) ArchiveVerdict {
-	res := p.withinRootInner(ctx, svc, id, stamp, root, depth, visiting, memo, allowTrashed, gen, fresh)
+func (p *Pool) withinRoot(ctx context.Context, svc *gdrive.Service, id string, stamp HealthStamp, root string, depth int, visiting map[string]bool, memo map[string]withinResult, allowTrashed bool, gen uint64, fresh bool, budget *ancestryBudget) ArchiveVerdict {
+	res := p.withinRootInner(ctx, svc, id, stamp, root, depth, visiting, memo, allowTrashed, gen, fresh, budget)
 	return ArchiveVerdict{Allowed: res.allowed, Trashed: res.trashed}
 }
 
@@ -382,7 +404,15 @@ func (p *Pool) withinRoot(ctx context.Context, svc *gdrive.Service, id string, s
 // visiting set of the path that produced it; memoizing it would poison a
 // later, shallower path to the same node with a false negative (or a
 // spurious trashed verdict). Uncertain nodes are simply re-walked.
-func (p *Pool) withinRootInner(ctx context.Context, svc *gdrive.Service, id string, stamp HealthStamp, root string, depth int, visiting map[string]bool, memo map[string]withinResult, allowTrashed bool, gen uint64, fresh bool) withinResult {
+func (p *Pool) withinRootInner(ctx context.Context, svc *gdrive.Service, id string, stamp HealthStamp, root string, depth int, visiting map[string]bool, memo map[string]withinResult, allowTrashed bool, gen uint64, fresh bool, budget *ancestryBudget) withinResult {
+	// Respect the walk deadline and the node budget at every node:
+	// cached nodes return without touching Drive, so without this
+	// check a walk over cache hits could run far past its context
+	// deadline, and a wide multi-parent DAG could expand without
+	// bound. Both yield an uncertain verdict (never cached).
+	if ctx.Err() != nil || !budget.take() {
+		return withinResult{}
+	}
 	if depth >= ancestryMaxDepth || visiting[id] {
 		return withinResult{}
 	}
@@ -423,7 +453,7 @@ func (p *Pool) withinRootInner(ctx context.Context, svc *gdrive.Service, id stri
 	certain := true
 	trashed := false
 	for _, parent := range node.parents {
-		res := p.withinRootInner(ctx, svc, parent, stamp, root, depth+1, visiting, memo, allowTrashed, gen, fresh)
+		res := p.withinRootInner(ctx, svc, parent, stamp, root, depth+1, visiting, memo, allowTrashed, gen, fresh, budget)
 		if res.allowed {
 			// Certainty propagates: an allowed verdict reached through
 			// the unreadable-root shortcut is not certain enough to
@@ -463,6 +493,11 @@ func (p *Pool) withinRootInner(ctx context.Context, svc *gdrive.Service, id stri
 // instead of treating "too deep to prove" as "not a descendant".
 var errAncestryTooDeep = errors.New("ancestry walk exceeded maximum depth")
 
+// errAncestryTooLarge means the walk hit the node-expansion cap
+// (ancestryMaxNodes) with nodes still unexplored: like the depth
+// cap, the answer is unknown and callers fail closed.
+var errAncestryTooLarge = errors.New("ancestry walk exceeded maximum node count")
+
 func (p *Pool) IsDescendantOrSelf(ctx context.Context, svc *gdrive.Service, ancestorID, id string, stamp HealthStamp) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, ancestryWalkTimeout)
 	defer cancel()
@@ -472,7 +507,14 @@ func (p *Pool) IsDescendantOrSelf(ctx context.Context, svc *gdrive.Service, ance
 		depth int
 	}
 	stack := []frame{{id, 0}}
+	budget := &ancestryBudget{remaining: ancestryMaxNodes}
 	for len(stack) > 0 {
+		// Deadline + node budget at every expansion: cached nodes
+		// never touch Drive, so the context would otherwise go
+		// unobserved for a whole cache-hit walk.
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		if cur.id == ancestorID {
@@ -480,6 +522,9 @@ func (p *Pool) IsDescendantOrSelf(ctx context.Context, svc *gdrive.Service, ance
 		}
 		if visited[cur.id] {
 			continue
+		}
+		if !budget.take() {
+			return false, errAncestryTooLarge
 		}
 		visited[cur.id] = true
 		node, err := p.cachedNode(ctx, svc, cur.id, stamp)
@@ -490,6 +535,12 @@ func (p *Pool) IsDescendantOrSelf(ctx context.Context, svc *gdrive.Service, ance
 			// Unexplored parents beyond the cap could still lead to
 			// ancestorID: fail closed rather than answer false.
 			return false, errAncestryTooDeep
+		}
+		if len(node.parents) > ancestryMaxNodes {
+			// One node claiming more parents than the whole walk
+			// budget: pushing them all would grow the stack
+			// without bound before the budget could fire.
+			return false, errAncestryTooLarge
 		}
 		for _, parent := range node.parents {
 			stack = append(stack, frame{parent, cur.depth + 1})

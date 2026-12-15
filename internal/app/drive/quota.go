@@ -104,6 +104,52 @@ func (p *Pool) storeQuotaGen(email string, val AccountQuota, gen uint64) {
 	p.quota[email] = quotaEntry{val: val, expires: time.Now().Add(quotaCacheTTL(val))}
 }
 
+// Per-account probe sequencing: quotaGen only changes on
+// invalidate/adjust/clear, so two overlapping probes of the SAME
+// account share a generation and the slower (older) probe finishing
+// last would overwrite the newer probe's fresher result. Each probe
+// takes a sequence number when it starts; only the latest-started
+// probe for an account may store. An older probe that finishes
+// first still stores (nothing fresher exists yet) and is then
+// overwritten by the newer one; an older probe finishing after a
+// newer probe has started is dropped. Keyed by pool like the
+// nodeMeta side cache, since Pool's fields live in pool.go.
+type quotaProbeKey struct {
+	pool  *Pool
+	email string
+}
+
+var (
+	quotaProbeMu  sync.Mutex
+	quotaProbeSeq = map[quotaProbeKey]uint64{}
+)
+
+// beginQuotaProbe registers a probe start for email and returns its
+// sequence number.
+func (p *Pool) beginQuotaProbe(email string) uint64 {
+	quotaProbeMu.Lock()
+	defer quotaProbeMu.Unlock()
+	key := quotaProbeKey{p, email}
+	quotaProbeSeq[key]++
+	return quotaProbeSeq[key]
+}
+
+// storeQuotaProbe is storeQuotaGen plus the probe-sequence check: a
+// probe superseded by a newer probe of the same account must not
+// overwrite the newer result.
+func (p *Pool) storeQuotaProbe(email string, val AccountQuota, gen, seq uint64) {
+	// Hold quotaProbeMu across the store (lock order probeMu ->
+	// quotaMu): releasing it between the sequence check and the
+	// store would let a newer probe begin AND store in between,
+	// and this older result would still overwrite it.
+	quotaProbeMu.Lock()
+	defer quotaProbeMu.Unlock()
+	if seq != quotaProbeSeq[quotaProbeKey{p, email}] {
+		return // a newer probe started after this one; its result wins
+	}
+	p.storeQuotaGen(email, val, gen)
+}
+
 // quotaFor returns the cached quota when fresh, otherwise refreshes it.
 func (p *Pool) quotaFor(ctx context.Context, stamp HealthStamp, svc *gdrive.Service) AccountQuota {
 	email := stamp.Email
@@ -114,8 +160,9 @@ func (p *Pool) quotaFor(ctx context.Context, stamp HealthStamp, svc *gdrive.Serv
 	if ok && time.Now().Before(hit.expires) {
 		return hit.val
 	}
+	seq := p.beginQuotaProbe(email)
 	val := p.CheckAccountQuota(ctx, stamp, svc)
-	p.storeQuotaGen(email, val, gen)
+	p.storeQuotaProbe(email, val, gen, seq)
 	return val
 }
 
@@ -201,12 +248,14 @@ func (p *Pool) storageStatusProbe(ctx context.Context) []AccountQuota {
 			// Per-account timeout: one hung account gets an error row,
 			// the rest of the round proceeds.
 			pctx, cancel := context.WithTimeout(ctx, quotaProbeTimeout)
+			seq := p.beginQuotaProbe(email)
 			q := p.CheckAccountQuota(pctx, stamp, svc)
 			cancel()
 			// Feed the upload quota cache so BestUploadAccount does
 			// not immediately re-probe what the panel just learned —
-			// unless an invalidate/adjust raced this probe.
-			p.storeQuotaGen(email, q, gen)
+			// unless an invalidate/adjust raced this probe, or a
+			// newer probe of this account superseded it.
+			p.storeQuotaProbe(email, q, gen, seq)
 			q.Removable = removable[email]
 			results[i] = q
 		}(i, email)

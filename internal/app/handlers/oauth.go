@@ -171,13 +171,15 @@ func OAuthLogin(cfg *config.Config, pool *drive.Pool) http.Handler {
 			Endpoint:     google.Endpoint,
 			Scopes:       []string{driveScope},
 		}
-		// Parity: access_type=offline, prompt=consent, include_granted_scopes.
+		// Parity: access_type=offline, prompt=consent. Granted scopes are
+		// NOT folded in (include_granted_scopes=false): the pool grant
+		// must be Drive-only, and the callback rejects extras.
 		// PKCE S256 is added so a leaked auth code cannot be exchanged without
 		// the verifier held in the admin browser cookie.
 		authOpts := []oauth2.AuthCodeOption{
 			oauth2.AccessTypeOffline,
 			oauth2.SetAuthURLParam("prompt", "consent"),
-			oauth2.SetAuthURLParam("include_granted_scopes", "true"),
+			oauth2.SetAuthURLParam("include_granted_scopes", "false"),
 			oauth2.SetAuthURLParam("code_challenge", oauthChallenge(verifier)),
 			oauth2.SetAuthURLParam("code_challenge_method", "S256"),
 		}

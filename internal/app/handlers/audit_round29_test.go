@@ -30,7 +30,8 @@ var (
 func round29ServiceAccount(email string) json.RawMessage {
 	raw, _ := json.Marshal(map[string]string{
 		"type":         "service_account",
-		"private_key":  "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n",
+		"private_key":  testSAPrivateKeyPEM,
+		"token_uri":    "https://oauth2.googleapis.com/token",
 		"client_email": email,
 	})
 	return raw

@@ -52,11 +52,20 @@ function createArchiveState(message, isError = false) {
 
 function formatArchiveDate(value) {
   if (!value) return "—";
-  return new Intl.DateTimeFormat("en", {
-    year: "numeric",
-    month: "short",
-    day: "2-digit"
-  }).format(new Date(value));
+  // Drive metadata is not guaranteed parseable: an invalid date
+  // must render as "—", not throw RangeError out of the row
+  // builder and break the whole listing render.
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "—";
+  try {
+    return new Intl.DateTimeFormat("en", {
+      year: "numeric",
+      month: "short",
+      day: "2-digit"
+    }).format(date);
+  } catch (error) {
+    return "—";
+  }
 }
 
 function ensureToastContainer() {
@@ -201,6 +210,11 @@ let pendingTOTPSecret = null;
 let totpEnabledKnown = null; // from settings GET; null = not loaded yet
 let confirmResolver = null;
 let lastOAuthCompleteAt = 0;
+// Connect Drive single-flight: every entry point (main button,
+// health-banner Reconnect, quota-card Reconnect, wizard test)
+// shares this flag, so a double click cannot open two OAuth
+// popups / step-up prompts racing each other.
+let connectDriveInFlight = false;
 let stepUpResolver = null;
 // Modal stack: confirm/step-up dialogs open OVER settings/wizard, so a
 // single "active modal" variable loses the one underneath (Escape/backdrop
@@ -209,6 +223,33 @@ let stepUpResolver = null;
 // the Tab trap; closing it returns focus to the modal below.
 const modalStack = []; // [{id, returnFocus}]
 let activeGlassModalId = null; // top of modalStack, kept in sync below
+// Delayed modal focus timers, keyed by modal id. Several openers
+// focus a field ~30ms after opening; without cleanup a modal
+// closed (or closed and reopened for something else) inside that
+// window still had focus stolen into a hidden/replaced dialog.
+// Scheduling replaces any pending timer for the modal, closing
+// the modal cancels it, and the timer itself re-checks that its
+// modal is still the top of the stack before focusing.
+const modalFocusTimers = new Map();
+function scheduleModalFocus(modalId, elementId, select = false) {
+  cancelModalFocus(modalId);
+  const timer = setTimeout(() => {
+    modalFocusTimers.delete(modalId);
+    if (activeGlassModalId !== modalId) return;
+    const el = document.getElementById(elementId);
+    if (!el || el.closest(".hidden")) return;
+    el.focus();
+    if (select && typeof el.select === "function") el.select();
+  }, 30);
+  modalFocusTimers.set(modalId, timer);
+}
+function cancelModalFocus(modalId) {
+  const timer = modalFocusTimers.get(modalId);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    modalFocusTimers.delete(modalId);
+  }
+}
 // Async sequence guards: every loader captures its counter and drops its
 // result if a newer call (or logout/expiry) superseded it, so a slow
 // response can never repaint emails/files after sign-out or navigation.
@@ -225,6 +266,9 @@ let settingsSaveInFlight = false;
 // bcrypt/TOTP verifications, and the second could consume/fail the
 // code the first had just accepted, overwriting its success.
 let loginInFlight = false;
+// One logout attempt at a time: a double click fired two POSTs
+// and the second's result could race the first's UI reset.
+let logoutInFlight = false;
 // Login cancel epoch (round 19): the auth modal stays closable
 // (Cancel, Escape, backdrop) while an attempt runs — a slow
 // verification must not trap the admin in the dialog — so closing
@@ -302,6 +346,7 @@ function openGlassModal(id) {
 }
 
 function closeGlassModal(id) {
+  cancelModalFocus(id);
   const el = document.getElementById(id);
   if (!el) return;
   const idx = modalStack.findIndex((entry) => entry.id === id);
@@ -416,6 +461,59 @@ function resetAuthedUi() {
   closeAllModals();
   clearSecretFields();
   clearAuditDom();
+  // Identity/session traces the modal closers do not own: the
+  // login username (toggleAuthModal re-defaults it), modal
+  // titles that embed a file name (rename/move/preview/confirm),
+  // the move picker's path and folder list, the preview body,
+  // and the step-up prompt's requirement text. None of these may
+  // describe the dead session to whoever opens the panel next.
+  clearFieldValue("login-username");
+  document.getElementById("totp-login-group")?.classList.add("hidden");
+  const resetText = (id, text) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = text;
+  };
+  resetText("rename-modal-title", "Rename item.");
+  resetText("move-modal-title", "Move item.");
+  resetText("move-folder-title", "Move to: Root");
+  document.getElementById("move-folder-list")?.replaceChildren();
+  resetText("preview-title", "Preview");
+  document.getElementById("preview-body")?.replaceChildren();
+  resetText("confirm-modal-title", "Delete item?");
+  resetText("confirm-modal-message", "This action cannot be undone.");
+  const confirmOkBtn = document.getElementById("confirm-ok-btn");
+  if (confirmOkBtn) {
+    confirmOkBtn.textContent = "Delete";
+    confirmOkBtn.className = "btn btn-danger";
+  }
+  resetText("stepup-modal-sub",
+    "This action needs a fresh proof of identity. Enter your admin password, a two-factor code, or both.");
+  const stepUpError = document.getElementById("stepup-error");
+  if (stepUpError) { stepUpError.textContent = ""; stepUpError.classList.add("hidden"); }
+  document.getElementById("stepup-password-group")?.classList.remove("hidden");
+  document.getElementById("stepup-totp-group")?.classList.remove("hidden");
+  // TOTP status back to the signed-out default (the HTML
+  // default): the dead session's ON/OFF state, setup area and
+  // disable area must not carry over. clearSecretFields already
+  // wiped the secret/code fields via clearTOTPSecretDom.
+  renderTOTPSettings(false);
+  // Wizard generation state: validated snapshot, dirty-field
+  // tracking, step/panes, prepare checkbox, validation results
+  // and the redirect suggestion (closeWizardModal, via
+  // closeAllModals, only cleared the secret and operation
+  // token).
+  wizardValidatedPayload = null;
+  wizardDirtyInputIds.clear();
+  wizardStep = 1;
+  renderWizardStep();
+  const prepareCheck = document.getElementById("wizard-prepare-check");
+  if (prepareCheck) prepareCheck.checked = false;
+  document.getElementById("wizard-validation-results")?.replaceChildren();
+  resetText("wizard-redirect-suggestion", "");
+  const wizardSaveBtn = document.getElementById("wizard-save-btn");
+  if (wizardSaveBtn) wizardSaveBtn.disabled = true;
+  setWizardCredentialInputsDisabled(false);
+  setWizardNavDisabled(false);
   const banner = document.getElementById("account-health-banner");
   if (banner) {
     banner.replaceChildren();
@@ -464,6 +562,23 @@ function resetAuthedUi() {
   document.getElementById("upload-progress-container")?.classList.add("hidden");
   const queueStatus = document.getElementById("upload-queue-status");
   if (queueStatus) queueStatus.textContent = "";
+  // Upload progress details name the file and target account;
+  // reset them with the queue so a signed-out panel shows no
+  // trace of the dead session's transfer.
+  resetText("upload-filename", "Waiting");
+  resetText("upload-percentage", "0%");
+  resetText("upload-speed", "0 MB/s");
+  resetText("upload-target-drive", "Determining target drive");
+  const progressFill = document.getElementById("upload-progress-fill");
+  if (progressFill) {
+    progressFill.style.width = "0%";
+    progressFill.style.backgroundColor = "";
+  }
+  const progressPercent = document.getElementById("upload-percentage");
+  if (progressPercent) progressPercent.style.color = "";
+  const progressBar = document.getElementById("upload-progress-bar");
+  progressBar?.setAttribute("aria-valuenow", "0");
+  progressBar?.removeAttribute("aria-valuetext");
   // Settings form values (emails, client ID, URLs) and the CAS token they
   // were loaded with must not survive into the next session.
   ["setting-root-folder", "setting-primary-account", "setting-cap-gib",
@@ -471,6 +586,13 @@ function resetAuthedUi() {
    "setting-backend-url", "setting-auth-url", "wizard-client-id",
    "wizard-redirect-uri", "totp-disable-password", "totp-disable-code"]
     .forEach(clearFieldValue);
+  // Non-value settings state: the domain-only checkbox and the
+  // client-secret placeholder ("Leave blank to keep current"
+  // reveals a secret is configured) return to HTML defaults.
+  const domainOnly = document.getElementById("setting-admin-domain-only");
+  if (domainOnly) domainOnly.checked = false;
+  const clientSecret = document.getElementById("setting-client-secret");
+  if (clientSecret) clientSecret.placeholder = "Leave blank to keep current";
   settingsVersionToken = null;
   settingsCapOriginalBytes = null;
   settingsCapDisplayed = "";
@@ -570,7 +692,7 @@ function promptStepUp({ requirement = { password: false, totp: false }, message 
       errorEl.classList.toggle("hidden", !message);
     }
     openGlassModal("stepup-modal");
-    setTimeout(() => document.getElementById(totpOnly ? "stepup-totp" : "stepup-password")?.focus(), 30);
+    scheduleModalFocus("stepup-modal", totpOnly ? "stepup-totp" : "stepup-password");
   });
 }
 
@@ -692,6 +814,19 @@ async function fetchWithStepUp(url, options = {}, jsonBody = null, hint = {}) {
   return res;
 }
 
+// bothFactorsStepUpHint is the fetchWithStepUp hint for the
+// actions that require BOTH proofs when TOTP is enabled (backup
+// export/import, sensitive settings changes): the prompt then
+// collects password AND code up front instead of letting the
+// admin submit one proof, fail, and re-prompt. When TOTP is off
+// (or not yet known) no hint is passed and the server's own
+// step_up_required detail decides, exactly as before.
+function bothFactorsStepUpHint() {
+  return totpEnabledKnown === true
+    ? { requirement: { password: true, totp: true } }
+    : {};
+}
+
 function closeFolderModal() {
   closeGlassModal("folder-modal");
   const input = document.getElementById("folder-name-input");
@@ -709,7 +844,7 @@ function showCreateFolderPrompt() {
   const input = document.getElementById("folder-name-input");
   if (input) {
     input.value = "";
-    setTimeout(() => input.focus(), 30);
+    scheduleModalFocus("folder-modal", "folder-name-input");
   }
 }
 
@@ -1240,7 +1375,7 @@ function toggleAuthModal() {
       usernameInput.value = "admin";
     }
     openGlassModal("auth-modal");
-    setTimeout(() => document.getElementById("password")?.focus(), 30);
+    scheduleModalFocus("auth-modal", "password");
   } else {
     closeAuthModal();
   }
@@ -1352,10 +1487,51 @@ async function handleLogout() {
   // guards are the second line of defence for expiry/revocation
   // from elsewhere, round 18).
   if (securityActionInFlight || settingsSaveInFlight) return;
-  try { await apiFetch(AUTH_URL + "/api/auth/logout", { method: "POST" }); } catch (error) {}
-  resetAuthedUi();
-  showSuccessModal("Logged out successfully.");
-  loadDirectory(null);
+  if (logoutInFlight) return;
+  logoutInFlight = true;
+  // The attempt belongs to this session: if expiry/revocation
+  // (or a fresh sign-in) replaced it while the POST ran, the
+  // result must neither reset nor toast into the newer state.
+  const epoch = authEpoch;
+  const authBtn = document.getElementById("auth-btn");
+  if (authBtn) authBtn.disabled = true;
+  let res = null;
+  let unreachable = false;
+  try {
+    res = await apiFetch(AUTH_URL + "/api/auth/logout", { method: "POST" });
+  } catch (error) {
+    unreachable = true;
+  } finally {
+    logoutInFlight = false;
+    // A security action / settings save may have claimed the
+    // button meanwhile; only re-enable when nothing else holds
+    // it disabled.
+    if (authBtn) authBtn.disabled = securityActionInFlight || settingsSaveInFlight;
+  }
+  if (epoch !== authEpoch) return;
+  if (res && res.ok) {
+    resetAuthedUi();
+    showSuccessModal("Logged out successfully.");
+    loadDirectory(null);
+    return;
+  }
+  if (res && res.status === 401) {
+    // The server says there is no session to end: the UI reset
+    // is still correct, but this was not a logout we performed.
+    resetAuthedUi();
+    toast("Your admin session had already ended. Sign in again.", "info");
+    loadDirectory(null);
+    return;
+  }
+  // Failure (server error or unreachable): the session cookie
+  // may still be live, so do NOT reset the UI as signed out or
+  // claim success — keep the authenticated panel, warn plainly,
+  // and offer a retry. The admin can also just click Logout
+  // again once the server is reachable.
+  const detail = unreachable
+    ? "Logout failed: the server could not be reached, so your session may still be active. Check the connection and try again."
+    : "Logout failed (server returned " + res.status + "), so your session may still be active. Try again.";
+  toastWithAction(detail, "Retry logout", () => handleLogout(), 30000);
 }
 
 // Returns whether the modal closed. A user-initiated close (Cancel,
@@ -1476,7 +1652,7 @@ async function openSettingsModal() {
     renderTOTPSettings(!!data.totp_enabled);
 
     openGlassModal("settings-modal");
-    setTimeout(() => document.getElementById("setting-root-folder")?.focus(), 30);
+    scheduleModalFocus("settings-modal", "setting-root-folder");
     loadAuditLog();
   } catch (err) {
     if (loadCurrent() || sessionExpired) {
@@ -1562,7 +1738,8 @@ async function handleSaveSettings(event) {
     // released in finally; runSecurityAction refuses to start while
     // a save is in flight, mirroring the guard at the top.
     settingsSaveInFlight = true;
-    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/settings", { method: "POST", headers }, payload);
+    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/settings", { method: "POST", headers }, payload,
+      bothFactorsStepUpHint());
     // Stale session/form: drop the completion entirely — in
     // particular a 401 here must not clear a newer session.
     if (!saveCurrent()) return;
@@ -2018,8 +2195,36 @@ function handleParentNavigation() {
   // Back/Forward consistent with the parent row.
   const state = history.state;
   if (state && state.folderHistory && state.folderHistory.length > 0 &&
-      (state.currentFolderId || null) === navigationFolderId()) history.back();
-  else if (folderHistory.length > 0) { const prev = folderHistory.pop(); loadDirectory(prev.id); }
+      (state.currentFolderId || null) === navigationFolderId()) {
+    history.back();
+    return;
+  }
+  if (folderHistory.length > 0) {
+    const prev = folderHistory.pop();
+    // The current browser entry does not describe the folder
+    // being left (that is why back() was not used), so replace
+    // it with the parent being loaded: leaving it in place made
+    // Back land on a child folder and Forward describe a folder
+    // the panel was not showing. Replacing keeps the stack
+    // ordered — Back goes to the entry before the mismatched
+    // one, Forward returns here.
+    try {
+      history.replaceState({
+        folderHistory: folderHistory.map((entry) => ({ ...entry })),
+        currentFolderId: prev.id || null
+      }, "");
+    } catch (error) {}
+    loadDirectory(prev.id);
+    return;
+  }
+  // No recorded path (e.g. the panel was reloaded straight into
+  // a subfolder whose history entry carried no path): the
+  // parent ID is unknown, so the row must not be dead — go to
+  // the root, replacing the entry the same way.
+  try {
+    history.replaceState({ folderHistory: [], currentFolderId: null }, "");
+  } catch (error) {}
+  loadDirectory(null);
 }
 
 function formatBytes(bytes, decimals = 2) {
@@ -2135,20 +2340,113 @@ function resetFileLabel() {
   pendingArchiveSelection = [];
 }
 
+// collectDroppedEntry walks one dropped FileSystemEntry
+// (webkitGetAsEntry) into selection items with relative paths,
+// mirroring what the folder picker produces via
+// webkitRelativePath, so dropped folders upload with their
+// structure instead of as one empty placeholder File (which is
+// what dataTransfer.files holds for a directory — uploading it
+// created a bogus empty file). Directory readers return entries
+// in batches, so readEntries is called until it yields none.
+function collectDroppedEntry(entry, prefix, items) {
+  return new Promise((resolve) => {
+    if (!entry) { resolve(); return; }
+    if (entry.isFile) {
+      entry.file((file) => {
+        items.push({ file, relativePath: prefix + file.name });
+        resolve();
+      }, () => resolve());
+      return;
+    }
+    if (entry.isDirectory) {
+      const reader = entry.createReader();
+      const readBatch = () => {
+        reader.readEntries(async (entries) => {
+          if (!entries.length) { resolve(); return; }
+          for (const child of entries) {
+            await collectDroppedEntry(child, prefix + entry.name + "/", items);
+          }
+          readBatch();
+        }, () => resolve());
+      };
+      readBatch();
+      return;
+    }
+    resolve();
+  });
+}
+
 function initDropzone() {
   const dz = document.getElementById("upload-dropzone");
   if (!dz) return;
   ["dragenter", "dragover"].forEach(evt => {
-    dz.addEventListener(evt, (e) => { e.preventDefault(); e.stopPropagation(); dz.classList.add("dragover"); });
+    dz.addEventListener(evt, (e) => {
+      e.preventDefault(); e.stopPropagation();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      dz.classList.add("dragover");
+    });
   });
   ["dragleave", "drop"].forEach(evt => {
     dz.addEventListener(evt, (e) => { e.preventDefault(); e.stopPropagation(); dz.classList.remove("dragover"); });
   });
-  dz.addEventListener("drop", (e) => {
-    const files = e.dataTransfer.files;
-    if (!files || files.length === 0) return;
+  dz.addEventListener("drop", async (e) => {
+    const transfer = e.dataTransfer;
+    if (!transfer) return;
+    // Entries must be captured synchronously: the DataTransfer
+    // is neutered once the drop handler returns.
+    const entries = [];
+    const looseFiles = [];
+    let sawDirectory = false;
+    for (const item of Array.from(transfer.items || [])) {
+      if (item.kind !== "file") continue;
+      const entry = typeof item.webkitGetAsEntry === "function"
+        ? item.webkitGetAsEntry() : null;
+      if (entry) {
+        if (entry.isDirectory) sawDirectory = true;
+        entries.push(entry);
+      } else {
+        const file = typeof item.getAsFile === "function" ? item.getAsFile() : null;
+        if (file) looseFiles.push(file);
+      }
+    }
+    const epoch = authEpoch;
+    let items = looseFiles.map((file) => ({ file, relativePath: file.name }));
+    if (entries.length) {
+      for (const entry of entries) {
+        await collectDroppedEntry(entry, "", items);
+      }
+    } else if (!items.length && transfer.files && transfer.files.length) {
+      // No entry API (older browser): plain files only. A
+      // dropped directory surfaces here as a zero-byte,
+      // typeless File; never queue that as an upload.
+      items = Array.from(transfer.files)
+        .filter((file) => !(file.size === 0 && file.type === ""))
+        .map((file) => ({ file, relativePath: file.name }));
+      sawDirectory = items.length !== transfer.files.length;
+    }
+    // Signed out while a large folder was being walked: the
+    // selection belongs to the dead session, drop it.
+    if (epoch !== authEpoch || !isAuthenticated) return;
+    if (!items.length) {
+      toast(sawDirectory
+        ? "That folder contained no files to upload."
+        : "Nothing uploadable was dropped.", "error");
+      return;
+    }
+    pendingArchiveSelection = items;
+    const label = document.getElementById("file-input-label");
+    if (label) {
+      label.textContent = items.length === 1
+        ? items[0].relativePath
+        : items.length + " files selected";
+    }
+    dz.classList.add("has-files");
+    // The pending selection is the source now; clear both
+    // inputs so a stale picker selection cannot shadow it.
     const fileInput = document.getElementById("file-input");
-    if (fileInput) { fileInput.files = files; updateFileLabel(fileInput); }
+    if (fileInput) fileInput.value = "";
+    const folderInput = document.getElementById("folder-input");
+    if (folderInput) folderInput.value = "";
   });
 }
 
@@ -2561,10 +2859,7 @@ function showRenameModal(file) {
   const input = document.getElementById("rename-name-input");
   if (input) {
     input.value = file.name;
-    setTimeout(() => {
-      input.focus();
-      input.select();
-    }, 30);
+    scheduleModalFocus("rename-modal", "rename-name-input", true);
   }
 }
 
@@ -2778,7 +3073,37 @@ async function handleMoveHere() {
 // preselects that account instead of whichever one the browser defaults
 // to (connecting the wrong account would not heal the dead grant). The
 // backend must pass it through as the OAuth login_hint parameter.
+//
+// Single-flight wrapper: the flag is claimed synchronously
+// (before the popup opens, so a re-entrant click opens nothing)
+// and every connect/reconnect trigger is disabled for the run.
+// Buttons re-rendered mid-run (quota refresh) start enabled, so
+// the flag — not the disabled state — is the real guard; a
+// re-entrant call just explains itself. The inner call still
+// runs synchronously up to its popup open, preserving the click
+// gesture popup blockers require.
 async function connectGoogleDrive(loginHint) {
+  if (connectDriveInFlight) {
+    toast("A Google Drive connection is already in progress.", "info");
+    return;
+  }
+  connectDriveInFlight = true;
+  const triggers = Array.from(document.querySelectorAll(
+    "#connect-drive-btn, .quota-reconnect-btn, #account-health-banner .btn"));
+  triggers.forEach((btn) => { btn.disabled = true; });
+  try {
+    await connectGoogleDriveOnce(loginHint);
+  } finally {
+    connectDriveInFlight = false;
+    // Re-enable whatever triggers are still in the DOM (quota /
+    // banner re-renders may have replaced some meanwhile).
+    document.querySelectorAll(
+      "#connect-drive-btn, .quota-reconnect-btn, #account-health-banner .btn")
+      .forEach((btn) => { btn.disabled = false; });
+  }
+}
+
+async function connectGoogleDriveOnce(loginHint) {
   // Epoch captured at entry (round 23): signing out (or expiry/
   // revocation, then possibly a new sign-in) while the step-up
   // prompt/fetch runs must not let the completion navigate the
@@ -3487,10 +3812,14 @@ async function loadStoragePoolQuota() {
 
 // ---- Preview, undo toast ----
 
-function toastWithAction(message, actionLabel, onAction) {
+function toastWithAction(message, actionLabel, onAction, duration = 8000) {
   const container = ensureToastContainer();
   const el = document.createElement("div");
-  el.className = "glass-toast info";
+  // glass-toast-with-action: the base toast grid reserves a 20px
+  // first column for the icon toast() renders; this toast has no
+  // icon, so without its own column layout the message body was
+  // squeezed into that 20px column.
+  el.className = "glass-toast glass-toast-with-action info";
   const body = document.createElement("div");
   body.className = "glass-toast-body";
   body.textContent = message;
@@ -3511,7 +3840,7 @@ function toastWithAction(message, actionLabel, onAction) {
     el.classList.remove("show");
     setTimeout(() => el.remove(), 220);
   };
-  const timer = setTimeout(remove, 8000);
+  const timer = duration > 0 ? setTimeout(remove, duration) : null;
   close.addEventListener("click", () => { clearTimeout(timer); remove(); });
   action.addEventListener("click", async () => {
     clearTimeout(timer);
@@ -3533,15 +3862,96 @@ function isPreviewable(file) {
     mime === "application/pdf";
 }
 
+// Text previews fetch at most this many bytes (first 256 KiB),
+// matching the backend's inline text cap. The Range header asks
+// the server for just that slice; if a server/proxy ignores the
+// range and answers 200 with the whole file, the body is still
+// read through a capped stream reader and cancelled at the cap,
+// so a multi-GB text file is never downloaded to preview it.
+const TEXT_PREVIEW_CAP_BYTES = 256 * 1024;
+
+async function readTextPreviewCapped(res) {
+  const cap = TEXT_PREVIEW_CAP_BYTES;
+  // Truncation evidence from headers: a 206 whose Content-Range
+  // total runs past the slice served, or a 200 whose
+  // Content-Length exceeds the cap.
+  let truncated = false;
+  const contentRange = res.headers.get("Content-Range") || "";
+  const rangeMatch = contentRange.match(/bytes\s+(\d+)-(\d+)\/(\d+|\*)/i);
+  if (rangeMatch && rangeMatch[3] !== "*") {
+    truncated = Number(rangeMatch[2]) + 1 < Number(rangeMatch[3]);
+  }
+  const contentLength = Number(res.headers.get("Content-Length"));
+  if (res.status === 200 && Number.isFinite(contentLength) && contentLength > cap) {
+    truncated = true;
+  }
+  if (!res.body || typeof res.body.getReader !== "function") {
+    const buffer = await res.arrayBuffer();
+    if (buffer.byteLength > cap) truncated = true;
+    return {
+      text: new TextDecoder().decode(buffer.slice(0, cap)),
+      truncated
+    };
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let received = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (received + value.byteLength > cap) {
+        chunks.push(value.slice(0, cap - received));
+        received = cap;
+        truncated = true;
+        // Stop the transfer: the rest of the file is not wanted.
+        try { await reader.cancel(); } catch (error) {}
+        break;
+      }
+      chunks.push(value);
+      received += value.byteLength;
+      // A 206 slice that filled the cap exactly may still be a
+      // prefix; the Content-Range check above decides. A 200
+      // that fills it without a usable Content-Length is
+      // treated as truncated only if more bytes actually arrive
+      // (the branch above), so an exactly-256KiB file is whole.
+    }
+  } finally {
+    try { reader.releaseLock(); } catch (error) {}
+  }
+  const bytes = new Uint8Array(received);
+  let offset = 0;
+  chunks.forEach((chunk) => { bytes.set(chunk, offset); offset += chunk.byteLength; });
+  // A cap cut can split a multi-byte character; TextDecoder
+  // renders the partial sequence as U+FFFD at the very end,
+  // which the truncated note below already explains.
+  return { text: new TextDecoder().decode(bytes), truncated };
+}
+
 async function previewFile(file) {
   const seq = ++previewSeq;
+  const epoch = authEpoch;
   const body = document.getElementById("preview-body");
   document.getElementById("preview-title").textContent = file.name;
   body.replaceChildren(createArchiveState("Loading preview"));
   openGlassModal("preview-modal");
+  // A 401 at either step (ticket mint or the ticket download)
+  // means the session is gone: run the same expiry flow as the
+  // directory loader instead of leaving a dead preview modal
+  // over an authenticated-looking panel. Epoch-checked so a
+  // stale preview cannot clear a newer session.
+  const sessionExpired = () => {
+    if (seq !== previewSeq || epoch !== authEpoch) return true;
+    clearExpiredSession();
+    toast("Your admin session expired. Sign in again.", "error");
+    loadDirectory(null);
+    return true;
+  };
   try {
     const res = await apiFetch(API_URL + file.download_url + "/ticket", { method: "POST" });
     if (seq !== previewSeq) return; // closed or another preview opened
+    if (res.status === 401) { sessionExpired(); return; }
     if (!res.ok) throw new Error("Failed to authorize preview.");
     const data = await res.json().catch(() => ({}));
     if (seq !== previewSeq) return;
@@ -3551,6 +3961,7 @@ async function previewFile(file) {
     url.searchParams.set("inline", "1");
     const mime = file.mime_type || "";
     let el;
+    let truncatedNote = null;
     if (mime.startsWith("image/")) {
       el = document.createElement("img");
       el.alt = file.name;
@@ -3582,9 +3993,34 @@ async function previewFile(file) {
       });
       el.src = url;
     } else {
-      const textRes = await apiFetch(url);
-      if (seq !== previewSeq) return;
-      if (!textRes.ok) throw new Error("Failed to load preview.");
+      // Range-capped text fetch (see TEXT_PREVIEW_CAP_BYTES). A
+      // known-empty file skips the Range header: any range of a
+      // 0-byte file is unsatisfiable (416) on the backend.
+      const knownSize = file.size == null ? NaN : Number(file.size);
+      const headers = {};
+      if (!(Number.isFinite(knownSize) && knownSize === 0)) {
+        headers.Range = "bytes=0-" + (TEXT_PREVIEW_CAP_BYTES - 1);
+      }
+      const textRes = await apiFetch(url, { headers });
+      if (seq !== previewSeq) {
+        try { await textRes.body?.cancel(); } catch (error) {}
+        return;
+      }
+      if (textRes.status === 401) { sessionExpired(); return; }
+      let previewText = "";
+      let truncated = false;
+      if (textRes.status === 416 &&
+          /\/0\s*$/.test(textRes.headers.get("Content-Range") || "")) {
+        previewText = ""; // empty file raced the size check
+      } else if (textRes.status === 200 || textRes.status === 206) {
+        const capped = await readTextPreviewCapped(textRes);
+        if (seq !== previewSeq) return;
+        previewText = capped.text;
+        truncated = capped.truncated ||
+          (Number.isFinite(knownSize) && knownSize > TEXT_PREVIEW_CAP_BYTES);
+      } else {
+        throw new Error("Failed to load preview.");
+      }
       el = document.createElement("pre");
       // Keyboard-scrollable (round 18): the pre overflows
       // (overflow:auto) but was not focusable, so keyboard users
@@ -3592,18 +4028,30 @@ async function previewFile(file) {
       // cycle (visibleFocusableElements) before Close.
       el.tabIndex = 0;
       el.setAttribute("aria-label", file.name);
-      el.textContent = (await textRes.text()).slice(0, 200000);
+      el.textContent = previewText;
+      if (truncated) {
+        truncatedNote = document.createElement("p");
+        truncatedNote.className = "preview-truncated-note";
+        truncatedNote.textContent =
+          "Preview truncated: showing the first 256 KiB. Download the file to see the rest.";
+      }
     }
     if (seq !== previewSeq) return;
     el.className = "preview-media";
-    body.replaceChildren(el);
+    if (truncatedNote) {
+      const wrap = document.createElement("div");
+      wrap.className = "preview-text-wrap";
+      wrap.append(el, truncatedNote);
+      body.replaceChildren(wrap);
+    } else {
+      body.replaceChildren(el);
+    }
   } catch (err) {
-    if (seq === previewSeq) {
+    if (seq === previewSeq && epoch === authEpoch) {
       body.replaceChildren(createArchiveState(err.message || "Preview failed.", true));
     }
   }
 }
-
 
 function closePreview() {
   previewSeq++;
@@ -3795,20 +4243,89 @@ async function handleTOTPDisable() {
   }
 }
 
+// backupWarningsFrom collects warning strings from every shape
+// the API uses: a JSON body's `warnings` array (export embeds
+// them in the downloaded backup file; import returns them in
+// its response; an error/409 body may carry them too) and
+// warning headers on a download response (X-Backup-Warnings /
+// X-Backup-Warning / X-Export-Warnings / X-Warning, either a
+// JSON array or plain text). Deduped, order preserved, strings
+// only — they are rendered via textContent in the toast list.
+function backupWarningsFrom(data, headers) {
+  const warnings = [];
+  const add = (value) => {
+    if (typeof value === "string" && value.trim() !== "" &&
+        !warnings.includes(value)) {
+      warnings.push(value);
+    }
+  };
+  if (data && Array.isArray(data.warnings)) data.warnings.forEach(add);
+  if (headers) {
+    ["X-Backup-Warnings", "X-Backup-Warning",
+     "X-Export-Warnings", "X-Warning"].forEach((name) => {
+      const raw = headers.get(name);
+      if (!raw) return;
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) { parsed.forEach(add); return; }
+      } catch (error) { /* plain-text header */ }
+      add(raw);
+    });
+  }
+  return warnings;
+}
+
+// showBackupWarningsToast displays export/import warnings the
+// admin must not miss (env-locked settings not captured,
+// skipped credentials files, an older backup keeping existing
+// service accounts, ...). Long lists persist until dismissed
+// instead of vanishing mid-read; the toast body scrolls, and
+// hovering/focusing pauses a timed dismissal.
+function showBackupWarningsToast(title, warnings) {
+  if (!warnings.length) return;
+  const warningChars = warnings.reduce((n, w) => n + w.length, 0);
+  const longWarnings = warnings.length > 1 || warningChars > 240;
+  toast(warnings.length === 1 ? title : title + "s (" + warnings.length + ")",
+    "info", longWarnings ? 0 : 15000,
+    { items: warnings, persist: longWarnings });
+}
+
 async function handleBackupExport() {
   const epoch = authEpoch;
   try {
-    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/backup", {});
+    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/backup", {}, null,
+      bothFactorsStepUpHint());
     if (!authEpochCurrent(epoch)) return;
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       if (!authEpochCurrent(epoch)) return;
+      // An error/409 body may carry warnings alongside the
+      // refusal detail; show both, not just the detail.
+      showBackupWarningsToast("Backup export warning",
+        backupWarningsFrom(data, res.headers));
       throw new Error(data.detail || "Failed to export backup.");
     }
     const blob = await res.blob();
     // Signed out while the backup streamed in: drop it instead of
     // downloading the secret-bearing file into a signed-out panel.
     if (!authEpochCurrent(epoch)) return;
+    // Export warnings (skipped credentials files, env-locked
+    // settings the backup does not capture) travel inside the
+    // downloaded JSON's `warnings` array — there is no separate
+    // warnings endpoint or header on the current backend — so
+    // read them back out of the blob and show them BEFORE the
+    // download starts, instead of leaving them buried in a file
+    // the admin may never open until restore day. Parsing is
+    // local-only; the blob itself is downloaded byte-for-byte
+    // whether or not it parses. Warning headers, if a backend
+    // ever sends them, are merged in too.
+    let exportWarnings = backupWarningsFrom(null, res.headers);
+    try {
+      const parsed = JSON.parse(await blob.text());
+      exportWarnings = backupWarningsFrom(parsed, res.headers);
+    } catch (error) { /* unparseable body: download as-is */ }
+    if (!authEpochCurrent(epoch)) return;
+    showBackupWarningsToast("Backup export warning", exportWarnings);
     const disposition = res.headers.get("Content-Disposition") || "";
     const match = disposition.match(/filename="([^"]+)"/);
     const link = document.createElement("a");
@@ -3855,12 +4372,16 @@ async function handleBackupImport() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: file
-    });
+    }, null, bothFactorsStepUpHint());
     const data = await res.json().catch(() => ({}));
     // Signed out while the import ran: the panel is already reset;
     // do not reset again or toast the result/warnings into it.
     if (!authEpochCurrent(epoch)) return;
-    if (!res.ok) throw new Error(data.detail || "Failed to import backup.");
+    if (!res.ok) {
+      showBackupWarningsToast("Backup import warning",
+        backupWarningsFrom(data, res.headers));
+      throw new Error(data.detail || "Failed to import backup.");
+    }
     resetAuthedUi();
     toast(data.message || "Backup restored. Sign in again.");
     // The import response carries warnings the admin must not miss
@@ -3876,18 +4397,8 @@ async function handleBackupImport() {
     // persists until dismissed instead of vanishing after 15s
     // mid-read. A single short warning still auto-dismisses, and
     // hovering/focusing it pauses that countdown.
-    const importWarnings = Array.isArray(data.warnings)
-      ? data.warnings.filter((w) => typeof w === "string" && w.trim() !== "")
-      : [];
-    if (importWarnings.length) {
-      const warningChars = importWarnings.reduce((n, w) => n + w.length, 0);
-      const longWarnings = importWarnings.length > 1 || warningChars > 240;
-      toast(importWarnings.length === 1
-        ? "Backup import warning"
-        : "Backup import warnings (" + importWarnings.length + ")",
-        "info", longWarnings ? 0 : 15000,
-        { items: importWarnings, persist: longWarnings });
-    }
+    showBackupWarningsToast("Backup import warning",
+      backupWarningsFrom(data, res.headers));
     loadDirectory(null);
   } catch (err) {
     if (authEpochCurrent(epoch)) {

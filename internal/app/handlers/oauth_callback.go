@@ -92,8 +92,8 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// consent downgrade (or a token minted for another scope) must
 		// not enter the pool. Missing scope information fails closed.
 		scopes := oauthGrantedScopes(tokens)
-		if !containsScope(scopes, driveScope) {
-			renderOauthPage(w, false, escapeHTML("Google did not grant the required Drive scope. Nothing was saved; connect again and approve Drive access."))
+		if msg := grantedScopesError(scopes); msg != "" {
+			renderOauthPage(w, false, escapeHTML(msg))
 			return
 		}
 		if tokens.RefreshToken == "" {
@@ -242,6 +242,22 @@ func oauthGrantedScopes(tokens *oauth2.Token) []string {
 		return nil
 	}
 	return strings.Fields(s)
+}
+
+// grantedScopesError returns "" only for exactly the Drive scope:
+// missing Drive fails closed, and any extra non-Drive scope (e.g.
+// previously granted scopes folded in by Google) is rejected
+// instead of pooling a broader grant than this app requests.
+func grantedScopesError(scopes []string) string {
+	if !containsScope(scopes, driveScope) {
+		return "Google did not grant the required Drive scope. Nothing was saved; connect again and approve Drive access."
+	}
+	for _, scope := range scopes {
+		if scope != driveScope {
+			return "Google granted scopes beyond Drive access. Nothing was saved; remove XArchive from your Google account permissions and connect again."
+		}
+	}
+	return ""
 }
 
 func containsScope(scopes []string, want string) bool {

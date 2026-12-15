@@ -277,7 +277,8 @@ func TestBackupServiceAccountNonCanonicalEmailRejected(t *testing.T) {
 	sa := func(email string) json.RawMessage {
 		raw, _ := json.Marshal(map[string]string{
 			"type":         "service_account",
-			"private_key":  "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\n",
+			"private_key":  testSAPrivateKeyPEM,
+			"token_uri":    "https://oauth2.googleapis.com/token",
 			"client_email": email,
 		})
 		return raw

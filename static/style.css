@@ -1377,23 +1377,6 @@ a {
         margin-left: 0;
     }
 
-    .admin-directory .directory-row {
-        min-width: 0;
-        grid-template-columns: 48px minmax(0, 1fr) auto;
-    }
-
-    .admin-directory .owner-cell {
-        display: none;
-    }
-
-    .admin-directory .action-cell {
-        grid-area: size;
-    }
-
-    .admin-directory .size-cell {
-        display: none;
-    }
-
     .modal-content {
         padding: 1.5rem;
     }
@@ -1591,9 +1574,22 @@ pre.preview-media {
   width: 100%; overflow: auto; text-align: left; white-space: pre-wrap;
   word-break: break-word; font-size: 13px; line-height: 1.5;
 }
+.preview-text-wrap { width: 100%; display: grid; gap: 0.6rem; }
+.preview-truncated-note {
+  margin: 0; color: var(--warning);
+  font: 500 0.7rem var(--font-mono); letter-spacing: 0.04em;
+}
+/* Action toasts (Undo, Retry logout) render body/action/close
+   with no icon: give the body the flexible column instead of
+   the base toast's 20px icon column. */
+.glass-toast-with-action {
+  grid-template-columns: minmax(0, 1fr) auto 32px;
+}
 .glass-toast-action {
-  margin-left: 10px; padding: 4px 10px; border-radius: 8px; cursor: pointer;
+  align-self: start;
+  padding: 4px 10px; border-radius: 8px; cursor: pointer;
   border: 1px solid currentColor; background: transparent; color: inherit; font: inherit;
+  white-space: nowrap;
 }
 
 /* Account health, pool summary */

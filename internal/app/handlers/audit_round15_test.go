@@ -78,7 +78,7 @@ func TestImportBackupRawBodyHeaderStepUp(t *testing.T) {
 		}
 	})
 
-	t.Run("totp header imports raw body", func(t *testing.T) {
+	t.Run("both factor headers import raw body", func(t *testing.T) {
 		resetAuthLimitersForTest()
 		cfg := strongTestConfig(t)
 		pool := drive.NewPool(cfg)
@@ -87,13 +87,25 @@ func TestImportBackupRawBodyHeaderStepUp(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// TOTP alone no longer suffices (both factors required);
+		// the prompt does not consume the code.
 		req := httptest.NewRequest("POST", "/api/admin/backup", strings.NewReader(valid))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Step-Up-Totp", code)
 		rec := httptest.NewRecorder()
 		ImportBackup(cfg, pool).ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden ||
+			!strings.Contains(rec.Body.String(), "step_up_required") {
+			t.Fatalf("import TOTP-only: got %d (%s), want 403 step_up_required", rec.Code, rec.Body.String())
+		}
+		req = httptest.NewRequest("POST", "/api/admin/backup", strings.NewReader(valid))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Step-Up-Password-B64", b64Password)
+		req.Header.Set("X-Step-Up-Totp", code)
+		rec = httptest.NewRecorder()
+		ImportBackup(cfg, pool).ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("import with TOTP header: got %d (%s), want 200", rec.Code, rec.Body.String())
+			t.Fatalf("import with both factor headers: got %d (%s), want 200", rec.Code, rec.Body.String())
 		}
 	})
 

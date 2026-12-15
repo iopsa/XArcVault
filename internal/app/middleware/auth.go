@@ -176,7 +176,15 @@ func RequireDownloadAuth(cfg *config.Config) func(http.Handler) http.Handler {
 					next.ServeHTTP(w, r)
 					return
 				}
-				if claims.Scope == "download" && claims.FileID == fileID {
+				// Tickets are bound to the issuing session:
+				// sv must still be current (revoke-sessions /
+				// password change bump it) and the session jti
+				// must not be denylisted (logout). Legacy
+				// tickets without sv/jti read as sv=0/no jti,
+				// matching a never-bumped config only.
+				if claims.Scope == "download" && claims.FileID == fileID &&
+					claims.SessionVersion == cfg.SessionVersion() &&
+					!cfg.IsTokenRevoked(claims.JTI) {
 					next.ServeHTTP(w, r)
 					return
 				}

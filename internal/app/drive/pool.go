@@ -5,6 +5,7 @@
 package drive
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -68,6 +69,19 @@ var tokenRecordKnownFields = map[string]bool{
 }
 
 func (r *TokenRecord) UnmarshalJSON(data []byte) error {
+	// Reject duplicate keys and case-variant spellings of known
+	// fields (Refresh_Token, Client_Secret, ...): encoding/json
+	// matches struct fields case-insensitively and keeps only the
+	// last duplicate, while the variant spelling itself landed in
+	// Extra and was preserved verbatim through every rewrite — a
+	// plaintext secret under Refresh_Token therefore survived
+	// sealing, rewrites and re-export indefinitely. Failing loud
+	// here makes every reader/writer of the store refuse the
+	// record instead of persisting the shadow. Genuinely unknown
+	// keys still ride through Extra.
+	if err := checkTokenRecordKeys(data); err != nil {
+		return err
+	}
 	type alias TokenRecord
 	var a alias
 	if err := json.Unmarshal(data, &a); err != nil {
@@ -89,6 +103,64 @@ func (r *TokenRecord) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// checkTokenRecordKeys streams one token record object and refuses
+// duplicate keys and non-exact fold-variants of known fields.
+func checkTokenRecordKeys(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	first, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if delim, ok := first.(json.Delim); !ok || delim != '{' {
+		return fmt.Errorf("token record is not an object")
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		keyToken, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return fmt.Errorf("token record key is not a string")
+		}
+		if seen[key] {
+			return fmt.Errorf("token record has a duplicate key %q; remove the duplicate in oauth_tokens.json", key)
+		}
+		seen[key] = true
+		if !tokenRecordKnownFields[key] {
+			for known := range tokenRecordKnownFields {
+				if strings.EqualFold(key, known) {
+					return fmt.Errorf("token record key %q is a case-variant of %q; rename it to the exact field name %q in oauth_tokens.json (a variant secret would be preserved in plaintext through rewrites)", key, known, known)
+				}
+			}
+		}
+		// Skip the value.
+		valueToken, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if delim, ok := valueToken.(json.Delim); ok && (delim == '{' || delim == '[') {
+			depth := 1
+			for depth > 0 {
+				tok, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				if d, ok := tok.(json.Delim); ok {
+					switch d {
+					case '{', '[':
+						depth++
+					case '}', ']':
+						depth--
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func (r TokenRecord) MarshalJSON() ([]byte, error) {
 	type alias TokenRecord
 	data, err := json.Marshal(alias(r))
@@ -100,9 +172,18 @@ func (r TokenRecord) MarshalJSON() ([]byte, error) {
 		return nil, err
 	}
 	for key, raw := range r.Extra {
-		if !tokenRecordKnownFields[key] {
-			fields[key] = raw
+		if tokenRecordKnownFields[key] {
+			continue
 		}
+		for known := range tokenRecordKnownFields {
+			if strings.EqualFold(key, known) {
+				// Never write a case-variant shadow back out:
+				// it may carry a plaintext secret the sealing
+				// path cannot see (see UnmarshalJSON).
+				return nil, fmt.Errorf("token record key %q is a case-variant of %q; refusing to persist it", key, known)
+			}
+		}
+		fields[key] = raw
 	}
 	return json.Marshal(fields)
 }

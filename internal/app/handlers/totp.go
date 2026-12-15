@@ -16,11 +16,21 @@ import (
 // codes, so abandoning setup cannot lock the admin out. All routes attach
 // RequireAuth.
 
-// TOTPSetup handles POST /api/admin/totp/setup.
+// TOTPSetup handles POST /api/admin/totp/setup. Generating a
+// candidate secret requires step-up proof (the password, since
+// TOTP is not enabled yet), so a stolen session cannot even start
+// enrollment.
 func TOTPSetup(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, ok := parseOptionalTextBody(cfg, w, r)
+		if !ok {
+			return
+		}
 		if cfg.TOTPSecret() != "" {
 			writeErr(w, http.StatusConflict, "Two-factor authentication is already enabled.")
+			return
+		}
+		if !verifyStepUp(cfg, w, r, body, true) {
 			return
 		}
 		secret, err := crypto.GenerateTOTPSecret()

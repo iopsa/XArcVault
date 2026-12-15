@@ -16,8 +16,16 @@ RUN apk add --no-cache ca-certificates \
  && adduser -D -H -u 10001 xarchive \
  && mkdir -p /data/credentials \
  && chown -R xarchive:xarchive /data
-COPY --from=build /xarchive /usr/local/bin/xarchive
-COPY static /app/static
+COPY --from=build --chown=xarchive:xarchive /xarchive /usr/local/bin/xarchive
+COPY --chown=xarchive:xarchive static /app/static
+# COPY preserves build-context modes: a repo checked out under a
+# restrictive umask (660/770) would leave static/ unreadable by the
+# xarchive user and the panel would 500 on every asset. Normalize
+# permissions explicitly so the image works regardless of the
+# builder's umask: everything world-readable, directories and the
+# binary executable.
+RUN chmod -R a+rX /app \
+ && chmod 755 /usr/local/bin/xarchive
 USER xarchive
 WORKDIR /app
 ENV BASE_DIR=/app \

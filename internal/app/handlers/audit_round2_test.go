@@ -119,7 +119,8 @@ func TestBackupImportServiceAccountCollision(t *testing.T) {
 		"sa.json": map[string]interface{}{
 			"type":         "service_account",
 			"client_email": "sa@project.iam.gserviceaccount.com",
-			"private_key":  "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n",
+			"private_key":  testSAPrivateKeyPEM,
+			"token_uri":    "https://oauth2.googleapis.com/token",
 		},
 	}
 	raw, _ := json.Marshal(backup)

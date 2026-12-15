@@ -32,11 +32,16 @@ type oauthValidateResponse struct {
 
 // ValidateOAuth mirrors the setup wizard's credential check: format checks
 // plus a live probe against Google's token endpoint. It never stores anything
-// and never returns the client secret.
+// and never returns the client secret. Step-up proof is required: the
+// probe sends a client secret to Google, so a stolen session alone
+// must not be able to use it as a credential oracle.
 func ValidateOAuth(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, ok := parseTextBody(cfg, w, r)
 		if !ok {
+			return
+		}
+		if !verifyStepUp(cfg, w, r, body, true) {
 			return
 		}
 

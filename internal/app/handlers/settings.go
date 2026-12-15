@@ -72,8 +72,9 @@ func GetSettings(cfg *config.Config) http.Handler {
 // (step_up_password / step_up_totp fields or X-Step-Up-* headers; see
 // login.go): admin username/password, backend/auth URL, root folder,
 // admin_domain_only, primary download account, storage cap, and OAuth
-// credentials. A no-change save needs none. Password change requires
-// BOTH factors when TOTP is enabled.
+// credentials. A no-change save needs none. Routing/credential
+// fields (everything except a storage-cap-only change) require BOTH
+// factors when TOTP is enabled, like backup export/import.
 //
 // The save must carry the settings_version from the form load (body
 // field or If-Match header): a stale form yields a real 409
@@ -332,10 +333,14 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		totpSecretHash := ""
 
 		if len(changed) > 0 {
+			// Both factors for routing/credential fields; a
+			// cap-only change keeps either-factor step-up.
 			mode := stepUpEither
-			if password != "" {
-				// Password change: both factors when TOTP is enabled.
-				mode = stepUpBoth
+			for _, name := range changed {
+				if name != "account_storage_cap_bytes" {
+					mode = stepUpBoth
+					break
+				}
 			}
 			counter, consume, secretHash, ok := verifyStepUpMode(cfg, w, r, body, mode, true)
 			if !ok {
@@ -353,6 +358,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 
 		rootChanged := prev.RootFolderID != next.RootFolderID
+		capChanged := prev.AccountStorageCapBytes != next.AccountStorageCapBytes
 		credentialChange := password != "" || prev.AdminUsername != next.AdminUsername
 		// Hold the config write lock across the apply AND the
 		// session-cookie reissue below: a concurrent credential
@@ -382,8 +388,13 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			writeErr(w, http.StatusInternalServerError, "Failed to write the config file: "+err.Error())
 			return
 		}
-		if rootChanged && pool != nil {
+		if pool != nil && rootChanged {
 			pool.ClearCaches()
+		} else if pool != nil && capChanged {
+			// Cached quotas embed the old cap's effective
+			// limit/free; without this the panel and upload
+			// selection keep using it until the quota TTL.
+			pool.InvalidateQuota()
 		}
 		// Credential change revoked every other session in the same
 		// persist; the caller gets a fresh cookie so they are not

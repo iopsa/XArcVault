@@ -116,9 +116,13 @@ func (p *Pool) FindFileOwner(ctx context.Context, fileID string) *Found {
 		}
 		owner := ""
 		if len(r.f.Owners) > 0 && r.f.Owners[0] != nil {
-			owner = r.f.Owners[0].EmailAddress
+			// Drive may report the owner with different casing
+			// than the pooled (normalized) account email; compare
+			// and look up canonically or the owning account is
+			// missed and a mere viewer is returned instead.
+			owner = NormalizeAccountEmail(r.f.Owners[0].EmailAddress)
 		}
-		if owner != "" && owner == r.email {
+		if owner != "" && owner == NormalizeAccountEmail(r.email) {
 			return &Found{Service: r.svc, Email: r.email, File: r.f, Stamp: r.stamp}
 		}
 		if owner != "" {

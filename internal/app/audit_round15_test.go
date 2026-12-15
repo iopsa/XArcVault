@@ -43,7 +43,7 @@ func TestBackupImportSendsRawFileFrontendWiring(t *testing.T) {
 		`if (typed !== "RESTORE") {`,
 		`toast("Import canceled.", "info");`,
 		// Server refusals are shown, not swallowed.
-		`if (!res.ok) throw new Error(data.detail || "Failed to import backup.");`,
+		`throw new Error(data.detail || "Failed to import backup.");`,
 		`toast(err.message || "Failed to import backup.", "error");`,
 	} {
 		if !strings.Contains(fn, want) {

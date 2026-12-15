@@ -161,7 +161,10 @@ func toFileItem(f *gdrive.File) fileItem {
 		item.DownloadURL = &dl
 	}
 	if len(f.Owners) > 0 && f.Owners[0] != nil && f.Owners[0].EmailAddress != "" {
-		owner := f.Owners[0].EmailAddress
+		// Canonical (lowercased) so the panel can match the owner
+		// against pooled account emails regardless of the casing
+		// Drive reports.
+		owner := drive.NormalizeAccountEmail(f.Owners[0].EmailAddress)
 		item.Owner = &owner
 	}
 	return item

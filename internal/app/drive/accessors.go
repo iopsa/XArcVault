@@ -380,6 +380,11 @@ func (r *UploadReservation) ReleaseAndAdjustQuota(uploadedBytes int64) {
 	}
 }
 
+// sweepBeforeRecheckHook, when set, runs between the sweep's
+// collection pass and its per-reservation reclaim recheck. Test seam
+// for the Touch-races-sweep interleaving; nil in production.
+var sweepBeforeRecheckHook func()
+
 // SweepExpiredReservations reclaims reservations with no progress for
 // uploadReservationIdleTTL. Called opportunistically by the upload path;
 // there is no background goroutine to leak.
@@ -398,10 +403,20 @@ func (p *Pool) SweepExpiredReservations() {
 		r.mu.Unlock()
 	}
 	reservationRegistry.Unlock()
+	if sweepBeforeRecheckHook != nil {
+		sweepBeforeRecheckHook()
+	}
 	for _, r := range expired {
 		r.mu.Lock()
 		bytes := r.bytes
-		already := r.released || r.pins > 0 // pinned after collection: keep it
+		// Recheck EVERYTHING atomically under r.mu at reclaim time,
+		// not just released/pins: a Touch (staging/Drive progress)
+		// that landed after collection refreshed r.last, and
+		// reclaiming anyway would strip quota from an upload that
+		// is actively progressing. The idle check uses a fresh
+		// clock read for the same reason.
+		already := r.released || r.done || r.pins > 0 ||
+			time.Since(r.last) <= uploadReservationIdleTTL
 		if !already {
 			r.released = true
 		}

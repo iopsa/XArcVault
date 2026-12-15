@@ -323,8 +323,10 @@ func isOwnerResult(found *drive.Found, fileID string, pool *drive.Pool) bool {
 	if found.File == nil || len(found.File.Owners) == 0 || found.File.Owners[0] == nil {
 		return true
 	}
-	owner := found.File.Owners[0].EmailAddress
-	if owner != "" && owner == found.Email {
+	// Case-insensitive: Drive's owner casing may differ from the
+	// pooled (normalized) account email.
+	owner := drive.NormalizeAccountEmail(found.File.Owners[0].EmailAddress)
+	if owner != "" && owner == drive.NormalizeAccountEmail(found.Email) {
 		return true
 	}
 	return false

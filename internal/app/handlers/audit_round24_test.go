@@ -227,7 +227,7 @@ func TestImportBackupRefusesInnerSecretShadows(t *testing.T) {
 	body := strings.TrimSuffix(validBackupJSON(t,
 		map[string]interface{}{"future_setting": "kept"},
 		`{"a@example.com":{"refresh_token":"`+encRefresh+`",`+scope+`,"future_field":"kept","Future_Field":"also-kept"}}`), "}") +
-		`,"service_accounts":{"sa.json":{"type":"service_account","project_id":"p","private_key":"-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n","client_email":"sa@example.com","token_uri":"https://oauth2.googleapis.com/token","future_field":"kept"}}}`
+		`,"service_accounts":{"sa.json":` + strings.TrimSuffix(testServiceAccountJSONFor("sa@example.com"), "}") + `,"future_field":"kept"}}}`
 	rec := httptest.NewRecorder()
 	ImportBackup(cfg, pool).ServeHTTP(rec, stepUpReq("POST", "/api/admin/backup", body))
 	if rec.Code != http.StatusOK {

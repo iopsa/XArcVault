@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"xarchive/internal/app/config"
@@ -102,8 +103,9 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// trim+lowercase, so " a@example.com " IS this account),
 		// and deleting/revoking only the first or only case
 		// matches would leave the other grants live in the pool.
-		// Local removal still comes first — it must never depend on
-		// Google's revoke endpoint being reachable or fast.
+		// Local removal still comes first — a failed revoke never
+		// undoes or blocks the removal itself (see the serialized
+		// revoke below for why it is not fire-and-forget).
 		type grant struct{ refresh, access string }
 		var grants []grant
 		err := pool.MutateTokens(func(data map[string]drive.TokenRecord) error {
@@ -150,23 +152,42 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 		for _, st := range staged {
 			_ = os.Remove(st.to)
 		}
-		unlockWrites()
-
-		if err := pool.Load(r.Context()); err != nil {
-			log.Printf("Google Storage pool init FAILED: %v", err)
-		}
-		// Local copies are gone; revoke every captured grant in the
-		// background so a slow or dead Google endpoint cannot delay
-		// or block the removal. Identical tokens (the same grant
-		// stored under two casings) are revoked once.
+		// Revoke every captured grant BEFORE releasing the write
+		// lock, serialized with any reconnect of this account
+		// (the connect callback stores its token under the same
+		// lock). The previous background revoke raced a fast
+		// reconnect: Google can reissue the same refresh token
+		// for the same client/account, and the still-pending
+		// revoke of the old grant then killed the freshly
+		// reconnected one. Revoking under the lock means a
+		// reconnect either stored before the delete captured
+		// its grant (and is deleted/revoked as part of this
+		// operation) or stores after the revoke completed and
+		// gets a live grant. Grants revoke in parallel, each
+		// bounded by revokeOAuthToken's client timeout, so a
+		// slow Google endpoint delays the response (and other
+		// config writes) by at most that timeout — never
+		// unboundedly. Identical tokens (the same grant stored
+		// under two casings) are revoked once.
 		revoked := map[string]bool{}
+		var revokeWG sync.WaitGroup
 		for _, g := range grants {
 			key := g.refresh + "\x00" + g.access
 			if revoked[key] {
 				continue
 			}
 			revoked[key] = true
-			go revokeOAuthTokenFn(g.refresh, g.access)
+			revokeWG.Add(1)
+			go func(refresh, access string) {
+				defer revokeWG.Done()
+				revokeOAuthTokenFn(refresh, access)
+			}(g.refresh, g.access)
+		}
+		revokeWG.Wait()
+		unlockWrites()
+
+		if err := pool.Load(r.Context()); err != nil {
+			log.Printf("Google Storage pool init FAILED: %v", err)
 		}
 		if len(staged) > 0 {
 			auditLog(cfg, "account_removed", email+" (including service account)")

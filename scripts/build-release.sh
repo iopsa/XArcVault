@@ -69,11 +69,20 @@ for target in "${TARGETS[@]}"; do
   # The binary serves static/ from next to itself (or $BASE_DIR).
   cp -r static "${stage}/static"
   cp README.md LICENSE CHANGELOG.md oauth_config.example.json "${stage}/"
+  # Ship the systemd unit and the build scripts so a tarball install
+  # is complete without a source checkout (README's systemd install
+  # copies deploy/xarchive.service out of the extracted tarball).
+  # Scripts are named explicitly, not globbed: a stray local script
+  # in scripts/ must never leak into a release tarball.
+  mkdir -p "${stage}/deploy" "${stage}/scripts"
+  cp deploy/xarchive.service "${stage}/deploy/"
+  cp scripts/build.sh scripts/build-release.sh "${stage}/scripts/"
 
   # mktemp -d stages are 0700 and cp -r preserves source modes
   # (the repo may be 660/770): normalize the whole stage so the
   # tarball extracts world-readable with the binary executable.
   chmod -R a+rX "$stage"
+  chmod 755 "${stage}/xarchive" "${stage}/scripts/"*.sh
   chmod 755 "$stage"
   tar -czf "${OUT_STAGE}/${name}.tar.gz" -C "$stage" .
   ARTIFACTS+=("${name}.tar.gz")

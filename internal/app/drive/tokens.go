@@ -54,6 +54,9 @@ func (p *Pool) readTokensLocked() (map[string]TokenRecord, error) {
 		}
 		return nil, fmt.Errorf("reading oauth_tokens.json: %w", err)
 	}
+	if err := checkTokenStoreTopLevelKeys(data); err != nil {
+		return nil, err
+	}
 	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, fmt.Errorf("oauth_tokens.json is corrupt: %w", err)
 	}
@@ -99,6 +102,60 @@ func (p *Pool) RemoveTokensFile() error {
 		return nil
 	}
 	return err
+}
+
+// checkTokenStoreTopLevelKeys refuses duplicate top-level account
+// keys in raw token-store bytes: a map decode would keep only the
+// last record and a rewrite would silently drop the other account.
+// Record-level duplicate/case-variant keys are refused by
+// TokenRecord.UnmarshalJSON.
+func checkTokenStoreTopLevelKeys(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	first, err := dec.Token()
+	if err != nil {
+		return nil // syntax errors are the caller's unmarshal to report
+	}
+	if delim, ok := first.(json.Delim); !ok || delim != '{' {
+		return nil
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		keyToken, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return nil
+		}
+		if seen[key] {
+			return fmt.Errorf("oauth_tokens.json has a duplicate account key %q; remove the duplicate record and try again", key)
+		}
+		seen[key] = true
+		// Skip the record value.
+		valueToken, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		if delim, ok := valueToken.(json.Delim); ok && (delim == '{' || delim == '[') {
+			depth := 1
+			for depth > 0 {
+				tok, err := dec.Token()
+				if err != nil {
+					return nil
+				}
+				if d, ok := tok.(json.Delim); ok {
+					switch d {
+					case '{', '[':
+						depth++
+					case '}', ']':
+						depth--
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // NormalizeAccountEmail is the one account-email canonicalizer:
@@ -222,6 +279,9 @@ func (p *Pool) ensureTokensEncrypted(ctx context.Context) error {
 		}
 		return err
 	}
+	if err := checkTokenStoreTopLevelKeys(data); err != nil {
+		return err
+	}
 	tokens := map[string]TokenRecord{}
 	if err := json.Unmarshal(data, &tokens); err != nil {
 		// Corrupt store: report it; never overwrite it silently.
@@ -235,6 +295,19 @@ func (p *Pool) ensureTokensEncrypted(ctx context.Context) error {
 
 func tokensFullyEncrypted(tokens map[string]TokenRecord) bool {
 	for _, rec := range tokens {
+		// A case-variant shadow in Extra (Refresh_Token etc.) is
+		// never "fully encrypted": sealing must not no-op over it.
+		// Unmarshal rejects such records; this covers records
+		// built programmatically.
+		for key := range rec.Extra {
+			if !tokenRecordKnownFields[key] {
+				for known := range tokenRecordKnownFields {
+					if strings.EqualFold(key, known) {
+						return false
+					}
+				}
+			}
+		}
 		if rec.Token != "" && !strings.HasPrefix(rec.Token, encPrefix) {
 			return false
 		}
@@ -260,6 +333,9 @@ func (p *Pool) mutateTokensLockedEx(mutator func(map[string]TokenRecord, map[str
 	data, err := os.ReadFile(path)
 	switch {
 	case err == nil:
+		if err := checkTokenStoreTopLevelKeys(data); err != nil {
+			return err
+		}
 		if err := json.Unmarshal(data, &tokens); err != nil {
 			return fmt.Errorf("parsing oauth_tokens.json: %w", err)
 		}
@@ -550,6 +626,9 @@ func (p *Pool) ReplaceTokensRaw(data []byte) error {
 	defer unlock()
 	p.tokenMu.Lock()
 	defer p.tokenMu.Unlock()
+	if err := checkTokenStoreTopLevelKeys(data); err != nil {
+		return err
+	}
 	tokens := map[string]TokenRecord{}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	if err := dec.Decode(&tokens); err != nil {

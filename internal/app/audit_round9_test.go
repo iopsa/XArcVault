@@ -51,9 +51,9 @@ func TestImportWarningsToastFrontendWiring(t *testing.T) {
 		"body.append(title, list)",
 		// Persist-until-dismiss for long warnings; a single short
 		// warning keeps the 15s auto-dismiss.
-		"const longWarnings = importWarnings.length > 1 || warningChars > 240;",
+		"const longWarnings = warnings.length > 1 || warningChars > 240;",
 		`"info", longWarnings ? 0 : 15000,`,
-		"{ items: importWarnings, persist: longWarnings }",
+		"{ items: warnings, persist: longWarnings }",
 		"const persist = options.persist === true || !(duration > 0);",
 		// Timed toasts pause while hovered/focused (reading or
 		// scrolling the list cannot race the dismissal).

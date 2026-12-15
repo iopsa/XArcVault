@@ -111,7 +111,7 @@ func TestEnvTokenKeyRemovalErrorNamesVar(t *testing.T) {
 
 func TestTolerantLegacyConfigMigration(t *testing.T) {
 	path := writeConfig(t, `{
-		"secret_key":"k","token_encryption_key":"t",
+		"secret_key":"k-secret-0123456789abcdef0123456","token_encryption_key":"t",
 		"admin_username":"",
 		"client_id":42,
 		"admin_domain_only":"yes",
@@ -142,7 +142,7 @@ func TestTolerantLegacyConfigMigration(t *testing.T) {
 		t.Fatalf("expected migration warnings, got %v", cfg.Warnings())
 	}
 	// Numeric boolean variant.
-	path = writeConfig(t, `{"secret_key":"k","token_encryption_key":"t","admin_domain_only":1}`)
+	path = writeConfig(t, `{"secret_key":"k-secret-0123456789abcdef0123456","token_encryption_key":"t","admin_domain_only":1}`)
 	cfg, err = Load(path)
 	if err != nil || !cfg.AdminDomainOnly() {
 		t.Fatalf("numeric admin_domain_only: cfg=%v err=%v", cfg, err)
@@ -162,7 +162,7 @@ func TestInvalidEnvFailsLoudly(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(name, value)
-			path := writeConfig(t, `{"secret_key":"k","token_encryption_key":"t"}`)
+			path := writeConfig(t, `{"secret_key":"k-secret-0123456789abcdef0123456","token_encryption_key":"t"}`)
 			if _, err := Load(path); err == nil || !strings.Contains(err.Error(), name) {
 				t.Fatalf("Load with %s=%q: err=%v, want loud error naming the variable", name, value, err)
 			}
@@ -197,7 +197,7 @@ func TestSessionVersionBoundAndRotation(t *testing.T) {
 }
 
 func TestLogoutDenylistPersists(t *testing.T) {
-	path := writeConfig(t, `{"secret_key":"k","token_encryption_key":"t"}`)
+	path := writeConfig(t, `{"secret_key":"k-secret-0123456789abcdef0123456","token_encryption_key":"t"}`)
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
@@ -226,7 +226,7 @@ func TestLogoutDenylistPersists(t *testing.T) {
 }
 
 func TestBakFailureDoesNotBlockTOTPPersist(t *testing.T) {
-	path := writeConfig(t, `{"secret_key":"k","token_encryption_key":"t"}`)
+	path := writeConfig(t, `{"secret_key":"k-secret-0123456789abcdef0123456","token_encryption_key":"t"}`)
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
@@ -315,12 +315,12 @@ func TestRecoveryLoadAndSetPasswordClearTOTP(t *testing.T) {
 }
 
 func TestReloadFromDiskLockedSwapAndFailure(t *testing.T) {
-	path := writeConfig(t, `{"secret_key":"k1-secret-0123456789abcdef01234","token_encryption_key":"t","root_folder_id":"root-a","admin_username":"admin"}`)
+	path := writeConfig(t, `{"secret_key":"k1-secret-0123456789abcdef012345","token_encryption_key":"t","root_folder_id":"root-a","admin_username":"admin"}`)
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(`{"secret_key":"k2-secret-0123456789abcdef01234","token_encryption_key":"t2","root_folder_id":"root-b","admin_username":"boss","session_version":3}`), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"secret_key":"k2-secret-0123456789abcdef012345","token_encryption_key":"t2","root_folder_id":"root-b","admin_username":"boss","session_version":3}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := cfg.ReloadFromDisk(); err != nil {
@@ -341,7 +341,7 @@ func TestReloadFromDiskLockedSwapAndFailure(t *testing.T) {
 	}
 	// Token lock identity survives reload: a waiter on LockTokens
 	// stays blocked across a reload until the holder releases.
-	if err := os.WriteFile(path, []byte(`{"secret_key":"k2-secret-0123456789abcdef01234","token_encryption_key":"t2","root_folder_id":"root-b"}`), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"secret_key":"k2-secret-0123456789abcdef012345","token_encryption_key":"t2","root_folder_id":"root-b"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	unlock := cfg.LockTokens()
@@ -368,7 +368,7 @@ func TestReloadFromDiskLockedSwapAndFailure(t *testing.T) {
 }
 
 func TestSettingsVersionChanges(t *testing.T) {
-	path := writeConfig(t, `{"secret_key":"k","token_encryption_key":"t","root_folder_id":"root-a"}`)
+	path := writeConfig(t, `{"secret_key":"k-secret-0123456789abcdef0123456","token_encryption_key":"t","root_folder_id":"root-a"}`)
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatal(err)

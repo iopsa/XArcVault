@@ -323,7 +323,7 @@ func TestEnsureArchiveFolderEpochGuardFrontendWiring(t *testing.T) {
 // removeStorageAccount (round 22).
 func TestConnectGoogleDriveEpochGuardFrontendWiring(t *testing.T) {
 	js := readAppJS(t)
-	connect := jsFunctionSlice(t, js, "async function connectGoogleDrive(loginHint) {")
+	connect := jsFunctionSlice(t, js, "async function connectGoogleDriveOnce(loginHint) {")
 	wantAll23(t, "connectGoogleDrive", connect,
 		"const epoch = authEpoch;",
 		"let sessionExpired = false;",

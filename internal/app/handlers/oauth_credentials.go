@@ -10,8 +10,9 @@ import (
 // UpdateOAuthCredentials mirrors POST /api/admin/oauth/credentials: validates
 // the format and stores the three OAuth fields via config.ApplyOAuthCredentials.
 // An empty client_secret keeps the stored secret, matching the settings panel.
-// Changing OAuth credentials requires step-up proof (step_up_password /
-// step_up_totp body fields or X-Step-Up-* headers; see login.go).
+// Changing OAuth credentials requires BOTH step-up factors when
+// TOTP is enabled (step_up_password + step_up_totp body fields or
+// X-Step-Up-* headers; see login.go), like other credential fields.
 // Format validation runs before step-up so a malformed form does not
 // burn a TOTP code. The change is audit-logged by field name.
 func UpdateOAuthCredentials(cfg *config.Config) http.Handler {
@@ -56,7 +57,7 @@ func UpdateOAuthCredentials(cfg *config.Config) http.Handler {
 		if redirectURI != prev.RedirectURI {
 			changed = append(changed, "redirect_uri")
 		}
-		if !verifyStepUpLocked(cfg, w, r, body, true) {
+		if _, _, _, ok := verifyStepUpModeLocked(cfg, w, r, body, stepUpBoth, false); !ok {
 			return
 		}
 		if err := cfg.ApplyOAuthCredentialsLocked(clientID, clientSecret, redirectURI); err != nil {

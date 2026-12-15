@@ -11,10 +11,9 @@ import (
 )
 
 // round11ServiceAccountJSON is a service-account credential that
-// passes backup validation (usable-looking private key, valid
-// email) without needing a real RSA key.
+// passes backup validation (real RSA key, Google token_uri).
 func round11ServiceAccountJSON(email string) string {
-	return `{"type":"service_account","private_key":"-----BEGIN PRIVATE KEY-----\nZm9v\n-----END PRIVATE KEY-----\n","client_email":"` + email + `"}`
+	return testServiceAccountJSONFor(email)
 }
 
 // writeCredentialsFile writes a credentials-dir file, skipping the

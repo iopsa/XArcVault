@@ -370,7 +370,7 @@ func TestImportBackupRefusesRawCollapsingKeys(t *testing.T) {
 		},
 		"duplicate config secret_key": {
 			strings.Replace(valid, `"secret_key":`,
-				`"secret_key":"shadow-secret-key-0123456789abc","secret_key":`, 1),
+				`"secret_key":"shadow-secret-key-0123456789abcd","secret_key":`, 1),
 			`\"config\" object`,
 		},
 		"config surrogate key": {

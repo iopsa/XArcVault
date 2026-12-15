@@ -44,7 +44,7 @@ func testPool(t *testing.T) (*Pool, string) {
 	testPoolOnce.Do(func() {
 		dir := testDir
 		cfgPath := filepath.Join(dir, "oauth_config.json")
-		content := `{"secret_key":"test-secret","token_encryption_key":"test-token-key","root_folder_id":"abc"}`
+		content := `{"secret_key":"test-secret-key-0123456789abcdef","token_encryption_key":"test-token-key-0123456789abcdef0","root_folder_id":"abc"}`
 		if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}

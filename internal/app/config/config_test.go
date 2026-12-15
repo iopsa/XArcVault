@@ -12,7 +12,7 @@ func TestClientSecretEncryptedAtRest(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "oauth_config.json")
 	raw := map[string]interface{}{
-		"secret_key":           "test-secret-key",
+		"secret_key":           "test-secret-key-0123456789abcdef",
 		"token_encryption_key": "test-token-key",
 		"client_id":            "abc.apps.googleusercontent.com",
 		"client_secret":        "GOCSPX-plaintext",
@@ -136,10 +136,10 @@ func TestLoadUnwritableConfigFails(t *testing.T) {
 
 func TestLoadCorruptSessionVersionFails(t *testing.T) {
 	for name, content := range map[string]string{
-		"string garbage": `{"secret_key":"k","token_encryption_key":"t","session_version":"abc"}`,
-		"negative":       `{"secret_key":"k","token_encryption_key":"t","session_version":-1}`,
-		"bool":           `{"secret_key":"k","token_encryption_key":"t","session_version":true}`,
-		"above bound":    `{"secret_key":"k","token_encryption_key":"t","session_version":2147483648}`,
+		"string garbage": `{"secret_key":"k-secret-0123456789abcdef0123456","token_encryption_key":"t","session_version":"abc"}`,
+		"negative":       `{"secret_key":"k-secret-0123456789abcdef0123456","token_encryption_key":"t","session_version":-1}`,
+		"bool":           `{"secret_key":"k-secret-0123456789abcdef0123456","token_encryption_key":"t","session_version":true}`,
+		"above bound":    `{"secret_key":"k-secret-0123456789abcdef0123456","token_encryption_key":"t","session_version":2147483648}`,
 	} {
 		path := writeConfig(t, content)
 		if _, err := Load(path); err == nil {
@@ -148,7 +148,7 @@ func TestLoadCorruptSessionVersionFails(t *testing.T) {
 	}
 	// A legacy fractional session_version is migrated (rounded) with a
 	// warning, not fatal.
-	path := writeConfig(t, `{"secret_key":"k","token_encryption_key":"t","session_version":1.5}`)
+	path := writeConfig(t, `{"secret_key":"k-secret-0123456789abcdef0123456","token_encryption_key":"t","session_version":1.5}`)
 	cfgF, err := Load(path)
 	if err != nil {
 		t.Fatalf("fractional session_version: %v", err)
@@ -156,7 +156,7 @@ func TestLoadCorruptSessionVersionFails(t *testing.T) {
 	if cfgF.SessionVersion() != 2 || len(cfgF.Warnings()) == 0 {
 		t.Fatalf("fractional sv migrated to %d warnings=%v, want 2 with warning", cfgF.SessionVersion(), cfgF.Warnings())
 	}
-	path = writeConfig(t, `{"secret_key":"k","token_encryption_key":"t","session_version":3}`)
+	path = writeConfig(t, `{"secret_key":"k-secret-0123456789abcdef0123456","token_encryption_key":"t","session_version":3}`)
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
@@ -167,7 +167,7 @@ func TestLoadCorruptSessionVersionFails(t *testing.T) {
 }
 
 func TestConsumeTOTPCounterReplay(t *testing.T) {
-	path := writeConfig(t, `{"secret_key":"k","token_encryption_key":"t"}`)
+	path := writeConfig(t, `{"secret_key":"k-secret-0123456789abcdef0123456","token_encryption_key":"t"}`)
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
@@ -227,7 +227,7 @@ func TestLoadStrictDoesNotMint(t *testing.T) {
 func TestEnvPrecedenceAndNonPersistence(t *testing.T) {
 	t.Setenv("ADMIN_DOMAIN_ONLY", "true")
 	t.Setenv("TOKEN_ENCRYPTION_KEY", "env-token-key-0123456789abcdef00")
-	path := writeConfig(t, `{"secret_key":"file-secret","admin_domain_only":false}`)
+	path := writeConfig(t, `{"secret_key":"file-secret-key-0123456789abcdef0","admin_domain_only":false}`)
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
@@ -261,7 +261,7 @@ func TestEnvPrecedenceAndNonPersistence(t *testing.T) {
 
 func TestLoadTypeConfusedAndUnknownKeys(t *testing.T) {
 	for name, content := range map[string]string{
-		"admin_domain object": `{"secret_key":"k","token_encryption_key":"t","admin_domain_only":{}}`,
+		"admin_domain object": `{"secret_key":"k-secret-0123456789abcdef0123456","token_encryption_key":"t","admin_domain_only":{}}`,
 		"top level array":     `[]`,
 		"top level null":      `null`,
 	} {
@@ -271,7 +271,7 @@ func TestLoadTypeConfusedAndUnknownKeys(t *testing.T) {
 		}
 	}
 	// Unknown keys with big integers round-trip exactly (UseNumber).
-	path := writeConfig(t, `{"secret_key":"k","token_encryption_key":"t","public_share":9007199254740993}`)
+	path := writeConfig(t, `{"secret_key":"k-secret-0123456789abcdef0123456","token_encryption_key":"t","public_share":9007199254740993}`)
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
@@ -291,7 +291,7 @@ func TestLoadTypeConfusedAndUnknownKeys(t *testing.T) {
 }
 
 func TestClientSecretEncPrefixPlaintextRoundTrip(t *testing.T) {
-	path := writeConfig(t, `{"secret_key":"k","token_encryption_key":"t"}`)
+	path := writeConfig(t, `{"secret_key":"k-secret-0123456789abcdef0123456","token_encryption_key":"t"}`)
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
@@ -318,7 +318,7 @@ func TestClientSecretEncPrefixPlaintextRoundTrip(t *testing.T) {
 }
 
 func TestApplySettingsCASAndTOTPAtomic(t *testing.T) {
-	path := writeConfig(t, `{"secret_key":"k","token_encryption_key":"t","admin_username":"admin"}`)
+	path := writeConfig(t, `{"secret_key":"k-secret-0123456789abcdef0123456","token_encryption_key":"t","admin_username":"admin"}`)
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatal(err)

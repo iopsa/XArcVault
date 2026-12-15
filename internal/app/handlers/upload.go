@@ -114,6 +114,115 @@ func roundedReservationNeed(staged, limit int64, declared bool) int64 {
 	return rounded
 }
 
+// diskFreeBytesFn is diskFreeBytes, indirected so tests can
+// simulate a nearly-full staging disk.
+var diskFreeBytesFn = diskFreeBytes
+
+// --- local staging disk accounting ---
+//
+// A bare statfs check per upload overcommits the staging disk:
+// parallel uploads all observe the same free bytes, all pass, and
+// fill the disk together mid-staging. diskStagingReservation makes
+// the check a promise instead. Each in-flight upload registers how
+// many staging bytes it has promised to write (promised: the
+// declared length up front, grown chunk by chunk for chunked
+// uploads) and how many it has actually staged (staged, advanced
+// from the previous ensure target). Growing a promise requires
+// free bytes for the growth PLUS every other upload's
+// promised-but-not-yet-staged bytes, checked and recorded under
+// one mutex so the check-and-promise step is atomic. Bytes already
+// staged are reflected in statfs itself and are not double-counted.
+type diskStagingReservation struct {
+	dir        string
+	promised   int64 // bytes this upload may stage in total
+	staged     int64 // bytes known written (previous ensure target)
+	lastTarget int64 // most recent ensure target, staged by next call
+}
+
+var (
+	diskStagingMu   sync.Mutex
+	diskStagingLive = map[*diskStagingReservation]struct{}{}
+)
+
+func newDiskStagingReservation(dir string) *diskStagingReservation {
+	d := &diskStagingReservation{dir: dir}
+	diskStagingMu.Lock()
+	diskStagingLive[d] = struct{}{}
+	diskStagingMu.Unlock()
+	return d
+}
+
+// release drops the promise. Idempotent; called when the handler
+// returns and the staged file has been removed.
+func (d *diskStagingReservation) release() {
+	diskStagingMu.Lock()
+	delete(diskStagingLive, d)
+	diskStagingMu.Unlock()
+}
+
+// othersUnwrittenLocked sums other live uploads' promised-but-not-
+// yet-staged bytes on the same staging directory. Caller holds
+// diskStagingMu.
+func (d *diskStagingReservation) othersUnwrittenLocked() int64 {
+	var total int64
+	for other := range diskStagingLive {
+		if other == d || other.dir != d.dir {
+			continue
+		}
+		if unwritten := other.promised - other.staged; unwritten > 0 {
+			total = middleware.SaturatingAdd(total, unwritten)
+		}
+	}
+	return total
+}
+
+// reserveInitial promises a declared Content-Length up front, so a
+// second declared upload is refused immediately instead of both
+// staging until the disk fills. No safety margin here: a file that
+// exactly fits the free space was accepted before and still is
+// (grow() applies the margin only to growth beyond the promise).
+func (d *diskStagingReservation) reserveInitial(declared int64) error {
+	diskStagingMu.Lock()
+	defer diskStagingMu.Unlock()
+	avail, err := diskFreeBytesFn(d.dir)
+	if err != nil {
+		return err
+	}
+	need := middleware.SaturatingAdd(declared, d.othersUnwrittenLocked())
+	if avail < need {
+		return errDiskFull
+	}
+	d.promised = declared
+	return nil
+}
+
+// grow extends the promise to target staged bytes, failing with
+// errDiskFull when free space cannot cover the growth plus other
+// uploads' unwritten promises and the safety margin. A target
+// within the existing promise (declared upload staging as
+// announced) needs no new check, only bookkeeping.
+func (d *diskStagingReservation) grow(target int64) error {
+	diskStagingMu.Lock()
+	defer diskStagingMu.Unlock()
+	if d.lastTarget > d.staged {
+		d.staged = d.lastTarget // previous chunk is on disk by now
+	}
+	if target > d.promised {
+		avail, err := diskFreeBytesFn(d.dir)
+		if err != nil {
+			return err
+		}
+		need := middleware.SaturatingAdd(target-d.promised, d.othersUnwrittenLocked())
+		need = middleware.SaturatingAdd(need, diskSafetyMargin)
+		if avail < need {
+			return errDiskFull
+		}
+		d.promised = target
+	}
+	d.lastTarget = target
+	return nil
+}
+
 // Upload mirrors POST /api/upload: receive one multipart
 // file, verify the target folder, buffer it into a 0600 temp file, then send
 // a resumable upload to the pooled account with the most free (capped) bytes.
@@ -201,20 +310,33 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 		declaredBytes := r.ContentLength // -1 when chunked/unknown
 		perFileLimit := cfg.MaxUploadBytes()
 
-		// Disk check always, before receiving the body.
+		// Disk check always, before receiving the body. The check is
+		// a reservation, not a bare statfs snapshot: concurrent
+		// uploads each seeing the same free bytes would all pass
+		// and then fill the disk together mid-staging. A declared
+		// length is promised up front; chunked uploads grow their
+		// promise in ensure() below. Released when the handler
+		// returns (the staged file is gone by then).
 		if err := os.MkdirAll(cfg.UploadTmpDir(), 0o700); err != nil {
 			log.Printf("[Upload] staging dir unavailable: %v", err)
 			fail(http.StatusInternalServerError, "Upload staging is unavailable.")
 			return
 		}
-		avail, derr := diskFreeBytes(cfg.UploadTmpDir())
-		if derr != nil {
+		diskRes := newDiskStagingReservation(cfg.UploadTmpDir())
+		defer diskRes.release()
+		if declaredBytes > 0 {
+			if err := diskRes.reserveInitial(declaredBytes); err != nil {
+				if errors.Is(err, errDiskFull) {
+					fail(http.StatusInsufficientStorage, "Not enough local disk space to stage this upload.")
+				} else {
+					log.Printf("[Upload] disk check failed: %v", err)
+					fail(http.StatusInternalServerError, "Upload staging is unavailable.")
+				}
+				return
+			}
+		} else if _, derr := diskFreeBytesFn(cfg.UploadTmpDir()); derr != nil {
 			log.Printf("[Upload] disk check failed: %v", derr)
 			fail(http.StatusInternalServerError, "Upload staging is unavailable.")
-			return
-		}
-		if declaredBytes > 0 && declaredBytes > avail {
-			fail(http.StatusInsufficientStorage, "Not enough local disk space to stage this upload.")
 			return
 		}
 		if perFileLimit > 0 && declaredBytes > middleware.SaturatingAdd(perFileLimit, multipartOverheadAllowance) {
@@ -282,22 +404,18 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 		// ensure grows the reservation (and re-checks disk) ahead of the
 		// staged bytes. Called by the staging sink before each write.
-		var lastDiskTarget int64
 		ensure := func(targetBytes int64) error {
 			if targetBytes > limitFor(target.free) {
 				return errExceeded
 			}
-			// Disk: always re-checked as staging grows.
-			if targetBytes > lastDiskTarget {
-				availNow, err := diskFreeBytes(cfg.UploadTmpDir())
-				if err != nil {
+			// Disk: the promise grows under the shared staging
+			// accounting, so parallel uploads cannot overcommit
+			// the same free bytes (see diskStagingReservation).
+			if err := diskRes.grow(targetBytes); err != nil {
+				if !errors.Is(err, errDiskFull) {
 					log.Printf("[Upload] disk check failed: %v", err)
-					return errDiskFull
 				}
-				if availNow < (targetBytes-lastDiskTarget)+diskSafetyMargin {
-					return errDiskFull
-				}
-				lastDiskTarget = targetBytes
+				return errDiskFull
 			}
 			rounded := roundedReservationNeed(targetBytes, limitFor(target.free), declaredBytes > 0)
 			if rounded > target.reservation.Bytes() {

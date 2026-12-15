@@ -55,13 +55,14 @@ func TestImportInstallsSessionVersionInConfig(t *testing.T) {
 }
 
 // Import of the same TOTP secret keeps max(current, backup) counter.
+// Both step-up factors are required, and the consumed step-up code's
+// counter is part of "current": it must not replay after the import.
 func TestImportTOTPCounterMaxSameSecret(t *testing.T) {
+	resetAuthLimitersForTest()
 	cfg := strongTestConfig(t)
 	pool := drive.NewPool(cfg)
-	secret := "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
-	if _, err := cfg.EnableTOTP(secret, 100); err != nil {
-		t.Fatal(err)
-	}
+	secret := enableTOTPForTest(t, cfg)
+	_, counterBefore := cfg.TOTPState()
 	aead, err := crypto.NewSecretAEAD("backup-token-key-0123456789abcdef")
 	if err != nil {
 		t.Fatal(err)
@@ -70,21 +71,31 @@ func TestImportTOTPCounterMaxSameSecret(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	backupCounter := counterBefore - 50
 	body := validBackupJSON(t, map[string]interface{}{
 		"totp_secret":       enc,
-		"totp_last_counter": 50,
+		"totp_last_counter": backupCounter,
 	}, "")
+	code, err := crypto.TOTPCode(secret, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := stepUpReq("POST", "/api/admin/backup", body)
+	req.Header.Set("X-Step-Up-Totp", code)
 	rec := httptest.NewRecorder()
-	ImportBackup(cfg, pool).ServeHTTP(rec, stepUpReq("POST", "/api/admin/backup", body))
+	ImportBackup(cfg, pool).ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("import: %d (%s)", rec.Code, rec.Body.String())
 	}
 	gotSecret, gotCounter := cfg.TOTPState()
-	if gotSecret != secret || gotCounter != 100 {
-		t.Fatalf("TOTP after import = (%q,%d), want same secret counter max(100,50)=100", gotSecret, gotCounter)
+	// The step-up code consumed counterBefore+1; the imported
+	// counter is max(consumed, backup), never the backup's older one.
+	if gotSecret != secret || gotCounter < counterBefore+1 {
+		t.Fatalf("TOTP after import = (%q,%d), want same secret counter >= %d (max of consumed step-up and backup %d)",
+			gotSecret, gotCounter, counterBefore+1, backupCounter)
 	}
 	data, _ := os.ReadFile(cfg.ConfigPath())
-	if !strings.Contains(string(data), `"totp_last_counter": 100`) {
+	if !strings.Contains(string(data), fmt.Sprintf(`"totp_last_counter": %d`, gotCounter)) {
 		t.Fatalf("config file counter not max-installed: %s", data)
 	}
 }

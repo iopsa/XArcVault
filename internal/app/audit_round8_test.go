@@ -106,9 +106,9 @@ func TestStepUpB64AndBackupWarningsFrontendWiring(t *testing.T) {
 		"Array.isArray(data.warnings)",
 		// Round 9: warnings render as a toast list (items), not a
 		// single joined blob that could overflow the viewport.
-		"{ items: importWarnings, persist: longWarnings }",
+		"{ items: warnings, persist: longWarnings }",
 		`"Backup import warning"`,
-		`"Backup import warnings ("`,
+		`title + "s (" + warnings.length + ")"`,
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("app.js missing %q", want)
@@ -123,8 +123,8 @@ func TestStepUpB64AndBackupWarningsFrontendWiring(t *testing.T) {
 	// error: the warnings toast sits between the success toast and
 	// the directory reload in handleBackupImport.
 	success := strings.Index(js, `toast(data.message || "Backup restored. Sign in again.");`)
-	warnings := strings.Index(js, "Array.isArray(data.warnings)")
-	if success == -1 || warnings == -1 || warnings < success {
+	warnings := strings.Index(js[success:], "showBackupWarningsToast(\"Backup import warning\"")
+	if success == -1 || warnings == -1 {
 		t.Error("backup import warnings are not shown after the success toast")
 	}
 }

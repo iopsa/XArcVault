@@ -97,7 +97,9 @@ func TestParentNavigationEntryMatchFrontendWiring(t *testing.T) {
 		"state.folderHistory.length > 0",
 		"(state.currentFolderId || null) === navigationFolderId()",
 		"history.back();",
-		"else if (folderHistory.length > 0) { const prev = folderHistory.pop(); loadDirectory(prev.id); }",
+		"if (folderHistory.length > 0) {",
+		"const prev = folderHistory.pop();",
+		"loadDirectory(prev.id);",
 	)
 	// The unconditional back() is gone: it is gated on the
 	// entry-match comparison, which precedes it.

@@ -55,7 +55,11 @@ Every page requires the admin login; there is no public or viewer mode.
 
 ## Requirements
 
-- A Linux VPS (Debian 12+ or Ubuntu 22.04+, 512 MB RAM is enough)
+- A Linux VPS (Debian 12+ or Ubuntu 22.04+, 512 MB RAM is enough), or
+  macOS (Apple silicon) for local use. **Windows is not supported**:
+  there are no Windows release builds, and Windows support was
+  explicitly dropped — run XArchive on Linux (a VPS, Docker, or WSL2
+  with a Linux filesystem) instead
 - Go 1.26+ to build from source
 - A Google account with a Drive folder to use as the archive root
   (a regular folder or a Shared Drive)
@@ -82,14 +86,47 @@ get `403`. Cross-origin (credentialed CORS) trust is stricter — see the
 trust model under Security. `APP_DOMAIN` should be a bare domain
 (`example.com`); a pasted scheme/port/path is normalised away.
 
-To run it as a service, copy `deploy/xarchive.service` to
-`/etc/systemd/system/`, adjust the domain and paths to your installation,
-create the dedicated user, then enable it:
+### Release tarball install (systemd)
+
+Release tarballs (`xarchive-<version>-linux-amd64.tar.gz`,
+`...-linux-arm64.tar.gz`, `...-darwin-arm64.tar.gz`; no Windows
+builds) are self-contained: the binary, `static/`, the systemd unit
+under `deploy/`, the build scripts under `scripts/`, and the docs.
+Verify the download against the release `SHA256SUMS`, then install
+the binary and `static/` to `/opt/xarchive`, create the dedicated
+user and the state directory, and enable the unit:
 
 ```bash
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf xarchive-<version>-linux-amd64.tar.gz
 sudo useradd --system --home /opt/xarchive --shell /usr/sbin/nologin xarchive
+sudo install -d -o root -g root -m 0755 /opt/xarchive
+sudo install -o root -g root -m 0755 xarchive /opt/xarchive/xarchive
+sudo cp -r static /opt/xarchive/static
+sudo chown -R root:root /opt/xarchive
+sudo chmod -R a+rX /opt/xarchive
+sudo install -d -o xarchive -g xarchive -m 0700 /var/lib/xarchive
+# Edit APP_DOMAIN (and PORT/BACKEND_URL/AUTH_URL if needed) in the
+# unit first, then install and enable it:
+sudo install -o root -g root -m 0644 deploy/xarchive.service /etc/systemd/system/xarchive.service
+sudo systemctl daemon-reload
 sudo systemctl enable --now xarchive
+sudo systemctl status xarchive   # must be active; journalctl -u xarchive on failure
 ```
+
+Then open the panel and set the admin password if this is a fresh
+install: stop the service, run
+`sudo -u xarchive CONFIG_PATH=/var/lib/xarchive/oauth_config.json /opt/xarchive/xarchive set-password`,
+and start it again. Upgrading from a tarball is the same install
+step over the old binary + `static/` (state in `/var/lib/xarchive`
+is untouched), followed by `sudo systemctl restart xarchive` —
+read [Upgrading](#upgrading) first when crossing a version with
+breaking changes.
+
+From a source checkout the same layout applies: build with
+`./scripts/build.sh`, copy the binary and `static/` to
+`/opt/xarchive` as above, and install `deploy/xarchive.service`
+the same way.
 
 The unit keeps `/opt/xarchive` (binary + `static/`) read-only for the
 service (`ProtectSystem=strict`); writable state (`oauth_config.json`,
@@ -165,6 +202,74 @@ docker run -d --name xarchive -p 127.0.0.1:3098:3098 \
   -e APP_DOMAIN=example.com -v xarchive-data:/data xarchive
 ```
 
+## Upgrading
+
+General rules: back up first (Settings → backup export, plus a copy
+of `oauth_config.json`, `oauth_tokens.json` and `credentials/` from
+the state directory), stop the service, replace the binary and
+`static/` together (never one without the other — the panel and API
+version-check each other through behaviour, not a handshake), then
+start and check `journalctl -u xarchive`. Downgrading across a
+breaking change below is not supported: restore the backup instead.
+
+### Upgrading to v1.4.0 (from v1.3.2 or earlier)
+
+v1.4.0 is a hardening release; the breaking/operator-visible
+changes accumulated through v1.3.2–v1.4.0 are:
+
+- **Backup strictness.** Backup import/export now refuse backups
+  and stored state that older versions accepted: legacy backups
+  without a `token_encryption_key` (or with a short key, plaintext
+  secrets, weak bcrypt hashes, or token records without Drive
+  scope) are rejected; duplicate/case-variant secret keys inside
+  the config, token records or service-account credentials are
+  refused instead of being installed verbatim; a service account
+  whose `client_email` is padded/uppercase or overlong, an invalid
+  token-store key, or a non-Google `client_id` makes export refuse
+  with a message naming the stored file to fix. Fix the named
+  value and export again — do not hand-edit a backup to bypass the
+  checks. Trial loads mint no keys, and import keeps the session
+  version at `max(current, backup)+1`, so sessions revoked before
+  the backup stay revoked after a restore.
+- **Step-up re-authentication.** Sensitive actions — password or
+  OAuth credential changes, backup export/import, TOTP
+  enroll/disable, account deletion, session revocation — require a
+  fresh password and/or TOTP proof beyond the session cookie
+  (`403 step_up_required`; the panel prompts and retries). API
+  clients must send `step_up_password` / `step_up_totp` in the JSON
+  body, or the `X-Step-Up-Password-B64` / `X-Step-Up-Totp` headers
+  for bodyless requests. A stolen session alone can no longer
+  perform these actions, and repeated wrong proofs are
+  rate-limited.
+- **Host-only session cookie.** The session (and OAuth) cookies
+  carry no `Domain` attribute: a cookie set by one host is not
+  sent to another. If `BACKEND_URL` and `AUTH_URL` point at
+  different hosts, uploads/API calls will answer `401` — keep both
+  on the same host or leave both empty for single-origin use.
+  Credentialed CORS is likewise exact-origin only (apex,
+  `api.<APP_DOMAIN>`, the configured backend/auth origins, loopback
+  at `PORT`); sibling subdomains and other localhost ports are no
+  longer trusted, and proxy headers (`X-Forwarded-For`/`-Proto`)
+  are honoured only from a loopback peer.
+- **systemd state directory.** The unit runs with
+  `ProtectSystem=strict`: `/opt/xarchive` (binary + `static/`) is
+  read-only for the service and all writable state
+  (`oauth_config.json`, `oauth_tokens.json`, `credentials/`) lives
+  in `/var/lib/xarchive` (`StateDirectory=xarchive`, mode `0700`,
+  the only `ReadWritePaths` entry). Installs that kept state in
+  `/opt/xarchive` must move it by hand before enabling the new
+  unit — see the migration steps in
+  [Quick start](#quick-start); starting against a half-moved state
+  directory mints fresh secret keys and orphans every stored
+  token. The unit also no longer sets `ADMIN_DOMAIN_ONLY=0` (it
+  silently overrode the Settings checkbox): if that checkbox was
+  ticked while the old unit masked it, a stored
+  `admin_domain_only: true` takes effect on the next start and
+  loopback access stops working — check it before restarting.
+- **No Windows builds.** Release tarballs are linux/amd64,
+  linux/arm64 and darwin/arm64 only; Windows support is dropped
+  (see [Requirements](#requirements)).
+
 ## Configuration
 
 `oauth_config.json` holds the runtime configuration. Most fields can also
@@ -182,18 +287,44 @@ be edited later from the Settings panel.
 
 Do not fill in `admin_password_hash` by hand; use `./xarchive set-password`.
 
-Useful environment variables: `PORT`, `BIND_ADDR`, `APP_DOMAIN`,
-`ADMIN_DOMAIN_ONLY`, `BASE_DIR`, `CONFIG_PATH`, `CREDENTIALS_DIR`,
-`UPLOAD_TMP_DIR`, `MAX_UPLOAD_BYTES`, `ACCOUNT_STORAGE_CAP_BYTES`,
-`TOKEN_ENCRYPTION_KEY`, `XARCHIVE_DEBUG`. `BACKEND_URL` / `AUTH_URL`
-(also editable in Settings) name the exact origins used for
-upload/download and login/API; leave both empty for single-origin use.
-If you set them, keep them on the **same host**: the session cookie is
-host-only, so a cookie set by the auth host is not sent to a different
-backend host. Settings overridden by an environment variable
-(`BACKEND_URL`, `AUTH_URL`, `ADMIN_DOMAIN_ONLY`,
-`ACCOUNT_STORAGE_CAP_BYTES`) are shown disabled and labelled in the
-panel; unset the variable and restart to edit them there.
+### Environment variables
+
+Every variable the server reads, with its default when unset (a
+whitespace-only value counts as unset; invalid values abort startup
+with an error naming the variable). Settings overridden by an
+environment variable (`BACKEND_URL`, `AUTH_URL`,
+`ADMIN_DOMAIN_ONLY`, `ACCOUNT_STORAGE_CAP_BYTES`) are shown
+disabled and labelled in the panel; unset the variable and restart
+to edit them there. The Docker image presets `BASE_DIR=/app`,
+`CONFIG_PATH=/data/oauth_config.json`,
+`CREDENTIALS_DIR=/data/credentials`, `BIND_ADDR=0.0.0.0` and
+`PORT=3098`; the systemd unit presets `PORT=3098`,
+`APP_DOMAIN=example.com` (edit this), `BASE_DIR=/opt/xarchive`,
+`CONFIG_PATH=/var/lib/xarchive/oauth_config.json` and
+`CREDENTIALS_DIR=/var/lib/xarchive/credentials`.
+
+| Variable | Default | Description |
+|---|---|---|
+| `PORT` | `3098` | Listen port (1–65535) |
+| `BIND_ADDR` | `127.0.0.1` | Listen address (IP, IPv6 with optional `%zone`, or hostname); loopback by default — put a reverse proxy in front for remote access |
+| `APP_DOMAIN` | `example.com` | Parent domain; the apex or any subdomain may serve the panel same-origin, other hosts get `403`. A pasted scheme/port/path is normalised away |
+| `ADMIN_DOMAIN_ONLY` | unset (config/panel decide, default off) | `true`/`1` blocks loopback panel access; when set it overrides and locks the Settings checkbox |
+| `BASE_DIR` | Directory of the binary if `static/` sits beside it, else the working directory | Install directory holding `static/` |
+| `CONFIG_PATH` | `oauth_config.json` (working directory) | Path to the config file |
+| `CREDENTIALS_DIR` | `$BASE_DIR/credentials` | Directory holding service-account JSON files |
+| `UPLOAD_TMP_DIR` | `/tmp` | Local staging directory for uploads in flight |
+| `MAX_UPLOAD_BYTES` | `17179869184` (16 GiB) | Per-file upload limit; must be a positive integer |
+| `ACCOUNT_STORAGE_CAP_BYTES` | `13958643712` (13 GiB) | Per-account storage cap for upload routing; `0` = unlimited (real Google quota). Overrides the config value |
+| `BACKEND_URL` | empty (page origin) | Exact origin for upload/download; also editable in Settings |
+| `AUTH_URL` | empty (page origin) | Exact origin for login/API; also editable in Settings |
+| `TOKEN_ENCRYPTION_KEY` | unset (generated into the config on first run) | Encrypts stored OAuth tokens/client secret; use at least 32 characters (backups require it). Changing it makes stored tokens undecryptable |
+| `XARCHIVE_DEBUG` | unset (off) | `1` logs login attempt diagnostics (username, password length, match result — never the password) |
+
+`BACKEND_URL` / `AUTH_URL` name the exact origins used for
+upload/download and login/API; leave both empty for single-origin
+use. If you set them, keep them on the **same host**: the session
+cookie is host-only, so a cookie set by the auth host is not sent
+to a different backend host.
 
 ## Google OAuth setup
 
@@ -236,7 +367,7 @@ accounts you control.
 | `./xarchive --version` | Print the version |
 | `go build -o xarchive .` | Build from source |
 | `./scripts/build.sh` | Production build (static, stripped) |
-| `./scripts/build-release.sh` | Release binaries for linux/amd64, linux/arm64, darwin/arm64 into `dist/` with `SHA256SUMS` |
+| `./scripts/build-release.sh` | Release tarballs (binary + `static/` + `deploy/` + `scripts/` + docs) for linux/amd64, linux/arm64, darwin/arm64 into `dist/` with `SHA256SUMS`; no Windows builds |
 
 ## Security
 

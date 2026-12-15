@@ -1,7 +1,11 @@
 package handlers
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +21,35 @@ import (
 )
 
 const testAdminPassword = "correct-horse-battery"
+
+// testSAPrivateKeyPEM is a real 2048-bit RSA key generated once
+// for service-account fixtures: backup validation parses the PEM
+// and requires a genuine RSA key, so fake "MIIB" bodies no longer
+// pass. It is a throwaway test key, never a real credential.
+var testSAPrivateKeyPEM = func() string {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		panic(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		panic(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+}()
+
+// testServiceAccountJSONFor builds a service-account credential
+// that passes backup validation (real RSA key, Google token_uri).
+func testServiceAccountJSONFor(email string) string {
+	raw, _ := json.Marshal(map[string]string{
+		"type":         "service_account",
+		"project_id":   "p",
+		"private_key":  testSAPrivateKeyPEM,
+		"client_email": email,
+		"token_uri":    "https://oauth2.googleapis.com/token",
+	})
+	return string(raw)
+}
 
 // strongTestConfig builds a config whose keys/hash satisfy backup
 // validation (>=32-char keys, real bcrypt hash with a known password
@@ -235,7 +268,7 @@ func TestTOTPEnableDisableFlow(t *testing.T) {
 	cfg := strongTestConfig(t)
 
 	rec := httptest.NewRecorder()
-	TOTPSetup(cfg).ServeHTTP(rec, httptest.NewRequest("POST", "/api/admin/totp/setup", nil))
+	TOTPSetup(cfg).ServeHTTP(rec, stepUpReq("POST", "/api/admin/totp/setup", ""))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("setup: got %d (%s)", rec.Code, rec.Body.String())
 	}
