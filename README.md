@@ -10,7 +10,19 @@ vanilla HTML/CSS/JS frontend. No database, no build step for the frontend.
 
 Every page requires the admin login; there is no public or viewer mode.
 
-![XArchive admin panel](docs/screenshot.jpg)
+## Screenshots
+
+**Home**
+
+![XArchive home](docs/screenshot.jpg)
+
+**File manager** — search, preview, rename, move, delete with undo
+
+![XArchive file manager](docs/screenshot-files.jpg)
+
+**Storage pool** — per-account quota across the pooled Drives
+
+![XArchive storage pool](docs/screenshot-storage.jpg)
 
 ## Features
 
