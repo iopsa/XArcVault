@@ -156,7 +156,7 @@ accounts you control.
 | `./xarchive set-password` | Set the admin password (prompted, min. 8 characters) |
 | `go build -o xarchive .` | Build from source |
 | `./scripts/build.sh` | Production build (static, stripped) |
-| `./scripts/build-release.sh` | Release binaries for linux/amd64, linux/arm64, windows/amd64, darwin/arm64 into `dist/` with `SHA256SUMS` |
+| `./scripts/build-release.sh` | Release binaries for linux/amd64, linux/arm64, darwin/arm64 into `dist/` with `SHA256SUMS` |
 
 ## Security
 

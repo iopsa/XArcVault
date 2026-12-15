@@ -20,7 +20,7 @@
   Drive `thumbnailLink` is exposed as `thumbnail_url`.
 - **Pool total** summary (used/limit/free) above the storage cards.
 - `scripts/build-release.sh` cross-compiles release binaries
-  (linux/amd64, linux/arm64, windows/amd64, darwin/arm64) with `SHA256SUMS`.
+  (linux/amd64, linux/arm64, darwin/arm64) with `SHA256SUMS`.
 
 ### Changed
 - Audit log rotates at ~5 MB (`audit.log.1`, one generation kept) instead

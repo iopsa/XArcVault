@@ -13,7 +13,6 @@ mkdir -p "$DIST"
 TARGETS=(
   "linux/amd64"
   "linux/arm64"
-  "windows/amd64"
   "darwin/arm64"
 )
 
@@ -23,7 +22,6 @@ for target in "${TARGETS[@]}"; do
   name="xarchive-${VERSION}-${os}-${arch}"
   stage="$(mktemp -d)"
   bin="xarchive"
-  [ "$os" = "windows" ] && bin="xarchive.exe"
 
   echo "Building ${name}..."
   CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath \
@@ -34,11 +32,7 @@ for target in "${TARGETS[@]}"; do
   cp -r static "${stage}/static"
   cp README.md LICENSE CHANGELOG.md oauth_config.example.json "${stage}/"
 
-  if [ "$os" = "windows" ]; then
-    (cd "$stage" && zip -qr "${OLDPWD}/${DIST}/${name}.zip" .)
-  else
-    tar -czf "${DIST}/${name}.tar.gz" -C "$stage" .
-  fi
+  tar -czf "${DIST}/${name}.tar.gz" -C "$stage" .
   rm -rf "$stage"
 done
 
