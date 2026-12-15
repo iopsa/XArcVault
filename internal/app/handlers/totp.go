@@ -47,15 +47,22 @@ func TOTPSetup(cfg *config.Config) http.Handler {
 // the caller receives a fresh session cookie.
 func TOTPEnable(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if cfg.TOTPSecret() != "" {
-			writeErr(w, http.StatusConflict, "Two-factor authentication is already enabled.")
-			return
-		}
 		body, ok := parseTextBody(cfg, w, r)
 		if !ok {
 			return
 		}
-		if !verifyStepUp(cfg, w, r, body, false) {
+		// Hold the config write lock across step-up verification and
+		// enrollment: the password proof and the state it authorizes
+		// are one moment, so a concurrent password change / session
+		// revocation / backup import cannot slip between them and
+		// leave enrollment authorized by stale credentials.
+		unlockWrites := cfg.LockWrites()
+		defer unlockWrites()
+		if cfg.TOTPSecret() != "" {
+			writeErr(w, http.StatusConflict, "Two-factor authentication is already enabled.")
+			return
+		}
+		if !verifyStepUpLocked(cfg, w, r, body, false) {
 			return
 		}
 		secret := strings.TrimSpace(body["secret"])
@@ -69,7 +76,7 @@ func TOTPEnable(cfg *config.Config) http.Handler {
 			writeErr(w, http.StatusBadRequest, "The two-factor code does not match the secret.")
 			return
 		}
-		sv, err := cfg.EnableTOTP(secret, counter)
+		sv, err := cfg.EnableTOTPLocked(secret, counter)
 		if errors.Is(err, config.ErrTOTPAlreadyEnabled) {
 			writeErr(w, http.StatusConflict, "Two-factor authentication is already enabled.")
 			return
@@ -79,8 +86,13 @@ func TOTPEnable(cfg *config.Config) http.Handler {
 			return
 		}
 		auditLog(cfg, "totp_enabled", cfg.AdminUsername())
-		if token, err := crypto.SignAdmin(cfg.SecretKey(), 120*time.Minute, sv); err == nil {
-			setSessionCookie(cfg, w, r, token, 120*60)
+		// Sign inside the lock with the post-enrollment snapshot, so
+		// the reissued cookie's key/version pair is consistent even
+		// if enrollment rotated the secret at the version bound.
+		if snap := cfg.AuthSnapshot(); snap.SessionVersion == sv {
+			if token, err := crypto.SignAdmin(snap.SecretKey, 120*time.Minute, sv); err == nil {
+				setSessionCookie(cfg, w, r, token, 120*60)
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"ok": true, "totp_enabled": true, "sessions_revoked": true,
@@ -88,19 +100,26 @@ func TOTPEnable(cfg *config.Config) http.Handler {
 	})
 }
 
-// TOTPDisable handles POST /api/admin/totp/disable: requires step-up
-// proof (step_up_password / step_up_totp fields or X-Step-Up-*
-// headers; the legacy {password} / {code} fields are accepted as
-// aliases). Disabling bumps the session version in the same persist
-// and reissues the caller's session cookie.
+// TOTPDisable handles POST /api/admin/totp/disable: requires BOTH
+// step-up factors — the current password AND a fresh TOTP code
+// (step_up_password + step_up_totp fields or X-Step-Up-* headers; the
+// legacy {password} / {code} fields are accepted as aliases) — so
+// neither a stolen session nor a leaked password alone can strip
+// 2FA. Disabling bumps the session version in the same persist and
+// reissues the caller's session cookie.
 func TOTPDisable(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if cfg.TOTPSecret() == "" {
-			writeErr(w, http.StatusConflict, "Two-factor authentication is not enabled.")
-			return
-		}
 		body, ok := parseTextBody(cfg, w, r)
 		if !ok {
+			return
+		}
+		// As with enrollment: write lock across proof + apply, so
+		// both factors are checked against the exact credential
+		// generation that gets disabled.
+		unlockWrites := cfg.LockWrites()
+		defer unlockWrites()
+		if cfg.TOTPSecret() == "" {
+			writeErr(w, http.StatusConflict, "Two-factor authentication is not enabled.")
 			return
 		}
 		if body["step_up_password"] == "" && body["password"] != "" {
@@ -109,10 +128,10 @@ func TOTPDisable(cfg *config.Config) http.Handler {
 		if body["step_up_totp"] == "" && body["code"] != "" {
 			body["step_up_totp"] = body["code"]
 		}
-		if !verifyStepUp(cfg, w, r, body, true) {
+		if _, _, _, ok := verifyStepUpModeLocked(cfg, w, r, body, stepUpBoth, false); !ok {
 			return
 		}
-		sv, err := cfg.DisableTOTP()
+		sv, err := cfg.DisableTOTPLocked()
 		if errors.Is(err, config.ErrTOTPNotEnabled) {
 			writeErr(w, http.StatusConflict, "Two-factor authentication is not enabled.")
 			return
@@ -122,8 +141,10 @@ func TOTPDisable(cfg *config.Config) http.Handler {
 			return
 		}
 		auditLog(cfg, "totp_disabled", cfg.AdminUsername())
-		if token, err := crypto.SignAdmin(cfg.SecretKey(), 120*time.Minute, sv); err == nil {
-			setSessionCookie(cfg, w, r, token, 120*60)
+		if snap := cfg.AuthSnapshot(); snap.SessionVersion == sv {
+			if token, err := crypto.SignAdmin(snap.SecretKey, 120*time.Minute, sv); err == nil {
+				setSessionCookie(cfg, w, r, token, 120*60)
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"ok": true, "totp_enabled": false, "sessions_revoked": true,

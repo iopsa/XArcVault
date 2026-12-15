@@ -3,18 +3,56 @@ package config
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
+	"math"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
+	"unicode"
 
 	"xarchive/internal/app/crypto"
 )
+
+// MaxSessionVersion bounds session_version. Values above 2^31 are
+// rejected by the loader and by backup import alike, so a config or
+// backup can never install a version the next startup refuses (which
+// would brick the install). Bumping past the bound rotates secret_key
+// and restarts the version at 1 instead of wrapping.
+const MaxSessionVersion = 1<<31 - 1
+
+// MaxUploadBytesLimit is the effective ceiling for MAX_UPLOAD_BYTES.
+// A larger configured value is clamped to it rather than rejected:
+// it is already effectively unlimited (no disk or Drive quota comes
+// near it), and the headroom below math.MaxInt64 keeps every
+// downstream addition safe — the router's multipart-slack body cap
+// (+1 MiB), the upload handler's declared-size check (+64 KiB) and
+// the staging sink's chunk arithmetic can never overflow into a
+// negative limit that would reject every declared upload or
+// silently drop the body cap.
+const MaxUploadBytesLimit = math.MaxInt64 - (1 << 20)
+
+// clampMaxUploadBytes bounds a configured upload limit to
+// MaxUploadBytesLimit (see above).
+func clampMaxUploadBytes(n int64) int64 {
+	if n > MaxUploadBytesLimit {
+		return MaxUploadBytesLimit
+	}
+	return n
+}
 
 // Config holds the entire runtime configuration, mirroring the original Node version state.
 // Fields mutable through the admin settings panel are guarded by mu.
@@ -24,14 +62,37 @@ type Config struct {
 	// TOTP, session bumps, backup import) so a concurrent write cannot
 	// interleave between the file write and the in-memory swap. Every
 	// public mutator takes writeMu before mu; LockWrites exposes it to
-	// the backup import/export handlers, which must hold it across
-	// config+token file replacement. The *Locked variants assume the
-	// caller already holds it.
+	// handlers that must hold it across a whole verify-and-apply
+	// sequence (backup import/export, step-up-bound TOTP/OAuth-
+	// credential/account-delete changes, connect callback). The
+	// *Locked variants assume the caller already holds it.
 	writeMu *sync.Mutex
+	// tokenMu serializes oauth_tokens.json mutations against backup
+	// export/import. It lives on Config (shared by the drive pool and
+	// the handlers) so every token writer — connect, delete, refresh
+	// rotation, plaintext migration, backup replace — excludes the
+	// others. Lock order: writeMu before tokenMu.
+	tokenMu *sync.Mutex
 	// strictTrial marks a LoadStrict trial config (backup import):
 	// environment secret overrides are ignored so the file's own keys
 	// are what get validated, and nothing is minted or written.
 	strictTrial bool
+	// recovery marks a LoadRecovery config (set-password): undecryptable
+	// stored secrets are reported and preserved, never fatal, and no
+	// keys are minted behind the operator's back.
+	recovery bool
+	// warnings collects tolerant-migration warnings from the last load.
+	warnings []string
+	// fileTokenKey is the token_encryption_key as stored in the file,
+	// before any TOKEN_ENCRYPTION_KEY override.
+	fileTokenKey string
+	// clientSecretUndecryptable / totpSecretUndecryptable (recovery
+	// only): the stored ciphertext could not be opened; persistLocked
+	// preserves it verbatim instead of overwriting it with "".
+	clientSecretUndecryptable bool
+	totpSecretUndecryptable   bool
+	// revokedJTIs is the per-token logout denylist: jti -> exp (unix).
+	revokedJTIs map[string]int64
 	// Env-override tracking: values sourced from the environment win
 	// over the file at runtime but are never persisted back into it
 	// (an env secret must not leak into oauth_config.json or backups).
@@ -40,6 +101,31 @@ type Config struct {
 	envBackendURL      bool
 	envAuthURL         bool
 	envCap             bool
+	// Load-captured env override values. Re-applying env overrides
+	// after a settings save uses these, never a fresh os.Getenv:
+	// the values were validated/parsed once at load (parseBoolStrict
+	// spellings like "enabled", whitespace-trimmed numbers), and a
+	// later process-env change must not silently change the
+	// effective settings the operator started with.
+	envAdminDomainOnlyValue bool
+	envBackendURLValue      string
+	envAuthURLValue         string
+	envCapValue             int64
+	// fileHash/fileExists fingerprint oauth_config.json as last
+	// loaded or persisted by this process. persistLocked refuses to
+	// overwrite a file that changed on disk behind our back
+	// (manual edit, another tool) instead of silently clobbering
+	// it with in-memory state; backup import/reload refresh the
+	// fingerprint through loadConfigFile. Guarded by mu (load and
+	// ensureSecrets run before the Config is shared).
+	fileHash   string
+	fileExists bool
+	// fileCanonical is the canonical JSON of the file as last
+	// loaded/persisted: a formatting-only external rewrite (same
+	// JSON value, different bytes) is recognised and accepted at
+	// the next persist instead of bricking every write — including
+	// the TOTP replay-counter persist — until a restart.
+	fileCanonical string
 
 	secretKey              string
 	tokenKey               string
@@ -78,11 +164,64 @@ func defaultString(s, def string) string {
 	return s
 }
 
+// envPath reads a path-valued environment variable (BASE_DIR,
+// CREDENTIALS_DIR, UPLOAD_TMP_DIR; CONFIG_PATH is read the same way
+// in server.go): surrounding whitespace and U+FEFF are trimmed
+// (TrimIdentifier) and a whitespace/FEFF-only value counts as
+// unset, matching every other non-secret env override. A unit
+// file or compose env carrying `BASE_DIR=' /srv '` (or a stray
+// blank/BOM) must not point the server at a directory whose name
+// literally starts with a space or U+FEFF.
+func envPath(name string) string {
+	return TrimIdentifier(os.Getenv(name))
+}
+
+// TrimIdentifier trims a non-secret identifier field (admin
+// username, client_id, root_folder_id, primary_download_account,
+// account email, URL) the way the panel's JavaScript .trim()
+// does: Go's TrimSpace plus U+FEFF (BOM / zero-width no-break
+// space), which JS strips but Go's unicode.IsSpace does not
+// include. Without this a stored "\uFEFFboss" username or
+// FEFF-padded root/client_id loaded, imported and exported
+// as-is yet could never be typed back through the UI (the
+// login/settings forms trim the typed value), so it never
+// matched. The two trims repeat so mixed padding
+// ("\uFEFF boss \uFEFF") clears fully. Internal FEFF is NOT
+// removed here — the field validators reject it. Secrets are
+// never passed through this: whitespace there is part of the
+// value.
+func TrimIdentifier(s string) string {
+	for {
+		trimmed := strings.Trim(strings.TrimSpace(s), "\uFEFF")
+		if trimmed == s {
+			return s
+		}
+		s = trimmed
+	}
+}
+
+// ValidGoogleClientID is the one client_id shape check shared
+// by settings, the setup wizard, backup config and token
+// records: a Google OAuth client ID ending in
+// .apps.googleusercontent.com, at most 512 chars, with no
+// internal whitespace or U+FEFF (callers TrimIdentifier first,
+// so anything left inside is part of the value and can never
+// match a real Google client ID). Empty is not valid here —
+// paths that allow clearing check for "" separately.
+func ValidGoogleClientID(id string) bool {
+	if id == "" || len(id) > 512 || !strings.HasSuffix(id, ".apps.googleusercontent.com") {
+		return false
+	}
+	return strings.IndexFunc(id, func(r rune) bool {
+		return r == '\uFEFF' || unicode.IsSpace(r)
+	}) == -1
+}
+
 // normalizeAppDomain canonicalizes APP_DOMAIN (scheme/port/path/case/
 // trailing dot stripped) so every consumer sees the same host. Mirrors
 // middleware.NormalizeAppDomain; duplicated to avoid an import cycle.
 func normalizeAppDomain(raw string) string {
-	s := strings.TrimSpace(strings.ToLower(raw))
+	s := TrimIdentifier(strings.ToLower(raw))
 	if i := strings.Index(s, "://"); i != -1 {
 		s = s[i+3:]
 	}
@@ -101,7 +240,298 @@ func normalizeAppDomain(raw string) string {
 	if s == "" || strings.ContainsAny(s, " \t\r\n;,'\"<>\\^`{|}") {
 		return ""
 	}
+	// Same label rules as middleware.NormalizeAppDomain: config must
+	// not accept a domain the middleware would then treat as
+	// unconfigured (underscores, empty/hyphen-edge labels).
+	for _, label := range strings.Split(s, ".") {
+		if label == "" || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return ""
+		}
+		for _, ch := range label {
+			if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-') {
+				return ""
+			}
+		}
+	}
 	return s
+}
+
+// canonicalPort validates and canonicalizes a PORT value (" 03098 "
+// -> "3098"). Empty means the default.
+func canonicalPort(raw string) (string, error) {
+	v := TrimIdentifier(raw)
+	if v == "" {
+		return "3098", nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 || n > 65535 {
+		return "", fmt.Errorf("PORT=%q is invalid: must be a port number 1-65535", raw)
+	}
+	return strconv.Itoa(n), nil
+}
+
+// canonicalBindAddr validates and canonicalizes BIND_ADDR: whitespace
+// trimmed, bracketed IPv6 unwrapped ("[::1]" -> "::1", JoinHostPort
+// re-brackets when listening), IPs in canonical form, hostnames
+// lowercased without a trailing dot. Scheme/port/path pasted values
+// are rejected rather than stripped: a bind address is not a URL.
+func canonicalBindAddr(raw string) (string, error) {
+	v := TrimIdentifier(raw)
+	if v == "" {
+		return "127.0.0.1", nil
+	}
+	if strings.HasPrefix(v, "[") && strings.HasSuffix(v, "]") {
+		v = v[1 : len(v)-1]
+	}
+	// IPv6 zone IDs (fe80::1%eth0, bracketed [fe80::1%25eth0] as in
+	// URLs) are legitimate bind addresses on link-local interfaces.
+	if i := strings.LastIndex(v, "%"); i != -1 {
+		zone := strings.TrimPrefix(v[i+1:], "25")
+		if ip := net.ParseIP(v[:i]); ip != nil && ip.To4() == nil && validZoneID(zone) {
+			return ip.String() + "%" + zone, nil
+		}
+		return "", fmt.Errorf("BIND_ADDR=%q is invalid: must be an IP address (with optional %%zone) or hostname", raw)
+	}
+	if ip := net.ParseIP(v); ip != nil {
+		return ip.String(), nil
+	}
+	host := strings.TrimSuffix(strings.ToLower(v), ".")
+	if host == "" || len(host) > 253 {
+		return "", fmt.Errorf("BIND_ADDR=%q is invalid: must be an IP address or hostname", raw)
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return "", fmt.Errorf("BIND_ADDR=%q is invalid: must be an IP address or hostname", raw)
+		}
+		for _, ch := range label {
+			if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-' || ch == '_') {
+				return "", fmt.Errorf("BIND_ADDR=%q is invalid: must be an IP address or hostname", raw)
+			}
+		}
+	}
+	return host, nil
+}
+
+// validZoneID reports whether zone is a usable interface zone ID.
+func validZoneID(zone string) bool {
+	if zone == "" || len(zone) > 64 {
+		return false
+	}
+	for _, ch := range zone {
+		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' ||
+			ch == '-' || ch == '_' || ch == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// CanonicalHTTPURL is the single canonicalizer/validator for every
+// operator-supplied http(s) URL (BACKEND_URL/AUTH_URL env, the
+// backend_url/auth_url/redirect_uri config file keys, and the
+// settings/wizard forms): surrounding whitespace is trimmed, scheme
+// and host are lowercased, a trailing host dot and a default port are
+// stripped, and anything ambiguous is rejected — embedded whitespace
+// or controls, backslashes, userinfo (credentials in a URL that gets
+// rendered into /config.js and logs), a missing/out-of-range/empty
+// port, a fragment, or a host that is neither a valid hostname nor an
+// IP literal. Two spellings of the same URL therefore compare equal
+// everywhere (change detection, origin trust, redirect matching),
+// and a pasted " https://user@host:99999/ " can never slip through
+// one path while another path rejects it. Empty input returns "".
+// The path is preserved verbatim except that a lone "/" (and, for
+// origin-style URLs, trailing slashes) are dropped by callers via
+// CanonicalOriginURL; redirect URIs keep their exact path because
+// Google matches it byte-for-byte.
+func CanonicalHTTPURL(raw string) (string, error) {
+	return canonicalHTTPURL(raw, false)
+}
+
+// CanonicalOriginURL is CanonicalHTTPURL for backend/auth base URLs:
+// query strings are rejected and trailing path slashes are stripped,
+// because the panel appends "/api/..." to the value.
+func CanonicalOriginURL(raw string) (string, error) {
+	return canonicalHTTPURL(raw, true)
+}
+
+// CanonicalRedirectURL is CanonicalHTTPURL for the OAuth redirect
+// URI: HTTPS is required, except plain http on loopback (Google's
+// own rule for development redirects).
+func CanonicalRedirectURL(raw string) (string, error) {
+	canon, err := canonicalHTTPURL(raw, false)
+	if err != nil || canon == "" {
+		return canon, err
+	}
+	u, _ := url.Parse(canon)
+	if u.Scheme == "https" {
+		return canon, nil
+	}
+	host := u.Hostname()
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return canon, nil
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return canon, nil
+	}
+	return "", fmt.Errorf("redirect URI must be HTTPS (http is allowed only for localhost)")
+}
+
+func canonicalHTTPURL(raw string, origin bool) (string, error) {
+	v := TrimIdentifier(raw)
+	if v == "" {
+		return "", nil
+	}
+	if len(v) > 2048 || strings.ContainsAny(v, " \t\r\n\\\uFEFF") {
+		return "", fmt.Errorf("URL %q is invalid", raw)
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < 0x20 || v[i] == 0x7f {
+			return "", fmt.Errorf("URL %q is invalid", raw)
+		}
+	}
+	u, err := url.Parse(v)
+	if err != nil || u.Host == "" || u.Opaque != "" {
+		return "", fmt.Errorf("URL %q is invalid: must be an http(s) URL", raw)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("URL %q is invalid: must be an http(s) URL", raw)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("URL %q is invalid: userinfo is not allowed", raw)
+	}
+	if u.Fragment != "" || strings.Contains(v, "#") {
+		return "", fmt.Errorf("URL %q is invalid: fragments are not allowed", raw)
+	}
+	if origin && u.RawQuery != "" {
+		return "", fmt.Errorf("URL %q is invalid: query strings are not allowed", raw)
+	}
+	host := u.Hostname()
+	if host == "" || strings.Contains(host, "%") {
+		return "", fmt.Errorf("URL %q is invalid: bad host", raw)
+	}
+	port := u.Port()
+	if strings.HasSuffix(u.Host, ":") && port == "" {
+		return "", fmt.Errorf("URL %q is invalid: empty port", raw)
+	}
+	if port != "" {
+		n, perr := strconv.Atoi(port)
+		if perr != nil || n < 1 || n > 65535 {
+			return "", fmt.Errorf("URL %q is invalid: port must be 1-65535", raw)
+		}
+		if (scheme == "http" && n == 80) || (scheme == "https" && n == 443) {
+			port = ""
+		} else {
+			port = strconv.Itoa(n)
+		}
+	}
+	var canonHost string
+	if ip := net.ParseIP(host); ip != nil {
+		canonHost = ip.String()
+		if strings.Contains(canonHost, ":") {
+			canonHost = "[" + canonHost + "]"
+		}
+	} else {
+		h := strings.TrimSuffix(strings.ToLower(host), ".")
+		if h == "" || len(h) > 253 {
+			return "", fmt.Errorf("URL %q is invalid: bad host", raw)
+		}
+		for _, label := range strings.Split(h, ".") {
+			if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+				return "", fmt.Errorf("URL %q is invalid: bad host", raw)
+			}
+			for _, ch := range label {
+				if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-') {
+					return "", fmt.Errorf("URL %q is invalid: bad host", raw)
+				}
+			}
+		}
+		canonHost = h
+	}
+	if port != "" {
+		canonHost = net.JoinHostPort(strings.Trim(canonHost, "[]"), port)
+	}
+	path := u.EscapedPath()
+	if origin {
+		path = strings.TrimRight(path, "/")
+	} else if path == "/" {
+		// Keep a lone slash for redirect URIs only when the operator
+		// typed one; Google matches the registered URI exactly.
+	}
+	out := scheme + "://" + canonHost + path
+	if u.RawQuery != "" {
+		out += "?" + u.RawQuery
+	}
+	return out, nil
+}
+
+// canonicalAppDomain validates and canonicalizes APP_DOMAIN (pasted
+// scheme/port/path stripped, lowercased). Empty means the default.
+func canonicalAppDomain(raw string) (string, error) {
+	if TrimIdentifier(raw) == "" {
+		return "example.com", nil
+	}
+	d := normalizeAppDomain(raw)
+	if d == "" {
+		return "", fmt.Errorf("APP_DOMAIN=%q is invalid: must be a hostname like example.com", raw)
+	}
+	return d, nil
+}
+
+// canonicalNetworkEnv is the single validator/canonicalizer for the
+// PORT / BIND_ADDR / APP_DOMAIN environment values. loadCommon stores
+// exactly what it returns and validateEnv reports exactly its errors,
+// so the value that was validated is the value that is listened on /
+// trusted — never a raw env string with spaces or brackets that one
+// consumer trims and another does not.
+func canonicalNetworkEnv() (port, bindAddr, appDomain string, err error) {
+	if port, err = canonicalPort(os.Getenv("PORT")); err != nil {
+		return "", "", "", err
+	}
+	if bindAddr, err = canonicalBindAddr(os.Getenv("BIND_ADDR")); err != nil {
+		return "", "", "", err
+	}
+	if appDomain, err = canonicalAppDomain(os.Getenv("APP_DOMAIN")); err != nil {
+		return "", "", "", err
+	}
+	return port, bindAddr, appDomain, nil
+}
+
+// maxSymlinkDepth bounds dangling-symlink chasing in
+// resolveConfigPath (the usual OS limit, cf. Linux MAXSYMLINKS=40):
+// a symlink loop or an over-long chain is an error, never unbounded
+// recursion.
+const maxSymlinkDepth = 40
+
+// resolveConfigPath returns the canonical file a config path refers
+// to: symlinks in the final component and in parent directories are
+// resolved (EvalSymlinks); a dangling symlink resolves to its target
+// path so a fresh install through a pre-created link creates the
+// target, not a replacement for the link. A path that does not exist
+// at all resolves its parent directory and keeps its base name.
+// Chasing more than maxSymlinkDepth dangling links (a loop, or a
+// chain no OS would follow either) is an error.
+func resolveConfigPath(abs string) (string, error) {
+	for depth := 0; ; depth++ {
+		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+			return resolved, nil
+		}
+		target, err := os.Readlink(abs)
+		if err != nil {
+			dir, base := filepath.Dir(abs), filepath.Base(abs)
+			if resolvedDir, derr := filepath.EvalSymlinks(dir); derr == nil {
+				return filepath.Join(resolvedDir, base), nil
+			}
+			return abs, nil
+		}
+		if depth >= maxSymlinkDepth {
+			return "", fmt.Errorf("resolving %s: too many levels of symbolic links (over %d)", abs, maxSymlinkDepth)
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(abs), target)
+		}
+		abs = filepath.Clean(target)
+	}
 }
 
 // Load reads oauth_config.json and env vars. It fails fast: a corrupt or
@@ -111,7 +541,7 @@ func normalizeAppDomain(raw string) string {
 // next restart. A missing config file is fine (fresh install); defaults and
 // environment variables apply, and ensureSecrets creates the file.
 func Load(cfgPath string) (*Config, error) {
-	cfg, err := loadCommon(cfgPath, false)
+	cfg, err := loadCommon(cfgPath, false, false)
 	if err != nil {
 		return nil, err
 	}
@@ -121,32 +551,68 @@ func Load(cfgPath string) (*Config, error) {
 	return cfg, nil
 }
 
-func loadCommon(cfgPath string, strictTrial bool) (*Config, error) {
+// LoadRecovery loads the config for the set-password recovery CLI. It
+// is deliberately more tolerant than Load: legacy value shapes are
+// migrated with warnings, a stored client_secret/totp_secret that
+// cannot be decrypted (e.g. the token key was lost) is reported and
+// preserved rather than fatal, and no keys are minted or persisted
+// until the operator actually sets a password. This keeps password
+// recovery working on exactly the broken configs that need it.
+func LoadRecovery(cfgPath string) (*Config, error) {
+	return loadCommon(cfgPath, false, true)
+}
+
+func loadCommon(cfgPath string, strictTrial, recovery bool) (*Config, error) {
 	cfg := &Config{
 		strictTrial:    strictTrial,
+		recovery:       recovery,
 		mu:             &sync.RWMutex{},
 		writeMu:        &sync.Mutex{},
+		tokenMu:        &sync.Mutex{},
+		revokedJTIs:    map[string]int64{},
 		secretKey:      "SUPER_SECRET_SECURITY_KEY_CHANGE_ME",
 		rootFolderID:   "YOUR_SHARED_ROOT_FOLDER_ID_HERE",
 		adminUsername:  "admin",
 		maxUploadBytes: 16 * 1024 * 1024 * 1024,
 		uploadTmpDir:   "/tmp",
-		port:           defaultString(os.Getenv("PORT"), "3098"),
-		bindAddr:       defaultString(os.Getenv("BIND_ADDR"), "127.0.0.1"),
-		appDomain:      normalizeAppDomain(defaultString(os.Getenv("APP_DOMAIN"), "example.com")),
 	}
-	if cfg.appDomain == "" {
-		cfg.appDomain = "example.com"
+	// PORT/BIND_ADDR/APP_DOMAIN are canonicalized exactly once, here,
+	// through the shared validator; every consumer (listener,
+	// loopback origins, host checks) sees the canonical form. A
+	// strict trial load (backup import) must not fail on the live
+	// process's network env, so it falls back to defaults there —
+	// the trial config's network fields are never used.
+	port, bindAddr, appDomain, netErr := canonicalNetworkEnv()
+	if netErr != nil {
+		if !strictTrial {
+			return nil, netErr
+		}
+		port, bindAddr, appDomain = "3098", "127.0.0.1", "example.com"
+	}
+	cfg.port, cfg.bindAddr, cfg.appDomain = port, bindAddr, appDomain
+	if !strictTrial {
+		if err := validateEnv(); err != nil {
+			return nil, err
+		}
 	}
 	cfg.apiHost = "api." + cfg.appDomain
 	abs, err := filepath.Abs(cfgPath)
 	if err != nil {
 		return nil, fmt.Errorf("config path %q: %w", cfgPath, err)
 	}
-	cfg.path = abs
+	// Resolve a symlinked config path ONCE, here: every later read
+	// and atomic write then goes through the target file, instead
+	// of the first persist rename replacing the symlink itself
+	// with a regular file and silently forking the configuration
+	// (the target keeps the old state, the link path the new).
+	resolvedPath, rerr := resolveConfigPath(abs)
+	if rerr != nil {
+		return nil, rerr
+	}
+	cfg.path = resolvedPath
 	// Static assets and the default credentials/ live next to the binary
 	// (or $BASE_DIR), not next to the config file.
-	cfg.baseDir = os.Getenv("BASE_DIR")
+	cfg.baseDir = envPath("BASE_DIR")
 	if cfg.baseDir == "" {
 		if exe, eerr := os.Executable(); eerr == nil {
 			exeDir := filepath.Dir(exe)
@@ -160,7 +626,7 @@ func loadCommon(cfgPath string, strictTrial bool) (*Config, error) {
 		}
 	}
 	cfg.staticDir = filepath.Join(cfg.baseDir, "static")
-	cfg.credentialsDir = os.Getenv("CREDENTIALS_DIR")
+	cfg.credentialsDir = envPath("CREDENTIALS_DIR")
 	if cfg.credentialsDir == "" {
 		cfg.credentialsDir = filepath.Join(cfg.baseDir, "credentials")
 	}
@@ -178,7 +644,7 @@ func loadCommon(cfgPath string, strictTrial bool) (*Config, error) {
 // validated. The returned Config is throwaway; only its error (and, for
 // the caller, the validated values) matter.
 func LoadStrict(cfgPath string) (*Config, error) {
-	cfg, err := loadCommon(cfgPath, true)
+	cfg, err := loadCommon(cfgPath, true, false)
 	if err != nil {
 		return nil, err
 	}
@@ -191,6 +657,76 @@ func LoadStrict(cfgPath string) (*Config, error) {
 	return cfg, nil
 }
 
+// warnf records and logs a tolerant-migration warning. Legacy config
+// shapes are migrated, never silently: every coercion is announced.
+// The message is capped: several warnings quote a file-derived
+// value with %q (admin_username, primary_download_account,
+// admin_domain_only), and a hand-edited config value can be
+// arbitrarily long — escaped against log forging, but uncapped
+// it would bloat both the log line and the stored warning.
+func (c *Config) warnf(format string, args ...interface{}) {
+	msg := fmt.Sprintf(format, args...)
+	if runes := []rune(msg); len(runes) > 512 {
+		msg = fmt.Sprintf("%s… (%d chars total)", string(runes[:512]), len(runes))
+	}
+	c.warnings = append(c.warnings, msg)
+	log.Printf("WARNING: config: %s", msg)
+}
+
+// Warnings returns the migration warnings from the last load.
+func (c *Config) Warnings() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return append([]string(nil), c.warnings...)
+}
+
+// validateEnv fails loudly on invalid environment values instead of
+// silently falling back to defaults (a typo'd ACCOUNT_STORAGE_CAP_BYTES
+// must not quietly become 13 GiB). Every error names the variable.
+// A whitespace/U+FEFF-only value counts as unset for every
+// non-secret variable below, matching how the overrides are
+// applied (TrimIdentifier): `FOO=' '` — or a stray BOM — in a unit
+// file or compose env must not brick startup. The one exception
+// is the secret TOKEN_ENCRYPTION_KEY, whose value is never
+// trimmed: a padded secret is used verbatim, padding included —
+// only a value with nothing but whitespace/U+FEFF in it counts
+// as unset, like every other variable.
+func validateEnv() error {
+	// PORT/BIND_ADDR/APP_DOMAIN share loadCommon's canonicalizer, so
+	// validation and the stored values can never disagree.
+	if _, _, _, err := canonicalNetworkEnv(); err != nil {
+		return err
+	}
+	if v := TrimIdentifier(os.Getenv("ADMIN_DOMAIN_ONLY")); v != "" {
+		if _, ok := parseBoolStrict(v); !ok {
+			return fmt.Errorf("ADMIN_DOMAIN_ONLY=%q is invalid: must be true or false", v)
+		}
+	}
+	if v := TrimIdentifier(os.Getenv("ACCOUNT_STORAGE_CAP_BYTES")); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			return fmt.Errorf("ACCOUNT_STORAGE_CAP_BYTES=%q is invalid: must be a non-negative integer (0 = unlimited)", v)
+		}
+	}
+	if v := TrimIdentifier(os.Getenv("MAX_UPLOAD_BYTES")); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n <= 0 {
+			return fmt.Errorf("MAX_UPLOAD_BYTES=%q is invalid: must be a positive integer", v)
+		}
+	}
+	for _, name := range []string{"BACKEND_URL", "AUTH_URL"} {
+		if v := TrimIdentifier(os.Getenv(name)); v != "" {
+			if _, err := CanonicalOriginURL(v); err != nil {
+				return fmt.Errorf("%s is invalid: %v", name, err)
+			}
+		}
+	}
+	if v := os.Getenv("TOKEN_ENCRYPTION_KEY"); TrimIdentifier(v) != "" && len(v) < 32 {
+		log.Printf("WARNING: TOKEN_ENCRYPTION_KEY is shorter than 32 characters; backups require a key of at least 32 characters and export will fail until it is lengthened (rotating it makes stored tokens undecryptable).")
+	}
+	return nil
+}
+
 // LockWrites acquires the config write mutex and returns the unlock
 // function. Backup import/export hold it across the whole
 // config+tokens replacement/snapshot so settings/TOTP/session writes
@@ -200,6 +736,46 @@ func LoadStrict(cfgPath string) (*Config, error) {
 func (c *Config) LockWrites() func() {
 	c.writeMu.Lock()
 	return c.writeMu.Unlock
+}
+
+// LockTokens acquires the shared token-store mutex and returns the
+// unlock function. Backup export/import hold it (after LockWrites)
+// across the whole snapshot/replacement so connect/delete/refresh
+// token mutations cannot interleave; the drive pool's token writers
+// take it for each mutation.
+func (c *Config) LockTokens() func() {
+	c.tokenMu.Lock()
+	return c.tokenMu.Unlock
+}
+
+// TryLockTokens is LockTokens without blocking; ok=false when a
+// backup/token mutation already holds it. Opportunistic work (the
+// plaintext-token migration in pool.Load) uses it so it can never
+// deadlock against a backup import holding the lock while waiting
+// for the pool load mutex.
+func (c *Config) TryLockTokens() (func(), bool) {
+	if c.tokenMu.TryLock() {
+		return c.tokenMu.Unlock, true
+	}
+	return nil, false
+}
+
+type tokenLockHeldKey struct{}
+
+// WithTokenLockHeld marks a context as already holding LockTokens, so
+// pool.Load's plaintext-migration step (EnsureTokensEncrypted) does
+// not deadlock trying to take the lock the backup handler holds.
+func WithTokenLockHeld(ctx context.Context) context.Context {
+	return context.WithValue(ctx, tokenLockHeldKey{}, true)
+}
+
+// TokenLockHeld reports whether ctx carries the WithTokenLockHeld mark.
+func TokenLockHeld(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	held, _ := ctx.Value(tokenLockHeldKey{}).(bool)
+	return held
 }
 
 // TokenKeyFromEnv reports whether the effective token encryption key
@@ -217,6 +793,11 @@ func (c *Config) TokenKeyFromEnv() bool {
 func (c *Config) EnvLockedKeys() []string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	return c.envLockedKeysLocked()
+}
+
+// envLockedKeysLocked is EnvLockedKeys for a caller already holding mu.
+func (c *Config) envLockedKeysLocked() []string {
 	var out []string
 	if c.envTokenKey {
 		out = append(out, "token_encryption_key")
@@ -266,54 +847,94 @@ func (c *Config) loadConfigFile() error {
 			return fmt.Errorf("parsing %s: %w", c.path, perr)
 		}
 		raw = parsed
+		c.fileHash, c.fileExists = configFileHash(data), true
+		c.fileCanonical = canonicalJSONValue(raw)
 	case os.IsNotExist(err):
+		c.fileHash, c.fileExists, c.fileCanonical = "", false, ""
+
 		// Fresh install: defaults + environment apply; ensureSecrets
 		// creates the file with generated keys.
 	default:
 		return fmt.Errorf("reading %s: %w", c.path, err)
 	}
 
-	// Known keys are strictly typed: a type-confused value (client_id as
-	// a number, admin_domain_only as an object) is a startup error, not
-	// a silent fallback to the default. Unknown keys are preserved
-	// untouched by persistLocked.
+	// Known keys: legacy shapes are migrated tolerantly with a warning
+	// (a number where a string belongs, a float cap, "yes"/1 booleans),
+	// but structurally confused values (objects/arrays) and corrupt
+	// security counters are startup errors, never silent fallbacks
+	// that would resurrect revoked sessions or replayed codes.
+	// Unknown keys are preserved untouched by persistLocked.
 	var typeErr error
 	setStr := func(dst *string, key string) {
 		v, present := raw[key]
 		if !present || typeErr != nil {
 			return
 		}
-		str, ok := v.(string)
-		if !ok {
+		switch str := v.(type) {
+		case string:
+			*dst = str
+		case nil:
+			c.warnf("%s is null; ignoring it", key)
+		case json.Number:
+			c.warnf("%s is a number, not a string; migrating it to %q", key, str.String())
+			*dst = str.String()
+		case bool:
+			c.warnf("%s is a boolean, not a string; migrating it", key)
+			*dst = strconv.FormatBool(str)
+		default:
 			typeErr = fmt.Errorf("%s must be a string", key)
-			return
 		}
-		*dst = str
 	}
 
-	// strictInt64 parses integer counters (session_version,
-	// totp_last_counter, account_storage_cap_bytes). A corrupt value is
-	// a startup error, never a silent 0 that would resurrect revoked
-	// sessions or replayed codes. The bound keeps values exactly
-	// representable in a JWT's float64 claims.
-	strictInt64 := func(key string) (int64, bool, error) {
+	// tolerantInt64 parses integer counters (session_version,
+	// totp_last_counter, account_storage_cap_bytes), accepting legacy
+	// float/string spellings with a warning. Range checks are the
+	// caller's: session_version is bounded by MaxSessionVersion (the
+	// same bound backup import enforces, so neither path can install
+	// a version the other rejects), the cap may be fractional bytes.
+	tolerantInt64 := func(key string) (int64, bool, error) {
 		v, present := raw[key]
-		if !present {
+		if !present || v == nil {
 			return 0, false, nil
+		}
+		parseFloat := func(f float64) (int64, error) {
+			if math.IsNaN(f) || math.IsInf(f, 0) || f > 1<<62 || f < -(1<<62) {
+				return 0, fmt.Errorf("%s is out of range", key)
+			}
+			rounded := math.Round(f)
+			if rounded != f {
+				c.warnf("%s is fractional (%v); rounding to %d", key, f, int64(rounded))
+			}
+			if f < 0 && rounded == 0 {
+				// -0.4 must stay negative for the caller's range
+				// check, not round into a valid 0 (cap 0 = unlimited).
+				return -1, nil
+			}
+			return int64(rounded), nil
 		}
 		switch n := v.(type) {
 		case json.Number:
-			parsed, err := n.Int64()
-			if err != nil || parsed < 0 || parsed > 1<<53-1 {
-				return 0, true, fmt.Errorf("%s must be a non-negative integer", key)
+			if parsed, err := n.Int64(); err == nil {
+				return parsed, true, nil
 			}
-			return parsed, true, nil
+			f, err := n.Float64()
+			if err != nil {
+				return 0, true, fmt.Errorf("%s must be a number", key)
+			}
+			parsed, err := parseFloat(f)
+			return parsed, true, err
 		case string:
-			parsed, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
-			if err != nil || parsed < 0 || parsed > 1<<53-1 {
-				return 0, true, fmt.Errorf("%s must be a non-negative integer", key)
+			trimmed := strings.TrimSpace(n)
+			if parsed, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+				c.warnf("%s is a string; migrating it to a number", key)
+				return parsed, true, nil
 			}
-			return parsed, true, nil
+			if f, err := strconv.ParseFloat(trimmed, 64); err == nil {
+				c.warnf("%s is a numeric string; migrating it to a number", key)
+				parsed, err := parseFloat(f)
+				return parsed, true, err
+			}
+			return 0, true, fmt.Errorf("%s must be a non-negative integer", key)
 		default:
 			return 0, true, fmt.Errorf("%s must be a non-negative integer", key)
 		}
@@ -336,16 +957,142 @@ func (c *Config) loadConfigFile() error {
 	if typeErr != nil {
 		return typeErr
 	}
+	c.fileTokenKey = c.tokenKey
+	// Sanitize identity/routing fields a legacy config may have left
+	// broken; each repair is announced, none is silent.
+	// The non-secret identifier fields are whitespace-trimmed exactly
+	// as the settings/OAuth write paths trim them: a hand-edited
+	// " <root-id> " otherwise never matches a Drive folder (every
+	// listing/ancestry check fails) and a padded client_id is sent
+	// to Google verbatim while backup export refuses it. Secrets
+	// (client_secret, secret_key, token_encryption_key, totp_secret,
+	// admin_password_hash) are deliberately NOT trimmed — whitespace
+	// there is part of the value. primary_download_account and the
+	// URL fields are normalized just below.
+	for _, field := range []struct {
+		name string
+		dst  *string
+	}{
+		{"admin_username", &c.adminUsername},
+		{"client_id", &c.clientID},
+		{"root_folder_id", &c.rootFolderID},
+	} {
+		if trimmed := TrimIdentifier(*field.dst); trimmed != *field.dst {
+			c.warnf("%s had surrounding whitespace; trimming it", field.name)
+			*field.dst = trimmed
+		}
+	}
+	// Internal U+FEFF survives TrimIdentifier and no validator
+	// charset accepts it (settings/backup reject it outright);
+	// at load it is repaired loudly like the other unusable
+	// values below instead of installing an identifier the UI
+	// can never reproduce.
+	if strings.Contains(c.clientID, "\uFEFF") {
+		c.warnf("client_id contains an internal U+FEFF; clearing it")
+		c.clientID = ""
+	}
+	if strings.Contains(c.rootFolderID, "\uFEFF") {
+		c.warnf("root_folder_id contains an internal U+FEFF; using the placeholder until it is set in Settings")
+		c.rootFolderID = ""
+	}
+	if c.adminUsername == "" || strings.ContainsAny(c.adminUsername, " \t\r\n\uFEFF") {
+		c.warnf("admin_username %q is unusable; resetting it to \"admin\"", c.adminUsername)
+		c.adminUsername = "admin"
+	}
+	if c.rootFolderID == "" {
+		c.warnf("root_folder_id is empty; using the placeholder until it is set in Settings")
+		c.rootFolderID = "YOUR_SHARED_ROOT_FOLDER_ID_HERE"
+	}
+	// Pool emails are canonical lowercase; a hand-edited
+	// " User@Example.com " must still match its pooled client
+	// (settings and backup install normalize the same way).
+	c.primaryDownloadAccount = strings.ToLower(TrimIdentifier(c.primaryDownloadAccount))
+	if c.primaryDownloadAccount != "" && (!strings.Contains(c.primaryDownloadAccount, "@") || strings.Contains(c.primaryDownloadAccount, "\uFEFF")) {
+		c.warnf("primary_download_account %q is not an email address; clearing it", c.primaryDownloadAccount)
+		c.primaryDownloadAccount = ""
+	}
+	// Stored URLs go through the same canonicalizer as env/settings
+	// values, so a hand-edited file cannot install a spelling (spaces,
+	// userinfo, bad port, uppercase host) the panel would reject or
+	// that origin trust would read differently.
+	for _, field := range []struct {
+		name string
+		dst  *string
+	}{{"backend_url", &c.backendURL}, {"auth_url", &c.authURL}} {
+		if TrimIdentifier(*field.dst) == "" {
+			*field.dst = ""
+			continue
+		}
+		canon, err := CanonicalOriginURL(*field.dst)
+		if err != nil {
+			c.warnf("%s is not a valid http(s) URL (%v); clearing it", field.name, err)
+			*field.dst = ""
+		} else {
+			*field.dst = canon
+		}
+	}
+	if TrimIdentifier(c.redirectURI) == "" {
+		c.redirectURI = ""
+	} else if canon, err := CanonicalRedirectURL(c.redirectURI); err != nil {
+		c.warnf("redirect_uri is not a valid redirect URI (%v); clearing it", err)
+		c.redirectURI = ""
+	} else {
+		c.redirectURI = canon
+	}
+	// A stored bcrypt hash outside cost 4-16 is never compared
+	// against (CompareHashPassword dummy-compares and fails), so
+	// login with it can never succeed — say so at load instead of
+	// leaving the operator guessing; set-password is the recovery.
+	if c.adminPasswordHash != "" {
+		if cost, ok := crypto.BcryptCost(c.adminPasswordHash); !ok {
+			c.warnf("admin_password_hash is not a valid bcrypt hash; login will always fail until the password is reset with set-password")
+		} else if cost < 4 || cost > 16 {
+			c.warnf("admin_password_hash has bcrypt cost %d, outside the accepted 4-16 range; login will always fail until the password is reset with set-password", cost)
+		}
+	}
+	// Logout denylist (jti -> exp). Malformed entries are dropped with
+	// a warning; expired ones are pruned.
+	c.revokedJTIs = map[string]int64{}
+	if rawDenylist, present := raw["revoked_jtis"]; present && rawDenylist != nil {
+		obj, ok := rawDenylist.(map[string]interface{})
+		if !ok {
+			c.warnf("revoked_jtis is not an object; ignoring it")
+		} else {
+			now := time.Now().Unix()
+			for jti, v := range obj {
+				var exp int64
+				switch n := v.(type) {
+				case json.Number:
+					exp, _ = n.Int64()
+				case string:
+					exp, _ = strconv.ParseInt(strings.TrimSpace(n), 10, 64)
+				}
+				if jti == "" || len(jti) > 128 || exp <= now {
+					continue
+				}
+				c.revokedJTIs[jti] = exp
+			}
+		}
+	}
 
 	// Environment overrides win over the file and are applied only after
 	// the file values (ADMIN_DOMAIN_ONLY previously lost to the file).
 	// A strict trial load (backup import) ignores the env secret so the
-	// backup's own key is what gets validated.
+	// backup's own key is what gets validated. The secret's value
+	// is never trimmed: whitespace/U+FEFF padding is part of the
+	// key and is used verbatim; only the emptiness test goes
+	// through TrimIdentifier, so a whitespace/FEFF-only value
+	// counts as unset like every other variable.
 	c.envTokenKey = false
 	if !c.strictTrial {
-		if env := os.Getenv("TOKEN_ENCRYPTION_KEY"); env != "" {
+		if env := os.Getenv("TOKEN_ENCRYPTION_KEY"); TrimIdentifier(env) != "" {
 			c.tokenKey = env
 			c.envTokenKey = true
+			if c.fileTokenKey == "" {
+				c.warnf("token encryption key comes only from the TOKEN_ENCRYPTION_KEY environment variable and is not stored in the config file; removing TOKEN_ENCRYPTION_KEY will make every stored token undecryptable")
+			} else if c.fileTokenKey != env {
+				c.warnf("TOKEN_ENCRYPTION_KEY overrides a different token_encryption_key in the config file; removing TOKEN_ENCRYPTION_KEY will change the decryption key")
+			}
 		}
 	}
 
@@ -356,35 +1103,74 @@ func (c *Config) loadConfigFile() error {
 	// match the stored data: fail fast instead of silently dropping
 	// the credential.
 	for _, field := range []struct {
-		name string
-		dst  *string
+		name          string
+		dst           *string
+		undecryptable *bool
 	}{
-		{"client_secret", &c.clientSecret},
-		{"totp_secret", &c.totpSecret},
+		{"client_secret", &c.clientSecret, &c.clientSecretUndecryptable},
+		{"totp_secret", &c.totpSecret, &c.totpSecretUndecryptable},
 	} {
+		*field.undecryptable = false
 		if !strings.HasPrefix(*field.dst, crypto.EncPrefix) {
 			continue
 		}
 		aead, aerr := crypto.NewSecretAEAD(c.secretKeyForEncryption())
-		if aerr != nil {
-			return fmt.Errorf("preparing %s decryption: %w", field.name, aerr)
+		if aerr == nil {
+			var dec string
+			dec, aerr = crypto.DecryptSecret(aead, *field.dst)
+			if aerr == nil {
+				*field.dst = dec
+				continue
+			}
 		}
-		dec, derr := crypto.DecryptSecret(aead, *field.dst)
-		if derr != nil {
-			return fmt.Errorf("decrypting %s (encryption key mismatch?): %w", field.name, derr)
+		if c.recovery {
+			// Recovery must not be blocked by the very breakage it
+			// exists to fix: keep the ciphertext preserved on disk,
+			// treat the secret as absent in memory, and say so.
+			c.warnf("%s cannot be decrypted with the configured keys; it is preserved on disk but unusable until the correct token_encryption_key / TOKEN_ENCRYPTION_KEY is restored", field.name)
+			*field.dst = ""
+			*field.undecryptable = true
+			continue
 		}
-		*field.dst = dec
+		hint := "the encryption key does not match the stored data"
+		if c.envTokenKey {
+			hint = "TOKEN_ENCRYPTION_KEY does not match the key the stored data was sealed with; restore the original TOKEN_ENCRYPTION_KEY value or unset it to use the config file key"
+		} else if c.fileTokenKey == "" {
+			hint = "token_encryption_key is missing from the config file; restore it, or set TOKEN_ENCRYPTION_KEY to the key the stored data was sealed with"
+		}
+		return fmt.Errorf("decrypting %s: %s: %w", field.name, hint, aerr)
 	}
 
-	if v, ok, err := strictInt64("session_version"); err != nil {
+	if v, ok, err := tolerantInt64("session_version"); err != nil {
 		return err
 	} else if ok {
+		if v < 0 || v > MaxSessionVersion {
+			return fmt.Errorf("session_version %d is out of range (0-%d); refusing to start with a version backup import would reject — restore a valid config or set session_version within range (existing sessions stay revoked only if the value is not lowered)", v, MaxSessionVersion)
+		}
 		c.sessionVersion = v
 	}
-	if v, ok, err := strictInt64("totp_last_counter"); err != nil {
+	if v, ok, err := tolerantInt64("totp_last_counter"); err != nil {
 		return err
 	} else if ok {
-		c.totpLastCounter = v
+		nowCounter := time.Now().Unix() / 30
+		switch {
+		case v < 0 && c.strictTrial:
+			return fmt.Errorf("totp_last_counter must be a non-negative integer")
+		case v < 0:
+			c.warnf("totp_last_counter is negative; resetting it to 0")
+			c.totpLastCounter = 0
+		case v > nowCounter+1 && c.strictTrial:
+			return fmt.Errorf("totp_last_counter is in the future")
+		case v > nowCounter+1:
+			// A future counter would reject every authenticator code
+			// as a replay until wall-clock catches up — a lockout.
+			// Clamp to now: the current step's code stays rejected,
+			// the next step works.
+			c.warnf("totp_last_counter is in the future; clamping it to the current time step so two-factor login is not locked out")
+			c.totpLastCounter = nowCounter
+		default:
+			c.totpLastCounter = v
+		}
 	}
 
 	// admin_domain_only: localhost/IP access to the admin panel is allowed by
@@ -398,30 +1184,51 @@ func (c *Config) loadConfigFile() error {
 		if !ok {
 			return fmt.Errorf("admin_domain_only must be a boolean")
 		}
+		c.warnf("admin_domain_only is the string %q; migrating it to a boolean", v)
 		c.adminDomainOnly = parsed
+	case json.Number:
+		f, ferr := v.Float64()
+		if ferr != nil || (f != 0 && f != 1) {
+			return fmt.Errorf("admin_domain_only must be a boolean")
+		}
+		c.warnf("admin_domain_only is the number %s; migrating it to a boolean", v.String())
+		c.adminDomainOnly = f == 1
 	default:
 		return fmt.Errorf("admin_domain_only must be a boolean")
 	}
 	c.envAdminDomainOnly = false
-	if env := os.Getenv("ADMIN_DOMAIN_ONLY"); env != "" {
-		c.adminDomainOnly = parseBoolLoose(env)
-		c.envAdminDomainOnly = true
+	c.envAdminDomainOnlyValue = false
+	if !c.strictTrial {
+		if env := TrimIdentifier(os.Getenv("ADMIN_DOMAIN_ONLY")); env != "" {
+			parsed, _ := parseBoolStrict(env) // validated in validateEnv
+			c.adminDomainOnly = parsed
+			c.envAdminDomainOnly = true
+			c.envAdminDomainOnlyValue = parsed
+		}
 	}
 
 	// Cap storage per-akun: env menang atas config; 0 = unlimited.
 	// Default (tidak configured di env atau config): 13 GiB — mirip the original Node version.
-	if v, ok, err := strictInt64("account_storage_cap_bytes"); err != nil {
+	if v, ok, err := tolerantInt64("account_storage_cap_bytes"); err != nil {
 		return err
 	} else if ok {
-		c.accountStorageCapBytes = v
-		c.capConfigured = true
+		if v < 0 {
+			c.warnf("account_storage_cap_bytes is negative; ignoring it and using the default cap")
+		} else {
+			c.accountStorageCapBytes = v
+			c.capConfigured = true
+		}
 	}
 	c.envCap = false
-	if env := os.Getenv("ACCOUNT_STORAGE_CAP_BYTES"); env != "" {
-		if n, err := strconv.ParseInt(env, 10, 64); err == nil && n >= 0 {
-			c.accountStorageCapBytes = n
-			c.capConfigured = true
-			c.envCap = true
+	c.envCapValue = 0
+	if !c.strictTrial {
+		if env := TrimIdentifier(os.Getenv("ACCOUNT_STORAGE_CAP_BYTES")); env != "" {
+			if n, err := strconv.ParseInt(env, 10, 64); err == nil && n >= 0 {
+				c.accountStorageCapBytes = n
+				c.capConfigured = true
+				c.envCap = true
+				c.envCapValue = n
+			}
 		}
 	}
 	if !c.capConfigured {
@@ -431,24 +1238,39 @@ func (c *Config) loadConfigFile() error {
 
 	// MAX_UPLOAD_BYTES: the original Node version memakai `parseInt(env) || 16GiB`, jadi env 0
 	// jatuh ke default. 0 bukan "unlimited" di mari untuk parity.
-	if v := os.Getenv("MAX_UPLOAD_BYTES"); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
-			c.maxUploadBytes = n
+	if !c.strictTrial {
+		if v := TrimIdentifier(os.Getenv("MAX_UPLOAD_BYTES")); v != "" {
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+				// Huge values clamp to effectively-unlimited
+				// instead of overflowing downstream slack
+				// additions (see MaxUploadBytesLimit).
+				c.maxUploadBytes = clampMaxUploadBytes(n)
+			}
 		}
+		c.uploadTmpDir = defaultString(envPath("UPLOAD_TMP_DIR"), "/tmp")
 	}
-	c.uploadTmpDir = defaultString(os.Getenv("UPLOAD_TMP_DIR"), "/tmp")
 
 	// Backend URL is optional: empty means the frontend uses its own origin,
 	// so a separate API host (nginx proxy) is only needed when you want one.
 	c.envBackendURL = false
-	if env := os.Getenv("BACKEND_URL"); env != "" {
-		c.backendURL = env
-		c.envBackendURL = true
-	}
 	c.envAuthURL = false
-	if env := os.Getenv("AUTH_URL"); env != "" {
-		c.authURL = env
-		c.envAuthURL = true
+	c.envBackendURLValue = ""
+	c.envAuthURLValue = ""
+	if !c.strictTrial {
+		if env := TrimIdentifier(os.Getenv("BACKEND_URL")); env != "" {
+			if canon, err := CanonicalOriginURL(env); err == nil {
+				c.backendURL = canon
+				c.envBackendURL = true
+				c.envBackendURLValue = canon
+			}
+		}
+		if env := TrimIdentifier(os.Getenv("AUTH_URL")); env != "" {
+			if canon, err := CanonicalOriginURL(env); err == nil {
+				c.authURL = canon
+				c.envAuthURL = true
+				c.envAuthURLValue = canon
+			}
+		}
 	}
 
 	fmt.Printf("Konfigurasi dimuat. Root Folder ID: %s\n", c.rootFolderID)
@@ -460,15 +1282,214 @@ func (c *Config) loadConfigFile() error {
 	return nil
 }
 
-// parseBoolStrict accepts only recognized boolean spellings.
+// parseBoolStrict accepts only recognized boolean spellings, including
+// the legacy variants older configs and env files carry.
 func parseBoolStrict(s string) (bool, bool) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "1", "true", "yes", "on":
+	switch strings.ToLower(TrimIdentifier(s)) {
+	case "1", "true", "yes", "on", "y", "t", "enabled":
 		return true, true
-	case "0", "false", "no", "off":
+	case "0", "false", "no", "off", "n", "f", "disabled":
 		return false, true
 	}
 	return false, false
+}
+
+// configFileHash fingerprints config file bytes for external-change
+// detection (see the fileHash field).
+func configFileHash(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// canonicalJSONValue returns a fixed-size fingerprint (SHA-256 hex)
+// of the canonical form of a decoded JSON value (decodeRawObject
+// shape: UseNumber numbers): object keys sorted, numbers in exact
+// normalized decimal form (see canonicalJSONNumber) so 1, 1.0 and
+// 1e0 are the same value. Two config files with equal fingerprints
+// differ only in formatting. The canonical byte stream itself is
+// hashed as it is written and never materialized, so the stored
+// fingerprint is capped at 64 hex chars however large the file, and
+// no input can amplify it: every number's canonical form is
+// proportional to its own spelling (1e1000000 stays a dozen bytes —
+// it is never expanded into a million-digit integer).
+func canonicalJSONValue(v interface{}) string {
+	// Round-trip through JSON first: callers pass both decoded
+	// values (json.Number) and the persist path's raw map (native
+	// int64/bool/map[string]int64 values), and the fingerprint of
+	// the in-memory map must equal the fingerprint of the file it
+	// was written to. Marshaling is proportional to the config
+	// size and preserves number spellings, so no amplification.
+	if data, err := json.Marshal(v); err == nil {
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.UseNumber()
+		var decoded interface{}
+		if err := dec.Decode(&decoded); err == nil {
+			v = decoded
+		}
+	}
+	h := sha256.New()
+	writeCanonicalJSON(h, v)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func writeCanonicalJSON(w io.Writer, v interface{}) {
+	switch t := v.(type) {
+	case map[string]interface{}:
+		keys := make([]string, 0, len(t))
+		for k := range t {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		_, _ = io.WriteString(w, "{")
+		for i, k := range keys {
+			if i > 0 {
+				_, _ = io.WriteString(w, ",")
+			}
+			kb, _ := json.Marshal(k)
+			_, _ = w.Write(kb)
+			_, _ = io.WriteString(w, ":")
+			writeCanonicalJSON(w, t[k])
+		}
+		_, _ = io.WriteString(w, "}")
+	case []interface{}:
+		_, _ = io.WriteString(w, "[")
+		for i, e := range t {
+			if i > 0 {
+				_, _ = io.WriteString(w, ",")
+			}
+			writeCanonicalJSON(w, e)
+		}
+		_, _ = io.WriteString(w, "]")
+	case json.Number:
+		_, _ = io.WriteString(w, canonicalJSONNumber(t.String()))
+	default:
+		data, _ := json.Marshal(t)
+		_, _ = w.Write(data)
+	}
+}
+
+// canonicalJSONNumber renders a JSON number in one exact normalized
+// decimal form: sign, significant digits with leading/trailing zeros
+// stripped, and a base-10 exponent ("1234500e-2", "1e1000000", "0").
+// This is a purely syntactic normalization — the exponent is carried
+// as an integer, never expanded — so its size is bounded by the
+// input spelling (digits plus exponent digits) and equal values
+// spelled differently (1, 1.0, 10e-1, 1e1000000 vs 10e999999) render
+// identically. An exponent too large for int64 (more digits than any
+// real config carries) falls back to a stable raw form that still
+// determines the value uniquely, so distinct values never collide;
+// only cross-spelling equality is given up in that absurd range.
+func canonicalJSONNumber(s string) string {
+	neg := false
+	if strings.HasPrefix(s, "-") {
+		neg = true
+		s = s[1:]
+	} else {
+		s = strings.TrimPrefix(s, "+")
+	}
+	mantissa, expText := s, ""
+	if i := strings.IndexAny(s, "eE"); i != -1 {
+		mantissa, expText = s[:i], s[i+1:]
+	}
+	intPart, fracPart := mantissa, ""
+	if i := strings.IndexByte(mantissa, '.'); i != -1 {
+		intPart, fracPart = mantissa[:i], mantissa[i+1:]
+	}
+	digits := intPart + fracPart
+	sig := strings.TrimLeft(digits, "0")
+	if sig == "" {
+		return "0" // every spelling of zero, sign included
+	}
+	trailing := len(sig) - len(strings.TrimRight(sig, "0"))
+	sig = sig[:len(sig)-trailing]
+	// value == sig * 10^(exp - len(fracPart) + trailing)
+	offset := int64(trailing - len(fracPart))
+	sign := ""
+	if neg {
+		sign = "-"
+	}
+	if expText == "" {
+		return sign + sig + "e" + strconv.FormatInt(offset, 10)
+	}
+	exp, err := strconv.ParseInt(expText, 10, 64)
+	if err != nil || (offset > 0 && exp > math.MaxInt64-offset) ||
+		(offset < 0 && exp < math.MinInt64-offset) {
+		// Stable raw form: normalized exponent spelling plus the
+		// scale offset, kept separate instead of added.
+		expSign, expDigits := "", expText
+		if strings.HasPrefix(expDigits, "-") {
+			expSign, expDigits = "-", expDigits[1:]
+		} else {
+			expDigits = strings.TrimPrefix(expDigits, "+")
+		}
+		expDigits = strings.TrimLeft(expDigits, "0")
+		if expDigits == "" {
+			expSign, expDigits = "", "0"
+		}
+		return sign + sig + "e" + expSign + expDigits + "o" + strconv.FormatInt(offset, 10)
+	}
+	return sign + sig + "e" + strconv.FormatInt(exp+offset, 10)
+}
+
+// externalChangeLocked checks the on-disk config against the
+// fingerprint of the file this process last loaded/persisted. A
+// formatting-only rewrite (same JSON value, different bytes — an
+// editor reindenting, a config-management tool normalising) is
+// accepted: the fingerprint is refreshed and the caller proceeds,
+// so a cosmetic touch can never brick writes or the TOTP counter
+// persist. A semantic change is refused with the recovery spelled
+// out. Returns the current file bytes (nil when absent). Must hold
+// c.mu.
+func (c *Config) externalChangeLocked() ([]byte, error) {
+	data, err := os.ReadFile(c.path)
+	switch {
+	case err == nil:
+		if c.fileExists && configFileHash(data) == c.fileHash {
+			return data, nil
+		}
+		if c.fileExists && c.fileCanonical != "" {
+			if parsed, perr := decodeRawObject(data); perr == nil &&
+				canonicalJSONValue(parsed) == c.fileCanonical {
+				// Formatting only: adopt the new bytes as the
+				// fingerprint baseline and continue.
+				c.fileHash = configFileHash(data)
+				return data, nil
+			}
+		}
+		return nil, fmt.Errorf("oauth_config.json changed on disk since it was loaded; refusing to overwrite the external change — restart the server to load it deliberately, or restore the previous file contents and retry (a formatting-only rewrite is accepted automatically)")
+	case os.IsNotExist(err):
+		if c.fileExists {
+			return nil, fmt.Errorf("oauth_config.json was removed on disk since it was loaded; refusing to recreate it from memory — restart the server or restore the file")
+		}
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("reading oauth_config.json: %w", err)
+	}
+}
+
+// VerifyConfigFileUnchanged is the export/import fingerprint
+// preflight: it fails when the config on disk no longer matches
+// what this process loaded (a semantic external change), so a
+// backup is never exported from — or imported over — a state the
+// running server does not actually hold. Formatting-only rewrites
+// pass (and refresh the fingerprint). The caller holds LockWrites.
+func (c *Config) VerifyConfigFileUnchanged() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, err := c.externalChangeLocked()
+	return err
+}
+
+// CompleteForReadOnly reports whether the loaded configuration is
+// complete enough to serve from a read-only config directory
+// (instance-lock failure warn-continue): usable secret/token keys
+// and an admin password hash are present, so nothing needs minting
+// or first-run setup. Writes will still fail loudly if attempted.
+func (c *Config) CompleteForReadOnly() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.secretKey != "" && c.secretKey != "SUPER_SECRET_SECURITY_KEY_CHANGE_ME" &&
+		c.tokenKey != "" && c.adminPasswordHash != ""
 }
 
 // writeFileAtomicSync writes data to path via a unique temp file in the
@@ -515,10 +1536,81 @@ func writeFileAtomicSync(path string, data []byte) error {
 // The token key encrypts the OAuth tokens in oauth_tokens.json; losing it
 // makes those tokens undecryptable, so it is persisted alongside secret_key.
 // A key supplied via TOKEN_ENCRYPTION_KEY is never written to the file.
+// legacyTokenStoreSealedFields returns every enc:v1: secret field in
+// the token store, so a missing token key can be decrypt-checked
+// against secret_key before anything is minted. A missing/empty store
+// yields no fields; a corrupt store is an error (minting a fresh key
+// over a store we cannot even read could brick every account).
+func (c *Config) legacyTokenStoreSealedFields() ([]string, int, error) {
+	path := filepath.Join(c.credentialsDir, "oauth_tokens.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, 0, nil
+		}
+		return nil, 0, fmt.Errorf("reading the token store %s: %w", path, err)
+	}
+	var records map[string]map[string]json.RawMessage
+	if err := json.Unmarshal(data, &records); err != nil {
+		return nil, 0, fmt.Errorf("the token store %s is corrupt (%v); fix or remove it before starting, refusing to mint a token key over it", path, err)
+	}
+	var sealed []string
+	for _, rec := range records {
+		for _, key := range []string{"token", "refresh_token", "client_secret"} {
+			var v string
+			if raw, ok := rec[key]; ok && json.Unmarshal(raw, &v) == nil &&
+				strings.HasPrefix(v, crypto.EncPrefix) {
+				sealed = append(sealed, v)
+			}
+		}
+	}
+	return sealed, len(records), nil
+}
+
 func (c *Config) ensureSecrets() error {
 	secretOK := c.secretKey != "" && c.secretKey != "SUPER_SECRET_SECURITY_KEY_CHANGE_ME"
 	tokenOK := c.tokenKey != ""
-	mintedSecret, mintedToken := false, false
+	mintedSecret, mintedToken, migratedToken := false, false, false
+	if !tokenOK {
+		// Legacy config without token_encryption_key. If the token
+		// store holds sealed records they were sealed under
+		// secret_key (the old fallback) — or under a
+		// TOKEN_ENCRYPTION_KEY that has since been removed.
+		// Decrypt-check with secret_key: on success persist it as
+		// the token key so the store stays readable; on failure
+		// stop loudly instead of minting a fresh key that would
+		// make every stored token undecryptable.
+		sealed, records, err := c.legacyTokenStoreSealedFields()
+		if err != nil {
+			return err
+		}
+		if len(sealed) > 0 {
+			decryptable := false
+			// Try the stored secret_key even if it is the known
+			// placeholder: legacy installs may have sealed tokens
+			// under it. On success it becomes the token key and a
+			// fresh secret_key is minted below, so JWTs never stay
+			// signable with the placeholder.
+			if c.secretKey != "" {
+				if aead, aerr := crypto.NewSecretAEAD(c.secretKey); aerr == nil {
+					decryptable = true
+					for _, v := range sealed {
+						if _, derr := crypto.DecryptSecret(aead, v); derr != nil {
+							decryptable = false
+							break
+						}
+					}
+				}
+			}
+			if !decryptable {
+				return fmt.Errorf("token_encryption_key is missing from %s and the %d stored OAuth account(s) cannot be decrypted with secret_key; refusing to mint a new token key that would make them undecryptable — restore token_encryption_key in the config file, or set the TOKEN_ENCRYPTION_KEY environment variable to the key the tokens were sealed with (if it was previously supplied only via TOKEN_ENCRYPTION_KEY, that variable must be restored)", c.path, records)
+			}
+			c.tokenKey = c.secretKey
+			migratedToken = true
+			c.warnf("token_encryption_key was missing; the stored tokens decrypt with secret_key, so secret_key has been persisted as token_encryption_key (the two keys are now the same; reconnect accounts after rotating if you want them separated)")
+			tokenOK = true
+		}
+	}
 	if !secretOK {
 		b := make([]byte, 32)
 		if _, err := rand.Read(b); err != nil {
@@ -556,8 +1648,9 @@ func (c *Config) ensureSecrets() error {
 		raw["secret_key"] = c.secretKey
 		changed = true
 	}
-	if mintedToken && !c.envTokenKey {
+	if (mintedToken || migratedToken) && !c.envTokenKey {
 		raw["token_encryption_key"] = c.tokenKey
+		c.fileTokenKey = c.tokenKey
 		changed = true
 	}
 	// Migrate legacy plaintext secrets to encrypted at rest. The
@@ -608,9 +1701,16 @@ func (c *Config) ensureSecrets() error {
 	if err := writeFileAtomicSync(c.path, out); err != nil {
 		return err
 	}
+	c.fileHash, c.fileExists = configFileHash(out), true
+	if parsed, perr := decodeRawObject(out); perr == nil {
+		c.fileCanonical = canonicalJSONValue(parsed)
+	}
 	if mintedSecret || mintedToken {
 		fmt.Println("A new SECRET_KEY was generated automatically for JWT security.")
 		fmt.Println("Token encryption key dibuat untuk enkripsi token OAuth di oauth_tokens.json.")
+	}
+	if migratedToken {
+		fmt.Println("Legacy token store migrated: secret_key persisted as token_encryption_key.")
 	}
 	return nil
 }
@@ -705,7 +1805,9 @@ func (c *Config) AccountStorageCapBytes() int64 {
 	return c.accountStorageCapBytes
 }
 
-func (c *Config) MaxUploadBytes() int64  { return c.maxUploadBytes }
+// MaxUploadBytes returns the per-file upload limit, clamped to
+// MaxUploadBytesLimit however the field was populated.
+func (c *Config) MaxUploadBytes() int64  { return clampMaxUploadBytes(c.maxUploadBytes) }
 func (c *Config) UploadTmpDir() string   { return c.uploadTmpDir }
 func (c *Config) CredentialsDir() string { return c.credentialsDir }
 func (c *Config) StaticDir() string      { return c.staticDir }
@@ -730,15 +1832,6 @@ func (c *Config) BackendURL() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.backendURL
-}
-
-// parseBoolLoose accepts the common truthy spellings used in env/config files.
-func parseBoolLoose(s string) bool {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "1", "true", "yes", "on":
-		return true
-	}
-	return false
 }
 
 func (c *Config) AuthURL() string {
@@ -786,10 +1879,98 @@ func (c *Config) SettingsSnapshot() Settings {
 	}
 }
 
+// SettingsSnapshotWithVersion returns the settings, their version,
+// the TOTP enrollment state and the env-locked keys from ONE lock
+// acquisition. Reading them through separate getters could mix
+// moments (form fields from before a concurrent save, version from
+// after it), which either 409s a fresh form or — worse — pairs a
+// stale form with a fresh version and lets the CAS pass over an
+// intervening change.
+func (c *Config) SettingsSnapshotWithVersion() (settings Settings, version string, totpEnabled bool, envLocked []string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.settingsLocked(), c.settingsVersionLocked(), c.totpSecret != "", c.envLockedKeysLocked()
+}
+
+// AuthSnapshot is the atomic credential state a login is verified
+// against and signed with: username, password hash, TOTP secret,
+// signing key, session version and the domain-only gate, all from
+// one lock acquisition. Signing with the snapshot's session version
+// (not a later SessionVersion() read) means a credential change that
+// lands mid-login revokes the just-issued token instead of the login
+// minting a fresh session under the new version with old proofs.
+type AuthSnapshot struct {
+	AdminUsername     string
+	AdminPasswordHash string
+	TOTPSecret        string
+	// TOTPSecretHash binds a verified TOTP counter to the exact
+	// secret it was verified against (ConsumeTOTPCounter): if the
+	// secret rotates between verification and consumption, the
+	// counter must not land on the new secret's replay ledger.
+	TOTPSecretHash  string
+	SecretKey       string
+	SessionVersion  int64
+	AdminDomainOnly bool
+}
+
+// TOTPSecretHash hashes a TOTP secret for counter-consumption
+// binding. The hash, never the secret, travels through callers.
+func TOTPSecretHash(secret string) string {
+	if secret == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])
+}
+
+// AuthSnapshot captures the current AuthSnapshot under one read lock.
+func (c *Config) AuthSnapshot() AuthSnapshot {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return AuthSnapshot{
+		AdminUsername:     c.adminUsername,
+		AdminPasswordHash: c.adminPasswordHash,
+		TOTPSecret:        c.totpSecret,
+		TOTPSecretHash:    TOTPSecretHash(c.totpSecret),
+		SecretKey:         c.secretKey,
+		SessionVersion:    c.sessionVersion,
+		AdminDomainOnly:   c.adminDomainOnly,
+	}
+}
+
+// SettingsVersion is an opaque version/etag for the settings form:
+// it changes whenever any settings field, the TOTP enrollment state,
+// or the session version changes. GET /api/admin/settings returns it;
+// the save must send it back, so a form loaded before a concurrent
+// change is rejected with 409 instead of silently overwriting it.
+func (c *Config) SettingsVersion() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.settingsVersionLocked()
+}
+
+// settingsVersionLocked hashes the effective settings. Secret values
+// feed the hash but are never exposed by it. Must hold c.mu.
+func (c *Config) settingsVersionLocked() string {
+	s := c.settingsLocked()
+	h := sha256.New()
+	fmt.Fprintf(h, "%q\x00%q\x00%d\x00%q\x00%q\x00%t\x00%q\x00%q\x00%q\x00%q\x00%q\x00%t\x00%d",
+		s.RootFolderID, s.PrimaryDownloadAccount, s.AccountStorageCapBytes,
+		s.AdminUsername, s.AdminPasswordHash, s.AdminDomainOnly,
+		s.ClientID, s.ClientSecret, s.RedirectURI, s.BackendURL, s.AuthURL,
+		c.totpSecret != "", c.sessionVersion)
+	return hex.EncodeToString(h.Sum(nil))[:32]
+}
+
 // ErrSettingsConflict reports a lost-update race: the settings changed
 // between the caller's snapshot and its apply, so applying would
 // silently overwrite the intervening change (e.g. a password change).
 var ErrSettingsConflict = errors.New("settings changed concurrently; reload and retry")
+
+// ErrTOTPReplay reports a step-up TOTP counter that was already
+// consumed, detected inside the settings CAS so the code is only ever
+// consumed when the apply actually proceeds.
+var ErrTOTPReplay = errors.New("two-factor code already used")
 
 // ErrTOTPAlreadyEnabled / ErrTOTPNotEnabled report atomic TOTP
 // check-and-set races.
@@ -828,19 +2009,21 @@ func (c *Config) setSettingsLocked(s Settings) {
 	c.authURL = s.AuthURL
 	// Environment overrides stay effective live; panel edits to them
 	// neither take effect nor persist until the variable is unset.
+	// The load-captured parsed values are re-applied, never a fresh
+	// os.Getenv: ADMIN_DOMAIN_ONLY=enabled and a whitespace-padded
+	// ACCOUNT_STORAGE_CAP_BYTES parse at load (parseBoolStrict /
+	// trimmed ParseInt) and must keep that exact meaning here.
 	if c.envAdminDomainOnly {
-		c.adminDomainOnly = parseBoolLoose(os.Getenv("ADMIN_DOMAIN_ONLY"))
+		c.adminDomainOnly = c.envAdminDomainOnlyValue
 	}
 	if c.envBackendURL {
-		c.backendURL = os.Getenv("BACKEND_URL")
+		c.backendURL = c.envBackendURLValue
 	}
 	if c.envAuthURL {
-		c.authURL = os.Getenv("AUTH_URL")
+		c.authURL = c.envAuthURLValue
 	}
 	if c.envCap {
-		if n, err := strconv.ParseInt(os.Getenv("ACCOUNT_STORAGE_CAP_BYTES"), 10, 64); err == nil && n >= 0 {
-			c.accountStorageCapBytes = n
-		}
+		c.accountStorageCapBytes = c.envCapValue
 	}
 }
 
@@ -850,7 +2033,7 @@ func (c *Config) setSettingsLocked(s Settings) {
 func (c *Config) ApplySettings(s Settings) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	_, err := c.applySettingsLocked(nil, s, false)
+	_, err := c.applySettingsLocked(nil, s, false, "", 0, false, "")
 	return err
 }
 
@@ -864,30 +2047,89 @@ func (c *Config) ApplySettings(s Settings) error {
 func (c *Config) ApplySettingsCAS(prev, next Settings, bumpSessionVersion bool) (int64, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	return c.applySettingsLocked(&prev, next, bumpSessionVersion)
+	return c.applySettingsLocked(&prev, next, bumpSessionVersion, "", 0, false, "")
+}
+
+// ApplySettingsCASVersioned is ApplySettingsCAS plus the form-load
+// settings version and deferred step-up TOTP consumption: the version
+// is re-checked under the write lock (a concurrent change since the
+// form was loaded yields ErrSettingsConflict), and the TOTP counter
+// is consumed in the same persist only after the CAS passes — a
+// conflicted save never burns the admin's one-time code, and a
+// replayed code yields ErrTOTPReplay without applying anything.
+func (c *Config) ApplySettingsCASVersioned(prev, next Settings, bumpSessionVersion bool, expectedVersion string, totpCounter int64, consumeTOTP bool, totpSecretHash string) (int64, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.applySettingsLocked(&prev, next, bumpSessionVersion, expectedVersion, totpCounter, consumeTOTP, totpSecretHash)
+}
+
+// ApplySettingsCASVersionedLocked is ApplySettingsCASVersioned for a
+// caller already holding LockWrites across the apply and whatever
+// must be atomic with it (the settings handler's session-cookie
+// reissue: no credential change can interleave between the apply
+// and signing the replacement cookie).
+func (c *Config) ApplySettingsCASVersionedLocked(prev, next Settings, bumpSessionVersion bool, expectedVersion string, totpCounter int64, consumeTOTP bool, totpSecretHash string) (int64, error) {
+	return c.applySettingsLocked(&prev, next, bumpSessionVersion, expectedVersion, totpCounter, consumeTOTP, totpSecretHash)
 }
 
 // applySettingsLocked assumes writeMu is held.
-func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool) (int64, error) {
+func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool, expectedVersion string, totpCounter int64, consumeTOTP bool, totpSecretHash string) (int64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	cur := c.settingsLocked()
 	if prev != nil && *prev != cur {
 		return c.sessionVersion, ErrSettingsConflict
 	}
-	prevSV := c.sessionVersion
+	if expectedVersion != "" && expectedVersion != c.settingsVersionLocked() {
+		return c.sessionVersion, ErrSettingsConflict
+	}
+	if consumeTOTP && (c.totpSecret == "" || totpSecretHash == "" ||
+		TOTPSecretHash(c.totpSecret) != totpSecretHash || totpCounter <= c.totpLastCounter) {
+		// Also covers the secret rotating between step-up
+		// verification and this apply: the counter was proven
+		// against a different secret and must not be consumed
+		// against the new one.
+		return c.sessionVersion, ErrTOTPReplay
+	}
+	prevSV, prevSecret, prevCounter := c.sessionVersion, c.secretKey, c.totpLastCounter
 	c.setSettingsLocked(next)
+	if consumeTOTP {
+		c.totpLastCounter = totpCounter
+	}
 	if bump {
-		c.sessionVersion++
+		if err := c.bumpSVLocked(); err != nil {
+			c.setSettingsLocked(cur)
+			c.sessionVersion, c.secretKey, c.totpLastCounter = prevSV, prevSecret, prevCounter
+			return prevSV, err
+		}
 	}
 	if err := c.persistLocked(); err != nil {
 		c.setSettingsLocked(cur)
 		// setSettingsLocked re-applies env overrides; cur already held
 		// the effective values, so this restores them exactly.
-		c.sessionVersion = prevSV
+		c.sessionVersion, c.secretKey, c.totpLastCounter = prevSV, prevSecret, prevCounter
 		return prevSV, err
 	}
 	return c.sessionVersion, nil
+}
+
+// bumpSVLocked increments the session version, rotating secret_key
+// and restarting at 1 at the MaxSessionVersion bound instead of
+// exceeding it (which the loader would then reject). Must hold c.mu;
+// the caller persists and rolls back secretKey/sessionVersion on
+// failure.
+func (c *Config) bumpSVLocked() error {
+	if c.sessionVersion >= MaxSessionVersion {
+		b := make([]byte, 32)
+		if _, err := rand.Read(b); err != nil {
+			return fmt.Errorf("rotating secret key at the session version bound: %w", err)
+		}
+		c.secretKey = fmt.Sprintf("%x", b)
+		c.sessionVersion = 1
+		return nil
+	}
+	c.sessionVersion++
+	return nil
 }
 
 // persistLocked writes the current settings into oauth_config.json, keeping
@@ -897,25 +2139,54 @@ func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool) (
 // written back: for env-overridden keys the file's previous value (if
 // any) is preserved untouched. Must be called with c.mu held.
 func (c *Config) persistLocked() error {
+	return c.persistLockedMode(true)
+}
+
+// persistLockedBestEffortBak is persistLocked for TOTP state: a .bak
+// copy that cannot be written (full disk, a directory in its place)
+// must not block persisting the replay counter / enrollment, or a
+// consumed code could be replayed after a restart and 2FA changes
+// would fail for an unrelated reason. The failure is logged loudly.
+func (c *Config) persistLockedBestEffortBak() error {
+	return c.persistLockedMode(false)
+}
+
+func (c *Config) persistLockedMode(requireBak bool) error {
 	raw := map[string]interface{}{}
-	data, err := os.ReadFile(c.path)
-	switch {
-	case err == nil:
+	// External-change detection: if the file on disk is not the one
+	// this process last loaded/persisted, someone changed it behind
+	// our back (manual edit, another tool — set-password is already
+	// excluded by the advisory instance lock while the server runs).
+	// Overwriting it from in-memory state would silently discard
+	// that change (and could resurrect revoked sessions or a cleared
+	// TOTP secret), so a semantic change is refused and the operator
+	// restarts, which loads the on-disk state deliberately. A
+	// formatting-only rewrite is recognised and accepted instead
+	// (externalChangeLocked), so cosmetic touches never brick the
+	// TOTP counter persist. Backup import/reload refresh the
+	// fingerprint through loadConfigFile, so they never trip this.
+	data, err := c.externalChangeLocked()
+	if err != nil {
+		return err
+	}
+	if data != nil {
 		parsed, perr := decodeRawObject(data)
 		if perr != nil {
 			return fmt.Errorf("reading the existing oauth_config.json: %w", perr)
 		}
 		raw = parsed
-		// Backup of the pre-change file; failure is reported rather
-		// than silently proceeding without a recovery copy.
+		// Backup of the pre-change file. Settings writes require it
+		// (failure is reported rather than silently proceeding
+		// without a recovery copy); TOTP persists treat it as
+		// best-effort (see persistLockedBestEffortBak).
 		if berr := writeFileAtomicSync(c.path+".bak", data); berr != nil {
-			return fmt.Errorf("writing oauth_config.json.bak: %w", berr)
+			if requireBak {
+				return fmt.Errorf("writing oauth_config.json.bak: %w", berr)
+			}
+			log.Printf("WARNING: could not write oauth_config.json.bak (%v); continuing so TOTP state still persists", berr)
 		}
-	case os.IsNotExist(err):
-		// Fresh file; secret_key/token key are written below.
-	default:
-		return fmt.Errorf("reading oauth_config.json: %w", err)
 	}
+	// data == nil: fresh file; secret_key/token key are written below.
 
 	encSecret, err := c.encryptedSecretLocked(c.clientSecret)
 	if err != nil {
@@ -938,7 +2209,12 @@ func (c *Config) persistLocked() error {
 		raw["admin_domain_only"] = c.adminDomainOnly
 	}
 	raw["client_id"] = c.clientID
-	raw["client_secret"] = encSecret
+	if c.clientSecretUndecryptable && c.clientSecret == "" {
+		// Recovery: preserve the undecryptable ciphertext verbatim
+		// instead of destroying it with an empty value.
+	} else {
+		raw["client_secret"] = encSecret
+	}
 	raw["redirect_uri"] = c.redirectURI
 	if !c.envBackendURL {
 		raw["backend_url"] = c.backendURL
@@ -951,12 +2227,26 @@ func (c *Config) persistLocked() error {
 	if err != nil {
 		return fmt.Errorf("encrypting totp_secret: %w", err)
 	}
-	if encTOTP != "" {
+	if c.totpSecretUndecryptable && c.totpSecret == "" {
+		// Recovery without --clear-totp: preserve the ciphertext.
+	} else if encTOTP != "" {
 		raw["totp_secret"] = encTOTP
 		raw["totp_last_counter"] = c.totpLastCounter
 	} else {
 		delete(raw, "totp_secret")
 		delete(raw, "totp_last_counter")
+	}
+	// Logout denylist, pruned of expired entries.
+	now := time.Now().Unix()
+	for jti, exp := range c.revokedJTIs {
+		if exp <= now {
+			delete(c.revokedJTIs, jti)
+		}
+	}
+	if len(c.revokedJTIs) > 0 {
+		raw["revoked_jtis"] = c.revokedJTIs
+	} else {
+		delete(raw, "revoked_jtis")
 	}
 
 	out, err := json.MarshalIndent(raw, "", "  ")
@@ -964,7 +2254,12 @@ func (c *Config) persistLocked() error {
 		return err
 	}
 	out = append(out, '\n')
-	return writeFileAtomicSync(c.path, out)
+	if err := writeFileAtomicSync(c.path, out); err != nil {
+		return err
+	}
+	c.fileHash, c.fileExists = configFileHash(out), true
+	c.fileCanonical = canonicalJSONValue(raw)
+	return nil
 }
 
 // encryptedSecretLocked seals a secret for storage. The in-memory value
@@ -989,6 +2284,14 @@ func (c *Config) encryptedSecretLocked(plain string) (string, error) {
 func (c *Config) ApplyOAuthCredentials(clientID, clientSecret, redirectURI string) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	return c.ApplyOAuthCredentialsLocked(clientID, clientSecret, redirectURI)
+}
+
+// ApplyOAuthCredentialsLocked is ApplyOAuthCredentials for a caller
+// already holding LockWrites (the credentials handler holds it across
+// step-up verification and the apply, so the proof and the state it
+// authorizes cannot be separated by a concurrent credential change).
+func (c *Config) ApplyOAuthCredentialsLocked(clientID, clientSecret, redirectURI string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -1033,9 +2336,120 @@ func (c *Config) BumpSessionVersion() (int64, error) {
 func (c *Config) bumpSessionVersionLocked() (int64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.sessionVersion++
+	prevSV, prevSecret := c.sessionVersion, c.secretKey
+	if err := c.bumpSVLocked(); err != nil {
+		return 0, err
+	}
 	if err := c.persistLocked(); err != nil {
-		c.sessionVersion--
+		c.sessionVersion, c.secretKey = prevSV, prevSecret
+		return 0, err
+	}
+	return c.sessionVersion, nil
+}
+
+// IsTokenRevoked reports whether a session token's jti is on the
+// logout denylist (and not yet expired).
+func (c *Config) IsTokenRevoked(jti string) bool {
+	if jti == "" {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	exp, ok := c.revokedJTIs[jti]
+	return ok && exp > time.Now().Unix()
+}
+
+// RevokeJTI adds one session token to the persisted logout denylist,
+// so logout revokes that token (cookie or Bearer copy) without
+// disturbing other sessions. The entry expires with the token. If
+// the denylist is full, every session is revoked instead (version
+// bump) rather than evicting a live entry.
+func (c *Config) RevokeJTI(jti string, exp int64) error {
+	if jti == "" || exp <= time.Now().Unix() {
+		return nil
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now().Unix()
+	for k, e := range c.revokedJTIs {
+		if e <= now {
+			delete(c.revokedJTIs, k)
+		}
+	}
+	if len(c.revokedJTIs) >= 4096 {
+		prevSV, prevSecret := c.sessionVersion, c.secretKey
+		prevDenylist := c.revokedJTIs
+		if err := c.bumpSVLocked(); err != nil {
+			return err
+		}
+		c.revokedJTIs = map[string]int64{}
+		if err := c.persistLocked(); err != nil {
+			c.sessionVersion, c.secretKey, c.revokedJTIs = prevSV, prevSecret, prevDenylist
+			return err
+		}
+		return nil
+	}
+	prev, had := c.revokedJTIs[jti]
+	c.revokedJTIs[jti] = exp
+	if err := c.persistLocked(); err != nil {
+		if had {
+			c.revokedJTIs[jti] = prev
+		} else {
+			delete(c.revokedJTIs, jti)
+		}
+		return err
+	}
+	return nil
+}
+
+// SetAdminPassword stores a new admin password hash, bumps the
+// session version (revoking every session) and optionally clears
+// TOTP — one persist, for the set-password recovery CLI. A missing/
+// placeholder secret_key is minted in the same persist so recovery
+// never leaves sessions signable with the known placeholder. A
+// missing token key is NOT minted here when it could brick sealed
+// tokens; normal startup migration handles that with its
+// decrypt-check. Returns the new session version.
+func (c *Config) SetAdminPassword(hash string, clearTOTP, clearClientSecret bool) (int64, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prevHash, prevSV, prevSecret := c.adminPasswordHash, c.sessionVersion, c.secretKey
+	prevTOTP, prevCounter := c.totpSecret, c.totpLastCounter
+	prevUndecryptable := c.totpSecretUndecryptable
+	prevClient, prevClientUndecryptable := c.clientSecret, c.clientSecretUndecryptable
+	if c.secretKey == "" || c.secretKey == "SUPER_SECRET_SECURITY_KEY_CHANGE_ME" {
+		b := make([]byte, 32)
+		if _, err := rand.Read(b); err != nil {
+			return 0, fmt.Errorf("generating secret key: %w", err)
+		}
+		c.secretKey = fmt.Sprintf("%x", b)
+	}
+	c.adminPasswordHash = hash
+	if clearTOTP {
+		c.totpSecret, c.totpLastCounter, c.totpSecretUndecryptable = "", 0, false
+	}
+	if clearClientSecret {
+		c.clientSecret, c.clientSecretUndecryptable = "", false
+	}
+	if err := c.bumpSVLocked(); err != nil {
+		c.adminPasswordHash, c.sessionVersion, c.secretKey = prevHash, prevSV, prevSecret
+		c.totpSecret, c.totpLastCounter, c.totpSecretUndecryptable = prevTOTP, prevCounter, prevUndecryptable
+		c.clientSecret, c.clientSecretUndecryptable = prevClient, prevClientUndecryptable
+		return 0, err
+	}
+	persist := c.persistLocked
+	if c.recovery {
+		// Recovery must not be blocked by an unwritable .bak.
+		persist = c.persistLockedBestEffortBak
+	}
+	if err := persist(); err != nil {
+		c.adminPasswordHash, c.sessionVersion, c.secretKey = prevHash, prevSV, prevSecret
+		c.totpSecret, c.totpLastCounter, c.totpSecretUndecryptable = prevTOTP, prevCounter, prevUndecryptable
+		c.clientSecret, c.clientSecretUndecryptable = prevClient, prevClientUndecryptable
 		return 0, err
 	}
 	return c.sessionVersion, nil
@@ -1046,6 +2460,9 @@ func (c *Config) bumpSessionVersionLocked() (int64, error) {
 // pre-restore nor backup-resurrected sessions survive). The caller must
 // hold LockWrites.
 func (c *Config) SetSessionVersionLocked(v int64) error {
+	if v < 0 || v > MaxSessionVersion {
+		return fmt.Errorf("session_version %d is out of range (0-%d)", v, MaxSessionVersion)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	prev := c.sessionVersion
@@ -1055,6 +2472,15 @@ func (c *Config) SetSessionVersionLocked(v int64) error {
 		return err
 	}
 	return nil
+}
+
+// TOTPState returns the decrypted TOTP secret and its replay
+// counter from one lock acquisition (backup import compares the
+// restored secret/counter against the live ones atomically).
+func (c *Config) TOTPState() (secret string, counter int64) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.totpSecret, c.totpLastCounter
 }
 
 // TOTPSecret returns the decrypted TOTP secret, or "" when 2FA is disabled.
@@ -1080,7 +2506,7 @@ func (c *Config) SetTOTPSecretWithCounter(secret string, counter int64) error {
 	prevSecret, prevCounter := c.totpSecret, c.totpLastCounter
 	c.totpSecret = secret
 	c.totpLastCounter = counter
-	if err := c.persistLocked(); err != nil {
+	if err := c.persistLockedBestEffortBak(); err != nil {
 		c.totpSecret, c.totpLastCounter = prevSecret, prevCounter
 		return err
 	}
@@ -1094,17 +2520,26 @@ func (c *Config) SetTOTPSecretWithCounter(secret string, counter int64) error {
 func (c *Config) EnableTOTP(secret string, counter int64) (int64, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	return c.EnableTOTPLocked(secret, counter)
+}
+
+// EnableTOTPLocked is EnableTOTP for a caller already holding
+// LockWrites (step-up verified inside the same lock).
+func (c *Config) EnableTOTPLocked(secret string, counter int64) (int64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.totpSecret != "" {
 		return c.sessionVersion, ErrTOTPAlreadyEnabled
 	}
-	prevCounter, prevSV := c.totpLastCounter, c.sessionVersion
+	prevCounter, prevSV, prevKey := c.totpLastCounter, c.sessionVersion, c.secretKey
 	c.totpSecret = secret
 	c.totpLastCounter = counter
-	c.sessionVersion++
-	if err := c.persistLocked(); err != nil {
-		c.totpSecret, c.totpLastCounter, c.sessionVersion = "", prevCounter, prevSV
+	if err := c.bumpSVLocked(); err != nil {
+		c.totpSecret, c.totpLastCounter = "", prevCounter
+		return prevSV, err
+	}
+	if err := c.persistLockedBestEffortBak(); err != nil {
+		c.totpSecret, c.totpLastCounter, c.sessionVersion, c.secretKey = "", prevCounter, prevSV, prevKey
 		return prevSV, err
 	}
 	return c.sessionVersion, nil
@@ -1115,37 +2550,68 @@ func (c *Config) EnableTOTP(secret string, counter int64) (int64, error) {
 func (c *Config) DisableTOTP() (int64, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	return c.DisableTOTPLocked()
+}
+
+// DisableTOTPLocked is DisableTOTP for a caller already holding
+// LockWrites (step-up verified inside the same lock).
+func (c *Config) DisableTOTPLocked() (int64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.totpSecret == "" {
 		return c.sessionVersion, ErrTOTPNotEnabled
 	}
-	prevSecret, prevCounter, prevSV := c.totpSecret, c.totpLastCounter, c.sessionVersion
+	prevSecret, prevCounter, prevSV, prevKey := c.totpSecret, c.totpLastCounter, c.sessionVersion, c.secretKey
 	c.totpSecret = ""
 	c.totpLastCounter = 0
-	c.sessionVersion++
-	if err := c.persistLocked(); err != nil {
-		c.totpSecret, c.totpLastCounter, c.sessionVersion = prevSecret, prevCounter, prevSV
+	if err := c.bumpSVLocked(); err != nil {
+		c.totpSecret, c.totpLastCounter = prevSecret, prevCounter
+		return prevSV, err
+	}
+	if err := c.persistLockedBestEffortBak(); err != nil {
+		c.totpSecret, c.totpLastCounter, c.sessionVersion, c.secretKey = prevSecret, prevCounter, prevSV, prevKey
 		return prevSV, err
 	}
 	return c.sessionVersion, nil
 }
 
 // ConsumeTOTPCounter records a successfully verified TOTP counter and
-// reports whether it was fresh. A counter at or below the last accepted
+// reports whether it was fresh. expectedSecretHash is
+// TOTPSecretHash of the secret the code was verified against. A counter at or below the last accepted
 // one is a replay and is rejected. The update is persisted before
 // returning true, so a restart cannot reopen the replay window.
-func (c *Config) ConsumeTOTPCounter(counter int64) bool {
+func (c *Config) ConsumeTOTPCounter(counter int64, expectedSecretHash string) bool {
+	// writeMu like every other config mutator: the counter persist
+	// must serialize with whole multi-step mutations (settings CAS,
+	// backup import, TOTP enable/disable), not just with the mu
+	// critical sections inside them — otherwise a consume could
+	// persist a snapshot of state a concurrent mutation is midway
+	// through replacing. Callers already holding LockWrites (backup
+	// export/import and the other step-up-bound handlers) use
+	// ConsumeTOTPCounterLocked.
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	return c.ConsumeTOTPCounterLocked(counter, expectedSecretHash)
+}
+
+// ConsumeTOTPCounterLocked is ConsumeTOTPCounter for a caller already
+// holding LockWrites.
+func (c *Config) ConsumeTOTPCounterLocked(counter int64, expectedSecretHash string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.totpSecret == "" || counter <= c.totpLastCounter {
+	// Bound to the secret the code was verified against: if TOTP
+	// was disabled/re-enrolled (or a backup with a different secret
+	// imported) between verification and here, consuming the
+	// counter would poison the new secret's replay ledger and lock
+	// out its current code.
+	if c.totpSecret == "" || expectedSecretHash == "" ||
+		TOTPSecretHash(c.totpSecret) != expectedSecretHash ||
+		counter <= c.totpLastCounter {
 		return false
 	}
 	prev := c.totpLastCounter
 	c.totpLastCounter = counter
-	if err := c.persistLocked(); err != nil {
+	if err := c.persistLockedBestEffortBak(); err != nil {
 		c.totpLastCounter = prev
 		return false
 	}
@@ -1163,13 +2629,20 @@ func (c *Config) ReloadFromDisk() error {
 
 // ReloadFromDiskLocked is ReloadFromDisk for a caller already holding
 // LockWrites. The new configuration is loaded into a fresh struct and
-// swapped in only after it parses and its secrets are ensured, so a
-// failed reload leaves the live configuration completely untouched
-// instead of half-reset.
+// its mutable fields are swapped in under c.mu only after it parses,
+// so a failed reload leaves the live configuration completely
+// untouched. Immutable fields (paths, port, domain, mutex identities)
+// are never rewritten — a whole-struct assignment would race with
+// lock-free getters of those fields and could swap the token mutex
+// identity out from under a holder. Secrets are not ensured/minted
+// here: backup import validates keys before installing, and rollback
+// restores a config that was already live; minting during reload
+// could seal restored data under a brand-new key.
 func (c *Config) ReloadFromDiskLocked() error {
 	fresh := &Config{
 		mu:             c.mu,
 		writeMu:        c.writeMu,
+		tokenMu:        c.tokenMu,
 		secretKey:      "SUPER_SECRET_SECURITY_KEY_CHANGE_ME",
 		rootFolderID:   "YOUR_SHARED_ROOT_FOLDER_ID_HERE",
 		adminUsername:  "admin",
@@ -1183,15 +2656,48 @@ func (c *Config) ReloadFromDiskLocked() error {
 		bindAddr:       c.bindAddr,
 		appDomain:      c.appDomain,
 		apiHost:        c.apiHost,
+		revokedJTIs:    map[string]int64{},
 	}
 	if err := fresh.loadConfigFile(); err != nil {
 		return err
 	}
-	if err := fresh.ensureSecrets(); err != nil {
-		return err
+	if fresh.secretKey == "" || fresh.secretKey == "SUPER_SECRET_SECURITY_KEY_CHANGE_ME" {
+		return fmt.Errorf("reloaded config has no usable secret_key; refusing to swap it in")
 	}
 	c.mu.Lock()
-	*c = *fresh
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	c.strictTrial, c.recovery = fresh.strictTrial, fresh.recovery
+	c.warnings = fresh.warnings
+	c.fileTokenKey = fresh.fileTokenKey
+	c.clientSecretUndecryptable = fresh.clientSecretUndecryptable
+	c.totpSecretUndecryptable = fresh.totpSecretUndecryptable
+	c.revokedJTIs = fresh.revokedJTIs
+	c.envTokenKey = fresh.envTokenKey
+	c.envAdminDomainOnly = fresh.envAdminDomainOnly
+	c.envBackendURL = fresh.envBackendURL
+	c.envAuthURL = fresh.envAuthURL
+	c.envCap = fresh.envCap
+	c.envAdminDomainOnlyValue = fresh.envAdminDomainOnlyValue
+	c.envBackendURLValue = fresh.envBackendURLValue
+	c.envAuthURLValue = fresh.envAuthURLValue
+	c.envCapValue = fresh.envCapValue
+	c.fileHash, c.fileExists, c.fileCanonical = fresh.fileHash, fresh.fileExists, fresh.fileCanonical
+	c.secretKey = fresh.secretKey
+	c.tokenKey = fresh.tokenKey
+	c.rootFolderID = fresh.rootFolderID
+	c.clientID = fresh.clientID
+	c.clientSecret = fresh.clientSecret
+	c.redirectURI = fresh.redirectURI
+	c.adminPasswordHash = fresh.adminPasswordHash
+	c.adminUsername = fresh.adminUsername
+	c.sessionVersion = fresh.sessionVersion
+	c.totpSecret = fresh.totpSecret
+	c.totpLastCounter = fresh.totpLastCounter
+	c.primaryDownloadAccount = fresh.primaryDownloadAccount
+	c.accountStorageCapBytes = fresh.accountStorageCapBytes
+	c.capConfigured = fresh.capConfigured
+	c.backendURL = fresh.backendURL
+	c.authURL = fresh.authURL
+	c.adminDomainOnly = fresh.adminDomainOnly
 	return nil
 }

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -48,13 +49,62 @@ var (
 )
 
 // TokenRecord is one OAuth2 account entry of oauth_tokens.json.
+// Unknown fields are preserved verbatim through read-modify-write
+// cycles (Extra), so a newer store format never loses data when this
+// build rewrites the file.
 type TokenRecord struct {
-	Token        string   `json:"token"`
-	RefreshToken string   `json:"refresh_token"`
-	TokenURI     string   `json:"token_uri"`
-	ClientID     string   `json:"client_id"`
-	ClientSecret string   `json:"client_secret"`
-	Scopes       []string `json:"scopes"`
+	Token        string                     `json:"token"`
+	RefreshToken string                     `json:"refresh_token"`
+	TokenURI     string                     `json:"token_uri"`
+	ClientID     string                     `json:"client_id"`
+	ClientSecret string                     `json:"client_secret"`
+	Scopes       []string                   `json:"scopes"`
+	Extra        map[string]json.RawMessage `json:"-"`
+}
+
+var tokenRecordKnownFields = map[string]bool{
+	"token": true, "refresh_token": true, "token_uri": true,
+	"client_id": true, "client_secret": true, "scopes": true,
+}
+
+func (r *TokenRecord) UnmarshalJSON(data []byte) error {
+	type alias TokenRecord
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*r = TokenRecord(a)
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	for key, raw := range fields {
+		if !tokenRecordKnownFields[key] {
+			if r.Extra == nil {
+				r.Extra = map[string]json.RawMessage{}
+			}
+			r.Extra[key] = raw
+		}
+	}
+	return nil
+}
+
+func (r TokenRecord) MarshalJSON() ([]byte, error) {
+	type alias TokenRecord
+	data, err := json.Marshal(alias(r))
+	if err != nil || len(r.Extra) == 0 {
+		return data, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	for key, raw := range r.Extra {
+		if !tokenRecordKnownFields[key] {
+			fields[key] = raw
+		}
+	}
+	return json.Marshal(fields)
 }
 
 // AccountQuota mirrors the JSON returned by /api/storage/status.
@@ -83,6 +133,51 @@ const (
 type accountHealth struct {
 	status  string
 	message string
+	// epoch/gen identify the health generation this mark belongs
+	// to (see HealthStamp): a mark from before a clear can neither
+	// stick nor be whitewash-protected afterwards.
+	epoch uint64
+	gen   uint64
+}
+
+// HealthStamp is the health identity of one pooled client captured
+// AT CLIENT ACQUISITION: the account email, the pool-wide health
+// epoch (bumped by ClearAllHealth, i.e. backup import) and the
+// account's own health generation (bumped by ClearHealth/ClearAll-
+// Health). Drive errors are reported against the stamp of the
+// client that actually made the call — never against an account
+// re-derived at error time (the primary may have changed, the
+// account may have been reconnected with a fresh grant, or a backup
+// imported, while the call was in flight; marking then would stick
+// reconnect_required onto the wrong/fresh grant).
+type HealthStamp struct {
+	Email string
+	epoch uint64
+	gen   uint64
+}
+
+// oauthTokenHTTPTimeout bounds one token-endpoint request made by a
+// pooled token source. The token sources capture a Background-lifetime
+// context (a request/timeout context would expire and kill every
+// future refresh), so the bound lives on the HTTP client carried in
+// that context instead: each refresh gets its own 30s, forever.
+const oauthTokenHTTPTimeout = 30 * time.Second
+
+// OAuthHTTPContext returns a Background-lifetime context carrying an
+// HTTP client with oauthTokenHTTPTimeout, for oauth2 token sources
+// and Google credentials. The context itself never expires; only
+// each token request is bounded, so a hung token endpoint cannot pin
+// a refresh (and every Drive call waiting on it) indefinitely.
+func OAuthHTTPContext() context.Context {
+	return WithOAuthHTTPClient(context.Background())
+}
+
+// WithOAuthHTTPClient adds the bounded token HTTP client to ctx
+// (e.g. the connect callback's exchange context, which also carries
+// its own overall deadline).
+func WithOAuthHTTPClient(ctx context.Context) context.Context {
+	return context.WithValue(ctx, oauth2.HTTPClient,
+		&http.Client{Timeout: oauthTokenHTTPTimeout})
 }
 
 type ancestryEntry struct {
@@ -121,33 +216,43 @@ type Pool struct {
 	statusMu   sync.Mutex
 	statusCall *storageStatusCall
 
-	ancestryMu sync.Mutex
-	ancestry   map[string]ancestryEntry
+	// Cache generations: every clear/delete/adjust bumps the matching
+	// generation, and a fetch that started before the bump must not store
+	// its (now stale) verdict afterwards. This extends the find-cache
+	// generation pattern to every pool cache.
+	ancestryMu  sync.Mutex
+	ancestry    map[string]ancestryEntry
+	ancestryGen uint64
 
-	metaMu sync.Mutex
-	meta   map[string]metaEntry
+	metaMu  sync.Mutex
+	meta    map[string]metaEntry
+	metaGen uint64
 
 	quotaMu  sync.Mutex
 	quota    map[string]quotaEntry
+	quotaGen uint64
 	reserved map[string]int64 // bytes promised to in-flight uploads, per account
 
 	tokenMu sync.Mutex // serializes oauth_tokens.json mutations
 
-	healthMu sync.Mutex
-	health   map[string]accountHealth // last known per-account health
+	healthMu    sync.Mutex
+	health      map[string]accountHealth // last known per-account health
+	healthGen   map[string]uint64        // per-account health generation (see HealthStamp)
+	healthEpoch uint64                   // pool-wide health epoch, bumped by ClearAllHealth
 }
 
 // NewPool creates an empty pool.
 func NewPool(cfg *config.Config) *Pool {
 	return &Pool{
-		cfg:      cfg,
-		clients:  map[string]*gdrive.Service{},
-		oauthSet: map[string]bool{},
-		ancestry: map[string]ancestryEntry{},
-		meta:     map[string]metaEntry{},
-		quota:    map[string]quotaEntry{},
-		reserved: map[string]int64{},
-		health:   map[string]accountHealth{},
+		cfg:       cfg,
+		clients:   map[string]*gdrive.Service{},
+		oauthSet:  map[string]bool{},
+		ancestry:  map[string]ancestryEntry{},
+		meta:      map[string]metaEntry{},
+		quota:     map[string]quotaEntry{},
+		reserved:  map[string]int64{},
+		health:    map[string]accountHealth{},
+		healthGen: map[string]uint64{},
 	}
 }
 
@@ -185,12 +290,12 @@ func (p *Pool) Load(ctx context.Context) error {
 	if entries, err := os.ReadDir(dir); err == nil {
 		for _, entry := range entries {
 			name := entry.Name()
-			if entry.IsDir() || !strings.HasSuffix(name, ".json") || name == "oauth_tokens.json" {
+			if entry.IsDir() || !IsServiceAccountCandidateFilename(name) {
 				continue
 			}
 			svc, email := p.loadServiceAccount(constructCtx, filepath.Join(dir, name))
 			if svc != nil {
-				email = strings.ToLower(strings.TrimSpace(email))
+				email = NormalizeAccountEmail(email)
 				if _, dup := clients[email]; !dup {
 					emails = append(emails, email)
 				}
@@ -201,27 +306,42 @@ func (p *Pool) Load(ctx context.Context) error {
 		log.Printf("Failed to read the credentials directory: %v", err)
 	}
 
-	tokenEmails := make([]string, 0, len(tokens))
-	for email := range tokens {
-		tokenEmails = append(tokenEmails, email)
-	}
-	sort.Strings(tokenEmails)
-	for _, email := range tokenEmails {
-		svc := p.loadOAuthClient(constructCtx, email, tokens[email])
-		if svc != nil {
-			if _, dup := clients[email]; !dup {
-				emails = append(emails, email)
+	// Token keys are normalized (trimmed + lowercased, like
+	// service-account emails above and primary_download_account):
+	// a legacy/hand-edited store can hold the same account under
+	// case/whitespace variants, and pooling them as distinct
+	// accounts would split health, quota and primary selection
+	// across spellings the panel can never address. Variants are
+	// deduped deterministically (see normalizedTokenAccounts);
+	// the first candidate that builds a client wins. A key that
+	// does not normalize to a valid account email is skipped
+	// loudly there (mirroring the service-account skip above):
+	// pooling it would show a live account the panel can never
+	// delete and backup export refuses, so it never reaches
+	// clients/emails/oauthSet — primary selection, quota and
+	// health therefore never see it. Its record stays on disk.
+	for _, acct := range normalizedTokenAccounts(tokens) {
+		for _, rec := range acct.records {
+			svc := p.loadOAuthClient(constructCtx, acct.email, rec)
+			if svc == nil {
+				continue
 			}
-			clients[email] = svc
-			oauthSet[email] = true
+			if _, dup := clients[acct.email]; !dup {
+				emails = append(emails, acct.email)
+			}
+			clients[acct.email] = svc
+			oauthSet[acct.email] = true
+			break
 		}
 	}
 
+	// Swap and health prune in one mu.Lock section (mu -> healthMu):
+	// a stamped acquisition either sees the whole old snapshot with
+	// its stamps or the whole new one, never a mix.
 	p.mu.Lock()
 	p.clients = clients
 	p.emails = emails
 	p.oauthSet = oauthSet
-	p.mu.Unlock()
 	// Preserve last known health for accounts that are still pooled (a
 	// reload must not whitewash a dead grant back to "ok" until the
 	// next quota probe); prune entries for removed accounts. A fresh
@@ -233,22 +353,92 @@ func (p *Pool) Load(ctx context.Context) error {
 		}
 	}
 	p.healthMu.Unlock()
+	p.mu.Unlock()
 	// Account set changed (connect/reconnect/remove): cached quotas,
 	// ancestry verdicts and lookups may reference dead or removed clients.
 	p.ClearCaches()
 
 	// Migrate a legacy plaintext token store in place (no-op once encrypted).
-	if err := p.EnsureTokensEncrypted(); err != nil {
+	if err := p.ensureTokensEncrypted(ctx); err != nil {
 		logErr("Failed to encrypt OAuth tokens:", err)
 	}
 	return nil
 }
 
+// tokenAccountCandidates is one normalized OAuth account and its
+// stored records in deterministic preference order.
+type tokenAccountCandidates struct {
+	email   string
+	records []TokenRecord
+}
+
+// normalizedTokenAccounts groups token-store records by normalized
+// key (trimmed + lowercased), dropping keys that normalize to
+// empty and skipping — loudly, with the fix — keys whose
+// normalized form is not a valid account email
+// (ValidAccountEmail, the DeleteAccount/backup validity): such a
+// record is preserved on disk (normalizeTokenStore) but never
+// pooled. Accounts come back sorted by normalized email. Within a
+// group, records are ordered deterministically regardless of map
+// iteration: the exact canonical key first, then keys differing
+// only in surrounding whitespace, then only in case, then any
+// other variant — lexicographic by raw key within each tier. The
+// canonical spelling is what the connect callback writes, so it
+// is the freshest grant when variants disagree.
+func normalizedTokenAccounts(tokens map[string]TokenRecord) []tokenAccountCandidates {
+	type variant struct {
+		raw string
+		rec TokenRecord
+	}
+	groups := map[string][]variant{}
+	var skipped []string
+	for raw, rec := range tokens {
+		email := NormalizeAccountEmail(raw)
+		if email == "" {
+			continue
+		}
+		if !ValidAccountEmail(email) {
+			skipped = append(skipped, raw)
+			continue
+		}
+		groups[email] = append(groups[email], variant{raw, rec})
+	}
+	sort.Strings(skipped)
+	for _, raw := range skipped {
+		log.Printf("Skipping OAuth account with unusable token-store key %s: it is not a valid email address, so the panel cannot show or remove it; fix the key in oauth_tokens.json to the account's email (or delete that record) and restart — the record is preserved on disk until then, and backup export will refuse it", safeKeyForLog(raw))
+	}
+	emails := make([]string, 0, len(groups))
+	for email := range groups {
+		emails = append(emails, email)
+	}
+	sort.Strings(emails)
+	out := make([]tokenAccountCandidates, 0, len(emails))
+	for _, email := range emails {
+		variants := groups[email]
+		sort.Slice(variants, func(i, j int) bool {
+			ti, tj := tokenKeyTier(email, variants[i].raw), tokenKeyTier(email, variants[j].raw)
+			if ti != tj {
+				return ti < tj
+			}
+			return variants[i].raw < variants[j].raw
+		})
+		acct := tokenAccountCandidates{email: email}
+		for _, v := range variants {
+			acct.records = append(acct.records, v.rec)
+		}
+		out = append(out, acct)
+	}
+	return out
+}
+
 // loadServiceAccount loads one service account JSON; nil on skip/failure.
+// The candidate is read through ReadServiceAccountCandidate: a FIFO,
+// device or huge .json planted in credentials/ is logged and skipped
+// instead of blocking pool load forever or exhausting memory.
 func (p *Pool) loadServiceAccount(ctx context.Context, path string) (*gdrive.Service, string) {
-	data, err := os.ReadFile(path)
+	data, err := ReadServiceAccountCandidate(path)
 	if err != nil {
-		log.Printf("Failed to load the service account from %s: %v", filepath.Base(path), err)
+		log.Printf("Failed to load the service account from %s: %v", safeKeyForLog(filepath.Base(path)), err)
 		return nil, ""
 	}
 	var creds struct {
@@ -257,19 +447,39 @@ func (p *Pool) loadServiceAccount(ctx context.Context, path string) (*gdrive.Ser
 		ClientEmail string `json:"client_email"`
 	}
 	if err := json.Unmarshal(data, &creds); err != nil {
-		log.Printf("Failed to load the service account from %s: %v", filepath.Base(path), err)
+		log.Printf("Failed to load the service account from %s: %v", safeKeyForLog(filepath.Base(path)), err)
 		return nil, ""
 	}
 	if creds.Type != "service_account" {
 		return nil, ""
 	}
 	if creds.PrivateKey == "" || strings.Contains(creds.PrivateKey, "YOUR_PRIVATE_KEY") {
-		log.Printf("Skipping template/empty service account: %s", creds.ClientEmail)
+		log.Printf("Skipping template/empty service account: %s", safeKeyForLog(creds.ClientEmail))
 		return nil, ""
 	}
-	// Background, not the construction ctx: the credential's token
-	// source captures it for every future refresh.
-	googleCreds, err := google.CredentialsFromJSON(context.Background(), data, gdrive.DriveScope)
+	// A hand-edited client_email with padding/U+FEFF or uppercase
+	// letters must not reach Google verbatim as the JWT issuer
+	// while the panel shows the normalized address (a
+	// clean-looking account that can never authenticate). The
+	// in-memory credential JSON is canonicalized — the file on
+	// disk is left alone, and backup export refuses it until it
+	// is fixed (validateServiceAccounts) — and an address that
+	// does not normalize to a usable email is skipped loudly
+	// instead of pooled under a dead spelling. Google-issued
+	// files are already canonical and pass through byte-identical.
+	canonData, email, ok := canonicalServiceAccountJSON(data, creds.ClientEmail)
+	if !ok {
+		log.Printf("Skipping service account in %s: client_email %s is not a usable email address", safeKeyForLog(filepath.Base(path)), safeKeyForLog(creds.ClientEmail))
+		return nil, ""
+	}
+	if email != creds.ClientEmail {
+		log.Printf("Service account in %s has a non-canonical client_email; using %s (fix the file to silence this and to allow backup export)", safeKeyForLog(filepath.Base(path)), email)
+		data = canonData
+	}
+	// Background-lifetime, not the construction ctx: the
+	// credential's token source captures it for every future
+	// refresh. The HTTP client inside bounds each token request.
+	googleCreds, err := google.CredentialsFromJSON(OAuthHTTPContext(), data, gdrive.DriveScope)
 	if err != nil {
 		log.Printf("Failed to build an auth client from the service account: %v", err)
 		return nil, ""
@@ -279,17 +489,58 @@ func (p *Pool) loadServiceAccount(ctx context.Context, path string) (*gdrive.Ser
 		log.Printf("Failed to build an auth client from the service account: %v", err)
 		return nil, ""
 	}
-	log.Printf("Loaded service account: %s", creds.ClientEmail)
-	return svc, creds.ClientEmail
+	log.Printf("Loaded service account: %s", email)
+	return svc, email
+}
+
+// canonicalServiceAccountJSON returns the credential JSON with
+// client_email in canonical form (trimmed of whitespace/U+FEFF,
+// lowercased — NormalizeAccountEmail) plus that address. Only
+// the client_email entry is rewritten; every other field rides
+// through as its raw JSON. ok is false when the address does
+// not normalize to a usable email (ValidAccountEmail — the same
+// validity token-store keys, DeleteAccount and backup enforce;
+// internal whitespace/U+FEFF cannot be repaired by trimming).
+func canonicalServiceAccountJSON(data []byte, rawEmail string) ([]byte, string, bool) {
+	email := NormalizeAccountEmail(rawEmail)
+	if !ValidAccountEmail(email) {
+		return nil, "", false
+	}
+	if rawEmail == email {
+		return data, email, true
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, "", false
+	}
+	raw, _ := json.Marshal(email)
+	fields["client_email"] = raw
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return nil, "", false
+	}
+	return out, email, true
+}
+
+// oauthClientID resolves the client ID a token record refreshes
+// with: the record's own, trimmed of whitespace/U+FEFF (a
+// hand-edited store must not send a padded ID to Google
+// verbatim, and a whitespace-only record value must not block
+// the fallback), else the configured one. Backup import
+// normalizes the stored record the same way; this is the
+// defense for a store edited on disk. client_secret is a
+// secret and is never trimmed.
+func (p *Pool) oauthClientID(rec TokenRecord) string {
+	if id := config.TrimIdentifier(rec.ClientID); id != "" {
+		return id
+	}
+	return config.TrimIdentifier(p.cfg.ClientID())
 }
 
 // loadOAuthClient builds an auto-refreshing OAuth2 Drive client (parity with
 // oauth2Client.setCredentials({refresh_token, access_token})).
 func (p *Pool) loadOAuthClient(ctx context.Context, email string, rec TokenRecord) *gdrive.Service {
-	clientID := rec.ClientID
-	if clientID == "" {
-		clientID = p.cfg.ClientID()
-	}
+	clientID := p.oauthClientID(rec)
 	clientSecret := rec.ClientSecret
 	if clientSecret == "" {
 		clientSecret = p.cfg.ClientSecret()
@@ -308,13 +559,14 @@ func (p *Pool) loadOAuthClient(ctx context.Context, email string, rec TokenRecor
 		// Degenerate store entry: best-effort with the bare access token.
 		tok.AccessToken = rec.Token
 	}
-	// Background for the token source (it captures the ctx for future
-	// refreshes); the wrapper persists rotated refresh tokens so a
-	// rotation is never lost when the process restarts.
+	// Background-lifetime for the token source (it captures the ctx
+	// for future refreshes; the HTTP client inside bounds each
+	// refresh request); the wrapper persists rotated refresh tokens
+	// so a rotation is never lost when the process restarts.
 	source := &persistingTokenSource{
 		pool:    p,
 		email:   email,
-		inner:   conf.TokenSource(context.Background(), tok),
+		inner:   conf.TokenSource(OAuthHTTPContext(), tok),
 		current: rec.RefreshToken,
 	}
 	svc, err := gdrive.NewService(ctx, option.WithTokenSource(source))

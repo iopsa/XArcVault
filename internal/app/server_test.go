@@ -9,9 +9,9 @@ import (
 
 func TestCleanupStaleUploadTemps(t *testing.T) {
 	dir := t.TempDir()
-	old := filepath.Join(dir, "upload_old")
-	fresh := filepath.Join(dir, "upload_fresh")
-	other := filepath.Join(dir, "keep_me")
+	old := filepath.Join(dir, "upload_123456789")
+	fresh := filepath.Join(dir, "upload_987654321")
+	other := filepath.Join(dir, "upload_old") // not the CreateTemp numeric shape: never ours
 	for _, f := range []string{old, fresh, other} {
 		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)

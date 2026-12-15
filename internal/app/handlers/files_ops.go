@@ -5,7 +5,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
-	"sync"
+	"time"
 
 	"xarchive/internal/app/config"
 	"xarchive/internal/app/drive"
@@ -18,8 +18,21 @@ import (
 // The configured root skips the mimeType probe (it is a folder by
 // configuration, and some pooled accounts cannot read the root node itself).
 // Returns (status, detail, ok); detail is client-safe.
-func checkDestFolder(ctx context.Context, cfg *config.Config, pool *drive.Pool, svc *gdrive.Service, id, email string) (int, string, bool) {
-	verdict := pool.CheckWithinArchiveRoot(ctx, svc, id, email)
+func checkDestFolder(ctx context.Context, cfg *config.Config, pool *drive.Pool, svc *gdrive.Service, id string, stamp drive.HealthStamp) (int, string, bool) {
+	return checkDestFolderMode(ctx, cfg, pool, svc, id, stamp, false)
+}
+
+// checkDestFolderFresh is checkDestFolder with fresh (uncached) Drive
+// reads, for re-verification after a wait.
+func checkDestFolderFresh(ctx context.Context, cfg *config.Config, pool *drive.Pool, svc *gdrive.Service, id string, stamp drive.HealthStamp) (int, string, bool) {
+	return checkDestFolderMode(ctx, cfg, pool, svc, id, stamp, true)
+}
+
+func checkDestFolderMode(ctx context.Context, cfg *config.Config, pool *drive.Pool, svc *gdrive.Service, id string, stamp drive.HealthStamp, fresh bool) (int, string, bool) {
+	verdict := pool.CheckWithinArchiveRoot(ctx, svc, id, stamp)
+	if fresh {
+		verdict = pool.CheckWithinArchiveRootFresh(ctx, svc, id, stamp)
+	}
 	if verdict.Trashed {
 		return http.StatusGone, "Destination folder is in the trash.", false
 	}
@@ -27,7 +40,10 @@ func checkDestFolder(ctx context.Context, cfg *config.Config, pool *drive.Pool, 
 		return http.StatusForbidden, "Destination folder is outside the archive.", false
 	}
 	if id != cfg.RootFolderID() {
-		info, err := pool.NodeInfo(ctx, svc, id, email)
+		info, err := pool.NodeInfo(ctx, svc, id, stamp)
+		if fresh {
+			info, err = pool.NodeInfoFresh(ctx, svc, id, stamp)
+		}
 		if err != nil {
 			log.Printf("Failed to verify destination folder %s: %v", id, err)
 			return http.StatusInternalServerError, "Failed to verify the destination folder.", false
@@ -42,10 +58,41 @@ func checkDestFolder(ctx context.Context, cfg *config.Config, pool *drive.Pool, 
 	return 0, "", true
 }
 
+// driveCallTimeout bounds one Drive mutation call (trash/restore/rename)
+// so a hung Google request cannot pin the handler indefinitely.
+const driveCallTimeout = 30 * time.Second
+
 // folderCreateMu serializes find-or-create so two parallel upload queues
 // ensuring the same directory cannot both miss the search and create
-// duplicates.
-var folderCreateMu sync.Mutex
+// duplicates. It is a 1-slot channel so acquisition can time out: one
+// hung Drive call must not block every later folder creation forever
+// (the holder's own calls are separately time-bounded below).
+var folderCreateMu = make(chan struct{}, 1)
+
+// folderCreateWaitTimeout bounds waiting for the find-or-create slot;
+// folderCreateCallTimeout is the SINGLE deadline for the recheck +
+// find + create performed while holding it, so one holder can block
+// the slot for at most that long in total. Vars so tests can shrink
+// them.
+var (
+	folderCreateWaitTimeout = 30 * time.Second
+	folderCreateCallTimeout = 30 * time.Second
+)
+
+// acquireFolderCreate takes the find-or-create slot or gives up on
+// timeout / caller cancellation. Returns the release function.
+func acquireFolderCreate(ctx context.Context) (func(), bool) {
+	timer := time.NewTimer(folderCreateWaitTimeout)
+	defer timer.Stop()
+	select {
+	case folderCreateMu <- struct{}{}:
+		return func() { <-folderCreateMu }, true
+	case <-timer.C:
+		return nil, false
+	case <-ctx.Done():
+		return nil, false
+	}
+}
 
 // CreateFolder mirrors POST /api/folder: auth at route,
 // text fields (name, parent_id), subtree verification, files.create.
@@ -81,14 +128,14 @@ func CreateFolder(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		client, err := pool.PrimaryClient()
+		client, stamp, err := pool.PrimaryClientStamped()
 		if err != nil {
 			log.Printf("CreateFolder: no primary client: %v", err)
 			writeErr(w, http.StatusServiceUnavailable, "No Google Drive account is connected yet.")
 			return
 		}
 
-		if status, detail, ok := checkDestFolder(r.Context(), cfg, pool, client, target, pool.PrimaryEmail()); !ok {
+		if status, detail, ok := checkDestFolder(r.Context(), cfg, pool, client, target, stamp); !ok {
 			// Keep the historical wording for the outside-archive case.
 			if status == http.StatusForbidden {
 				detail = "Parent folder is outside the archive."
@@ -97,8 +144,47 @@ func CreateFolder(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		folderCreateMu.Lock()
-		defer folderCreateMu.Unlock()
+		releaseFolderCreate, ok := acquireFolderCreate(r.Context())
+		if !ok {
+			// Distinct code + Retry-After so the panel retries this
+			// transient busy state (find-or-create is idempotent)
+			// instead of failing the upload/manual creation; other
+			// 503s (no account connected) are not retried.
+			w.Header().Set("Retry-After", "5")
+			writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{
+				"detail": "Folder creation is busy. Try again shortly.",
+				"code":   "folder_create_busy",
+			})
+			return
+		}
+		defer releaseFolderCreate()
+		// ONE deadline for everything done while holding the slot —
+		// destination recheck, find, and create — so the slot's
+		// worst-case hold time is folderCreateCallTimeout total, not
+		// that per phase. The frontend retry budget is sized
+		// against wait+hold (see FOLDER_CREATE_RETRY_BUDGET_MS in
+		// app.js).
+		callCtx, cancelCall := context.WithTimeout(r.Context(), folderCreateCallTimeout)
+		defer cancelCall()
+		// Re-verify the destination AFTER acquiring the slot, with
+		// fresh reads and the current primary client: while this
+		// request queued (up to folderCreateWaitTimeout) the parent
+		// may have been trashed/moved out of the archive, the root
+		// may have changed, or the pool may have reloaded — the
+		// pre-queue check describes a moment that no longer exists.
+		client, stamp, err = pool.PrimaryClientStamped()
+		if err != nil {
+			log.Printf("CreateFolder: no primary client after slot acquire: %v", err)
+			writeErr(w, http.StatusServiceUnavailable, "No Google Drive account is connected yet.")
+			return
+		}
+		if status, detail, ok := checkDestFolderFresh(callCtx, cfg, pool, client, target, stamp); !ok {
+			if status == http.StatusForbidden {
+				detail = "Parent folder is outside the archive."
+			}
+			writeErr(w, status, detail)
+			return
+		}
 
 		// Find first: an existing same-name folder under this parent wins.
 		query := "'" + escapeDriveQueryValue(target) + "' in parents" +
@@ -109,9 +195,9 @@ func CreateFolder(cfg *config.Config, pool *drive.Pool) http.Handler {
 			PageSize(10).
 			Fields("files(id, name)").
 			OrderBy("createdTime").
-			Context(r.Context()).Do()
+			Context(callCtx).Do()
 		if err != nil {
-			pool.HandleAuthError(pool.PrimaryEmail(), err)
+			pool.HandleAuthError(stamp, err)
 			log.Printf("Failed to search for existing folder %q: %v", name, err)
 			writeErr(w, http.StatusInternalServerError, "Failed to create the folder.")
 			return
@@ -131,9 +217,9 @@ func CreateFolder(cfg *config.Config, pool *drive.Pool) http.Handler {
 			Name:     name,
 			MimeType: drive.FolderMimeType,
 			Parents:  []string{target},
-		}).Fields("id, name").Context(r.Context()).Do()
+		}).Fields("id, name").Context(callCtx).Do()
 		if err != nil {
-			pool.HandleAuthError(pool.PrimaryEmail(), err)
+			pool.HandleAuthError(stamp, err)
 			log.Printf("Failed to create folder %q: %v", name, err)
 			writeErr(w, http.StatusInternalServerError, "Failed to create the folder.")
 			return
@@ -192,7 +278,7 @@ func DeleteFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 
 		// Only files inside the archive subtree may be deleted.
-		verdict := pool.CheckWithinArchiveRoot(r.Context(), found.Service, fileID, found.Email)
+		verdict := pool.CheckWithinArchiveRoot(r.Context(), found.Service, fileID, found.Stamp)
 		if verdict.Trashed {
 			writeErr(w, http.StatusGone, "File is in the trash.")
 			return
@@ -204,8 +290,11 @@ func DeleteFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 		trash := &gdrive.File{Trashed: true}
 		trash.ForceSendFields = []string{"Trashed"}
-		if _, err := found.Service.Files.Update(fileID, trash).Context(r.Context()).Do(); err != nil {
-			pool.HandleAuthError(found.Email, err)
+		trashCtx, trashCancel := context.WithTimeout(r.Context(), driveCallTimeout)
+		_, err := found.Service.Files.Update(fileID, trash).Context(trashCtx).Do()
+		trashCancel()
+		if err != nil {
+			pool.HandleAuthError(found.Stamp, err)
 			if !isOwnerResult(found, fileID, pool) {
 				writeErr(w, http.StatusForbidden, "This file is owned by an account outside the storage pool, so it cannot be deleted here.")
 				return
@@ -259,14 +348,17 @@ func RestoreFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			writeErr(w, http.StatusNotFound, "File not found in the storage pool.")
 			return
 		}
-		if !pool.IsWithinArchiveRootAllowTrashed(r.Context(), found.Service, fileID, found.Email) {
+		if !pool.IsWithinArchiveRootAllowTrashed(r.Context(), found.Service, fileID, found.Stamp) {
 			writeErr(w, http.StatusForbidden, "File is outside the archive.")
 			return
 		}
 		untrash := &gdrive.File{Trashed: false}
 		untrash.ForceSendFields = []string{"Trashed"}
-		if _, err := found.Service.Files.Update(fileID, untrash).Context(r.Context()).Do(); err != nil {
-			pool.HandleAuthError(found.Email, err)
+		untrashCtx, untrashCancel := context.WithTimeout(r.Context(), driveCallTimeout)
+		_, err := found.Service.Files.Update(fileID, untrash).Context(untrashCtx).Do()
+		untrashCancel()
+		if err != nil {
+			pool.HandleAuthError(found.Stamp, err)
 			log.Printf("Failed to restore %s: %v", fileID, err)
 			writeErr(w, http.StatusInternalServerError, "Restore failed.")
 			return

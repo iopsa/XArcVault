@@ -2,30 +2,39 @@ package handlers
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"xarchive/internal/app/config"
 	"xarchive/internal/app/crypto"
 	"xarchive/internal/app/drive"
 )
 
-// Backup export/import. The backup contains oauth_config.json and
-// oauth_tokens.json exactly as stored (secrets encrypted at rest), including
+// Backup export/import. The backup contains oauth_config.json,
+// oauth_tokens.json and every service-account JSON exactly as stored
+// (secrets encrypted at rest where the store encrypts them), including
 // the keys that decrypt them — that is what makes a restore on a fresh
-// install work, and also why the file must be treated as a secret. Contents
-// are never logged. Routes attach RequireAuth, and both directions
-// additionally require step-up proof (see login.go): export takes it
-// from the X-Step-Up-Password / X-Step-Up-Totp headers, import from
-// those headers or step_up_password / step_up_totp fields alongside
-// the backup object.
+// install work, and also why the file must be treated as a secret.
+// Contents are never logged. Routes attach RequireAuth, and both
+// directions additionally require step-up proof (see login.go),
+// verified inside the config+token write locks so credentials cannot
+// change between proof and snapshot/replacement: export takes it from
+// the X-Step-Up-Password / X-Step-Up-Totp headers, import from those
+// headers or step_up_password / step_up_totp fields alongside the
+// backup object. Export validates the assembled backup with the same
+// validator import uses and refuses to hand out an unrestorable file.
 
 type backupFile struct {
 	Version    int                        `json:"version"`
@@ -33,6 +42,15 @@ type backupFile struct {
 	Warning    string                     `json:"warning"`
 	Config     map[string]json.RawMessage `json:"config"`
 	Tokens     map[string]json.RawMessage `json:"tokens"`
+	// ServiceAccounts holds credentials/*.json service-account files
+	// by filename. Export always writes it (possibly empty); a nil
+	// value on import means an older backup without the field, in
+	// which case existing service accounts are kept and the response
+	// warns about it. An explicit empty object replaces them with none.
+	ServiceAccounts map[string]json.RawMessage `json:"service_accounts"`
+	// Warnings lists anything the backup does not capture (e.g.
+	// env-locked settings), so a restore is never silently partial.
+	Warnings []string `json:"warnings,omitempty"`
 	// Step-up proof for import; never part of an exported file.
 	StepUpPassword string `json:"step_up_password,omitempty"`
 	StepUpTOTP     string `json:"step_up_totp,omitempty"`
@@ -40,12 +58,107 @@ type backupFile struct {
 
 const backupWarning = "SENSITIVE: this file contains the keys that decrypt every stored secret. Store it like a password."
 
+// maxBackupBytes is the one backup size limit, shared by import
+// (request body cap) and export (refuse to hand out a file import
+// would reject as too large — the same unrestorable-backup rule the
+// export validator enforces for contents).
+const maxBackupBytes = 5 << 20
+
+// Backup warning bounds, shared by the import validator and the
+// export warning generator: export must never assemble a backup its
+// own validator rejects (one warning per skipped credentials file
+// used to self-reject the export once 32 non-service-account .json
+// files sat in credentials/, or a single skipped filename pushed a
+// warning past the length bound).
+const (
+	maxBackupWarnings     = 32
+	maxBackupWarningBytes = 512
+)
+
+// capBackupWarning truncates a generated warning to
+// maxBackupWarningBytes at a rune boundary, marking the cut.
+func capBackupWarning(warning string) string {
+	if len(warning) <= maxBackupWarningBytes {
+		return warning
+	}
+	cut := maxBackupWarningBytes - len("…")
+	for cut > 0 && !utf8.RuneStart(warning[cut]) {
+		cut--
+	}
+	return warning[:cut] + "…"
+}
+
+// exportWarnings builds the warnings embedded in an exported
+// backup: skipped non-service-account credentials files aggregate
+// into ONE counted warning (names listed while they fit, the rest
+// summarized) and env-locked settings into another, so the total
+// is at most two warnings, each within the validator's bounds,
+// however many files were skipped or however long their names are.
+func exportWarnings(skipped, envLocked []string) []string {
+	var warnings []string
+	if len(skipped) > 0 {
+		names := append([]string(nil), skipped...)
+		sort.Strings(names)
+		warning := fmt.Sprintf("%d credentials file(s) are not service accounts and are not included in the backup: ", len(names))
+		for i, name := range names {
+			sep := ""
+			if i > 0 {
+				sep = ", "
+			}
+			rest := ""
+			if remaining := len(names) - i - 1; remaining > 0 {
+				rest = fmt.Sprintf(", and %d more", remaining)
+			}
+			if len(warning)+len(sep)+len(name)+len(rest) > maxBackupWarningBytes {
+				if i == 0 {
+					// Even the first name does not fit whole:
+					// include it truncated by capBackupWarning
+					// below; the count up front stays exact.
+					warning += name
+				} else {
+					warning += fmt.Sprintf(", and %d more", len(names)-i)
+				}
+				break
+			}
+			warning += sep + name
+			if i == len(names)-1 {
+				break
+			}
+		}
+		warnings = append(warnings, capBackupWarning(warning))
+	}
+	if len(envLocked) > 0 {
+		warnings = append(warnings, capBackupWarning(
+			"settings overridden by environment variables are not captured with their effective values: "+
+				strings.Join(envLocked, ", ")))
+	}
+	return warnings
+}
+
+// Top-level key defects readRawObject refuses, so the export
+// handler can answer a clear 409 (the operator must fix the file)
+// instead of a generic 500.
+var (
+	errDuplicateTopLevelKey         = errors.New("duplicate top-level key")
+	errInvalidUTF8TopLevelKey       = errors.New("invalid UTF-8 top-level key")
+	errUnpairedSurrogateTopLevelKey = errors.New("unpaired surrogate escape in top-level key")
+)
+
+// readRawObject reads a config/token store as a raw top-level
+// object for backup export. Before decoding into a map it checks
+// the raw bytes for top-level keys a map decode would silently
+// lose or rename (see checkRawObjectTopLevelKeys): unmarshaling
+// first would already have collapsed them, and no later check on
+// the decoded map could tell anything was dropped.
 func readRawObject(path string) (map[string]json.RawMessage, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return map[string]json.RawMessage{}, nil
 		}
+		return nil, err
+	}
+	if err := checkRawObjectTopLevelKeys(data, filepath.Base(path)); err != nil {
 		return nil, err
 	}
 	out := map[string]json.RawMessage{}
@@ -56,6 +169,612 @@ func readRawObject(path string) (map[string]json.RawMessage, error) {
 		return nil, fmt.Errorf("%s is corrupt: top level is not an object", filepath.Base(path))
 	}
 	return out, nil
+}
+
+// checkRawObjectTopLevelKeys streams the raw file bytes with a
+// JSON decoder and refuses top-level keys that decoding into a
+// map would collapse or rename:
+//
+//   - duplicate keys, including keys that differ only in invalid
+//     UTF-8 bytes ("extra\xff" / "extra\xfe") or in unpaired
+//     surrogate escapes ("\ud800" / "\udc00"): the decoder
+//     repairs both defects to U+FFFD, so both keys decode to the
+//     same string and a map keeps only the last value — one
+//     config/token entry silently dropped from the backup while
+//     the surviving set still validates;
+//   - a single key that is not valid UTF-8, or that carries an
+//     unpaired surrogate escape: decoding repairs it to U+FFFD,
+//     so the backup would restore the entry under a different
+//     name than it has on disk.
+//
+// Only the top level is checked: nested values travel as
+// json.RawMessage, byte-for-byte, so nested keys are preserved
+// exactly. A literal U+FFFD key (valid UTF-8, or the \ufffd
+// escape) is fine unless another key also decodes to it. Syntax
+// errors and a non-object top level are left for the caller's
+// unmarshal to report as corrupt, exactly as before.
+func checkRawObjectTopLevelKeys(data []byte, base string) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	first, err := dec.Token()
+	if err != nil {
+		return nil
+	}
+	if delim, ok := first.(json.Delim); !ok || delim != '{' {
+		return nil
+	}
+	seen := map[string]bool{}
+	// duplicateFound is a separate flag, not duplicateKey != "":
+	// the empty string is a legitimate top-level key, and a
+	// duplicated "" must be reported like any other duplicate
+	// instead of slipping past a sentinel check on the key value.
+	duplicateFound := false
+	duplicateKey := ""
+	var invalidKey []byte
+	var surrogateKey []byte
+	for dec.More() {
+		keyToken, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return nil
+		}
+		// The decoder has already repaired any invalid UTF-8 or
+		// unpaired surrogate escape in the key to U+FFFD, so
+		// inspect the raw token bytes (InputOffset is the end of
+		// the key token) to tell a repaired key from a literal
+		// U+FFFD. The surrogate defect is pure ASCII in the raw
+		// bytes, so UTF-8 validity alone cannot see it — the
+		// escapes themselves must be scanned.
+		if raw := rawJSONStringToken(data, dec.InputOffset()); raw != nil {
+			if !utf8.Valid(raw) && invalidKey == nil {
+				invalidKey = append([]byte(nil), raw...)
+			}
+			if surrogateKey == nil && hasUnpairedSurrogateEscape(raw) {
+				surrogateKey = append([]byte(nil), raw...)
+			}
+		}
+		if seen[key] && !duplicateFound {
+			duplicateFound = true
+			duplicateKey = key
+		}
+		seen[key] = true
+		if err := skipJSONValue(dec); err != nil {
+			return nil
+		}
+	}
+	// A collapsing pair is reported as the duplicate it is (the
+	// entry-dropping defect), even though its keys are also
+	// individually invalid UTF-8 or unpaired-surrogate escapes;
+	// a lone such key is reported as the rename it would suffer.
+	if duplicateFound {
+		return fmt.Errorf("%w: %s has more than one top-level key that decodes to %q; duplicate keys — or keys differing only in invalid UTF-8 bytes or unpaired surrogate escapes, which JSON decoding repairs to U+FFFD — collapse into a single entry, so exporting would silently drop one of them — remove or rename the duplicate key in %s and export again",
+			errDuplicateTopLevelKey, base, duplicateKey, base)
+	}
+	if invalidKey != nil {
+		return fmt.Errorf("%w: %s top-level key %q is not valid UTF-8; JSON decoding would repair it to U+FFFD and the backup would restore the entry under a different name — rename the key in %s to a valid UTF-8 name and export again",
+			errInvalidUTF8TopLevelKey, base, string(invalidKey), base)
+	}
+	if surrogateKey != nil {
+		return fmt.Errorf("%w: %s top-level key %s contains an unpaired surrogate escape; JSON decoding would repair it to U+FFFD and the backup would restore the entry under a different name — rename the key in %s to a name without unpaired surrogate escapes and export again",
+			errUnpairedSurrogateTopLevelKey, base, string(surrogateKey), base)
+	}
+	return nil
+}
+
+// hasUnpairedSurrogateEscape reports whether the raw JSON string
+// token (quotes included) contains a \\uXXXX escape in the
+// surrogate range that is not half of a well-formed pair: a high
+// surrogate (D800-DBFF) not immediately followed by a low
+// surrogate escape (DC00-DFFF), or a low surrogate with no
+// preceding high one. Go's JSON decoder repairs each unpaired
+// surrogate to U+FFFD, renaming the key (and collapsing it with
+// any other key that also decodes to U+FFFD). A paired escape
+// (e.g. \\ud83d\\ude00) decodes to its astral character and
+// is fine, as is an escaped backslash before a literal "ud800"
+// ("\\\\ud800" in the raw bytes), which is not an escape at
+// all — the scan consumes each escape as a unit, so only real
+// \\u escapes are examined. The decoder has already accepted
+// the token, so every \\u escape carries four hex digits.
+func hasUnpairedSurrogateEscape(raw []byte) bool {
+	hex4 := func(at int) (int, bool) {
+		if at+4 > len(raw) {
+			return 0, false
+		}
+		value := 0
+		for _, c := range raw[at : at+4] {
+			value <<= 4
+			switch {
+			case '0' <= c && c <= '9':
+				value += int(c - '0')
+			case 'a' <= c && c <= 'f':
+				value += int(c-'a') + 10
+			case 'A' <= c && c <= 'F':
+				value += int(c-'A') + 10
+			default:
+				return 0, false
+			}
+		}
+		return value, true
+	}
+	for i := 0; i < len(raw); {
+		if raw[i] != '\\' || i+1 >= len(raw) {
+			i++
+			continue
+		}
+		if raw[i+1] != 'u' {
+			// Any other escape (\\", \\\\, \\n, ...) is
+			// consumed whole so its second byte is never
+			// mistaken for the start of a \\u escape.
+			i += 2
+			continue
+		}
+		code, ok := hex4(i + 2)
+		if !ok {
+			i += 2
+			continue
+		}
+		switch {
+		case 0xD800 <= code && code <= 0xDBFF:
+			// High surrogate: only an immediately following
+			// low-surrogate escape pairs with it.
+			if i+12 <= len(raw) && raw[i+6] == '\\' && raw[i+7] == 'u' {
+				if low, ok := hex4(i + 8); ok && 0xDC00 <= low && low <= 0xDFFF {
+					i += 12
+					continue
+				}
+			}
+			return true
+		case 0xDC00 <= code && code <= 0xDFFF:
+			return true
+		default:
+			i += 6
+		}
+	}
+	return false
+}
+
+// rawJSONStringToken returns the raw bytes of the JSON string
+// token ending at offset end (just past its closing quote), or
+// nil if they cannot be located. The opening quote is found by
+// scanning backwards for an unescaped quote; escape backslashes
+// are ASCII and can never appear inside a multi-byte UTF-8
+// sequence, so the parity count is reliable even when the string
+// carries invalid UTF-8 bytes.
+func rawJSONStringToken(data []byte, end int64) []byte {
+	if end < 2 || end > int64(len(data)) || data[end-1] != '"' {
+		return nil
+	}
+	for i := end - 2; i >= 0; i-- {
+		if data[i] != '"' {
+			continue
+		}
+		backslashes := int64(0)
+		for j := i - 1; j >= 0 && data[j] == '\\'; j-- {
+			backslashes++
+		}
+		if backslashes%2 == 0 {
+			return data[i:end]
+		}
+	}
+	return nil
+}
+
+// skipJSONValue consumes one JSON value from the decoder,
+// tracking nesting for objects and arrays.
+func skipJSONValue(dec *json.Decoder) error {
+	token, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	return skipJSONValueRest(dec, token)
+}
+
+// skipJSONValueRest consumes the remainder of a JSON value whose
+// first token has already been read.
+func skipJSONValueRest(dec *json.Decoder, token json.Token) error {
+	delim, ok := token.(json.Delim)
+	if !ok || (delim != '{' && delim != '[') {
+		return nil
+	}
+	depth := 1
+	for depth > 0 {
+		token, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if delim, ok := token.(json.Delim); ok {
+			switch delim {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+	}
+	return nil
+}
+
+// backupTopLevelFields are backupFile's exact JSON field names,
+// for the round 23 case-variant check in checkBackupRawKeys.
+var backupTopLevelFields = []string{
+	"version", "exported_at", "warning", "config", "tokens",
+	"service_accounts", "warnings", "step_up_password", "step_up_totp",
+}
+
+// Known field names one level below the top, for the round 24
+// fold-variant check in checkBackupRawKeys. Only a non-exact
+// fold of one of these is refused at that level; a genuinely
+// unknown key is preserved verbatim by design (config unknown
+// keys, token-record Extra, service-account extras) and stays
+// allowed, including two unknown keys differing only in case.
+var (
+	// backupConfigFields are the oauth_config.json keys the
+	// config loader reads and validateBackup checks
+	// (backupStringKeys plus the boolean/integer/denylist keys).
+	backupConfigFields = []string{
+		"secret_key", "token_encryption_key", "client_id",
+		"client_secret", "redirect_uri", "admin_password_hash",
+		"admin_username", "totp_secret", "root_folder_id",
+		"primary_download_account", "backend_url", "auth_url",
+		"admin_domain_only", "account_storage_cap_bytes",
+		"session_version", "totp_last_counter", "revoked_jtis",
+	}
+	// backupTokenRecordFields are drive.TokenRecord's JSON tags.
+	backupTokenRecordFields = []string{
+		"token", "refresh_token", "token_uri", "client_id",
+		"client_secret", "scopes",
+	}
+	// backupServiceAccountFields are the standard Google
+	// service-account credential fields.
+	backupServiceAccountFields = []string{
+		"type", "project_id", "private_key_id", "private_key",
+		"client_email", "client_id", "auth_uri", "token_uri",
+		"auth_provider_x509_cert_url", "client_x509_cert_url",
+		"universe_domain", "quota_project_id",
+	}
+)
+
+// foldBackupTopLevelKey ASCII-folds a top-level key for
+// duplicate detection: two keys that differ only in ASCII
+// letter case fold equal. Non-ASCII bytes pass through, so
+// distinct UTF-8/invalid-UTF-8 keys stay distinct here (the
+// exact-duplicate and rename checks cover those); a non-ASCII
+// spelling that encoding/json would still fold onto a known
+// field (e.g. "ſervice_accounts") is caught by the
+// strings.EqualFold known-field check instead.
+func foldBackupTopLevelKey(key string) string {
+	folded := []byte(key)
+	for i, c := range folded {
+		if c >= 'A' && c <= 'Z' {
+			folded[i] = c + ('a' - 'A')
+		}
+	}
+	return string(folded)
+}
+
+// checkBackupRawKeys streams the raw backup bytes BEFORE the
+// import Decode and refuses object keys that decoding into
+// backupFile (a struct of maps) would silently collapse or
+// rename — the import-side mirror of the export check in
+// checkRawObjectTopLevelKeys:
+//
+//   - duplicate keys, including spellings that only decode to
+//     the same key (an escaped "c\u006fnfig" vs "config", keys
+//     differing only in invalid UTF-8 bytes, or unpaired
+//     surrogate escapes repaired to U+FFFD): the map/struct
+//     decode keeps only the last value, so one config entry,
+//     token record, service account — or a whole top-level
+//     "config"/"tokens"/"service_accounts" object — was dropped
+//     while the surviving set still validated and imported;
+//   - top-level keys differing only in letter case
+//     (round 23): struct field matching is case-insensitive,
+//     so {"config":..., "Config":...} passed the exact-spelling
+//     duplicate check and Decode kept only the last object.
+//     Any two top-level keys that fold equal are refused, and
+//     a lone non-exact spelling of a known field ("Config"
+//     alone, which Decode would silently accept as "config")
+//     is refused too — export writes the exact names, so no
+//     real backup needs the variant;
+//   - duplicate or case-variant secret keys inside the config
+//     object, a token record or a service-account credential
+//     (round 24): those values travel as json.RawMessage and
+//     are installed verbatim, while validation struct-decodes
+//     them case-insensitively, keeping only the last fold-equal
+//     key. {"Refresh_Token":"<plaintext>",
+//     "refresh_token":"enc:v1:<valid>"} — or the exact duplicate
+//     plaintext-first — therefore validated as encrypted, was
+//     installed as written, and TokenRecord's Extra preservation
+//     kept the plaintext variant through every rewrite and
+//     re-export; likewise "token"/"client_secret" in a record,
+//     a "Client_Secret" shadow preserved as an unknown config
+//     key, and duplicate/fold-variant service-account fields.
+//     Exact duplicates and any non-exact fold (strings.EqualFold,
+//     including non-ASCII folds like "refreſh_token") of a known
+//     field for that object level are refused. Genuinely unknown
+//     keys stay allowed at every level: they are preserved by
+//     design for forward compatibility, and only a shadow of a
+//     known field can hide a secret from the plaintext check.
+//     The map levels between (config keys, token account keys,
+//     service-account filenames) keep their case-sensitive
+//     meaning and are not folded;
+//   - a single key that is not valid UTF-8 or carries an
+//     unpaired surrogate escape: decoding repairs it to U+FFFD,
+//     importing the entry under a different name than the file
+//     carries;
+//   - duplicate or renamed keys inside the config's
+//     "revoked_jtis" denylist (round 25): it is the one nested
+//     config value validation and the config loader decode into
+//     a map, so {"<jti>":<future>,"<jti>":0} kept only the
+//     expired entry and the revocation silently stopped
+//     applying, and an unpaired-surrogate jti was renamed to
+//     U+FFFD and never matched a session. JTI keys are
+//     case-sensitive, so no fold check applies there.
+//
+// The top level, the keys of the "config", "tokens" and
+// "service_accounts" objects, the keys inside each token
+// record and service-account credential object, and the jti
+// keys inside "revoked_jtis" are checked. Values below those
+// levels travel as json.RawMessage, byte-for-byte, so their
+// keys are preserved exactly and are not checked. A literal U+FFFD key, a
+// well-formed surrogate pair and an escaped backslash before a
+// literal "ud800" are fine. Syntax errors and wrong shapes (a
+// non-object top level, a non-object "config", ...) are left for
+// the caller's Decode/validator to report, exactly as before:
+// the checker returns nil for them and never masks the clearer
+// error. Only key names appear in refusals, never values.
+//
+// The same checker guards export (validateExportRoundTrip runs
+// it on the exact bytes about to be downloaded), where the
+// defect lives in a stored file, not in a backup file that does
+// not exist yet (round 25): the export wording names the stored
+// file to fix (oauth_config.json, oauth_tokens.json, or the
+// service-account file) and says to export again, while the
+// import wording keeps pointing at the backup file.
+func checkBackupRawKeys(data []byte) error {
+	return checkBackupRawKeysDirection(data, false)
+}
+
+// checkExportBackupRawKeys is checkBackupRawKeys with export
+// wording, for the round-trip check on marshaled export bytes.
+func checkExportBackupRawKeys(data []byte) error {
+	return checkBackupRawKeysDirection(data, true)
+}
+
+func checkBackupRawKeysDirection(data []byte, export bool) error {
+	// Direction wording (round 25): import refusals tell the
+	// operator to fix the backup file and import again; export
+	// refusals name the stored file the defect was read from
+	// (source, per object level) and say to export again. The
+	// import strings are unchanged from before the split.
+	fixIn := func(source string) string {
+		if export {
+			return source
+		}
+		return "the backup file"
+	}
+	again, dropping, renameClause, loneFoldClause := "import", "importing",
+		"import the entry under a different name", "would import it as"
+	if export {
+		again, dropping, renameClause, loneFoldClause = "export", "exporting",
+			"the backup would restore the entry under a different name", "would be read as"
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	first, err := dec.Token()
+	if err != nil {
+		return nil
+	}
+	if delim, ok := first.(json.Delim); !ok || delim != '{' {
+		return nil
+	}
+	// readKey consumes one object key, checking it against the
+	// keys already seen in that object. ok is false on a syntax
+	// error (the caller then abandons the check and lets Decode
+	// report the file as invalid JSON); a non-nil defect is a
+	// refusal, with duplicate marking the entry-dropping kind.
+	// Rename defects (invalid UTF-8 / unpaired surrogate) are
+	// deferred until the scan completes so a collapsing pair is
+	// reported as the
+	// duplicate it is (the entry-dropping defect), even though
+	// its keys are also individually invalid UTF-8 or unpaired
+	// surrogate escapes; a lone such key is reported as the
+	// rename it would suffer. The decoder has already repaired
+	// both defects to U+FFFD in the decoded key, so the raw
+	// token bytes are inspected to tell a repaired key from a
+	// literal U+FFFD (see checkRawObjectTopLevelKeys).
+	readKey := func(seen map[string]bool, location, source string) (key string, defect error, duplicate, ok bool) {
+		keyToken, err := dec.Token()
+		if err != nil {
+			return "", nil, false, false
+		}
+		key, isString := keyToken.(string)
+		if !isString {
+			return "", nil, false, false
+		}
+		if seen[key] {
+			return key, fmt.Errorf("backup %s key %q is duplicated; duplicate keys — or keys differing only in invalid UTF-8 bytes or unpaired surrogate escapes, which JSON decoding repairs to U+FFFD — collapse into a single entry, so %s would silently drop one of them — remove or rename the duplicate key in %s and %s again", location, key, dropping, fixIn(source), again), true, true
+		}
+		seen[key] = true
+		if raw := rawJSONStringToken(data, dec.InputOffset()); raw != nil {
+			if !utf8.Valid(raw) {
+				return key, fmt.Errorf("backup %s key %q is not valid UTF-8; JSON decoding would repair it to U+FFFD and %s — rename the key in %s to a valid UTF-8 name and %s again", location, string(raw), renameClause, fixIn(source), again), false, true
+			}
+			if hasUnpairedSurrogateEscape(raw) {
+				return key, fmt.Errorf("backup %s key %s contains an unpaired surrogate escape; JSON decoding would repair it to U+FFFD and %s — rename the key in %s to a name without unpaired surrogate escapes and %s again", location, string(raw), renameClause, fixIn(source), again), false, true
+			}
+		}
+		return key, nil, false, true
+	}
+	var renameDefect error
+	noteDefect := func(defect error, duplicate bool) error {
+		if duplicate {
+			return defect
+		}
+		if defect != nil && renameDefect == nil {
+			renameDefect = defect
+		}
+		return nil
+	}
+	// checkFoldVariant notes a deferred refusal (round 24) when
+	// key is a non-exact fold of a known field at this object
+	// level: validation struct-decodes the object
+	// case-insensitively and keeps only the last fold-equal
+	// value, while the variant key itself is preserved verbatim
+	// as an unknown key on install — so a plaintext secret under
+	// it bypasses the encrypted-secret check and survives
+	// rewrites and re-exports. Deferred like a rename defect, so
+	// an exact duplicate pair is reported as the duplicate it is.
+	// A genuinely unknown key (no fold match) is preserved by
+	// design and is not noted.
+	checkFoldVariant := func(key, location, noun, source string, known []string) {
+		for _, field := range known {
+			if key != field && strings.EqualFold(key, field) {
+				noteDefect(fmt.Errorf("backup %s key %q is not the exact %s field name %q; a case-variant key shadows the real %q entry — validation decoding matches field names case-insensitively and keeps only the last fold-equal value, while the variant is preserved verbatim as an unknown key, so a plaintext secret under it would bypass the encrypted-secret check and survive rewrites and re-exports — rename the key in %s to the exact field name %q (or remove it) and %s again", location, key, noun, field, field, fixIn(source), field, again), false)
+				return
+			}
+		}
+	}
+	// scanObjectValue consumes one value that should be an
+	// object (the config object, the tokens/service_accounts
+	// maps, one token record, one service-account credential),
+	// checking its keys for duplicates/renames and, when known
+	// is non-nil, fold-variants of the known fields. Each value
+	// is consumed by consumeValue when given (to descend into
+	// token records / credentials), else skipped whole. A
+	// non-object value is a shape error for Decode/validation,
+	// not a key defect — it is skipped whole. The returned
+	// error is an immediate duplicate refusal; ok is false on a
+	// syntax error, abandoning the check so Decode reports the
+	// file as invalid JSON, exactly as before.
+	// source names the stored file this level was read from,
+	// for the export wording; import wording ignores it.
+	var scanObjectValue func(location, noun string, known []string, source string, consumeValue func(key string) (error, bool)) (error, bool)
+	scanObjectValue = func(location, noun string, known []string, source string, consumeValue func(key string) (error, bool)) (error, bool) {
+		valueToken, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		if delim, isDelim := valueToken.(json.Delim); !isDelim || delim != '{' {
+			if err := skipJSONValueRest(dec, valueToken); err != nil {
+				return nil, false
+			}
+			return nil, true
+		}
+		seen := map[string]bool{}
+		for dec.More() {
+			key, defect, duplicate, ok := readKey(seen, location, source)
+			if !ok {
+				return nil, false
+			}
+			if err := noteDefect(defect, duplicate); err != nil {
+				return err, true
+			}
+			if known != nil {
+				checkFoldVariant(key, location, noun, source, known)
+			}
+			if consumeValue != nil {
+				if err, ok := consumeValue(key); err != nil || !ok {
+					return err, ok
+				}
+			} else if err := skipJSONValue(dec); err != nil {
+				return nil, false
+			}
+		}
+		if _, err := dec.Token(); err != nil { // closing '}'
+			return nil, false
+		}
+		return nil, true
+	}
+	seenTop := map[string]bool{}
+	seenTopFolded := map[string]string{}
+	for dec.More() {
+		key, defect, duplicate, ok := readKey(seenTop, "top-level", "the stored configuration")
+		if !ok {
+			return nil
+		}
+		if err := noteDefect(defect, duplicate); err != nil {
+			return err
+		}
+		// Case-variant top-level keys (round 23): struct field
+		// matching is case-insensitive, so two keys folding
+		// equal collapse in Decode exactly like exact
+		// duplicates — refuse immediately, like them. A lone
+		// non-exact spelling of a known field is deferred like
+		// a rename defect, so a collapsing pair is reported as
+		// the duplicate it is.
+		foldedKey := foldBackupTopLevelKey(key)
+		if earlier, folded := seenTopFolded[foldedKey]; folded {
+			return fmt.Errorf("backup top-level key %q differs only in letter case from the earlier top-level key %q; JSON decoding matches backup field names case-insensitively, so the two collapse into a single field and %s would silently drop one of them — remove or rename the duplicate key in %s and %s again", key, earlier, dropping, fixIn("the stored configuration"), again)
+		}
+		seenTopFolded[foldedKey] = key
+		for _, field := range backupTopLevelFields {
+			if key != field && strings.EqualFold(key, field) {
+				noteDefect(fmt.Errorf("backup top-level key %q is not the exact backup field name %q; JSON decoding matches field names case-insensitively and %s %q — rename the key in %s to the exact field name %q and %s again", key, field, loneFoldClause, field, fixIn("the stored configuration"), field, again), false)
+				break
+			}
+		}
+		switch key {
+		case "config":
+			// The config object decodes into a map, so its keys
+			// collapse/rename exactly like top-level keys, and a
+			// fold-variant of a known config key is preserved as
+			// an unknown key shadowing the real entry (round 24).
+			// "revoked_jtis" is descended into (round 25): its
+			// jti keys decode into the denylist map, so a
+			// duplicate or U+FFFD-renamed jti silently drops a
+			// revocation. known is nil there — jti keys are
+			// case-sensitive, so no fold check. Every other
+			// config value is skipped whole, as before.
+			if err, ok := scanObjectValue(`"config" object`, "config", backupConfigFields, "oauth_config.json",
+				func(configKey string) (error, bool) {
+					if configKey != "revoked_jtis" {
+						if err := skipJSONValue(dec); err != nil {
+							return nil, false
+						}
+						return nil, true
+					}
+					return scanObjectValue(`"revoked_jtis" object`, "", nil, "oauth_config.json", nil)
+				}); err != nil {
+				return err
+			} else if !ok {
+				return nil
+			}
+		case "tokens":
+			// Account keys decode into a map (case-sensitive,
+			// not folded); descend into each record object,
+			// whose known fields a duplicate or fold-variant
+			// key can shadow (round 24).
+			if err, ok := scanObjectValue(`"tokens" object`, "", nil, "oauth_tokens.json",
+				func(email string) (error, bool) {
+					return scanObjectValue(fmt.Sprintf("token record for %q", email),
+						"token record", backupTokenRecordFields, "oauth_tokens.json", nil)
+				}); err != nil {
+				return err
+			} else if !ok {
+				return nil
+			}
+		case "service_accounts":
+			// Filenames decode into a map (case-sensitive here;
+			// folded filename collisions are the validator's);
+			// descend into each credential object (round 24).
+			if err, ok := scanObjectValue(`"service_accounts" object`, "", nil, "the credentials directory",
+				func(name string) (error, bool) {
+					return scanObjectValue(fmt.Sprintf("service account %q", name),
+						"service account", backupServiceAccountFields,
+						fmt.Sprintf("the service account file %q", name), nil)
+				}); err != nil {
+				return err
+			} else if !ok {
+				return nil
+			}
+		default:
+			if err := skipJSONValue(dec); err != nil {
+				return nil
+			}
+		}
+	}
+	return renameDefect
 }
 
 // writeFileAtomic writes via os.CreateTemp in the same directory,
@@ -96,23 +815,437 @@ func writeFileAtomic(path string, data []byte) error {
 	return nil
 }
 
+// isServiceAccountJSON reports whether raw JSON is a service-account
+// credential file (the pool's load criterion).
+func isServiceAccountJSON(data []byte) bool {
+	var probe struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal(data, &probe) == nil && probe.Type == "service_account"
+}
+
+// readServiceAccounts snapshots credentials service-account
+// candidate files (the shared folded definition, see
+// drive.IsServiceAccountCandidateFilename) by filename.
+// Non-service-account candidate files are reported in
+// skipped so export can warn instead of silently omitting them.
+// Candidates are read through the bounded shared reader: a FIFO,
+// device or huge .json errors the backup instead of blocking it or
+// exhausting memory (and is never silently omitted either).
+func readServiceAccounts(dir string) (files map[string][]byte, skipped []string, err error) {
+	files = map[string][]byte{}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return files, nil, nil
+		}
+		return nil, nil, err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !drive.IsServiceAccountCandidateFilename(name) {
+			continue
+		}
+		data, rerr := drive.ReadServiceAccountCandidate(filepath.Join(dir, name))
+		if rerr != nil {
+			return nil, nil, rerr
+		}
+		if !isServiceAccountJSON(data) {
+			skipped = append(skipped, name)
+			continue
+		}
+		files[name] = data
+	}
+	return files, skipped, nil
+}
+
+// foldServiceAccountFilename is the comparison form for
+// service-account filenames (NFC + full Unicode case folding);
+// the definition lives in drive so every scanner and comparison
+// shares it — see drive.FoldServiceAccountFilename.
+func foldServiceAccountFilename(name string) string {
+	return drive.FoldServiceAccountFilename(name)
+}
+
+// validateExportCredentialFilenames rejects credentials filenames
+// that are not valid UTF-8 before a backup is assembled. A Linux
+// filename may carry arbitrary bytes, but a backup is JSON: Go's
+// encoder silently rewrites every invalid byte in a map key or
+// warning string to U+FFFD. A service account would then restore
+// under a different name than it had, two accounts whose names
+// differ only in invalid bytes ("sa-\xff.json" / "sa-\xfe.json")
+// would marshal to duplicate keys and collapse into one on import
+// — an account silently dropped — and a skipped file's warning
+// would name a file that does not exist. Refusing the export with
+// the offending name (%q escapes the invalid bytes, so the operator
+// can identify the exact file) and a rename instruction is the
+// only lossless option; the names cannot be represented in JSON.
+// It also rejects service-account filenames that differ only in
+// letter case (full Unicode case folding) or Unicode
+// normalization (NFC vs NFD): they coexist on Linux, but
+// restoring the backup on a case- or
+// normalization-insensitive filesystem would install one over
+// the other and silently drop an account, so the pair is refused
+// here (and again by the import validator) with a rename
+// instruction instead of producing an unrestorable-in-full backup.
+// It likewise rejects a service account whose ".json" suffix is a
+// non-ASCII variant ("sa.j\u017fon"): the folded scanner finds
+// it, so it is refused here with a rename instruction instead of
+// being silently omitted from the backup (the old ToLower suffix
+// check never saw it) or exported under a look-alike suffix the
+// import validator now rejects.
+func validateExportCredentialFilenames(saFiles map[string][]byte, skipped []string) error {
+	names := make([]string, 0, len(saFiles))
+	for name := range saFiles {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if !utf8.ValidString(name) {
+			return fmt.Errorf("service account filename %q is not valid UTF-8 and cannot be represented in a JSON backup; rename the file in the credentials directory to a UTF-8 name and export again", name)
+		}
+		if !drive.HasASCIIJSONSuffix(name) {
+			return fmt.Errorf("service account filename %q does not end in an ASCII .json suffix (a non-ASCII variant such as .j\u017fon folds to the same slot as .json but is not the canonical suffix); rename the file in the credentials directory to end in .json and export again", name)
+		}
+	}
+	seenFolded := map[string]string{}
+	for _, name := range names {
+		folded := foldServiceAccountFilename(name)
+		if prev, dup := seenFolded[folded]; dup {
+			return fmt.Errorf("service account filenames %q and %q differ only in letter case or Unicode normalization and would collide on a case- or normalization-insensitive filesystem; rename one of the files in the credentials directory and export again", prev, name)
+		}
+		seenFolded[folded] = name
+	}
+	skippedNames := append([]string(nil), skipped...)
+	sort.Strings(skippedNames)
+	for _, name := range skippedNames {
+		if !utf8.ValidString(name) {
+			return fmt.Errorf("credentials filename %q is not valid UTF-8 and cannot be named in a JSON backup warning; rename or remove the file in the credentials directory and export again", name)
+		}
+	}
+	return nil
+}
+
+// validateExportRoundTrip validates the exact bytes about to be
+// downloaded, not just the in-memory backup: the marshaled data is
+// unmarshaled and run through the import validator, and the key
+// sets and warnings must survive the round trip unchanged. This is
+// the backstop for any encoding loss the filename pre-check does
+// not cover — JSON encoding rewrites invalid UTF-8 to U+FFFD, so
+// distinct keys can collapse into duplicate object keys that
+// unmarshal keeps only one of, silently dropping a service account
+// (or config/token entry) while the surviving set still validates.
+// A count/key mismatch therefore refuses the export instead of
+// handing out a backup that restores less than was exported.
+func validateExportRoundTrip(backup *backupFile, data []byte) error {
+	// The exact bytes must also pass import's raw-key check
+	// (round 24): a stored token record / config / service
+	// account carrying a duplicate or case-variant secret key
+	// travels verbatim into the export, and handing out a file
+	// import would refuse — or worse, one whose plaintext shadow
+	// validation never saw — breaks the unrestorable-backup rule.
+	// The export wording (round 25) names the stored file to fix
+	// instead of a backup file that does not exist yet.
+	if err := checkExportBackupRawKeys(data); err != nil {
+		return err
+	}
+	var roundTripped backupFile
+	if err := json.Unmarshal(data, &roundTripped); err != nil {
+		return fmt.Errorf("exported backup does not decode: %w", err)
+	}
+	if _, err := validateBackup(&roundTripped); err != nil {
+		return err
+	}
+	sameKeys := func(kind string, want, got map[string]json.RawMessage) error {
+		if len(want) != len(got) {
+			return fmt.Errorf("exported backup would lose %s entries when encoded as JSON (%d exported, %d restorable); a filename or key is probably not valid UTF-8 — rename it and export again", kind, len(want), len(got))
+		}
+		for key := range want {
+			if _, ok := got[key]; !ok {
+				return fmt.Errorf("exported backup %s key %q would not survive JSON encoding (it is probably not valid UTF-8); rename it and export again", kind, key)
+			}
+		}
+		return nil
+	}
+	if err := sameKeys("service account", backup.ServiceAccounts, roundTripped.ServiceAccounts); err != nil {
+		return err
+	}
+	if err := sameKeys("config", backup.Config, roundTripped.Config); err != nil {
+		return err
+	}
+	if err := sameKeys("token", backup.Tokens, roundTripped.Tokens); err != nil {
+		return err
+	}
+	if len(backup.Warnings) != len(roundTripped.Warnings) {
+		return fmt.Errorf("exported backup warnings would not survive JSON encoding; a credentials filename is probably not valid UTF-8 — rename it and export again")
+	}
+	for i, warning := range backup.Warnings {
+		if roundTripped.Warnings[i] != warning {
+			return fmt.Errorf("exported backup warning %q would not survive JSON encoding (a credentials filename in it is probably not valid UTF-8); rename the file and export again", warning)
+		}
+	}
+	return nil
+}
+
+// validateServiceAccounts checks the backup's service-account set:
+// safe filenames, plausible credential contents, no duplicate emails.
+func validateServiceAccounts(sas map[string]json.RawMessage) error {
+	if len(sas) > 100 {
+		return fmt.Errorf("backup has too many service accounts")
+	}
+	seen := map[string]bool{}
+	seenNames := map[string]string{}
+	for name, raw := range sas {
+		// Folded rules throughout (case folding + Unicode
+		// normalization,
+		// see foldServiceAccountFilename): on a case-insensitive
+		// filesystem "SA.json" and "sa.json" are one file, on a
+		// normalization-insensitive one the NFC and NFD spellings
+		// of "café.json" are one file, and "OAuth_Tokens.JSON" IS
+		// the token store. Reserved names, duplicates and
+		// collisions are therefore judged folded, and names
+		// Windows would silently alias (trailing dot or space,
+		// reserved device stems, NTFS-unsafe characters) are
+		// rejected outright. The suffix itself is the one
+		// exception to folded judging: it must be ASCII ".json"
+		// (any letter case). A non-ASCII variant ("sa.j\u017fon")
+		// folds to the ".json" slot, so the folded check alone
+		// accepted and installed it while the pool/export/delete
+		// scanners (then ToLower-based) never saw it — an account
+		// installed invisible. The scanners now share the folded
+		// candidate definition so a pre-existing variant file is
+		// always visible, and the variant is refused here (and at
+		// export) with a rename instruction instead of being
+		// installed under a look-alike suffix.
+		folded := foldServiceAccountFilename(name)
+		if utf8.ValidString(name) && strings.HasSuffix(folded, ".json") &&
+			!drive.HasASCIIJSONSuffix(name) {
+			return fmt.Errorf("backup service account filename %q does not end in an ASCII .json suffix (a non-ASCII variant such as .j\u017fon folds to the same slot as .json but is not the canonical suffix); rename it to end in .json and import again", name)
+		}
+		if !utf8.ValidString(name) || name != filepath.Base(name) || !drive.HasASCIIJSONSuffix(name) ||
+			folded == "oauth_tokens.json" || strings.ContainsAny(name, `/\<>:"|?*`) ||
+			len(name) > 255 || strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") ||
+			strings.HasPrefix(name, ".") {
+			return fmt.Errorf("backup service account filename %q is invalid", name)
+		}
+		for i := 0; i < len(name); i++ {
+			if name[i] < 0x20 || name[i] == 0x7f {
+				return fmt.Errorf("backup service account filename %q is invalid", name)
+			}
+		}
+		switch stem := folded[:len(folded)-len(".json")]; stem {
+		case "con", "prn", "aux", "nul",
+			"com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+			"lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9":
+			return fmt.Errorf("backup service account filename %q is invalid", name)
+		}
+		if prev, dup := seenNames[folded]; dup {
+			return fmt.Errorf("backup service account filenames %q and %q collide on a case- or Unicode-normalization-insensitive filesystem", prev, name)
+		}
+		seenNames[folded] = name
+		if len(raw) > 64<<10 {
+			return fmt.Errorf("backup service account %s is too large", name)
+		}
+		var creds struct {
+			Type        string `json:"type"`
+			PrivateKey  string `json:"private_key"`
+			ClientEmail string `json:"client_email"`
+		}
+		if err := json.Unmarshal(raw, &creds); err != nil {
+			return fmt.Errorf("backup service account %s is invalid JSON", name)
+		}
+		if creds.Type != "service_account" {
+			return fmt.Errorf("backup service account %s is not a service_account credential", name)
+		}
+		email := strings.ToLower(config.TrimIdentifier(creds.ClientEmail))
+		if !drive.ValidAccountEmail(email) {
+			return fmt.Errorf("backup service account %s has an invalid client_email", name)
+		}
+		// The credential JSON is installed verbatim and the pool
+		// hands it to Google as-is, so a padded/uppercase
+		// client_email becomes the JWT issuer while the panel
+		// shows the normalized address — a clean-looking account
+		// that can never authenticate. Google-issued files are
+		// lowercase and unpadded; anything else is a hand edit
+		// to fix at the source rather than install dead. (The
+		// pool normalizes a hand-edited on-disk file in memory
+		// instead — see drive loadServiceAccount — but export
+		// runs this validator, so the file still has to be
+		// fixed before it can be backed up.)
+		if creds.ClientEmail != email {
+			return fmt.Errorf("backup service account %s has a non-canonical client_email (surrounding whitespace/U+FEFF or uppercase letters); fix client_email to %q and try again", name, email)
+		}
+		if seen[email] {
+			return fmt.Errorf("backup has duplicate service accounts for %s", email)
+		}
+		seen[email] = true
+		if !strings.Contains(creds.PrivateKey, "BEGIN PRIVATE KEY") ||
+			strings.Contains(creds.PrivateKey, "YOUR_PRIVATE_KEY") {
+			return fmt.Errorf("backup service account %s has no usable private_key", name)
+		}
+	}
+	return nil
+}
+
+// serviceAccountCollision reports the first backup SA filename that
+// collides (folded: case folding + Unicode normalization) with an
+// existing credentials-dir entry that is NOT a service account:
+// installing would destroy that file, and rollback (which only captures
+// service accounts) could not restore it. A case- or
+// normalization-variant service-account file is not a collision —
+// it is the same account slot being replaced.
+func serviceAccountCollision(dir string, files map[string][]byte) (string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	want := map[string]string{}
+	for name := range files {
+		want[foldServiceAccountFilename(name)] = name
+	}
+	for _, entry := range entries {
+		name, collides := want[foldServiceAccountFilename(entry.Name())]
+		if !collides {
+			continue
+		}
+		if entry.IsDir() {
+			return name, nil
+		}
+		data, rerr := drive.ReadServiceAccountCandidate(filepath.Join(dir, entry.Name()))
+		if rerr != nil {
+			return "", rerr
+		}
+		if !isServiceAccountJSON(data) {
+			return name, nil
+		}
+	}
+	return "", nil
+}
+
+// installServiceAccounts replaces the credentials dir's service
+// account set with files (name -> contents): writes each atomically
+// and removes service-account files that are not in the set.
+// Non-service-account files are never touched. Keep-set membership
+// is folded (case folding + Unicode normalization): an existing
+// "SA.json" kept by an incoming "sa.json" — or an NFD-spelled
+// file kept by its NFC spelling — is removed BEFORE the write (on a case- or
+// normalization-insensitive filesystem they are the same file, so
+// removing after the write would delete the just-installed
+// account; on a sensitive one the old spelling must not linger as
+// a duplicate).
+func installServiceAccounts(dir string, files map[string][]byte) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	existing, _, err := readServiceAccounts(dir)
+	if err != nil {
+		return err
+	}
+	if collision, cerr := serviceAccountCollision(dir, files); cerr != nil {
+		return fmt.Errorf("checking service account %s: %w", collision, cerr)
+	} else if collision != "" {
+		return fmt.Errorf("credentials file %s already exists and is not a service account; refusing to overwrite it", collision)
+	}
+	keepFolded := map[string]string{}
+	for name := range files {
+		keepFolded[foldServiceAccountFilename(name)] = name
+	}
+	// Remove first: every existing SA not kept under its exact name
+	// (not in the set at all, or kept only under a case- or
+	// normalization-variant spelling that is about to be written).
+	for name := range existing {
+		if keepFolded[foldServiceAccountFilename(name)] != name {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("removing service account %s: %w", name, err)
+			}
+		}
+	}
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if err := writeFileAtomic(filepath.Join(dir, name), files[name]); err != nil {
+			return fmt.Errorf("writing service account %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// writeExportReadError answers a failed config/token read during
+// export. A duplicate, invalid-UTF-8 or unpaired-surrogate
+// top-level key is the
+// operator's file to fix and exporting would silently drop or
+// rename an entry, so it is a clear 409 refusal naming the file
+// and the fix; anything else stays a 500 read failure.
+func writeExportReadError(w http.ResponseWriter, what string, err error) {
+	switch {
+	case errors.Is(err, errDuplicateTopLevelKey):
+		writeJSON(w, http.StatusConflict, map[string]interface{}{
+			"detail": "Backup export refused: " + err.Error(),
+			"code":   "duplicate_top_level_key",
+		})
+	case errors.Is(err, errInvalidUTF8TopLevelKey):
+		writeJSON(w, http.StatusConflict, map[string]interface{}{
+			"detail": "Backup export refused: " + err.Error(),
+			"code":   "invalid_utf8_top_level_key",
+		})
+	case errors.Is(err, errUnpairedSurrogateTopLevelKey):
+		writeJSON(w, http.StatusConflict, map[string]interface{}{
+			"detail": "Backup export refused: " + err.Error(),
+			"code":   "unpaired_surrogate_top_level_key",
+		})
+	default:
+		writeErr(w, http.StatusInternalServerError, "Failed to read the "+what+" for backup: "+err.Error())
+	}
+}
+
 // ExportBackup handles GET /api/admin/backup: downloads the backup JSON.
-// Step-up proof comes from the X-Step-Up-* headers. The snapshot is
-// taken under the config write lock so it cannot tear against a
-// concurrent settings change or import; token mutations (connect /
-// remove) swap the store atomically, and the keys that decrypt them
-// cannot change while the lock is held.
+// The config+token locks are taken first and step-up is verified
+// inside them, so the proof, the snapshot and the keys that decrypt
+// it are one consistent moment: no settings change, connect/delete
+// token mutation or import can interleave. The assembled backup is
+// validated with the import validator before download, and the
+// marshaled bytes are round-tripped through the same validator; an
+// unrestorable backup (short legacy keys, plaintext secrets, a
+// session_version import would reject, an env-only token key, a
+// non-UTF-8 credentials filename JSON cannot represent) fails
+// loudly instead of producing a file that only fails at restore time.
 func ExportBackup(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !verifyStepUp(cfg, w, r, nil, true) {
+		unlockWrites := cfg.LockWrites()
+		unlockTokens := cfg.LockTokens()
+		unlocked := false
+		unlockAll := func() {
+			if !unlocked {
+				unlocked = true
+				unlockTokens()
+				unlockWrites()
+			}
+		}
+		defer unlockAll()
+
+		if !verifyStepUpLocked(cfg, w, r, nil, true) {
 			return
 		}
-		unlock := cfg.LockWrites()
-		defer unlock()
-
+		// Fingerprint preflight: never export a config file that
+		// changed semantically on disk behind the server's back —
+		// the snapshot would mix the on-disk config with the
+		// in-memory tokens/keys and might not restore.
+		if err := cfg.VerifyConfigFileUnchanged(); err != nil {
+			writeJSON(w, http.StatusConflict, map[string]interface{}{
+				"detail": "Backup export refused: " + err.Error(),
+				"code":   "config_changed_on_disk",
+			})
+			return
+		}
 		configRaw, err := readRawObject(cfg.ConfigPath())
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "Failed to read the config for backup: "+err.Error())
+			writeExportReadError(w, "config", err)
 			return
 		}
 		// An env-supplied token key is never persisted, so it cannot be
@@ -130,21 +1263,86 @@ func ExportBackup(cfg *config.Config) http.Handler {
 		}
 		tokensRaw, err := readRawObject(filepath.Join(cfg.CredentialsDir(), "oauth_tokens.json"))
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "Failed to read the token store for backup: "+err.Error())
+			writeExportReadError(w, "token store", err)
 			return
 		}
-		backup := backupFile{
-			Version:    1,
-			ExportedAt: time.Now().UTC().Format(time.RFC3339),
-			Warning:    backupWarning,
-			Config:     configRaw,
-			Tokens:     tokensRaw,
+		saFiles, skipped, err := readServiceAccounts(cfg.CredentialsDir())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "Failed to read service accounts for backup: "+err.Error())
+			return
 		}
-		auditLog(cfg, "backup_exported", fmt.Sprintf("%d account(s)", len(tokensRaw)))
+		// A non-UTF-8 credentials filename cannot be represented
+		// in the JSON backup: encoding would rewrite it to
+		// U+FFFD, renaming the restored account or collapsing
+		// two accounts into one key. Refuse loudly (see
+		// validateExportCredentialFilenames) instead of handing
+		// out a backup that silently drops an account.
+		if err := validateExportCredentialFilenames(saFiles, skipped); err != nil {
+			writeJSON(w, http.StatusConflict, map[string]interface{}{
+				"detail": "Backup export refused: " + err.Error(),
+				"code":   "invalid_credentials_filename",
+			})
+			return
+		}
+		saRaw := make(map[string]json.RawMessage, len(saFiles))
+		for name, data := range saFiles {
+			saRaw[name] = json.RawMessage(data)
+		}
+		// Aggregated + capped (see exportWarnings): the export
+		// must never produce warnings its own validator rejects.
+		warnings := exportWarnings(skipped, cfg.EnvLockedKeys())
+		backup := backupFile{
+			Version:         1,
+			ExportedAt:      time.Now().UTC().Format(time.RFC3339),
+			Warning:         backupWarning,
+			Config:          configRaw,
+			Tokens:          tokensRaw,
+			ServiceAccounts: saRaw,
+			Warnings:        warnings,
+		}
+		if _, err := validateBackup(&backup); err != nil {
+			writeJSON(w, http.StatusConflict, map[string]interface{}{
+				"detail": "Backup would not be restorable, so it was not exported: " + err.Error() + ". Fix the stored configuration first (see the server log / set-password), then export again.",
+				"code":   "backup_not_restorable",
+			})
+			return
+		}
+		data, err := json.MarshalIndent(backup, "", "  ")
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "Failed to encode the backup: "+err.Error())
+			return
+		}
+		// +1 for the trailing newline written below: the exported
+		// file must fit the import limit exactly as downloaded.
+		if len(data)+1 > maxBackupBytes {
+			writeJSON(w, http.StatusConflict, map[string]interface{}{
+				"detail": fmt.Sprintf("Backup would be %d bytes, over the %d-byte import limit, so it was not exported: it could not be restored. Remove service accounts or oversized stored values and export again.", len(data)+1, maxBackupBytes),
+				"code":   "backup_too_large",
+			})
+			return
+		}
+		// Validate the exact marshaled bytes (unmarshal ->
+		// import validator -> key/warning identity), not only
+		// the in-memory backup above: JSON encoding loss (e.g.
+		// invalid UTF-8 rewritten to U+FFFD, collapsing two
+		// service-account keys into one) is invisible before
+		// marshaling and would silently drop an account at
+		// restore time.
+		if err := validateExportRoundTrip(&backup, data); err != nil {
+			writeJSON(w, http.StatusConflict, map[string]interface{}{
+				"detail": "Backup would not be restorable, so it was not exported: " + err.Error() + ". Fix the stored configuration first (see the server log / set-password), then export again.",
+				"code":   "backup_not_restorable",
+			})
+			return
+		}
+		auditLog(cfg, "backup_exported", fmt.Sprintf("%d account(s), %d service account(s)", len(tokensRaw), len(saRaw)))
 		filename := "xarchive-backup-" + time.Now().Format("20060102") + ".json"
+		// Release the locks before writing to the client: a slow
+		// download must not block settings/token mutations.
+		unlockAll()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Content-Disposition", contentDisposition(filename))
-		_ = json.NewEncoder(w).Encode(backup)
+		_, _ = w.Write(append(data, '\n'))
 	})
 }
 
@@ -161,8 +1359,11 @@ func backupConfigString(cfg map[string]json.RawMessage, key string) (string, boo
 	return v, true
 }
 
-// backupConfigInt extracts a strict non-negative integer field.
-func backupConfigInt(cfg map[string]json.RawMessage, key string) (int64, bool, error) {
+// backupConfigInt extracts a non-negative integer field with the same
+// tolerant spellings the config loader migrates (float cap, numeric
+// string), bounded by max. Loader and import validator must agree, or
+// a backup could install a config the next startup rejects.
+func backupConfigInt(cfg map[string]json.RawMessage, key string, max int64) (int64, bool, error) {
 	raw, ok := cfg[key]
 	if !ok {
 		return 0, false, nil
@@ -173,26 +1374,55 @@ func backupConfigInt(cfg map[string]json.RawMessage, key string) (int64, bool, e
 	if err := dec.Decode(&v); err != nil {
 		return 0, true, fmt.Errorf("backup config %s is invalid", key)
 	}
+	var parsed int64
+	parseFloat := func(f float64) (int64, error) {
+		if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > float64(max) {
+			return 0, fmt.Errorf("backup config %s must be between 0 and %d", key, max)
+		}
+		return int64(math.Round(f)), nil
+	}
 	switch n := v.(type) {
 	case json.Number:
-		parsed, err := n.Int64()
-		if err != nil || parsed < 0 || parsed > 1<<53-1 {
+		if i, err := n.Int64(); err == nil {
+			parsed = i
+		} else if f, ferr := n.Float64(); ferr == nil {
+			p, perr := parseFloat(f)
+			if perr != nil {
+				return 0, true, perr
+			}
+			parsed = p
+		} else {
 			return 0, true, fmt.Errorf("backup config %s must be a non-negative integer", key)
 		}
-		return parsed, true, nil
 	case string:
-		var parsed int64
-		if _, err := fmt.Sscan(strings.TrimSpace(n), &parsed); err != nil || parsed < 0 {
+		trimmed := strings.TrimSpace(n)
+		if i, err := parseExactInt(trimmed); err == nil {
+			parsed = i
+		} else if f, ferr := strconv.ParseFloat(trimmed, 64); ferr == nil {
+			p, perr := parseFloat(f)
+			if perr != nil {
+				return 0, true, perr
+			}
+			parsed = p
+		} else {
 			return 0, true, fmt.Errorf("backup config %s must be a non-negative integer", key)
 		}
-		// Sscan accepts trailing junk prefixes; require exact digits.
-		if strings.TrimSpace(n) != fmt.Sprint(parsed) {
-			return 0, true, fmt.Errorf("backup config %s must be a non-negative integer", key)
-		}
-		return parsed, true, nil
 	default:
 		return 0, true, fmt.Errorf("backup config %s must be a non-negative integer", key)
 	}
+	if parsed < 0 || parsed > max {
+		return 0, true, fmt.Errorf("backup config %s must be between 0 and %d", key, max)
+	}
+	return parsed, true, nil
+}
+
+func parseExactInt(s string) (int64, error) {
+	var v int64
+	_, err := fmt.Sscan(s, &v)
+	if err != nil || fmt.Sprint(v) != s {
+		return 0, fmt.Errorf("not an integer")
+	}
+	return v, nil
 }
 
 var backupStringKeys = []string{
@@ -206,11 +1436,14 @@ var backupStringKeys = []string{
 // and importing a malformed one must never lock the admin out, resurrect
 // sessions, or install undecryptable/plaintext secrets:
 //
-//   - secret_key and token_encryption_key are both required, at least
-//     32 chars, and different from each other (a legacy backup without
-//     a token key, whose tokens were sealed under secret_key, is
-//     rejected rather than trial-loaded into minting a fresh key that
-//     makes every token undecryptable);
+//   - secret_key and token_encryption_key are both required and at
+//     least 32 chars (a legacy backup without a token key, whose
+//     tokens were sealed under secret_key, is rejected rather than
+//     trial-loaded into minting a fresh key that makes every token
+//     undecryptable; equal keys are accepted because the legacy
+//     migration persists secret_key as the token key);
+//   - session_version is within the loader's bound (MaxSessionVersion),
+//     so import can never install a version startup would reject;
 //   - admin_password_hash is a well-formed bcrypt hash with cost 4-16;
 //   - known config keys have exactly their expected JSON types;
 //   - client_secret / totp_secret / token secret fields are enc:v1:
@@ -218,7 +1451,11 @@ var backupStringKeys = []string{
 //   - a TOTP secret decodes to >=16 bytes and its replay counter is
 //     not in the future (a future counter would reject every code);
 //   - every token record is a strict object with a usable refresh
-//     token and the Drive scope, keyed by a lowercase email.
+//     token and the Drive scope, keyed by a lowercase email;
+//   - non-secret identifier/URL fields (admin_username, client_id,
+//     root_folder_id, primary_download_account, redirect_uri,
+//     backend_url, auth_url) are normalized as at config load and
+//     installed normalized; secret fields are never trimmed.
 //
 // Returns the backup's session_version. Contents are never included in
 // error messages.
@@ -250,9 +1487,8 @@ func validateBackup(backup *backupFile) (int64, error) {
 	if !ok || len(tokenKey) < 32 {
 		return 0, fmt.Errorf("backup config token_encryption_key is missing or too short (minimum 32 characters); legacy backups without one cannot be imported")
 	}
-	if tokenKey == secretKey {
-		return 0, fmt.Errorf("backup config token_encryption_key must differ from secret_key")
-	}
+	// tokenKey == secretKey is the migrated-legacy state (see above)
+	// and restores fine; the backup contains both keys either way.
 	hash, ok := backupConfigString(backup.Config, "admin_password_hash")
 	if !ok || hash == "" {
 		return 0, fmt.Errorf("backup config has no admin_password_hash; refusing to import a backup that would lock the admin out")
@@ -260,49 +1496,105 @@ func validateBackup(backup *backupFile) (int64, error) {
 	if cost, valid := crypto.BcryptCost(hash); !valid || cost < 4 || cost > 16 {
 		return 0, fmt.Errorf("backup config admin_password_hash is not a valid bcrypt hash with cost 4-16")
 	}
-	if name, present := backupConfigString(backup.Config, "admin_username"); present {
-		if strings.TrimSpace(name) == "" || len(name) > 64 || strings.ContainsAny(name, " \t\r\n") {
+	// Non-secret identifier/URL fields are normalized exactly like
+	// config load and the settings/OAuth write paths, and the
+	// normalized value is installed (the primary_download_account
+	// pattern): a backup carrying " <root-id> " or a padded
+	// client_id validates and restores to values that actually
+	// match Drive/Google instead of being rejected — or worse,
+	// installed unmatchable. Export runs this same validator over
+	// the raw stored config, so a padded stored config exports
+	// trimmed/canonical rather than refusing (client_id) or
+	// handing out an unmatchable root. Secret fields
+	// (secret_key, token_encryption_key, client_secret,
+	// totp_secret, admin_password_hash) are never trimmed.
+	installNormalized := func(key, normalized string) {
+		if current, present := backupConfigString(backup.Config, key); present && current != normalized {
+			raw, _ := json.Marshal(normalized)
+			backup.Config[key] = raw
+		}
+	}
+	trimmedField := func(key string) (string, bool) {
+		v, present := backupConfigString(backup.Config, key)
+		if !present {
+			return "", false
+		}
+		trimmed := config.TrimIdentifier(v)
+		installNormalized(key, trimmed)
+		return trimmed, true
+	}
+	if name, present := trimmedField("admin_username"); present {
+		if name == "" || len(name) > 64 || strings.ContainsAny(name, " \t\r\n\uFEFF") {
 			return 0, fmt.Errorf("backup config admin_username is invalid")
 		}
 	}
-	if clientID, present := backupConfigString(backup.Config, "client_id"); present && clientID != "" {
-		if !strings.HasSuffix(clientID, ".apps.googleusercontent.com") || len(clientID) > 512 {
+	if clientID, present := trimmedField("client_id"); present && clientID != "" {
+		if !config.ValidGoogleClientID(clientID) {
 			return 0, fmt.Errorf("backup config client_id is invalid")
 		}
 	}
-	if uri, present := backupConfigString(backup.Config, "redirect_uri"); present && uri != "" && !validRedirectURI(uri) {
-		return 0, fmt.Errorf("backup config redirect_uri is invalid")
+	// root_folder_id has no shape check beyond this (empty and the
+	// placeholder are restorable unconfigured states, as at load);
+	// trimming is what makes a padded value usable. A
+	// whitespace-only root installs as empty and the loader
+	// substitutes the placeholder, exactly as a hand-edited
+	// config behaves. Internal U+FEFF is the one exception: no
+	// Drive ID contains it and the loader would placeholder it,
+	// so refuse rather than install a root that silently
+	// unconfigures itself on the next load.
+	if root, present := trimmedField("root_folder_id"); present && strings.Contains(root, "\uFEFF") {
+		return 0, fmt.Errorf("backup config root_folder_id is invalid")
+	}
+	if uri, present := backupConfigString(backup.Config, "redirect_uri"); present {
+		canon, err := config.CanonicalRedirectURL(uri)
+		if err != nil {
+			return 0, fmt.Errorf("backup config redirect_uri is invalid")
+		}
+		installNormalized("redirect_uri", canon)
 	}
 	for _, key := range []string{"backend_url", "auth_url"} {
-		if u, present := backupConfigString(backup.Config, key); present && u != "" && !validHTTPURL(u) {
-			return 0, fmt.Errorf("backup config %s is invalid", key)
+		if u, present := backupConfigString(backup.Config, key); present {
+			canon, err := config.CanonicalOriginURL(u)
+			if err != nil {
+				return 0, fmt.Errorf("backup config %s is invalid", key)
+			}
+			installNormalized(key, canon)
 		}
 	}
-	if primary, present := backupConfigString(backup.Config, "primary_download_account"); present && primary != "" && !emailRe.MatchString(primary) {
-		return 0, fmt.Errorf("backup config primary_download_account is invalid")
+	if primary, present := backupConfigString(backup.Config, "primary_download_account"); present {
+		// Trim + lowercase; pool emails are canonical lowercase.
+		normalized := strings.ToLower(config.TrimIdentifier(primary))
+		if normalized != "" && !drive.ValidAccountEmail(normalized) {
+			return 0, fmt.Errorf("backup config primary_download_account is invalid")
+		}
+		installNormalized("primary_download_account", normalized)
 	}
 	if raw, present := backup.Config["admin_domain_only"]; present {
 		var b bool
 		var str string
+		var num float64
 		if json.Unmarshal(raw, &b) != nil {
-			if json.Unmarshal(raw, &str) != nil {
-				return 0, fmt.Errorf("backup config admin_domain_only must be a boolean")
-			}
-			switch strings.ToLower(strings.TrimSpace(str)) {
-			case "1", "true", "yes", "on", "0", "false", "no", "off":
-			default:
+			if json.Unmarshal(raw, &str) == nil {
+				switch strings.ToLower(strings.TrimSpace(str)) {
+				case "1", "true", "yes", "on", "y", "t", "enabled", "0", "false", "no", "off", "n", "f", "disabled":
+				default:
+					return 0, fmt.Errorf("backup config admin_domain_only must be a boolean")
+				}
+			} else if json.Unmarshal(raw, &num) == nil && (num == 0 || num == 1) {
+				// Legacy numeric boolean, as the loader migrates.
+			} else {
 				return 0, fmt.Errorf("backup config admin_domain_only must be a boolean")
 			}
 		}
 	}
-	if _, _, err := backupConfigInt(backup.Config, "account_storage_cap_bytes"); err != nil {
+	if _, _, err := backupConfigInt(backup.Config, "account_storage_cap_bytes", 1<<62); err != nil {
 		return 0, err
 	}
-	backupSV, _, err := backupConfigInt(backup.Config, "session_version")
+	backupSV, _, err := backupConfigInt(backup.Config, "session_version", config.MaxSessionVersion)
 	if err != nil {
 		return 0, err
 	}
-	totpCounter, counterPresent, err := backupConfigInt(backup.Config, "totp_last_counter")
+	totpCounter, counterPresent, err := backupConfigInt(backup.Config, "totp_last_counter", 1<<62)
 	if err != nil {
 		return 0, err
 	}
@@ -311,6 +1603,35 @@ func validateBackup(backup *backupFile) (int64, error) {
 	// backup) are fine. One step of drift is allowed.
 	if counterPresent && totpCounter > time.Now().Unix()/30+1 {
 		return 0, fmt.Errorf("backup config totp_last_counter is in the future")
+	}
+
+	if raw, present := backup.Config["revoked_jtis"]; present {
+		var denylist map[string]json.RawMessage
+		if json.Unmarshal(raw, &denylist) != nil || len(denylist) > 4096 {
+			return 0, fmt.Errorf("backup config revoked_jtis is invalid")
+		}
+		for jti, expRaw := range denylist {
+			var exp int64
+			if len(jti) > 128 || json.Unmarshal(expRaw, &exp) != nil || exp < 0 {
+				return 0, fmt.Errorf("backup config revoked_jtis is invalid")
+			}
+		}
+	}
+	if len(backup.Warnings) > maxBackupWarnings {
+		return 0, fmt.Errorf("backup has too many warnings")
+	}
+	for _, warning := range backup.Warnings {
+		if len(warning) > maxBackupWarningBytes {
+			return 0, fmt.Errorf("backup warning is too long")
+		}
+		if !utf8.ValidString(warning) {
+			return 0, fmt.Errorf("backup warning is not valid UTF-8")
+		}
+	}
+	if backup.ServiceAccounts != nil {
+		if err := validateServiceAccounts(backup.ServiceAccounts); err != nil {
+			return 0, err
+		}
 	}
 
 	aead, err := crypto.NewSecretAEAD(tokenKey)
@@ -345,18 +1666,28 @@ func validateBackup(backup *backupFile) (int64, error) {
 	seen := map[string]bool{}
 	readable := 0
 	for email, raw := range backup.Tokens {
-		lower := strings.ToLower(strings.TrimSpace(email))
-		if lower == "" || len(lower) > 320 || !emailRe.MatchString(lower) {
+		lower := strings.ToLower(config.TrimIdentifier(email))
+		if !drive.ValidAccountEmail(lower) {
 			return 0, fmt.Errorf("backup token record has an invalid account key")
 		}
 		if seen[lower] {
 			return 0, fmt.Errorf("backup has duplicate token records for %s", lower)
 		}
 		seen[lower] = true
+		// Unknown record fields are preserved verbatim through
+		// export/import (forward compatibility); known fields are
+		// type-checked strictly.
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(raw, &fields) != nil || fields == nil || len(fields) > 64 {
+			return 0, fmt.Errorf("backup token record for %s is invalid", lower)
+		}
+		for _, fieldRaw := range fields {
+			if len(fieldRaw) > 64<<10 {
+				return 0, fmt.Errorf("backup token record for %s is invalid", lower)
+			}
+		}
 		var rec drive.TokenRecord
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&rec); err != nil {
+		if err := json.Unmarshal(raw, &rec); err != nil {
 			return 0, fmt.Errorf("backup token record for %s is invalid", lower)
 		}
 		if rec.RefreshToken == "" || !strings.HasPrefix(rec.RefreshToken, crypto.EncPrefix) {
@@ -377,8 +1708,28 @@ func validateBackup(backup *backupFile) (int64, error) {
 				return 0, fmt.Errorf("backup token record for %s cannot be decrypted with the backup keys", lower)
 			}
 		}
-		if rec.ClientID != "" && !strings.HasSuffix(rec.ClientID, ".apps.googleusercontent.com") {
+		// Record client_id is normalized and installed like the
+		// config one: a leading-whitespace/FEFF value previously
+		// passed the suffix check, was installed and sent to
+		// Google verbatim, and a whitespace-only value counted
+		// as set, blocking the config client_id fallback in the
+		// pool. Whitespace-only clears to "" so the fallback
+		// works. client_secret is a secret and is never trimmed.
+		// Unknown record fields ride through untouched: only
+		// the client_id entry of the raw object is rewritten.
+		normalizedID := config.TrimIdentifier(rec.ClientID)
+		if normalizedID != "" && !config.ValidGoogleClientID(normalizedID) {
 			return 0, fmt.Errorf("backup token record for %s has an invalid client_id", lower)
+		}
+		if normalizedID != rec.ClientID {
+			rawID, _ := json.Marshal(normalizedID)
+			fields["client_id"] = rawID
+			rewritten, err := json.Marshal(fields)
+			if err != nil {
+				return 0, fmt.Errorf("backup token record for %s is invalid", lower)
+			}
+			backup.Tokens[email] = rewritten
+			rec.ClientID = normalizedID
 		}
 		if rec.TokenURI != "" && rec.TokenURI != "https://oauth2.googleapis.com/token" {
 			return 0, fmt.Errorf("backup token record for %s has an invalid token_uri", lower)
@@ -407,28 +1758,49 @@ func validateBackup(backup *backupFile) (int64, error) {
 func normalizeBackupTokens(tokens map[string]json.RawMessage) map[string]json.RawMessage {
 	out := make(map[string]json.RawMessage, len(tokens))
 	for email, raw := range tokens {
-		out[strings.ToLower(strings.TrimSpace(email))] = raw
+		out[strings.ToLower(config.TrimIdentifier(email))] = raw
 	}
 	return out
 }
 
-// ImportBackup handles POST /api/admin/backup: step-up proof first,
-// then validates the uploaded backup completely (including
-// decryptability with its own keys and a strict trial config load from
-// a temp file that mints nothing) before touching disk. The whole
-// replacement runs under the config write lock shared with
-// settings/TOTP/session writes, keeping .bak copies; any failure after
-// the first write rolls both files back (rollback errors are reported,
-// never swallowed) and reloads the previous state. On success the
-// session version becomes max(current, backup)+1 so JWTs from before
-// the restore — including ones the backup itself would resurrect —
-// stay dead, and the admin signs in again with the restored
-// credentials.
+// ImportBackup handles POST /api/admin/backup. The config+token locks
+// are taken first and step-up is verified inside them against the
+// CURRENT credentials, so no settings/TOTP change or token mutation
+// (connect/delete/refresh) can interleave with validation or the
+// replacement. The backup is validated completely (decryptability
+// with its own keys, service accounts, strict trial config load that
+// mints nothing) before anything on disk is touched. The replacement
+// keeps .bak copies; any failure after the first write rolls config,
+// tokens and service accounts back to their exact previous bytes —
+// rollback restores and reloads the previous config BEFORE the token
+// store, and writes token bytes verbatim, so old tokens are never
+// re-sealed under the imported key. On success the session version
+// becomes max(current, backup)+1 so JWTs from before the restore —
+// including ones the backup itself would resurrect — stay dead (at
+// the version bound the secret key is rotated instead), and the
+// admin signs in again with the restored credentials.
 func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		data, err := io.ReadAll(io.LimitReader(r.Body, (5<<20)+1))
-		if err != nil || len(data) > 5<<20 {
+		// Idle + total body-read deadlines (round 18, see
+		// body.go): a stalled or trickling import must not hold
+		// the handler and its backup-limiter slot indefinitely,
+		// while a slow-but-steady 5 MiB upload still completes.
+		data, err := readBodyWithDeadlines(w, r, maxBackupBytes+1,
+			backupImportIdleTimeout, backupImportTotalTimeout)
+		if err != nil || len(data) > maxBackupBytes {
 			writeErr(w, http.StatusBadRequest, "Backup file is too large or unreadable.")
+			return
+		}
+		// Raw key check BEFORE Decode: decoding into the struct
+		// of maps would already have collapsed duplicate (or
+		// U+FFFD-repaired) top-level and config/tokens/
+		// service_accounts keys — and, inside token records,
+		// service-account credentials and the config object,
+		// duplicate/case-variant secret keys validation would
+		// never see (round 24) — and no later check on the
+		// decoded value could tell an entry was dropped.
+		if err := checkBackupRawKeys(data); err != nil {
+			writeErr(w, http.StatusBadRequest, "Invalid backup: "+err.Error()+".")
 			return
 		}
 		var backup backupFile
@@ -442,12 +1814,33 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			writeErr(w, http.StatusBadRequest, "Backup file is not valid JSON.")
 			return
 		}
-		// Step-up against the CURRENT credentials, before any
-		// validation work on the uploaded file.
-		if !verifyStepUp(cfg, w, r, map[string]string{
+
+		unlockWrites := cfg.LockWrites()
+		defer unlockWrites()
+		unlockTokens := cfg.LockTokens()
+		defer unlockTokens()
+		// Pool loads inside the import must not deadlock on the token
+		// lock this handler already holds.
+		loadCtx := config.WithTokenLockHeld(r.Context())
+
+		// Step-up against the CURRENT credentials, inside the locks,
+		// before any validation work on the uploaded file.
+		if !verifyStepUpLocked(cfg, w, r, map[string]string{
 			"step_up_password": backup.StepUpPassword,
 			"step_up_totp":     backup.StepUpTOTP,
 		}, true) {
+			return
+		}
+		// Fingerprint preflight: if the config changed semantically
+		// on disk behind the server's back, importing would silently
+		// overwrite that change (and rollback would restore the
+		// pre-import bytes over it too). Refuse before touching
+		// anything; restart loads the external change deliberately.
+		if err := cfg.VerifyConfigFileUnchanged(); err != nil {
+			writeJSON(w, http.StatusConflict, map[string]interface{}{
+				"detail": "Backup import refused: " + err.Error() + " Nothing was changed.",
+				"code":   "config_changed_on_disk",
+			})
 			return
 		}
 		if backup.Version != 1 || backup.Config == nil {
@@ -463,6 +1856,105 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 		backup.Tokens = normalizeBackupTokens(backup.Tokens)
+
+		// Preflight against the LIVE environment, before anything on
+		// disk is touched:
+		//   - an env token key that differs from the backup's key
+		//     would make every restored token undecryptable the
+		//     moment the config reloads (env wins over the file), so
+		//     refuse now instead of discovering it mid-replacement
+		//     and rolling back;
+		//   - env-locked settings keep their effective env values
+		//     after the restore, which must be warned, not silent;
+		//   - a backup service-account filename colliding with an
+		//     existing non-service-account file would destroy that
+		//     file (rollback only captures service accounts), so
+		//     refuse and let the operator rename/remove it first.
+		if cfg.TokenKeyFromEnv() {
+			backupTokenKey, _ := backupConfigString(backup.Config, "token_encryption_key")
+			if backupTokenKey != cfg.TokenKey() {
+				writeJSON(w, http.StatusConflict, map[string]interface{}{
+					"detail": "The TOKEN_ENCRYPTION_KEY environment variable does not match the backup's token encryption key, so the restored accounts would be undecryptable. Unset TOKEN_ENCRYPTION_KEY (or set it to the backup's key) and import again. Nothing was changed.",
+					"code":   "env_token_key_mismatch",
+				})
+				return
+			}
+		}
+		if backup.ServiceAccounts != nil {
+			saFiles := make(map[string][]byte, len(backup.ServiceAccounts))
+			for name, raw := range backup.ServiceAccounts {
+				saFiles[name] = []byte(raw)
+			}
+			collision, cerr := serviceAccountCollision(cfg.CredentialsDir(), saFiles)
+			if cerr != nil {
+				writeErr(w, http.StatusInternalServerError, "Failed to check existing service accounts before import: "+cerr.Error())
+				return
+			}
+			if collision != "" {
+				writeJSON(w, http.StatusConflict, map[string]interface{}{
+					"detail": "Credentials file " + collision + " already exists (possibly under a different letter case or Unicode normalization) and is not a service account, and the backup contains a service account with the same filename. Rename or remove the existing file and import again. Nothing was changed.",
+					"code":   "service_account_collision",
+				})
+				return
+			}
+		}
+		warnings := append([]string{}, backup.Warnings...)
+		if locked := cfg.EnvLockedKeys(); len(locked) > 0 {
+			warnings = append(warnings, "settings overridden by environment variables keep their effective environment values after the restore (the backup's values for them do not take effect until the variables are unset): "+strings.Join(locked, ", "))
+		}
+		currentSV := cfg.SessionVersion()
+		targetSV := backupSV
+		if currentSV > targetSV {
+			targetSV = currentSV
+		}
+		if targetSV >= config.MaxSessionVersion {
+			// max+1 would exceed the loader bound and brick the next
+			// startup. Rotate the restored secret_key instead: every
+			// pre-restore and backup-resurrected JWT dies with the
+			// key, and the version restarts at 1.
+			b := make([]byte, 32)
+			if _, err := rand.Read(b); err != nil {
+				writeErr(w, http.StatusInternalServerError, "Failed to rotate the session key: "+err.Error())
+				return
+			}
+			secretJSON, _ := json.Marshal(hex.EncodeToString(b))
+			backup.Config["secret_key"] = secretJSON
+			targetSV = 1
+			warnings = append(warnings, "session version was at its maximum; the session signing key was rotated and all sessions were revoked")
+		} else {
+			targetSV++
+		}
+		if backup.ServiceAccounts == nil {
+			warnings = append(warnings, "this backup contains no service accounts (older backup format); existing service-account files were kept")
+		}
+		// Install the target session version INTO the restored
+		// config before it is written/reloaded — never after.
+		// Reloading first and bumping afterwards leaves a window
+		// where the backup's secret_key + session_version are live
+		// and every session the backup would resurrect (and every
+		// pre-restore session under a shared key) authenticates.
+		svJSON, _ := json.Marshal(targetSV)
+		backup.Config["session_version"] = svJSON
+		// Same TOTP secret restored: the replay counter must never
+		// go backwards, or codes consumed since the backup (the
+		// step-up code for this very import included) replay.
+		// Install max(current, backup) pre-reload, like the
+		// session version. A different secret keeps the backup's
+		// own counter.
+		if curSecret, curCounter := cfg.TOTPState(); curSecret != "" {
+			if enc, present := backupConfigString(backup.Config, "totp_secret"); present && enc != "" {
+				backupTokenKey, _ := backupConfigString(backup.Config, "token_encryption_key")
+				if aead, aerr := crypto.NewSecretAEAD(backupTokenKey); aerr == nil {
+					if plain, derr := crypto.DecryptSecret(aead, enc); derr == nil && plain == curSecret {
+						backupCounter, _, _ := backupConfigInt(backup.Config, "totp_last_counter", 1<<62)
+						if curCounter > backupCounter {
+							counterJSON, _ := json.Marshal(curCounter)
+							backup.Config["totp_last_counter"] = counterJSON
+						}
+					}
+				}
+			}
+		}
 
 		configJSON, err := json.MarshalIndent(backup.Config, "", "  ")
 		if err != nil {
@@ -502,9 +1994,6 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		unlock := cfg.LockWrites()
-		defer unlock()
-
 		tokensPath := filepath.Join(cfg.CredentialsDir(), "oauth_tokens.json")
 		prevConfig, prevConfigErr := os.ReadFile(cfg.ConfigPath())
 		if prevConfigErr != nil && !os.IsNotExist(prevConfigErr) {
@@ -514,24 +2003,18 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 				"Failed to read the current config before import: "+prevConfigErr.Error())
 			return
 		}
-		var prevTokens []byte
-		var prevTokensErr error
-		if pool != nil {
-			prevTokens, prevTokensErr = pool.SnapshotTokensRaw()
-		} else {
-			prevTokens, prevTokensErr = os.ReadFile(tokensPath)
-		}
+		prevTokens, prevTokensErr := os.ReadFile(tokensPath)
 		if prevTokensErr != nil && !os.IsNotExist(prevTokensErr) {
 			writeErr(w, http.StatusInternalServerError,
 				"Failed to read the current token store before import: "+prevTokensErr.Error())
 			return
 		}
-		currentSV := cfg.SessionVersion()
-		targetSV := backupSV
-		if currentSV > targetSV {
-			targetSV = currentSV
+		prevSAs, _, prevSAErr := readServiceAccounts(cfg.CredentialsDir())
+		if prevSAErr != nil {
+			writeErr(w, http.StatusInternalServerError,
+				"Failed to read current service accounts before import: "+prevSAErr.Error())
+			return
 		}
-		targetSV++
 
 		// Keep .bak copies of what is being replaced; abort before
 		// mutating anything if they cannot be written.
@@ -550,6 +2033,10 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 		rollback := func() error {
 			var errs []error
+			// Config first, reloaded, so the live keys are the
+			// previous ones again before any token bytes move; the
+			// token store is then restored byte-for-byte, never
+			// re-sealed under the imported key.
 			if prevConfigErr == nil {
 				if err := writeFileAtomic(cfg.ConfigPath(), prevConfig); err != nil {
 					errs = append(errs, fmt.Errorf("restoring config file: %w", err))
@@ -557,26 +2044,21 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			} else if err := os.Remove(cfg.ConfigPath()); err != nil && !os.IsNotExist(err) {
 				errs = append(errs, fmt.Errorf("removing imported config file: %w", err))
 			}
-			if pool != nil {
-				if prevTokensErr == nil {
-					if err := pool.ReplaceTokensRaw(prevTokens); err != nil {
-						errs = append(errs, fmt.Errorf("restoring token store: %w", err))
-					}
-				} else if err := pool.RemoveTokensFile(); err != nil {
-					errs = append(errs, fmt.Errorf("removing imported token store: %w", err))
-				}
-			} else if prevTokensErr == nil {
+			if err := cfg.ReloadFromDiskLocked(); err != nil {
+				errs = append(errs, fmt.Errorf("reloading previous config: %w", err))
+			}
+			if prevTokensErr == nil {
 				if err := writeFileAtomic(tokensPath, prevTokens); err != nil {
 					errs = append(errs, fmt.Errorf("restoring token store: %w", err))
 				}
 			} else if err := os.Remove(tokensPath); err != nil && !os.IsNotExist(err) {
 				errs = append(errs, fmt.Errorf("removing imported token store: %w", err))
 			}
-			if err := cfg.ReloadFromDiskLocked(); err != nil {
-				errs = append(errs, fmt.Errorf("reloading previous config: %w", err))
+			if err := installServiceAccounts(cfg.CredentialsDir(), prevSAs); err != nil {
+				errs = append(errs, fmt.Errorf("restoring service accounts: %w", err))
 			}
 			if pool != nil {
-				if err := pool.Load(r.Context()); err != nil {
+				if err := pool.Load(loadCtx); err != nil {
 					errs = append(errs, fmt.Errorf("reloading previous accounts: %w", err))
 				}
 			}
@@ -600,12 +2082,25 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			fail("Restored config failed to load: ", err)
 			return
 		}
-		if pool != nil {
-			if err := pool.ReplaceTokensRaw(tokensJSON); err != nil {
-				fail("Failed to write the restored token store: ", err)
+		// Token bytes verbatim (already validated sealed): writing
+		// them directly under the token lock cannot re-seal anything
+		// under the wrong key and preserves unknown record fields.
+		if err := writeFileAtomic(tokensPath, tokensJSON); err != nil {
+			fail("Failed to write the restored token store: ", err)
+			return
+		}
+		if backup.ServiceAccounts != nil {
+			saFiles := make(map[string][]byte, len(backup.ServiceAccounts))
+			for name, raw := range backup.ServiceAccounts {
+				saFiles[name] = []byte(raw)
+			}
+			if err := installServiceAccounts(cfg.CredentialsDir(), saFiles); err != nil {
+				fail("Failed to write restored service accounts: ", err)
 				return
 			}
-			if err := pool.Load(r.Context()); err != nil {
+		}
+		if pool != nil {
+			if err := pool.Load(loadCtx); err != nil {
 				fail("Restored accounts failed to load: ", err)
 				return
 			}
@@ -618,22 +2113,28 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 					fmt.Errorf("only %d of %d token records are readable", got, len(backup.Tokens)))
 				return
 			}
-		} else if err := writeFileAtomic(tokensPath, tokensJSON); err != nil {
-			fail("Failed to write the restored token store: ", err)
-			return
 		}
-		// Kill every session from before the restore, including any the
-		// backup's own secret_key/session_version would resurrect.
-		if err := cfg.SetSessionVersionLocked(targetSV); err != nil {
-			fail("Restored, but revoking old sessions failed: ", err)
-			return
+		// Sessions were already killed by the target session
+		// version installed into the restored config before the
+		// reload (above): there is no post-reload bump and no
+		// resurrection window.
+		// The restored grants are a fresh start: sticky
+		// reconnect_required marks from the pre-restore pool must
+		// not whitewash-block a successful probe of the restored
+		// accounts. Clearing also bumps the per-account health
+		// generation, so a probe that started before the import
+		// cannot re-mark (or heal) health afterwards.
+		if pool != nil {
+			pool.ClearAllHealth()
 		}
 		auditLog(cfg, "backup_imported", fmt.Sprintf("%d account(s)", len(backup.Tokens)))
 		setSessionCookie(cfg, w, r, "", -1)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"ok":       true,
-			"accounts": len(backup.Tokens),
-			"message":  "Backup restored. Sign in again with the restored credentials.",
+			"ok":               true,
+			"accounts":         len(backup.Tokens),
+			"service_accounts": len(backup.ServiceAccounts),
+			"warnings":         warnings,
+			"message":          "Backup restored. Sign in again with the restored credentials.",
 		})
 	})
 }

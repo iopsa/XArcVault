@@ -12,18 +12,16 @@ import (
 // An empty client_secret keeps the stored secret, matching the settings panel.
 // Changing OAuth credentials requires step-up proof (step_up_password /
 // step_up_totp body fields or X-Step-Up-* headers; see login.go).
+// Format validation runs before step-up so a malformed form does not
+// burn a TOTP code. The change is audit-logged by field name.
 func UpdateOAuthCredentials(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, ok := parseTextBody(cfg, w, r)
 		if !ok {
 			return
 		}
-		if !verifyStepUp(cfg, w, r, body, true) {
-			return
-		}
-
-		clientID := strings.TrimSpace(body["client_id"])
-		if clientID == "" || !strings.HasSuffix(clientID, ".apps.googleusercontent.com") || len(clientID) > 512 {
+		clientID := config.TrimIdentifier(body["client_id"])
+		if !config.ValidGoogleClientID(clientID) {
 			writeErr(w, http.StatusBadRequest, "A valid Google OAuth client ID is required.")
 			return
 		}
@@ -34,15 +32,39 @@ func UpdateOAuthCredentials(cfg *config.Config) http.Handler {
 			return
 		}
 
-		redirectURI := strings.TrimSpace(body["redirect_uri"])
-		if redirectURI == "" || !validRedirectURI(redirectURI) {
+		redirectURI, err := config.CanonicalRedirectURL(body["redirect_uri"])
+		if err != nil || redirectURI == "" {
 			writeErr(w, http.StatusBadRequest, "A valid HTTPS redirect URI is required.")
 			return
 		}
 
-		if err := cfg.ApplyOAuthCredentials(clientID, clientSecret, redirectURI); err != nil {
+		// Write lock across snapshot, step-up proof and apply: the
+		// changed-field audit, the proof and the stored credentials
+		// all describe one moment — a concurrent credential/password
+		// change cannot be silently overwritten by a proof checked
+		// against the previous state.
+		unlockWrites := cfg.LockWrites()
+		defer unlockWrites()
+		prev := cfg.SettingsSnapshot()
+		var changed []string
+		if clientID != prev.ClientID {
+			changed = append(changed, "client_id")
+		}
+		if clientSecret != "" && clientSecret != prev.ClientSecret {
+			changed = append(changed, "client_secret")
+		}
+		if redirectURI != prev.RedirectURI {
+			changed = append(changed, "redirect_uri")
+		}
+		if !verifyStepUpLocked(cfg, w, r, body, true) {
+			return
+		}
+		if err := cfg.ApplyOAuthCredentialsLocked(clientID, clientSecret, redirectURI); err != nil {
 			writeErr(w, http.StatusInternalServerError, "Failed to write the config file: "+err.Error())
 			return
+		}
+		if len(changed) > 0 {
+			auditLog(cfg, "oauth_credentials_updated", cfg.AdminUsername()+" changed "+strings.Join(changed, ","))
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})

@@ -77,9 +77,17 @@ func TestOAuthLoginSetsSignedCookies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	resetAuthLimitersForTest()
 	req := httptest.NewRequest("GET", "/api/auth/google/login", nil)
 	req.AddCookie(&http.Cookie{Name: "xarchive_session", Value: session})
+	// Connecting a pool account requires step-up proof.
 	rec := httptest.NewRecorder()
+	OAuthLogin(cfg, nil).ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "step_up_required") {
+		t.Fatalf("login without step-up: got %d (%s), want 403 step_up_required", rec.Code, rec.Body.String())
+	}
+	req.Header.Set("X-Step-Up-Password", testAdminPassword)
+	rec = httptest.NewRecorder()
 	OAuthLogin(cfg, nil).ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("login: got %d (%s)", rec.Code, rec.Body.String())

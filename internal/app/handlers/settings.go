@@ -4,7 +4,6 @@ import (
 	"errors"
 	"math"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -29,6 +28,10 @@ type settingsResponse struct {
 	BackendURL             string `json:"backend_url"`
 	AuthURL                string `json:"auth_url"`
 	TOTPEnabled            bool   `json:"totp_enabled"`
+	// SettingsVersion is the form-load snapshot version; the save
+	// must send it back as settings_version (or If-Match) or it is
+	// rejected with 409 settings_conflict.
+	SettingsVersion string `json:"settings_version"`
 	// EnvLocked lists settings overridden by environment variables;
 	// panel edits to them neither take effect nor persist.
 	EnvLocked []string `json:"env_locked,omitempty"`
@@ -37,7 +40,11 @@ type settingsResponse struct {
 // GetSettings mirrors GET /api/admin/settings (Bearer auth at the route).
 func GetSettings(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s := cfg.SettingsSnapshot()
+		// One lock for fields + version + TOTP state + env-locked
+		// keys: the form and the version it must echo back always
+		// describe the same moment.
+		s, version, totpEnabled, envLocked := cfg.SettingsSnapshotWithVersion()
+		w.Header().Set("ETag", `"`+version+`"`)
 		writeJSON(w, http.StatusOK, settingsResponse{
 			RootFolderID:           s.RootFolderID,
 			PrimaryDownloadAccount: s.PrimaryDownloadAccount,
@@ -49,8 +56,9 @@ func GetSettings(cfg *config.Config) http.Handler {
 			RedirectURI:            s.RedirectURI,
 			BackendURL:             s.BackendURL,
 			AuthURL:                s.AuthURL,
-			TOTPEnabled:            cfg.TOTPSecret() != "",
-			EnvLocked:              cfg.EnvLockedKeys(),
+			TOTPEnabled:            totpEnabled,
+			SettingsVersion:        version,
+			EnvLocked:              envLocked,
 		})
 	})
 }
@@ -59,12 +67,29 @@ func GetSettings(cfg *config.Config) http.Handler {
 // form, applies the values in-memory (immediately live) and persists them to
 // oauth_config.json. Empty admin_password / client_secret keep the stored
 // values; a root folder change also flushes every Drive pool cache.
-// Changing the admin password or any OAuth credential field requires
-// step-up proof (step_up_password / step_up_totp fields or X-Step-Up-*
-// headers; see login.go). The apply is compare-and-swap against the
-// snapshot the edit was based on: a concurrent settings change yields
-// 409 instead of a silent lost update. Credential changes bump the
-// session version in the same single persist.
+//
+// ANY auth/routing/pool-affecting change requires step-up proof
+// (step_up_password / step_up_totp fields or X-Step-Up-* headers; see
+// login.go): admin username/password, backend/auth URL, root folder,
+// admin_domain_only, primary download account, storage cap, and OAuth
+// credentials. A no-change save needs none. Password change requires
+// BOTH factors when TOTP is enabled.
+//
+// The save must carry the settings_version from the form load (body
+// field or If-Match header): a stale form yields a real 409
+// settings_conflict instead of a silent lost update, checked before
+// step-up so a conflict never burns a TOTP code; the code is consumed
+// inside the CAS apply, only after the CAS passes. Credential changes
+// bump the session version in the same single persist.
+//
+// Env-locked fields (env_locked in the GET payload: backend/auth URL,
+// admin_domain_only, storage cap) are discarded, not applied: a
+// submitted value that differs from the env-forced one is reported in
+// discarded_env_locked_fields, but it does not count as a change — no
+// step-up is demanded for it, it is absent from changed_fields and the
+// settings_updated audit entry, and even an invalid discarded value
+// does not fail the save. The panel disables those fields; this is
+// the API-side guarantee behind it.
 func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, ok := parseTextBody(cfg, w, r)
@@ -72,32 +97,49 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		root := strings.TrimSpace(body["root_folder_id"])
+		// Env-locked keys up front: their submitted values are
+		// discarded (see above), so validation below must not
+		// reject a save over a value that will never apply. The
+		// authoritative prev/version snapshot is still taken after
+		// validation, as before.
+		_, _, _, envLockedKeys := cfg.SettingsSnapshotWithVersion()
+		locked := make(map[string]bool, len(envLockedKeys))
+		for _, k := range envLockedKeys {
+			locked[k] = true
+		}
+
+		root := config.TrimIdentifier(body["root_folder_id"])
 		if root == "" || root == rootPlaceholder || !isValidDriveID(root) {
 			writeErr(w, http.StatusBadRequest, "A valid root folder ID is required.")
 			return
 		}
 
-		primary := strings.ToLower(strings.TrimSpace(body["primary_download_account"]))
-		if primary != "" && !emailRe.MatchString(primary) {
+		primary := strings.ToLower(config.TrimIdentifier(body["primary_download_account"]))
+		if primary != "" && !drive.ValidAccountEmail(primary) {
 			writeErr(w, http.StatusBadRequest, "Primary download account must be a valid email address.")
 			return
 		}
 
-		capRaw := strings.TrimSpace(body["account_storage_cap_gib"])
-		if capRaw == "" {
-			writeErr(w, http.StatusBadRequest, "Account storage cap (GiB) is required.")
+		capRaw, capPresent := body["account_storage_cap_gib"]
+		capRaw = strings.TrimSpace(capRaw)
+		gib, capErr := strconv.ParseFloat(capRaw, 64)
+		capValid := capPresent && capRaw != "" && capErr == nil &&
+			!math.IsNaN(gib) && gib >= 0 && gib <= 1024*1024
+		if !capValid && !locked["account_storage_cap_bytes"] {
+			if capRaw == "" {
+				writeErr(w, http.StatusBadRequest, "Account storage cap (GiB) is required.")
+			} else {
+				writeErr(w, http.StatusBadRequest, "Account storage cap must be a number between 0 and 1048576 GiB.")
+			}
 			return
 		}
-		gib, err := strconv.ParseFloat(capRaw, 64)
-		if err != nil || math.IsNaN(gib) || gib < 0 || gib > 1024*1024 {
-			writeErr(w, http.StatusBadRequest, "Account storage cap must be a number between 0 and 1048576 GiB.")
-			return
+		var capBytes int64
+		if capValid {
+			capBytes = int64(math.Round(gib * 1073741824))
 		}
-		capBytes := int64(math.Round(gib * 1073741824))
 
-		username := strings.TrimSpace(body["admin_username"])
-		if username == "" || len(username) > 64 || strings.ContainsAny(username, " \t\r\n") {
+		username := config.TrimIdentifier(body["admin_username"])
+		if username == "" || len(username) > 64 || strings.ContainsAny(username, " \t\r\n\uFEFF") {
 			writeErr(w, http.StatusBadRequest, "Admin username must be 1-64 characters without spaces.")
 			return
 		}
@@ -112,9 +154,15 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		clientID := strings.TrimSpace(body["client_id"])
-		if len(clientID) > 512 {
-			writeErr(w, http.StatusBadRequest, "Google OAuth client ID is too long.")
+		// Same shape check as the wizard and backup import
+		// (config.ValidGoogleClientID): a non-Google client_id
+		// saved here was previously accepted, then refused by
+		// backup export and sent to Google verbatim. Empty
+		// still clears the stored ID; change detection and
+		// step-up below compare the normalized value as before.
+		clientID := config.TrimIdentifier(body["client_id"])
+		if clientID != "" && !config.ValidGoogleClientID(clientID) {
+			writeErr(w, http.StatusBadRequest, "Google OAuth client ID must end with .apps.googleusercontent.com (max 512 characters).")
 			return
 		}
 
@@ -124,53 +172,177 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		redirectURI := strings.TrimSpace(body["redirect_uri"])
-		if redirectURI != "" && !validRedirectURI(redirectURI) {
+		// URLs are canonicalized through the shared config
+		// canonicalizer (trim, lowercase scheme/host, strip default
+		// port; reject userinfo/bad port/whitespace), and the
+		// canonical form is what gets stored and compared — the
+		// same rules env and config-file values go through.
+		redirectURI, err := config.CanonicalRedirectURL(body["redirect_uri"])
+		if err != nil {
 			writeErr(w, http.StatusBadRequest, "Redirect URI must be a valid HTTPS URL.")
 			return
 		}
-
-		backendURL := strings.TrimSpace(body["backend_url"])
-		if backendURL != "" && !validHTTPURL(backendURL) {
+		_, backendPresent := body["backend_url"]
+		backendURL, backendErr := config.CanonicalOriginURL(body["backend_url"])
+		if backendErr != nil && !locked["backend_url"] {
 			writeErr(w, http.StatusBadRequest, "Backend URL must be a valid http(s) URL.")
 			return
 		}
-
-		authURL := strings.TrimSpace(body["auth_url"])
-		if authURL != "" && !validHTTPURL(authURL) {
+		_, authPresent := body["auth_url"]
+		authURL, authErr := config.CanonicalOriginURL(body["auth_url"])
+		if authErr != nil && !locked["auth_url"] {
 			writeErr(w, http.StatusBadRequest, "Auth URL must be a valid http(s) URL.")
 			return
 		}
 
-		prev := cfg.SettingsSnapshot()
-		oauthChanged := clientID != prev.ClientID ||
-			redirectURI != prev.RedirectURI ||
-			(clientSecret != "" && clientSecret != prev.ClientSecret)
-		if password != "" || oauthChanged {
-			if !verifyStepUp(cfg, w, r, body, true) {
-				return
-			}
+		prev, currentVersion, _, _ := cfg.SettingsSnapshotWithVersion()
+		// Form-load snapshot check, before step-up: a stale form is a
+		// 409 and must not consume a TOTP code or a bcrypt compare.
+		// prev and currentVersion come from one lock acquisition, so
+		// the CAS base and the version check cannot straddle a
+		// concurrent save.
+		version := strings.Trim(strings.TrimSpace(body["settings_version"]), `"`)
+		if version == "" {
+			version = strings.Trim(strings.TrimSpace(r.Header.Get("If-Match")), `"`)
+		}
+		if version == "" || version != currentVersion {
+			writeJSON(w, http.StatusConflict, map[string]interface{}{
+				"detail": "Settings changed since they were loaded (or no settings_version was sent). Reload the settings and try again.",
+				"code":   "settings_conflict",
+			})
+			return
 		}
 
 		next := prev
 		next.RootFolderID = root
 		next.PrimaryDownloadAccount = primary
-		next.AccountStorageCapBytes = capBytes
+		// Env-locked fields keep the env-forced (prev) value; the
+		// submitted edit is discarded and reported below instead of
+		// counting as a change. setSettingsLocked would re-apply
+		// the env value anyway — pinning it here is what keeps the
+		// change/step-up/audit accounting honest.
+		if !locked["account_storage_cap_bytes"] {
+			next.AccountStorageCapBytes = capBytes
+		}
 		next.AdminUsername = username
 		// Absent keeps the stored value, so API clients that do not send the
 		// field do not silently reset the setting.
+		domainOnlyDiscarded := false
 		if raw, ok := body["admin_domain_only"]; ok {
+			var parsed, valid bool
 			switch strings.ToLower(strings.TrimSpace(raw)) {
 			case "1", "true", "yes", "on":
-				next.AdminDomainOnly = true
+				parsed, valid = true, true
 			case "0", "false", "no", "off":
-				next.AdminDomainOnly = false
+				parsed, valid = false, true
+			}
+			switch {
+			case locked["admin_domain_only"]:
+				domainOnlyDiscarded = !valid || parsed != prev.AdminDomainOnly
+			case !valid:
+				writeErr(w, http.StatusBadRequest, "admin_domain_only must be true or false.")
+				return
+			default:
+				next.AdminDomainOnly = parsed
 			}
 		}
 		next.ClientID = clientID
 		next.RedirectURI = redirectURI
-		next.BackendURL = backendURL
-		next.AuthURL = authURL
+		if !locked["backend_url"] {
+			next.BackendURL = backendURL
+		}
+		if !locked["auth_url"] {
+			next.AuthURL = authURL
+		}
+
+		// Discarded env-locked edits, in changed_fields order: a
+		// present submitted value that would not have matched the
+		// env-forced one (an invalid one included). Absent fields
+		// and exact resubmits of the env value are not discards.
+		//
+		// The cap is compared against the env-forced value BEFORE
+		// the validity classification: ACCOUNT_STORAGE_CAP_BYTES
+		// accepts any non-negative int64, so an env cap over the
+		// panel's 1 PiB (1048576 GiB) input limit is legitimate,
+		// and the untouched field resubmits it as a GiB value
+		// capValid rejects. Judging by capValid first reported
+		// that untouched resubmit as a discarded edit on every
+		// save. The float-division equality is the exact value
+		// the panel sends for an untouched field
+		// (String(bytes / 2^30), including at the int64 ceiling
+		// where the byte count itself no longer fits); the
+		// rounded-bytes comparison covers a resubmit spelled at
+		// a different precision that still rounds to the env
+		// byte count.
+		capMatchesEnv := false
+		if capPresent && capRaw != "" && capErr == nil &&
+			!math.IsNaN(gib) && !math.IsInf(gib, 0) && gib >= 0 {
+			roundedCapBytes := math.Round(gib * 1073741824)
+			capMatchesEnv = gib == float64(prev.AccountStorageCapBytes)/1073741824 ||
+				(roundedCapBytes < 9223372036854775808.0 &&
+					int64(roundedCapBytes) == prev.AccountStorageCapBytes)
+		}
+		discarded := []string{}
+		if locked["account_storage_cap_bytes"] && capPresent && !capMatchesEnv {
+			discarded = append(discarded, "account_storage_cap_bytes")
+		}
+		if domainOnlyDiscarded {
+			discarded = append(discarded, "admin_domain_only")
+		}
+		if locked["backend_url"] && backendPresent &&
+			(backendErr != nil || backendURL != prev.BackendURL) {
+			discarded = append(discarded, "backend_url")
+		}
+		if locked["auth_url"] && authPresent &&
+			(authErr != nil || authURL != prev.AuthURL) {
+			discarded = append(discarded, "auth_url")
+		}
+		if clientSecret != "" {
+			next.ClientSecret = clientSecret
+		}
+
+		// Every field this form can change is auth-, routing- or
+		// pool-affecting, so any actual change requires step-up.
+		changed := []string{}
+		for _, f := range []struct {
+			name    string
+			changed bool
+		}{
+			{"root_folder_id", prev.RootFolderID != next.RootFolderID},
+			{"primary_download_account", prev.PrimaryDownloadAccount != next.PrimaryDownloadAccount},
+			{"account_storage_cap_bytes", prev.AccountStorageCapBytes != next.AccountStorageCapBytes},
+			{"admin_username", prev.AdminUsername != next.AdminUsername},
+			{"admin_password", password != ""},
+			{"admin_domain_only", prev.AdminDomainOnly != next.AdminDomainOnly},
+			{"client_id", prev.ClientID != next.ClientID},
+			{"client_secret", clientSecret != "" && clientSecret != prev.ClientSecret},
+			{"redirect_uri", prev.RedirectURI != next.RedirectURI},
+			{"backend_url", prev.BackendURL != next.BackendURL},
+			{"auth_url", prev.AuthURL != next.AuthURL},
+		} {
+			// Env-locked names never count as changed (next is
+			// pinned to prev for them above; this guard keeps the
+			// invariant explicit if a field is added later).
+			if f.changed && !locked[f.name] {
+				changed = append(changed, f.name)
+			}
+		}
+		var totpCounter int64
+		consumeTOTP := false
+		totpSecretHash := ""
+
+		if len(changed) > 0 {
+			mode := stepUpEither
+			if password != "" {
+				// Password change: both factors when TOTP is enabled.
+				mode = stepUpBoth
+			}
+			counter, consume, secretHash, ok := verifyStepUpMode(cfg, w, r, body, mode, true)
+			if !ok {
+				return
+			}
+			totpCounter, consumeTOTP, totpSecretHash = counter, consume, secretHash
+		}
 		if password != "" {
 			hash, herr := crypto.HashPassword(password)
 			if herr != nil {
@@ -179,21 +351,34 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 			next.AdminPasswordHash = hash
 		}
-		if clientSecret != "" {
-			next.ClientSecret = clientSecret
-		}
 
 		rootChanged := prev.RootFolderID != next.RootFolderID
 		credentialChange := password != "" || prev.AdminUsername != next.AdminUsername
-		sv, err := cfg.ApplySettingsCAS(prev, next, credentialChange)
+		// Hold the config write lock across the apply AND the
+		// session-cookie reissue below: a concurrent credential
+		// change (or secret rotation at the session-version bound,
+		// which can land on the same version number) must not
+		// interleave between the apply and signing the replacement
+		// cookie, or the caller could be handed a cookie signed
+		// with a secret/version pair that was never theirs.
+		unlockWrites := cfg.LockWrites()
+		sv, err := cfg.ApplySettingsCASVersionedLocked(prev, next, credentialChange, version, totpCounter, consumeTOTP, totpSecretHash)
 		if errors.Is(err, config.ErrSettingsConflict) {
+			unlockWrites()
 			writeJSON(w, http.StatusConflict, map[string]interface{}{
 				"detail": "Settings changed concurrently. Reload the settings and try again.",
 				"code":   "settings_conflict",
 			})
 			return
 		}
+		if errors.Is(err, config.ErrTOTPReplay) {
+			unlockWrites()
+			writeStepUpErr(w, r, http.StatusForbidden, "step_up_failed",
+				"Step-up authentication failed: the two-factor code was already used.")
+			return
+		}
 		if err != nil {
+			unlockWrites()
 			writeErr(w, http.StatusInternalServerError, "Failed to write the config file: "+err.Error())
 			return
 		}
@@ -205,46 +390,37 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// logged out mid-settings.
 		sessionsRevoked := credentialChange
 		if sessionsRevoked {
-			auditLog(cfg, "sessions_revoked", cfg.AdminUsername()+" (credential change)")
-			if token, err := crypto.SignAdmin(cfg.SecretKey(), 120*time.Minute, sv); err == nil {
-				setSessionCookie(cfg, w, r, token, 120*60)
+			// Still under LockWrites (see above): snap is exactly
+			// the state this apply installed, secret included.
+			if snap := cfg.AuthSnapshot(); snap.SessionVersion == sv {
+				if token, err := crypto.SignAdmin(snap.SecretKey, 120*time.Minute, sv); err == nil {
+					setSessionCookie(cfg, w, r, token, 120*60)
+				}
 			}
 		}
-		applied := cfg.SettingsSnapshot()
+		unlockWrites()
+		if sessionsRevoked {
+			auditLog(cfg, "sessions_revoked", cfg.AdminUsername()+" (credential change)")
+		}
+		if len(changed) > 0 {
+			auditLog(cfg, "settings_updated", cfg.AdminUsername()+" changed "+strings.Join(changed, ","))
+		}
+		applied, newVersion, _, envLocked := cfg.SettingsSnapshotWithVersion()
 		reloadRequired := prev.BackendURL != applied.BackendURL ||
 			prev.AuthURL != applied.AuthURL ||
 			prev.AdminUsername != applied.AdminUsername
+		w.Header().Set("ETag", `"`+newVersion+`"`)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"status":           "ok",
 			"root_changed":     rootChanged,
 			"reload_required":  reloadRequired,
 			"sessions_revoked": sessionsRevoked,
+			"settings_version": newVersion,
+			"changed_fields":   changed,
+			"env_locked":       envLocked,
+			// Edits to env-locked fields that were discarded
+			// rather than applied (never in changed_fields).
+			"discarded_env_locked_fields": discarded,
 		})
 	})
-}
-
-// validHTTPURL accepts absolute http(s) URLs only.
-func validHTTPURL(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return false
-	}
-	return u.Scheme == "http" || u.Scheme == "https"
-}
-
-// validRedirectURI requires HTTPS like Google, allowing plain http only for
-// loopback development redirects.
-func validRedirectURI(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return false
-	}
-	if u.Scheme == "https" {
-		return true
-	}
-	if u.Scheme != "http" {
-		return false
-	}
-	host := u.Hostname()
-	return host == "localhost" || host == "127.0.0.1" || strings.HasSuffix(host, ".localhost")
 }

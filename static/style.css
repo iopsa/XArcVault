@@ -1038,6 +1038,16 @@ a {
     line-height: 1.55;
 }
 
+/* Env-locked settings: field disabled, note explains why. */
+.form-group input:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.env-locked-note {
+    color: var(--warning);
+}
+
 .modal-actions {
     display: flex;
     justify-content: flex-end;
@@ -1051,6 +1061,11 @@ a {
     right: 1rem;
     z-index: 12000;
     width: min(390px, calc(100vw - 2rem));
+    /* Several stacked toasts must not run off the bottom of the
+       viewport: cap the stack and let it scroll. */
+    max-height: calc(100dvh - 2rem);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     display: grid;
     gap: 0.5rem;
     pointer-events: none;
@@ -1061,15 +1076,48 @@ a {
     grid-template-columns: 20px minmax(0, 1fr) 32px;
     align-items: start;
     gap: 0.75rem;
+    /* A single long toast (e.g. the backup-import warnings list)
+       is capped to the viewport; its body scrolls internally so
+       the icon and close button stay visible and reachable. */
+    max-height: calc(100dvh - 2rem);
     padding: 0.95rem 0.8rem 0.95rem 1rem;
     border: 1px solid var(--line-strong);
     background: #11100e;
     color: var(--ink);
     font-size: 0.8rem;
+    line-height: 1.5;
     opacity: 0;
     transform: translateY(-8px);
     transition: opacity 180ms ease, transform 180ms ease;
     pointer-events: auto;
+}
+
+.glass-toast-body {
+    min-width: 0;
+    /* Toast padding (0.95rem top/bottom) plus the container's 1rem
+       top offset: keep the whole toast inside the viewport. */
+    max-height: calc(100dvh - 3.9rem);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    /* Long unbroken strings (paths, env names, backup-supplied
+       warning text) wrap instead of overflowing the toast width. */
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+
+.glass-toast-title {
+    font-weight: 600;
+}
+
+.glass-toast-list {
+    margin: 0.35rem 0 0;
+    padding-left: 1.1rem;
+    display: grid;
+    gap: 0.35rem;
+}
+
+.glass-toast-list li {
+    overflow-wrap: anywhere;
 }
 
 .glass-toast.show {
@@ -1530,6 +1578,12 @@ a {
 }
 
 /* Preview + undo toast */
+/* Focus sentinels must stay rendered (display:none is not tabbable)
+   but invisible; focus is redirected off them immediately. */
+[data-focus-sentinel] {
+  position: absolute; width: 1px; height: 1px;
+  opacity: 0; overflow: hidden; pointer-events: none;
+}
 .preview-body { display: grid; place-items: center; min-height: 200px; }
 .preview-media { max-width: 100%; max-height: 70vh; border-radius: 10px; }
 iframe.preview-media { width: 100%; height: 70vh; border: 0; }
@@ -1586,4 +1640,15 @@ pre.preview-media {
 .audit-detail { color: var(--ink-mid); }
 @media (max-width: 640px) {
   .audit-row { grid-template-columns: 1fr; gap: 0.15rem; }
+}
+
+/* Directory render cap + step-up retry feedback */
+.state-row.show-more-row {
+    min-height: 0;
+    padding: 1rem;
+}
+
+.stepup-error {
+    color: var(--danger);
+    margin: 0 0 0.85rem;
 }

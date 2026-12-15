@@ -1,14 +1,25 @@
 # State
 *.log
+audit.log*
 xarchive
 xarchive.bak-*
 upload_*
 *.tmp-*
+.*.tmp-*
+.import-check-*
+.sa-delete-*
 *.bak
+oauth_config.json.lock
 
 # Kredensial tidak boleh masuk VCS
 credentials/
 oauth_config.json
+oauth_tokens.json
+*backup*.json
+xarchive-backup*.json
+.env
+.env.*
 
 # Release artifacts
 dist/
+.dist-staging.*

@@ -11,20 +11,86 @@ import (
 
 type userKey struct{}
 
-// SessionCookieName is the HttpOnly cookie carrying the admin session JWT.
-// The panel never sees the token in JavaScript; Bearer auth stays available
-// for API clients.
+// SessionCookieName is the HttpOnly cookie carrying the admin session JWT
+// on plain-HTTP (loopback development) requests. The panel never sees the
+// token in JavaScript; Bearer auth stays available for API clients.
+//
+// On Secure (HTTPS) requests the cookie is instead named
+// SecureSessionCookieName with the __Host- prefix: browsers then enforce
+// Secure + Path=/ + no Domain attribute, so a sibling subdomain cannot
+// plant or shadow the admin session cookie for this host. The plain name
+// is the documented fallback for plain HTTP, where __Host- cookies are
+// rejected by browsers (the prefix requires Secure); that fallback is only
+// reachable on loopback/dev deployments because hostCheck + the trusted
+// proxy model keep the production panel on HTTPS.
 const SessionCookieName = "xarchive_session"
 
-// sessionToken extracts the session JWT from the Authorization header or,
-// failing that, the session cookie.
-func sessionToken(r *http.Request) string {
+// SecureSessionCookieName is the __Host--prefixed session cookie name used
+// whenever the cookie is set with Secure (see SessionCookieName).
+const SecureSessionCookieName = "__Host-xarchive_session"
+
+// HostPrefixedCookieName returns the cookie name to set for base: the
+// __Host--prefixed form when the cookie will carry Secure (callers must
+// also use Path=/ and no Domain, or browsers reject it), and the plain
+// base name as the plain-HTTP fallback documented on SessionCookieName.
+func HostPrefixedCookieName(base string, secure bool) string {
+	if secure {
+		return "__Host-" + base
+	}
+	return base
+}
+
+// SessionCookieNameFor returns the session cookie name matching a Secure
+// decision for this request.
+func SessionCookieNameFor(secure bool) string {
+	return HostPrefixedCookieName(SessionCookieName, secure)
+}
+
+// CookieValue returns the value of the __Host--prefixed cookie for base
+// when present, else the plain-named fallback. The prefixed cookie wins
+// outright: a plain cookie planted via a sibling subdomain (Domain=
+// attribute) must never shadow the host-locked one, so a present-but-
+// invalid __Host- value does not fall through to the plain cookie.
+func CookieValue(r *http.Request, base string) (string, bool) {
+	if c, err := r.Cookie(HostPrefixedCookieName(base, true)); err == nil {
+		return c.Value, true
+	}
+	if c, err := r.Cookie(base); err == nil {
+		return c.Value, true
+	}
+	return "", false
+}
+
+// SessionCookieValue returns the session JWT from the session cookie
+// (__Host- form preferred), without consulting the Authorization header.
+func SessionCookieValue(r *http.Request) (string, bool) {
+	return CookieValue(r, SessionCookieName)
+}
+
+// hasSessionCookie reports whether the request carries either form of the
+// session cookie (ambient credential), for the CSRF check.
+func hasSessionCookie(r *http.Request) bool {
+	_, ok := SessionCookieValue(r)
+	return ok
+}
+
+// bearerToken extracts a Bearer token, or "".
+func bearerToken(r *http.Request) string {
 	h := r.Header.Get("Authorization")
 	if strings.HasPrefix(h, "Bearer ") {
 		return h[len("Bearer "):]
 	}
-	if c, err := r.Cookie(SessionCookieName); err == nil {
-		return c.Value
+	return ""
+}
+
+// sessionToken extracts the session JWT from the Authorization header or,
+// failing that, the session cookie.
+func sessionToken(r *http.Request) string {
+	if tok := bearerToken(r); tok != "" {
+		return tok
+	}
+	if v, ok := SessionCookieValue(r); ok {
+		return v
 	}
 	return ""
 }
@@ -40,7 +106,8 @@ func UserFrom(ctx context.Context) (string, bool) {
 // though they share the signing key and sub=admin.
 func isAdminClaims(cfg *config.Config, claims *crypto.Claims) bool {
 	return claims.Scope == "" && claims.Sub == "admin" &&
-		claims.SessionVersion == cfg.SessionVersion()
+		claims.SessionVersion == cfg.SessionVersion() &&
+		!cfg.IsTokenRevoked(claims.JTI)
 }
 
 // IsAdminRequest reports whether the request carries a valid full admin
@@ -72,8 +139,9 @@ func RequireAuth(cfg *config.Config) func(http.Handler) http.Handler {
 				return
 			}
 			// Session revocation: a bumped session_version invalidates
-			// every token issued before it (cookie and Bearer alike).
-			if claims.SessionVersion != cfg.SessionVersion() {
+			// every token issued before it (cookie and Bearer alike);
+			// the jti denylist invalidates one logged-out token.
+			if claims.SessionVersion != cfg.SessionVersion() || cfg.IsTokenRevoked(claims.JTI) {
 				jsonError(w, http.StatusUnauthorized, "Session revoked. Sign in again.")
 				return
 			}
@@ -92,7 +160,8 @@ func RequireDownloadAuth(cfg *config.Config) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			fileID := r.PathValue("file_id")
-			candidates := []string{sessionToken(r), r.URL.Query().Get("ticket")}
+			cookieTok, _ := SessionCookieValue(r)
+			candidates := []string{bearerToken(r), cookieTok, r.URL.Query().Get("ticket")}
 			seen := map[string]bool{}
 			for _, token := range candidates {
 				if token == "" || seen[token] {

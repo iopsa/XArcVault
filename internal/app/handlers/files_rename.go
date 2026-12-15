@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"strings"
@@ -68,7 +69,7 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			writeErr(w, http.StatusGone, "File is in the trash. Restore it before renaming or moving.")
 			return
 		}
-		verdict := pool.CheckWithinArchiveRoot(r.Context(), found.Service, fileID, found.Email)
+		verdict := pool.CheckWithinArchiveRoot(r.Context(), found.Service, fileID, found.Stamp)
 		if verdict.Trashed {
 			writeErr(w, http.StatusGone, "File is in the trash. Restore it before renaming or moving.")
 			return
@@ -78,13 +79,13 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 		if parentID != "" {
-			if status, detail, ok := checkDestFolder(r.Context(), cfg, pool, found.Service, parentID, found.Email); !ok {
+			if status, detail, ok := checkDestFolder(r.Context(), cfg, pool, found.Service, parentID, found.Stamp); !ok {
 				writeErr(w, status, detail)
 				return
 			}
 			// Moving a folder into itself is rejected above; into its own
 			// descendant would orphan the subtree, so reject that too.
-			descendant, derr := pool.IsDescendantOrSelf(r.Context(), found.Service, fileID, parentID, found.Email)
+			descendant, derr := pool.IsDescendantOrSelf(r.Context(), found.Service, fileID, parentID, found.Stamp)
 			if derr != nil {
 				log.Printf("Failed to verify move destination %s: %v", parentID, derr)
 				writeErr(w, http.StatusInternalServerError, "Failed to verify the destination folder.")
@@ -100,7 +101,7 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		if name != "" {
 			patch.Name = name
 		}
-		call := found.Service.Files.Update(fileID, patch).Fields("id, name, parents").Context(r.Context())
+		call := found.Service.Files.Update(fileID, patch).Fields("id, name, parents")
 		if parentID != "" {
 			call = call.AddParents(parentID)
 			// Drop every current parent except the destination so a move does
@@ -116,9 +117,11 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 
-		updated, err := call.Do()
+		updateCtx, updateCancel := context.WithTimeout(r.Context(), driveCallTimeout)
+		updated, err := call.Context(updateCtx).Do()
+		updateCancel()
 		if err != nil {
-			pool.HandleAuthError(found.Email, err)
+			pool.HandleAuthError(found.Stamp, err)
 			if !isOwnerResult(found, fileID, pool) {
 				writeErr(w, http.StatusForbidden, "This file is owned by an account outside the storage pool, so it cannot be changed here.")
 				return

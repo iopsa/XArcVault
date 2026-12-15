@@ -71,7 +71,21 @@ function ensureToastContainer() {
   return container;
 }
 
-function toast(message, type = "success", duration = 2800) {
+// toast(message, type, duration, options)
+//   options.items:   optional array of strings rendered as a list
+//                    under the message (each via textContent, so
+//                    server/backup-supplied strings stay inert).
+//                    The body scrolls (see .glass-toast-body), so
+//                    every item stays readable however many there
+//                    are or however long each one is.
+//   options.persist: keep the toast until the close button is
+//                    clicked instead of auto-dismissing after
+//                    `duration` ms (a non-positive duration also
+//                    persists). Used for long warning lists that
+//                    cannot be read before a timed dismissal.
+// A timed toast also pauses its countdown while hovered or focused,
+// so scrolling/reading it cannot race the dismissal.
+function toast(message, type = "success", duration = 2800, options = {}) {
   const container = ensureToastContainer();
   const el = document.createElement("div");
   el.className = "glass-toast " + type;
@@ -83,18 +97,62 @@ function toast(message, type = "success", duration = 2800) {
   };
 
   el.innerHTML = (icons[type] || icons.info) + '<div class="glass-toast-body"></div><button class="glass-toast-close" type="button" aria-label="Close">×</button>';
-  el.querySelector(".glass-toast-body").textContent = message;
+  const body = el.querySelector(".glass-toast-body");
+  const items = Array.isArray(options.items)
+    ? options.items.filter((item) => typeof item === "string" && item.trim() !== "")
+    : [];
+  if (items.length) {
+    const title = document.createElement("div");
+    title.className = "glass-toast-title";
+    title.textContent = message;
+    const list = document.createElement("ul");
+    list.className = "glass-toast-list";
+    items.forEach((item) => {
+      const li = document.createElement("li");
+      li.textContent = item;
+      list.appendChild(li);
+    });
+    body.append(title, list);
+  } else {
+    body.textContent = message;
+  }
   container.appendChild(el);
   requestAnimationFrame(() => el.classList.add("show"));
 
+  const persist = options.persist === true || !(duration > 0);
+  let timer = null;
+  let removed = false;
+  let hovered = false;
+  let focused = false;
   const remove = () => {
+    if (removed) return;
+    removed = true;
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
     el.classList.add("hide");
     el.classList.remove("show");
     setTimeout(() => el.remove(), 220);
   };
+  const schedule = () => {
+    if (persist || removed || hovered || focused) return;
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(remove, duration);
+  };
+  const pause = () => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+  };
+  el.addEventListener("mouseenter", () => { hovered = true; pause(); });
+  el.addEventListener("mouseleave", () => { hovered = false; schedule(); });
+  el.addEventListener("focusin", () => { focused = true; pause(); });
+  el.addEventListener("focusout", (event) => {
+    if (event.relatedTarget && el.contains(event.relatedTarget)) return;
+    focused = false;
+    schedule();
+  });
 
   el.querySelector(".glass-toast-close").addEventListener("click", remove);
-  setTimeout(remove, duration);
+  schedule();
 }
 
 function showSuccessModal(message, isError = false) {
@@ -102,15 +160,47 @@ function showSuccessModal(message, isError = false) {
 }
 
 let currentFolderId = null;
+// Pending navigation target (round 22): currentFolderId only moves
+// when a directory load succeeds, so while a load is in flight it
+// still names the folder being left. loadDirectory records the
+// folder being loaded here (pendingFolderLoad distinguishes a
+// pending root, pendingFolderId null, from no load running), and
+// navigationFolderId() below is the folder the admin is looking
+// at or heading to. popstate compares against it — comparing
+// against currentFolderId alone ignored a Back press to the
+// folder being left, and the pending load then landed on the
+// folder history had already left — and folder creation / upload
+// capture it, so acting during a load targets the destination
+// folder, not the one being left.
+let pendingFolderId = null;
+let pendingFolderLoad = false;
 let folderHistory = [];
+// Displayed directory state (round 23): what the listing area
+// actually shows, as opposed to where history/currentFolderId
+// point. A failed load leaves currentFolderId on the folder
+// being left and shows an error, while folderHistory and the
+// browser entry already describe the folder that failed — so
+// Back to the folder being left compared equal and was a no-op
+// that left the error under the wrong history entry, and a
+// post-create reload titled the old folder's listing with the
+// failed folder's path. loadDirectory records the displayed
+// folder/path on success, restores folderHistory/title from it
+// on failure, and flags the error display so popstate reloads
+// instead of trusting the folder comparison.
+let displayedFolderId = null;
+let displayedFolderHistory = [];
+let directoryLoadFailed = false;
 let renameTargetId = null;
 let moveTargetId = null;
+let moveTargetName = "";
 let moveFolderHistory = [];
 let moveFolderId = null;
 let isAuthenticated = false; // session lives in an HttpOnly cookie
 let currentListing = null; // {files, isRoot, truncated}
 let pendingTOTPSecret = null;
+let totpEnabledKnown = null; // from settings GET; null = not loaded yet
 let confirmResolver = null;
+let lastOAuthCompleteAt = 0;
 let stepUpResolver = null;
 // Modal stack: confirm/step-up dialogs open OVER settings/wizard, so a
 // single "active modal" variable loses the one underneath (Escape/backdrop
@@ -123,6 +213,26 @@ let activeGlassModalId = null; // top of modalStack, kept in sync below
 // result if a newer call (or logout/expiry) superseded it, so a slow
 // response can never repaint emails/files after sign-out or navigation.
 let authEpoch = 0;
+// A security action (round 16 guard, below) and a settings save must
+// never overlap, and neither may complete into a newer session: the
+// flags are claimed synchronously by runSecurityAction /
+// handleSaveSettings, and every security handler re-checks its
+// captured epoch after each await before touching the DOM, starting
+// a download, or toasting (round 17).
+let securityActionInFlight = false;
+let settingsSaveInFlight = false;
+// One login attempt at a time (round 18): a double submit fired two
+// bcrypt/TOTP verifications, and the second could consume/fail the
+// code the first had just accepted, overwriting its success.
+let loginInFlight = false;
+// Login cancel epoch (round 19): the auth modal stays closable
+// (Cancel, Escape, backdrop) while an attempt runs — a slow
+// verification must not trap the admin in the dialog — so closing
+// it mid-flight bumps this counter and the attempt, which captured
+// it up front, discards its completion: no authenticated UI, no
+// TOTP prompt, no error toast, and a session the server already
+// issued is revoked by an immediate logout (see handleLogin).
+let loginEpoch = 0;
 let directorySeq = 0;
 let storageSeq = 0;
 let moveSeq = 0;
@@ -130,6 +240,46 @@ let previewSeq = 0;
 let settingsSeq = 0;
 let wizardSeq = 0;
 let auditSeq = 0;
+// Modal generation guards (round 21): the folder/rename/move
+// modals stay closable while their request runs and can be
+// reopened — for a different item, or a new folder name — before
+// it completes. Each show* bumps its modal's sequence and the
+// submit captures it; a completion may close/reset the modal or
+// re-enable its button only while the sequence is unchanged, so a
+// stale completion cannot close the reopened modal, wipe its
+// input, or re-enable a button a newer submit disabled. Closing
+// without reopening does not bump, so that completion still
+// toasts and reloads the listing behind the closed modal.
+let folderModalSeq = 0;
+let renameModalSeq = 0;
+let moveModalSeq = 0;
+
+// authEpochCurrent reports whether the session that captured `epoch`
+// is still the live one. resetAuthedUi (logout, expiry, revoke,
+// import) and login both bump authEpoch, so a completion that finds
+// this false belongs to a dead session and must drop its result.
+function authEpochCurrent(epoch) {
+  return epoch === authEpoch && isAuthenticated;
+}
+
+// navigationFolderId is the folder the admin is in or navigating
+// to: the pending load's target while one runs, else the loaded
+// folder. Reloads after an operation use it too, so they refresh
+// (or restart) the pending navigation instead of superseding it
+// with a reload of the folder being left.
+function navigationFolderId() {
+  return pendingFolderLoad ? pendingFolderId : currentFolderId;
+}
+
+// renderDirectoryTitle titles the listing from a folder path:
+// the live folderHistory on a successful load, the displayed
+// path when a failed load reconciles title with what is shown
+// (round 23).
+function renderDirectoryTitle(pathHistory = folderHistory) {
+  const path = pathHistory.map((entry) => entry.name).join(" / ");
+  document.getElementById("archive-title").textContent =
+    path ? "Index / " + path : "Index of /";
+}
 
 function syncModalState() {
   activeGlassModalId = modalStack.length ? modalStack[modalStack.length - 1].id : null;
@@ -171,10 +321,16 @@ function closeGlassModal(id) {
 
 // closeModalById runs each modal's own cleanup (secret clearing, media
 // stop, promise resolution) instead of just hiding the element.
-function closeModalById(id) {
+// `force` is session teardown (resetAuthedUi) or the settings
+// save's own completion: it must close Settings even while a
+// security action / save is in flight — the epoch guard then drops
+// a stale completion. User-initiated closes (Cancel, Escape,
+// backdrop) are refused during either instead, so the admin cannot
+// close Settings and sign out underneath one (round 18).
+function closeModalById(id, force = false) {
   if (id === "confirm-modal") resolveConfirm(false);
   else if (id === "folder-modal") closeFolderModal();
-  else if (id === "settings-modal") closeSettingsModal();
+  else if (id === "settings-modal") closeSettingsModal(force);
   else if (id === "oauth-wizard-modal") closeWizardModal();
   else if (id === "rename-modal") closeRenameModal();
   else if (id === "move-modal") closeMoveModal();
@@ -190,7 +346,8 @@ function closeTopModal() {
 }
 
 function closeAllModals() {
-  while (modalStack.length) closeModalById(modalStack[modalStack.length - 1].id);
+  // Only resetAuthedUi calls this: teardown always forces the close.
+  while (modalStack.length) closeModalById(modalStack[modalStack.length - 1].id, true);
 }
 
 function clearFieldValue(id) {
@@ -213,7 +370,8 @@ function clearTOTPSecretDom() {
 
 function clearSecretFields() {
   ["password", "login-totp", "setting-admin-password", "setting-client-secret",
-   "wizard-client-secret", "totp-disable-proof", "stepup-password", "stepup-totp"]
+   "wizard-client-secret", "totp-disable-password", "totp-disable-code",
+   "stepup-password", "stepup-totp"]
     .forEach(clearFieldValue);
   clearTOTPSecretDom();
 }
@@ -229,8 +387,25 @@ function clearAuditDom() {
 // secrets, upload queue and every open modal are cleared, and in-flight
 // loaders are invalidated via the sequence counters. Used on logout,
 // session expiry, session revocation and backup import.
+function clearToasts() {
+  document.getElementById("toast-container")?.replaceChildren();
+}
+
 function resetAuthedUi() {
   authEpoch++;
+  // Invalidate any running upload loop and abort its transfer: the loop
+  // observes the epoch/loop change and exits without touching UI state
+  // that a fresh session may already own.
+  uploadLoopSeq++;
+  archiveUploading = false;
+  if (activeUploadXhr) {
+    const xhr = activeUploadXhr;
+    activeUploadXhr = null;
+    try { xhr.abort(); } catch (error) {}
+  }
+  archiveUploadDone = 0;
+  archiveUploadFailed = 0;
+  clearToasts();
   directorySeq++;
   storageSeq++;
   moveSeq++;
@@ -254,7 +429,19 @@ function resetAuthedUi() {
   document.getElementById("app-quota-container")?.replaceChildren();
   currentListing = null;
   currentFolderId = null;
+  // The in-flight load was invalidated above (directorySeq++), so
+  // its finally will not clear the pending target; clear it here
+  // or the signed-out (or next) session would navigate/create/
+  // upload against the dead session's destination.
+  pendingFolderId = null;
+  pendingFolderLoad = false;
   folderHistory = [];
+  // The displayed listing is replaced with the sign-in state
+  // below, so no displayed folder or load error survives either
+  // (round 23).
+  displayedFolderId = null;
+  displayedFolderHistory = [];
+  directoryLoadFailed = false;
   try { history.replaceState({ folderHistory: [], currentFolderId: null }, ""); } catch (error) {}
   const directoryList = document.getElementById("directory-list");
   if (directoryList) {
@@ -268,6 +455,32 @@ function resetAuthedUi() {
   archiveFolderCache.clear();
   archiveUploadQueue.length = 0;
   resetFileLabel();
+  const fileInput = document.getElementById("file-input");
+  if (fileInput) fileInput.value = "";
+  const folderInput = document.getElementById("folder-input");
+  if (folderInput) folderInput.value = "";
+  const backupInput = document.getElementById("backup-import-file");
+  if (backupInput) backupInput.value = "";
+  document.getElementById("upload-progress-container")?.classList.add("hidden");
+  const queueStatus = document.getElementById("upload-queue-status");
+  if (queueStatus) queueStatus.textContent = "";
+  // Settings form values (emails, client ID, URLs) and the CAS token they
+  // were loaded with must not survive into the next session.
+  ["setting-root-folder", "setting-primary-account", "setting-cap-gib",
+   "setting-admin-username", "setting-client-id", "setting-redirect-uri",
+   "setting-backend-url", "setting-auth-url", "wizard-client-id",
+   "wizard-redirect-uri", "totp-disable-password", "totp-disable-code"]
+    .forEach(clearFieldValue);
+  settingsVersionToken = null;
+  settingsCapOriginalBytes = null;
+  settingsCapDisplayed = "";
+  applyEnvLockedSettings([]);
+  totpEnabledKnown = null;
+  renameTargetId = null;
+  moveTargetId = null;
+  moveTargetName = "";
+  moveFolderId = null;
+  moveFolderHistory = [];
   checkAuthStatus();
 }
 
@@ -275,22 +488,89 @@ function resetAuthedUi() {
 // Sensitive endpoints may answer 403 {"code":"step_up_required"} when the
 // session is too old for the operation. The panel then prompts for the
 // admin password and/or a TOTP code and retries ONCE, sending
-// step_up_password / step_up_totp in the JSON body (or as
-// X-Step-Up-Password / X-Step-Up-Totp headers for bodyless requests).
+// step_up_password / step_up_totp in the JSON body (or, for bodyless
+// and raw-body requests such as backup import, as headers:
+// X-Step-Up-Totp for the code and
+// X-Step-Up-Password-B64 — base64 of the password's UTF-8 bytes —
+// for the password, since a raw header value cannot carry a
+// non-ASCII password: fetch header values are Latin-1 ByteStrings,
+// so a CJK/emoji password would throw and a Latin-1 one would
+// arrive as the wrong bytes).
 function isStepUpRequired(status, data) {
   if (status !== 403 || !data) return false;
   return data.code === "step_up_required" || data.error === "step_up_required" ||
     /step_up_required/.test(String(data.detail || ""));
 }
 
-function promptStepUp() {
+// parseStepUpRequirement normalises what the server demands. Shapes
+// accepted (backend may add any of these): an array field
+// step_up_requires / step_up_required_factors / requires listing
+// "password" and/or "totp", booleans step_up_password_required /
+// step_up_totp_required (or password_required / totp_required), a nested
+// step_up object, or — for the current backend — the detail sentence
+// ("...password or a two-factor code" = either, "...password and a
+// two-factor code" = both, password alone = password only, which is how
+// TOTP enrollment demands the password). Default: either proof.
+function parseStepUpRequirement(data) {
+  const req = { password: false, totp: false };
+  if (!data || typeof data !== "object") return req;
+  const list = data.step_up_requires || data.step_up_required_factors ||
+    data.requires || data.step_up?.requires;
+  if (Array.isArray(list)) {
+    list.forEach((item) => {
+      const v = String(item).toLowerCase();
+      if (v.includes("password")) req.password = true;
+      if (v.includes("totp") || v.includes("two")) req.totp = true;
+    });
+    if (req.password || req.totp) return req;
+  }
+  const nested = (data.step_up && typeof data.step_up === "object") ? data.step_up : {};
+  req.password = !!(data.step_up_password_required ?? data.password_required ?? nested.password);
+  req.totp = !!(data.step_up_totp_required ?? data.totp_required ?? nested.totp);
+  if (req.password || req.totp) return req;
+  const detail = String(data.detail || "");
+  const mentionsPassword = /password/i.test(detail);
+  const mentionsCode = /(two-factor|totp|authenticator) code/i.test(detail);
+  if (mentionsPassword && mentionsCode) {
+    if (/password and/i.test(detail)) return { password: true, totp: true };
+    return req; // "password or a ... code": either proof
+  }
+  if (mentionsPassword) return { password: true, totp: false };
+  if (mentionsCode) return { password: false, totp: true };
+  return req;
+}
+
+let stepUpRequirement = { password: false, totp: false };
+
+function promptStepUp({ requirement = { password: false, totp: false }, message = "" } = {}) {
   return new Promise((resolve) => {
     if (stepUpResolver) stepUpResolver(null);
     stepUpResolver = resolve;
+    stepUpRequirement = requirement;
     clearFieldValue("stepup-password");
     clearFieldValue("stepup-totp");
+    const both = requirement.password && requirement.totp;
+    const passwordOnly = requirement.password && !requirement.totp;
+    const totpOnly = requirement.totp && !requirement.password;
+    document.getElementById("stepup-password-group")?.classList.toggle("hidden", totpOnly);
+    document.getElementById("stepup-totp-group")?.classList.toggle("hidden", passwordOnly);
+    const sub = document.getElementById("stepup-modal-sub");
+    if (sub) {
+      sub.textContent = both
+        ? "This action needs both proofs: enter your admin password AND a two-factor code."
+        : passwordOnly
+          ? "This action needs your current admin password."
+          : totpOnly
+            ? "This action needs a two-factor code from your authenticator app."
+            : "This action needs a fresh proof of identity. Enter your admin password, a two-factor code, or both.";
+    }
+    const errorEl = document.getElementById("stepup-error");
+    if (errorEl) {
+      errorEl.textContent = message;
+      errorEl.classList.toggle("hidden", !message);
+    }
     openGlassModal("stepup-modal");
-    setTimeout(() => document.getElementById("stepup-password")?.focus(), 30);
+    setTimeout(() => document.getElementById(totpOnly ? "stepup-totp" : "stepup-password")?.focus(), 30);
   });
 }
 
@@ -298,6 +578,8 @@ function resolveStepUp(result) {
   closeGlassModal("stepup-modal");
   clearFieldValue("stepup-password");
   clearFieldValue("stepup-totp");
+  const errorEl = document.getElementById("stepup-error");
+  if (errorEl) { errorEl.textContent = ""; errorEl.classList.add("hidden"); }
   if (stepUpResolver) {
     const resolve = stepUpResolver;
     stepUpResolver = null;
@@ -309,8 +591,23 @@ function submitStepUp(event) {
   event.preventDefault();
   const password = document.getElementById("stepup-password")?.value || "";
   const totp = document.getElementById("stepup-totp")?.value.trim() || "";
-  if (!password && !totp) {
-    toast("Enter your admin password or a two-factor code.", "error");
+  const req = stepUpRequirement;
+  // Validate against what the server requires and keep the dialog open
+  // on a missing factor instead of burning a server-side attempt.
+  let problem = "";
+  if (req.password && req.totp && (!password || !totp)) {
+    problem = "Both the admin password and a two-factor code are required.";
+  } else if (req.password && !password) {
+    problem = "Enter your admin password.";
+  } else if (req.totp && !totp) {
+    problem = "Enter a two-factor code.";
+  } else if (!password && !totp) {
+    problem = "Enter your admin password or a two-factor code.";
+  }
+  if (problem) {
+    const errorEl = document.getElementById("stepup-error");
+    if (errorEl) { errorEl.textContent = problem; errorEl.classList.remove("hidden"); }
+    document.getElementById(!password && !req.totp ? "stepup-password" : "stepup-totp")?.focus();
     return;
   }
   const stepUp = {};
@@ -319,29 +616,80 @@ function submitStepUp(event) {
   resolveStepUp(stepUp);
 }
 
-// fetchWithStepUp(url, options, jsonBody): when jsonBody is an object it is
-// sent as the JSON body (step-up fields merged in on retry); when null the
-// request is sent as-is and step-up proof travels in headers. Cancelling
-// the prompt returns the original 403 so callers surface its detail.
-async function fetchWithStepUp(url, options = {}, jsonBody = null) {
+function isStepUpFailure(status, data) {
+  return status === 403 && !!data &&
+    (data.code === "step_up_failed" || data.error === "step_up_failed");
+}
+
+// encodeStepUpPasswordB64 base64-encodes a password's UTF-8 bytes
+// for the X-Step-Up-Password-B64 header (see above). btoa alone
+// only accepts Latin-1, hence the TextEncoder round-trip.
+function encodeStepUpPasswordB64(password) {
+  const bytes = new TextEncoder().encode(password);
+  let binary = "";
+  bytes.forEach((byte) => { binary += String.fromCharCode(byte); });
+  return btoa(binary);
+}
+
+// fetchWithStepUp(url, options, jsonBody, hint): when jsonBody is an
+// object it is sent as the JSON body (step-up fields merged in on
+// retry); when null the request is sent as-is and step-up proof travels
+// in headers. A wrong proof (403 step_up_failed) re-prompts in place —
+// up to 3 prompts — instead of failing the whole action, so the user
+// does not have to redo e.g. the backup-import confirmation for a typo.
+// Cancelling returns a synthetic 403 step_up_cancelled so callers show
+// "canceled" rather than the server's "enter your password" detail.
+// 429 step_up_rate_limited is returned as-is (no further prompting).
+// hint.requirement pre-declares a known requirement (e.g. password-only
+// for TOTP enrollment) if the server detail is ever ambiguous.
+async function fetchWithStepUp(url, options = {}, jsonBody = null, hint = {}) {
+  // The action belongs to the session that started it: if the user
+  // signed out (or the session was revoked/imported over) while the
+  // first request was in flight, never prompt for step-up proof for
+  // a dead session, and never retry the action under a newer one.
+  const epoch = authEpoch;
   const build = (stepUp) => {
     const opts = { ...options, headers: { ...(options.headers || {}) } };
     if (jsonBody !== null) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(stepUp ? { ...jsonBody, ...stepUp } : jsonBody);
     } else if (stepUp) {
-      if (stepUp.step_up_password) opts.headers["X-Step-Up-Password"] = stepUp.step_up_password;
+      if (stepUp.step_up_password) {
+        opts.headers["X-Step-Up-Password-B64"] =
+          encodeStepUpPasswordB64(stepUp.step_up_password);
+      }
       if (stepUp.step_up_totp) opts.headers["X-Step-Up-Totp"] = stepUp.step_up_totp;
     }
     return opts;
   };
-  const res = await apiFetch(url, build(null));
-  if (res.status !== 403) return res;
-  const data = await res.clone().json().catch(() => ({}));
-  if (!isStepUpRequired(res.status, data)) return res;
-  const stepUp = await promptStepUp();
-  if (!stepUp) return res;
-  return apiFetch(url, build(stepUp));
+  let res = await apiFetch(url, build(null));
+  for (let prompt = 0; prompt < 3; prompt++) {
+    if (res.status !== 403) return res;
+    const data = await res.clone().json().catch(() => ({}));
+    if (!isStepUpRequired(res.status, data) && !isStepUpFailure(res.status, data)) return res;
+    if (epoch !== authEpoch || !isAuthenticated) return res;
+    const requirement = hint.requirement || parseStepUpRequirement(data);
+    const message = isStepUpFailure(res.status, data)
+      ? ((data.detail || "That proof was incorrect.") +
+         " Try again" + (requirement.totp ? " with a fresh two-factor code" : "") +
+         " (" + (3 - prompt) + (prompt === 2 ? " attempt" : " attempts") + " left).")
+      : "";
+    const stepUp = await promptStepUp({ requirement, message });
+    if (epoch !== authEpoch || !isAuthenticated) {
+      return new Response(JSON.stringify({
+        detail: "Step-up confirmation canceled; the action was not performed.",
+        code: "step_up_cancelled"
+      }), { status: 403, headers: { "Content-Type": "application/json" } });
+    }
+    if (!stepUp) {
+      return new Response(JSON.stringify({
+        detail: "Step-up confirmation canceled; the action was not performed.",
+        code: "step_up_cancelled"
+      }), { status: 403, headers: { "Content-Type": "application/json" } });
+    }
+    res = await apiFetch(url, build(stepUp));
+  }
+  return res;
 }
 
 function closeFolderModal() {
@@ -356,6 +704,7 @@ function closeFolderModal() {
 }
 
 function showCreateFolderPrompt() {
+  folderModalSeq++;
   openGlassModal("folder-modal");
   const input = document.getElementById("folder-name-input");
   if (input) {
@@ -375,29 +724,82 @@ async function handleCreateFolder(event) {
     return;
   }
 
+  // Capture the parent at submit (round 21): the modal can be
+  // closed and the listing navigated (or history popped) while a
+  // busy/429 retry waits, and every attempt — and the cache seed
+  // below — must still target the folder the admin submitted
+  // from, not wherever the listing points by then. The modal
+  // generation and auth epoch are captured with it so a stale
+  // completion cannot touch a reopened modal or a newer session.
+  // navigationFolderId, not currentFolderId (round 22): submitting
+  // while a navigation load is still running targets the folder
+  // being navigated to, not the one being left.
+  const parentId = navigationFolderId();
+  const seq = folderModalSeq;
+  const epoch = authEpoch;
+  const modalCurrent = () => seq === folderModalSeq && epoch === authEpoch;
+
   if (btn) {
     btn.disabled = true;
     btn.textContent = "Creating...";
   }
 
   try {
-    const formData = new FormData();
-    formData.append("name", name);
-    if (currentFolderId) formData.append("parent_id", currentFolderId);
-    const res = await apiFetch(API_URL + "/api/folder", {
-      method: "POST",
-      body: formData
-    });
-    if (!res.ok) {
-      const d = await res.json().catch(() => ({}));
-      throw new Error(d.detail || "Failed to create folder.");
+    // Find-or-create is idempotent, so a transient 503
+    // folder_create_busy (another creation holds the slot) or a 429
+    // is retried with Retry-After-aware backoff instead of failing
+    // the manual creation. Other 503s (no account) fail at once.
+    let created = null;
+    const retryDeadline = Date.now() + FOLDER_CREATE_RETRY_BUDGET_MS;
+    for (let attempt = 0; ; attempt++) {
+      const formData = new FormData();
+      formData.append("name", name);
+      if (parentId) formData.append("parent_id", parentId);
+      const res = await apiFetch(API_URL + "/api/folder", {
+        method: "POST",
+        body: formData
+      });
+      const data = await res.json().catch(() => ({}));
+      const busy = res.status === 503 && data.code === "folder_create_busy";
+      if ((busy || res.status === 429) && Date.now() < retryDeadline) {
+        const waitMs = Math.min(
+          parseRetryAfterMs(res.headers.get("Retry-After"),
+            Math.min(2000 * 2 ** attempt, 16000)),
+          Math.max(retryDeadline - Date.now(), 0));
+        if (btn && modalCurrent()) btn.textContent = "Waiting...";
+        if (!await sleepUnlessSignedOut(waitMs, epoch)) {
+          throw new Error("Signed out while waiting to retry.");
+        }
+        if (btn && modalCurrent()) btn.textContent = "Creating...";
+        continue;
+      }
+      if (!res.ok) {
+        throw new Error(data.detail || "Failed to create folder.");
+      }
+      created = data;
+      break;
     }
-    closeFolderModal();
-    toast("Folder created successfully.");
-    loadDirectory(currentFolderId);
+    if (authEpochCurrent(epoch)) {
+      if (created.folder && created.folder.id) {
+        seedFolderCache(parentId, name, created.folder.id);
+      } else {
+        invalidateFolderCacheKey(parentId, name);
+      }
+    }
+    if (modalCurrent()) closeFolderModal();
+    if (authEpochCurrent(epoch)) {
+      toast("Folder created successfully.");
+      // Reload where the admin is now (or heading to, round 22),
+      // not the captured parent: navigating away during the
+      // create must not be undone, and a pending navigation must
+      // not be superseded by reloading the folder being left.
+      loadDirectory(navigationFolderId());
+    }
   } catch (err) {
-    toast(err.message || "Failed to create folder.", "error");
-    if (btn) {
+    if (authEpochCurrent(epoch)) {
+      toast(err.message || "Failed to create folder.", "error");
+    }
+    if (btn && modalCurrent()) {
       btn.disabled = false;
       btn.textContent = "Create";
     }
@@ -439,11 +841,85 @@ function resolveConfirm(result) {
   }
 }
 
+// visibleFocusableElements lists the elements Tab can actually
+// reach inside a modal, in tab order. The old selector (buttons,
+// inputs and [tabindex] elements that were not disabled) missed
+// links, selects and textareas — the wizard's Google Cloud Console
+// link sat outside the trap, so Tab wrapped past it — and included
+// controls inside hidden areas (the TOTP setup/disable blocks, the
+// wizard's other panes), so the first/last element could be
+// invisible and wrapping sent focus nowhere visible. An element
+// counts only if it is tabbable (tabIndex >= 0, not disabled —
+// :disabled also covers a disabled fieldset — and not inert) and
+// rendered: getClientRects is empty for a display:none subtree
+// (.hidden, [hidden], input type=hidden), and the computed
+// visibility covers visibility:hidden, which still lays out.
+// aria-disabled stays focusable on purpose: it is not disabled.
+//
+// iframe/audio/video are deliberately NOT in this list (round 17):
+// their real tab stops live inside the frame document or the native
+// controls' shadow DOM, which the parent document cannot enumerate
+// or intercept — counting the host element as one stop made the
+// trap wrap at the wrong point (Shift+Tab from the host skipped the
+// native controls in reverse) and Escape inside a PDF iframe never
+// reached this document at all. The preview modal instead guards
+// the media with focus sentinels (see bindGlassModalChrome): native
+// Tab walks the media's own stops, exits to Close / a sentinel, and
+// the sentinel redirects back into the cycle. This list therefore
+// holds only parent-document controls (for preview: Close).
+function visibleFocusableElements(container) {
+  if (!container) return [];
+  const candidates = container.querySelectorAll(
+    'a[href], button, input, select, textarea, summary, ' +
+    '[contenteditable]:not([contenteditable="false"]), [tabindex]');
+  const tabbable = Array.from(candidates).filter((el) => {
+    // Media hosts and sentinels can still match [tabindex]; the
+    // sentinel/media cycle is handled separately, never here.
+    if (el.matches("iframe, audio, video, [data-focus-sentinel]")) return false;
+    if (el.tabIndex < 0 || el.matches(":disabled") || el.closest("[inert]")) return false;
+    if (el.getClientRects().length === 0) return false;
+    const style = window.getComputedStyle(el);
+    return style.display !== "none" &&
+      style.visibility !== "hidden" && style.visibility !== "collapse";
+  });
+  // Positive tabindex values jump the queue in native tab order;
+  // mirror that (stable sort keeps DOM order within a rank) so the
+  // trap's first/last are the real ends of the cycle.
+  const rank = (el) => (el.tabIndex > 0 ? el.tabIndex : Number.MAX_SAFE_INTEGER);
+  return tabbable.sort((a, b) => rank(a) - rank(b));
+}
+
 function bindGlassModalChrome() {
   const cancelBtn = document.getElementById("confirm-cancel-btn");
   const okBtn = document.getElementById("confirm-ok-btn");
   cancelBtn?.addEventListener("click", () => resolveConfirm(false));
   okBtn?.addEventListener("click", () => resolveConfirm(true));
+
+  // Preview focus sentinels (round 17): invisible tabbable guards
+  // bracketing the preview body and its Close button, in DOM order
+  // sentinel-start, media, Close, sentinel-end. Focus never rests
+  // on one: Tab past Close lands on sentinel-end and is sent to the
+  // media; Shift+Tab out of the media's first native/frame stop
+  // lands on sentinel-start and is sent to Close. Without media
+  // (image/text preview) both redirect to Close, the only control.
+  // Limitation: a cross-origin (or browser PDF-viewer) iframe keeps
+  // its own Tab/Escape handling — the parent cannot intercept keys
+  // inside it. Tab still exits the frame into this cycle (Close,
+  // then the sentinel wraps), and Escape works again once focus is
+  // on Close or the media host; same-origin frames get an Escape
+  // listener in previewFile.
+  document.querySelectorAll("[data-focus-sentinel]").forEach((sentinel) => {
+    sentinel.addEventListener("focus", () => {
+      const closeBtn = document.querySelector('[data-close-modal="preview-modal"]');
+      if (sentinel.dataset.focusSentinel === "end") {
+        const media = document.querySelector(
+          "#preview-body iframe, #preview-body audio[controls], #preview-body video[controls]");
+        (media || closeBtn)?.focus();
+      } else {
+        closeBtn?.focus();
+      }
+    });
+  });
 
   ["auth-modal", "folder-modal", "rename-modal", "move-modal", "confirm-modal", "settings-modal", "oauth-wizard-modal", "preview-modal", "stepup-modal"].forEach((id) => {
     const modal = document.getElementById(id);
@@ -458,20 +934,52 @@ function bindGlassModalChrome() {
   document.addEventListener("keydown", (e) => {
     if (e.key === "Tab" && activeGlassModalId) {
       const modal = document.getElementById(activeGlassModalId);
-      const focusable = Array.from(modal?.querySelectorAll('button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])') || []);
-      if (focusable.length) {
+      const focusable = visibleFocusableElements(modal);
+      // Media preview: let native Tab walk the iframe/native-control
+      // stops and exit to Close or a sentinel, which wraps the
+      // cycle. Intercepting here would strand the media (the trap
+      // list holds only Close, so wrapping would pin focus to it).
+      // Focus on the modal container (where openGlassModal puts it)
+      // is the exception: Shift+Tab from there would escape to the
+      // page behind, and Tab would hit sentinel-start and skip the
+      // media, so enter the cycle explicitly.
+      const media = modal?.querySelector("iframe, audio[controls], video[controls]");
+      if (media && modal.contains(document.activeElement)) {
+        if (document.activeElement.classList.contains("modal-content")) {
+          e.preventDefault();
+          (e.shiftKey ? focusable[focusable.length - 1] : media)?.focus();
+        }
+        // Otherwise: native Tab + sentinels own this cycle.
+      } else if (!focusable.length) {
+        // Nothing tabbable: keep focus inside the modal instead of
+        // letting Tab walk into the page behind it.
+        e.preventDefault();
+      } else {
         const first = focusable[0];
         const last = focusable[focusable.length - 1];
-        if (e.shiftKey && document.activeElement === first) {
+        const idx = focusable.indexOf(document.activeElement);
+        if (idx === -1) {
+          // Focus is on the modal container (tabindex=-1, where
+          // openGlassModal puts it) or on a control that just became
+          // hidden/disabled: enter the cycle at the matching end.
+          // Shift+Tab from the container otherwise escapes behind
+          // the modal, and plain Tab could land on a hidden control
+          // the browser still considers next in DOM order.
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        } else if (e.shiftKey && idx === 0) {
           e.preventDefault();
           last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
+        } else if (!e.shiftKey && idx === focusable.length - 1) {
           e.preventDefault();
           first.focus();
         }
       }
     }
     if (e.key !== "Escape") return;
+    // Escape during IME composition cancels the composition, not
+    // the modal (round 18, mirroring the Enter guard).
+    if (e.isComposing) return;
     closeTopModal();
   });
 }
@@ -497,15 +1005,21 @@ function bindUiHandlers() {
 
   document.getElementById("settings-btn")?.addEventListener("click", openSettingsModal);
   document.getElementById("settings-form")?.addEventListener("submit", handleSaveSettings);
-  document.getElementById("settings-cancel-btn")?.addEventListener("click", closeSettingsModal);
+  // Arrow wrapper, not the bare function: a click event passed as
+  // `force` would bypass the security-action close guard.
+  document.getElementById("settings-cancel-btn")?.addEventListener("click", () => closeSettingsModal());
   document.getElementById("launch-wizard-btn")?.addEventListener("click", () => {
-    closeSettingsModal();
-    openWizard();
+    // Refused while a security action runs: do not stack the wizard
+    // over a Settings modal that would not close.
+    if (closeSettingsModal()) openWizard();
   });
 
   document.getElementById("wizard-cancel-1")?.addEventListener("click", closeWizardModal);
   document.getElementById("wizard-prepare-check")?.addEventListener("change", (e) => {
-    document.getElementById("wizard-next-1").disabled = !e.target.checked;
+    // Step navigation stays locked while a validate/save runs
+    // (round 23), whatever the checkbox does meanwhile.
+    document.getElementById("wizard-next-1").disabled =
+      !e.target.checked || wizardOperationToken !== 0;
   });
   document.getElementById("wizard-next-1")?.addEventListener("click", () => goWizardStep(2));
   document.getElementById("wizard-back-2")?.addEventListener("click", () => goWizardStep(1));
@@ -518,6 +1032,23 @@ function bindUiHandlers() {
     connectGoogleDrive();
   });
   document.getElementById("wizard-copy-redirect")?.addEventListener("click", copyWizardRedirect);
+  // Editing any credential after validation unbinds it from the
+  // validated snapshot (round 22): Save disables immediately, and
+  // saveWizardCredentials re-checks the snapshot before saving.
+  // The edit also marks the field dirty (round 23) so the
+  // openWizard settings prefill, which may land late, only fills
+  // fields the admin has not touched; programmatic value sets
+  // fire no input event, so they never mark a field dirty.
+  WIZARD_CREDENTIAL_INPUT_IDS.forEach((id) => {
+    document.getElementById(id)?.addEventListener("input", () => {
+      wizardDirtyInputIds.add(id);
+      if (wizardValidatedPayload &&
+          !wizardPayloadMatches(wizardCredentialPayload(), wizardValidatedPayload)) {
+        wizardValidatedPayload = null;
+        document.getElementById("wizard-save-btn").disabled = true;
+      }
+    });
+  });
 
   document.querySelectorAll("[data-tab]").forEach((btn) => {
     btn.addEventListener("click", () => switchMainTab(btn.dataset.tab));
@@ -534,12 +1065,32 @@ function bindUiHandlers() {
   document.getElementById("stepup-cancel-btn")?.addEventListener("click", () => resolveStepUp(null));
   document.getElementById("audit-load-btn")?.addEventListener("click", loadAuditLog);
 
-  document.getElementById("revoke-sessions-btn")?.addEventListener("click", handleRevokeSessions);
-  document.getElementById("totp-setup-btn")?.addEventListener("click", handleTOTPSetup);
-  document.getElementById("totp-enable-btn")?.addEventListener("click", handleTOTPEnable);
-  document.getElementById("totp-disable-btn")?.addEventListener("click", handleTOTPDisable);
-  document.getElementById("backup-export-btn")?.addEventListener("click", handleBackupExport);
-  document.getElementById("backup-import-btn")?.addEventListener("click", handleBackupImport);
+  // Security actions run through runSecurityAction: one at a time,
+  // with all six buttons disabled while it runs (see below).
+  document.getElementById("revoke-sessions-btn")?.addEventListener("click", () => runSecurityAction(handleRevokeSessions));
+  document.getElementById("totp-setup-btn")?.addEventListener("click", () => runSecurityAction(handleTOTPSetup));
+  document.getElementById("totp-enable-btn")?.addEventListener("click", () => runSecurityAction(handleTOTPEnable));
+  document.getElementById("totp-disable-btn")?.addEventListener("click", () => runSecurityAction(handleTOTPDisable));
+  document.getElementById("backup-export-btn")?.addEventListener("click", () => runSecurityAction(handleBackupExport));
+  document.getElementById("backup-import-btn")?.addEventListener("click", () => runSecurityAction(handleBackupImport));
+
+  // The TOTP enable/disable fields live inside #settings-form, so
+  // Enter in one implicitly submitted Save settings instead of
+  // running the TOTP action the field belongs to (round 17) — the
+  // code just typed was ignored and unrelated settings saved.
+  // Route Enter to that field's action, through the same guard as
+  // its button. IME composition Enter confirms the composition,
+  // not the action.
+  const bindEnterToSecurityAction = (fieldId, action) => {
+    document.getElementById(fieldId)?.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" || e.isComposing) return;
+      e.preventDefault();
+      runSecurityAction(action);
+    });
+  };
+  bindEnterToSecurityAction("totp-enable-code", handleTOTPEnable);
+  bindEnterToSecurityAction("totp-disable-password", handleTOTPDisable);
+  bindEnterToSecurityAction("totp-disable-code", handleTOTPDisable);
 
   document.getElementById("upload-form")?.addEventListener("submit", handleUpload);
   document.getElementById("create-folder-btn")?.addEventListener("click", showCreateFolderPrompt);
@@ -560,27 +1111,70 @@ document.addEventListener("DOMContentLoaded", async () => {
   folderHistory = history.state.folderHistory || [];
   window.addEventListener("popstate", (event) => {
     const state = event.state;
-    if (state && state.currentFolderId !== currentFolderId) {
-      folderHistory = state.folderHistory || [];
+    if (!state) return;
+    // Always adopt the history entry's path, even when its folder
+    // is already the pending target: the load in flight reads
+    // folderHistory for its title when it lands.
+    folderHistory = state.folderHistory || [];
+    // Compare against the pending target, not just the loaded
+    // folder (round 22): Back to the folder being left while its
+    // replacement is still loading must cancel that load, not be
+    // ignored because currentFolderId has not moved yet. The
+    // displayed listing must also match the history entry
+    // (round 23): after a failed navigation the error is shown
+    // while currentFolderId still names the folder being left,
+    // so Back to that folder compared equal and left the error
+    // under its entry. Reload when the display is a load error
+    // or (with no load running, so the round 22 pending target
+    // still wins) shows a different folder than the entry.
+    const targetFolderId = state.currentFolderId || null;
+    if (targetFolderId !== navigationFolderId() || directoryLoadFailed ||
+        (!pendingFolderLoad && targetFolderId !== displayedFolderId)) {
       loadDirectory(state.currentFolderId);
     }
   });
   window.addEventListener("message", (event) => {
-    const allowedOrigin = ARCHIVE_CONFIG.oauthOrigin || (() => {
-      try { return new URL(AUTH_URL).origin; } catch (error) { return window.location.origin; }
-    })();
-    if (event.origin !== allowedOrigin || event.data?.type !== "archive-oauth-complete") return;
+    // The callback page may be served from the redirect_uri origin, the
+    // auth origin, or this panel's own origin depending on how
+    // BACKEND_URL/AUTH_URL/redirect_uri are split; accept exactly those
+    // configured origins, never "*". The message only triggers a toast
+    // and an authenticated quota reload, so a forged one can do no more
+    // than refresh the storage view.
+    const allowedOrigins = new Set([window.location.origin]);
+    [ARCHIVE_CONFIG.oauthOrigin, AUTH_URL, BACKEND_URL].forEach((value) => {
+      try { if (value) allowedOrigins.add(new URL(value).origin); } catch (error) {}
+    });
+    if (!allowedOrigins.has(event.origin) || event.data?.type !== "archive-oauth-complete") return;
+    const now = Date.now();
+    if (now - lastOAuthCompleteAt < 2000) return; // duplicate postMessage
+    lastOAuthCompleteAt = now;
     toast("Google Drive account connected.");
     if (isAuthenticated) loadStoragePoolQuota();
   });
   bindGlassModalChrome();
   bindUiHandlers();
   initDropzone();
+  // Initial auth probe (round 20): the handlers above are already
+  // live while /api/auth/me is in flight, so the admin can sign in
+  // (authEpoch bump in handleLogin), sign out or expire
+  // (resetAuthedUi bump), or cancel a sign-in (loginEpoch bump in
+  // closeAuthModal, with handleLogin revoking any issued session)
+  // before it answers. Capture both epochs up front and drop a
+  // stale answer instead of letting it overwrite the newer state:
+  // a pre-login 401 would sign the fresh session back out in the
+  // UI, and a pre-logout/cancel 200 would resurrect authenticated
+  // UI for a dead session. The sync/loads below still run against
+  // the current state, so a cancelled first sign-in still gets
+  // its initial directory load.
+  const initialAuthEpoch = authEpoch;
+  const initialLoginEpoch = loginEpoch;
+  const initialAuthCurrent = () =>
+    initialAuthEpoch === authEpoch && initialLoginEpoch === loginEpoch;
   try {
     const me = await apiFetch(AUTH_URL + "/api/auth/me");
-    isAuthenticated = me.ok;
+    if (initialAuthCurrent()) isAuthenticated = me.ok;
   } catch (error) {
-    isAuthenticated = false;
+    if (initialAuthCurrent()) isAuthenticated = false;
   }
   checkAuthStatus();
   loadDirectory(history.state.currentFolderId || null);
@@ -622,7 +1216,14 @@ function clearExpiredSession() {
   resetAuthedUi();
 }
 
-function closeAuthModal() {
+// Closing the auth modal while a login attempt runs cancels that
+// attempt (round 19): every user path lands here — Cancel via
+// toggleAuthModal, Escape/backdrop via closeModalById, session
+// teardown via closeAllModals — so bumping loginEpoch here covers
+// them all. Only handleLogin's own success close passes false: it
+// has already passed the cancel check and must not cancel itself.
+function closeAuthModal(cancelInFlightLogin = true) {
+  if (loginInFlight && cancelInFlightLogin) loginEpoch++;
   clearFieldValue("password");
   clearFieldValue("login-totp");
   document.getElementById("totp-login-group")?.classList.add("hidden");
@@ -647,6 +1248,24 @@ function toggleAuthModal() {
 
 async function handleLogin(event) {
   event.preventDefault();
+  // In-flight guard (round 18): the submit button is disabled for
+  // the whole attempt, and this flag also catches implicit
+  // submission (Enter in a field), which a disabled button does
+  // not reliably block. Released in finally, so the totp_required
+  // prompt, errors and success all re-enable the form.
+  if (loginInFlight) return;
+  loginInFlight = true;
+  // Cancel check (round 19): closeAuthModal bumps loginEpoch when
+  // the modal is closed mid-flight, so a completion that finds its
+  // captured epoch stale was cancelled by the admin and is dropped
+  // below instead of signing them in anyway.
+  const epoch = loginEpoch;
+  const loginCancelled = () => epoch !== loginEpoch;
+  const btn = document.getElementById("auth-submit-btn");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Signing in...";
+  }
   const password = document.getElementById("password").value;
   const usernameInput = document.getElementById("login-username");
   const username = (usernameInput?.value || "").trim() || "admin";
@@ -661,37 +1280,97 @@ async function handleLogin(event) {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || "Unable to sign in.");
     if (data.totp_required) {
+      // No session is issued yet, so a cancelled attempt has
+      // nothing to revoke; just do not unhide/focus the code field
+      // or toast into a modal the admin already closed (or
+      // reopened for a fresh attempt).
+      if (loginCancelled()) return;
       document.getElementById("totp-login-group")?.classList.remove("hidden");
       document.getElementById("login-totp")?.focus();
       toast("Enter the two-factor code from your authenticator app.", "info");
       return;
     }
+    if (loginCancelled()) {
+      // The server already issued the session cookie, so discard
+      // is not enough: revoke it with an immediate logout. This
+      // runs before finally releases loginInFlight, so no newer
+      // login can have started and the logout cannot kill one.
+      // (Aborting the login fetch instead would race the server
+      // issuing the cookie, with no deterministic point to revoke
+      // it.) If revocation fails the cookie may still be live, so
+      // say so and point at the recovery — reload renders the
+      // signed-in state via /api/auth/me, where Logout works —
+      // rather than claiming the cancel fully took effect.
+      let revoked = false;
+      try {
+        const out = await apiFetch(AUTH_URL + "/api/auth/logout", { method: "POST" });
+        revoked = out.ok;
+      } catch (error) {}
+      if (revoked) toast("Sign-in cancelled.", "info");
+      else toast("Sign-in was cancelled, but the session could not be revoked. Reload the page and sign out.", "error");
+      return;
+    }
     authEpoch++;
     isAuthenticated = true;
     checkAuthStatus();
-    closeAuthModal();
+    closeAuthModal(false);
     clearSecretFields();
     showSuccessModal("Admin session started.");
-    loadDirectory(currentFolderId);
+    // Restart browsing at the root, mirroring the settings-save
+    // restart (round 24): sign-in always loads the root (no
+    // folder survives sign-out/expiry), but a reload in folder
+    // B with an expired session left B's path in folderHistory
+    // and B's history entry current, so the root listing was
+    // titled "Index / <B path>", displayedFolderHistory was
+    // poisoned with B's path, and Back/Forward disagreed with
+    // the display. Reset the path/displayed state and the
+    // current entry to the root before loading it.
+    currentFolderId = null;
+    folderHistory = [];
+    displayedFolderId = null;
+    displayedFolderHistory = [];
+    try { history.replaceState({ folderHistory: [], currentFolderId: null }, ""); } catch (error) {}
+    loadDirectory(null);
     loadStoragePoolQuota();
   } catch (err) {
     clearFieldValue("login-totp");
-    showSuccessModal(err.message, true);
+    // A cancelled attempt's failure is not news: no error toast
+    // after the admin already closed the modal.
+    if (!loginCancelled()) showSuccessModal(err.message, true);
+  } finally {
+    loginInFlight = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Sign in";
+    }
   }
 }
 
 async function handleLogout() {
+  // Disabled in the UI during a security action / settings save;
+  // refuse here too so no path signs out underneath one (the epoch
+  // guards are the second line of defence for expiry/revocation
+  // from elsewhere, round 18).
+  if (securityActionInFlight || settingsSaveInFlight) return;
   try { await apiFetch(AUTH_URL + "/api/auth/logout", { method: "POST" }); } catch (error) {}
   resetAuthedUi();
   showSuccessModal("Logged out successfully.");
   loadDirectory(null);
 }
 
-function closeSettingsModal() {
+// Returns whether the modal closed. A user-initiated close (Cancel,
+// Escape, backdrop, wizard launch) is refused while a security
+// action or a settings save runs — closing would clear the secret
+// fields and expose Logout underneath it. Session teardown (and
+// the save's own completion) passes force=true; the epoch guard
+// then drops a stale completion.
+function closeSettingsModal(force = false) {
+  if ((securityActionInFlight || settingsSaveInFlight) && !force) return false;
   settingsSeq++;
   clearSecretFields();
   clearAuditDom();
   closeGlassModal("settings-modal");
+  return true;
 }
 
 // Settings cap precision: the input shows GiB rounded for display, but
@@ -700,14 +1379,70 @@ function closeSettingsModal() {
 // every settings save would silently drift the cap by up to ~5 MiB.
 let settingsCapOriginalBytes = null;
 let settingsCapDisplayed = "";
+// Settings compare-and-swap token from the last GET (version/etag the
+// backend is adding): echoed back on save so a stale form cannot
+// silently overwrite a concurrent change; the server answers 409
+// settings_conflict instead. Null when the backend does not send one
+// (older backend: save behaves as before).
+let settingsVersionToken = null;
+
+// Settings the server reports as env_locked (overridden by an
+// environment variable): the field is disabled and labelled, because
+// a panel edit would be discarded on save. token_encryption_key can
+// also be env-locked but has no settings field.
+const ENV_LOCKED_SETTINGS_FIELDS = {
+  account_storage_cap_bytes: { inputId: "setting-cap-gib", noteId: "env-locked-account-storage-cap", envVar: "ACCOUNT_STORAGE_CAP_BYTES", label: "Account storage cap" },
+  admin_domain_only: { inputId: "setting-admin-domain-only", noteId: "env-locked-admin-domain-only", envVar: "ADMIN_DOMAIN_ONLY", label: "Restrict admin panel to domain" },
+  backend_url: { inputId: "setting-backend-url", noteId: "env-locked-backend-url", envVar: "BACKEND_URL", label: "Backend URL" },
+  auth_url: { inputId: "setting-auth-url", noteId: "env-locked-auth-url", envVar: "AUTH_URL", label: "Auth URL" }
+};
+
+function applyEnvLockedSettings(envLocked) {
+  const locked = new Set(Array.isArray(envLocked) ? envLocked : []);
+  for (const [key, field] of Object.entries(ENV_LOCKED_SETTINGS_FIELDS)) {
+    const isLocked = locked.has(key);
+    const input = document.getElementById(field.inputId);
+    if (input) {
+      input.disabled = isLocked;
+      if (isLocked) {
+        input.title = "Set by the " + field.envVar + " environment variable; edits here are discarded.";
+        input.setAttribute("aria-describedby", field.noteId);
+      } else {
+        input.removeAttribute("title");
+        input.removeAttribute("aria-describedby");
+      }
+    }
+    document.getElementById(field.noteId)?.classList.toggle("hidden", !isLocked);
+  }
+}
+
+function captureSettingsVersion(res, data) {
+  const value = data?.settings_version ?? data?.version ?? data?.etag ??
+    res?.headers?.get("ETag") ?? null;
+  settingsVersionToken = (value === null || value === undefined || value === "")
+    ? null : String(value);
+  return settingsVersionToken;
+}
 
 async function openSettingsModal() {
   if (!isAuthenticated) return;
+  // Epoch + sequence captured before the fetch (round 22): the
+  // settings sequence alone did not stop a stale completion's
+  // 401 from clearing a newer session (it was handled before the
+  // sequence check) or its error from toasting into the
+  // signed-out/newer panel. Every completion path below checks
+  // loadCurrent() first; the expiry this load itself detects
+  // still reports via sessionExpired.
+  const epoch = authEpoch;
   const seq = ++settingsSeq;
+  const loadCurrent = () => seq === settingsSeq && authEpochCurrent(epoch);
+  let sessionExpired = false;
   try {
     const res = await apiFetch(AUTH_URL + "/api/admin/settings", {
     });
+    if (!loadCurrent()) return;
     if (res.status === 401) {
+      sessionExpired = true;
       clearExpiredSession();
       throw new Error("Your admin session expired. Sign in again.");
     }
@@ -716,7 +1451,9 @@ async function openSettingsModal() {
       throw new Error(err.detail || "Failed to load settings.");
     }
     const data = await res.json();
-    if (seq !== settingsSeq || !isAuthenticated) return;
+    if (!loadCurrent()) return;
+    captureSettingsVersion(res, data);
+    totpEnabledKnown = !!data.totp_enabled;
 
     document.getElementById("setting-root-folder").value = data.root_folder_id || "";
     document.getElementById("setting-primary-account").value = data.primary_download_account || "";
@@ -735,19 +1472,53 @@ async function openSettingsModal() {
     document.getElementById("setting-redirect-uri").value = data.redirect_uri || "";
     document.getElementById("setting-backend-url").value = data.backend_url || "";
     document.getElementById("setting-auth-url").value = data.auth_url || "";
+    applyEnvLockedSettings(data.env_locked);
     renderTOTPSettings(!!data.totp_enabled);
 
     openGlassModal("settings-modal");
     setTimeout(() => document.getElementById("setting-root-folder")?.focus(), 30);
     loadAuditLog();
   } catch (err) {
-    toast(err.message || "Failed to load settings.", "error");
+    if (loadCurrent() || sessionExpired) {
+      toast(err.message || "Failed to load settings.", "error");
+    }
   }
 }
 
 async function handleSaveSettings(event) {
   event.preventDefault();
+  // Never overlap a security action (round 17): saving mid-action
+  // could rotate the admin password / URLs under a TOTP or backup
+  // operation, and its success path closes Settings (clearing
+  // secret fields) while the action still completes into it. The
+  // submit button is disabled then; this also catches implicit
+  // submission (Enter in a settings field). One save at a time.
+  if (securityActionInFlight) {
+    toast("Wait for the current security action to finish before saving settings.", "info");
+    return;
+  }
+  // A second save is refused with feedback, not silently (the
+  // submit button is disabled, so this is Enter in a field).
+  if (settingsSaveInFlight) {
+    toast("Wait for settings to finish saving before saving again.", "info");
+    return;
+  }
+  // Epoch + settings sequence captured before any await (round
+  // 18): Cancel/Logout/wizard are disabled and user-initiated
+  // close/logout refuse during the save, but expiry/revocation
+  // from elsewhere can still end the session (or Settings can be
+  // reopened under a new one) while it runs. Every completion
+  // path below re-checks saveCurrent() before toasting, closing
+  // or reopening Settings, clearing a session, or reloading, so
+  // a stale save never acts on a newer session's panel.
+  const epoch = authEpoch;
+  const seq = settingsSeq;
+  const saveCurrent = () => authEpochCurrent(epoch) && seq === settingsSeq;
+  let sessionExpired = false;
   const btn = document.getElementById("settings-submit-btn");
+  const blockedBtns = ["settings-cancel-btn", "auth-btn", "launch-wizard-btn"]
+    .map((id) => document.getElementById(id))
+    .filter(Boolean);
   const capInput = document.getElementById("setting-cap-gib").value.trim();
   const payload = {
     root_folder_id: document.getElementById("setting-root-folder").value.trim(),
@@ -771,38 +1542,114 @@ async function handleSaveSettings(event) {
     btn.disabled = true;
     btn.textContent = "Saving...";
   }
+  blockedBtns.forEach((blocked) => { blocked.disabled = true; });
+
+  // Echo the CAS token from the GET this form was loaded with, in every
+  // shape the backend may check: If-Match header plus string body fields
+  // (the settings body parser keeps only string values). Unknown fields
+  // are ignored by older backends.
+  const headers = {};
+  if (settingsVersionToken !== null) {
+    payload.settings_version = settingsVersionToken;
+    payload.version = settingsVersionToken;
+    payload.etag = settingsVersionToken;
+    headers["If-Match"] = settingsVersionToken.startsWith('"')
+      ? settingsVersionToken : '"' + settingsVersionToken + '"';
+  }
 
   try {
-    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/settings", { method: "POST" }, payload);
+    // Claimed synchronously with the guard above (no await between),
+    // released in finally; runSecurityAction refuses to start while
+    // a save is in flight, mirroring the guard at the top.
+    settingsSaveInFlight = true;
+    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/settings", { method: "POST", headers }, payload);
+    // Stale session/form: drop the completion entirely — in
+    // particular a 401 here must not clear a newer session.
+    if (!saveCurrent()) return;
     if (res.status === 401) {
+      sessionExpired = true;
       clearExpiredSession();
       throw new Error("Your admin session expired. Sign in again.");
     }
     const data = await res.json().catch(() => ({}));
+    if (!saveCurrent()) return;
+    if (res.status === 409 || data.code === "settings_conflict") {
+      const reload = await showConfirmDialog({
+        title: "Settings changed elsewhere",
+        message: "These settings were changed since you opened this form, so your edit was not saved (nothing was overwritten). Reload the current settings? Your unsaved edits here will be lost.",
+        okText: "Reload settings"
+      });
+      // The confirm awaited: the session/form may have ended
+      // under it, and reloading Settings then would repopulate
+      // the signed-out (or a newer session's) panel.
+      if (!saveCurrent()) return;
+      if (reload) {
+        closeSettingsModal(true);
+        openSettingsModal();
+      }
+      return;
+    }
     if (!res.ok) throw new Error(data.detail || "Failed to save settings.");
+    captureSettingsVersion(res, data);
+    applyEnvLockedSettings(data.env_locked);
+    // Edits to env-locked fields are discarded server-side; say so
+    // instead of letting "Settings saved." imply they applied. (The
+    // fields are disabled when locked, so this fires when the lock
+    // appeared after the form loaded, or the value was forced.)
+    const discardedEnvLocked = Array.isArray(data.discarded_env_locked_fields)
+      ? data.discarded_env_locked_fields : [];
+    // The archive root may have moved; cached upload folder IDs belong
+    // to the old tree.
+    archiveFolderCache.clear();
 
-    closeSettingsModal();
+    closeSettingsModal(true);
     toast("Settings saved.");
+    if (discardedEnvLocked.length) {
+      const labels = discardedEnvLocked.map((key) =>
+        ENV_LOCKED_SETTINGS_FIELDS[key]?.label || key);
+      toast("Not applied: " + labels.join(", ") +
+        (labels.length === 1 ? " is" : " are") +
+        " set by environment variable, so that edit was discarded. " +
+        "Unset the variable and restart to change it in the panel.",
+        "info", 7000);
+    }
     if (data.reload_required) {
       toast("Reloading to apply the new URLs...", "info");
-      setTimeout(() => window.location.reload(), 900);
+      // Give the discarded-edit warning time to be read first.
+      // Epoch-checked at fire time: a sign-out (and possible new
+      // sign-in) during the wait must not be reloaded away. The
+      // sequence has moved on by design (the save closed
+      // Settings), so only the epoch is checked here.
+      setTimeout(() => {
+        if (authEpochCurrent(epoch)) window.location.reload();
+      }, discardedEnvLocked.length ? 3500 : 900);
       return;
     }
     // The archive root may have moved: restart browsing at the root.
     currentFolderId = null;
     folderHistory = [];
+    // The old tree's displayed path must not be restored as the
+    // title/history if the root reload fails (round 23).
+    displayedFolderId = null;
+    displayedFolderHistory = [];
     history.replaceState({ folderHistory: [], currentFolderId: null }, "");
     loadDirectory(null);
     if (!document.getElementById("storage-pool-pane")?.classList.contains("hidden")) {
       loadStoragePoolQuota();
     }
   } catch (err) {
-    toast(err.message || "Failed to save settings.", "error");
+    // No error toast into a signed-out/newer panel; the expiry
+    // this save itself detected still reports.
+    if (saveCurrent() || sessionExpired) {
+      toast(err.message || "Failed to save settings.", "error");
+    }
   } finally {
+    settingsSaveInFlight = false;
     if (btn) {
       btn.disabled = false;
       btn.textContent = "Save settings";
     }
+    blockedBtns.forEach((blocked) => { blocked.disabled = false; });
   }
 }
 
@@ -852,20 +1699,31 @@ async function loadAuditLog() {
 }
 
 async function downloadAdminFile(file) {
+  // Epoch captured before the ticket request (round 18): if the
+  // session ended (logout/expiry/revocation) while the ticket was
+  // being minted, the download must not start into the signed-out
+  // panel, a stale 401 must not clear a newer session, and no
+  // error toast lands there either.
+  const epoch = authEpoch;
+  let sessionExpired = false;
   try {
     const res = await apiFetch(API_URL + file.download_url + "/ticket", {
       method: "POST",
     });
+    if (!authEpochCurrent(epoch)) return;
     if (res.status === 401) {
+      sessionExpired = true;
       clearExpiredSession();
       throw new Error("Your admin session expired. Sign in again.");
     }
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
+      if (!authEpochCurrent(epoch)) return;
       throw new Error(data.detail || "Failed to download file.");
     }
 
     const data = await res.json().catch(() => ({}));
+    if (!authEpochCurrent(epoch)) return;
     if (!data.ticket) throw new Error("Failed to authorize download.");
 
     const link = document.createElement("a");
@@ -873,10 +1731,19 @@ async function downloadAdminFile(file) {
     downloadUrl.searchParams.set("ticket", data.ticket);
     link.href = downloadUrl;
     document.body.appendChild(link);
+    // Final check immediately before the click; nothing awaits
+    // between it and link.click(), so the epoch cannot change
+    // in between.
+    if (!authEpochCurrent(epoch)) {
+      link.remove();
+      return;
+    }
     link.click();
     link.remove();
   } catch (err) {
-    toast(err.message || "Failed to download file.", "error");
+    if (authEpochCurrent(epoch) || sessionExpired) {
+      toast(err.message || "Failed to download file.", "error");
+    }
   }
 }
 
@@ -896,7 +1763,7 @@ function createAdminDirectoryRow(file) {
     button.textContent = file.name;
     button.setAttribute("aria-label", "Open folder " + file.name);
     button.addEventListener("click", () => {
-      folderHistory.push({ id: currentFolderId, name: file.name });
+      folderHistory.push({ id: navigationFolderId(), name: file.name });
       history.pushState({ folderHistory: folderHistory.map((entry) => ({ ...entry })), currentFolderId: file.id }, "");
       loadDirectory(file.id);
     });
@@ -989,24 +1856,66 @@ function createAdminParentRow() {
   return row;
 }
 
+// Render at most this many rows at a time: a folder with thousands of
+// entries (the API returns up to its own cap) would otherwise build
+// thousands of DOM rows with buttons/listeners in one jank-heavy pass.
+const DIRECTORY_RENDER_PAGE = 200;
+
+function appendDirectoryChunk() {
+  const directoryList = document.getElementById("directory-list");
+  if (!directoryList || !currentListing) return;
+  directoryList.querySelector(".show-more-row")?.remove();
+  directoryList.querySelector(".truncated-row")?.remove();
+  const start = currentListing.rendered || 0;
+  const chunk = currentListing.files.slice(start, start + DIRECTORY_RENDER_PAGE);
+  chunk.forEach((file) => directoryList.appendChild(createAdminDirectoryRow(file)));
+  currentListing.rendered = start + chunk.length;
+  const remaining = currentListing.files.length - currentListing.rendered;
+  if (remaining > 0) {
+    const row = document.createElement("div");
+    row.className = "state-row show-more-row";
+    row.setAttribute("role", "row");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-compact";
+    btn.textContent = "Show more (" + remaining + " remaining)";
+    btn.addEventListener("click", appendDirectoryChunk);
+    row.appendChild(btn);
+    directoryList.appendChild(row);
+  } else if (currentListing.truncated) {
+    const note = createArchiveState(
+      "Showing the first " + currentListing.files.length +
+      " items — this folder has more. Split it into subfolders to see the rest.");
+    note.classList.add("truncated-row");
+    directoryList.appendChild(note);
+  }
+}
+
 function renderDirectory() {
   const directoryList = document.getElementById("directory-list");
   if (!directoryList || !currentListing) return;
   directoryList.replaceChildren();
   if (!currentListing.isRoot) directoryList.appendChild(createAdminParentRow());
-  currentListing.files.forEach((file) => directoryList.appendChild(createAdminDirectoryRow(file)));
   if (currentListing.files.length === 0) {
     directoryList.appendChild(createArchiveState("This directory is empty"));
+    return;
   }
-  if (currentListing.truncated) {
-    directoryList.appendChild(createArchiveState(
-      "Showing the first " + currentListing.files.length +
-      " items — this folder has more. Split it into subfolders to see the rest."));
-  }
+  currentListing.rendered = 0;
+  appendDirectoryChunk();
 }
 
 async function loadDirectory(folderId = null) {
   const seq = ++directorySeq;
+  // Record the pending target before any await (round 22), so
+  // popstate, folder creation and upload submitted during the
+  // load act on this folder. A superseding load overwrites it;
+  // only the latest load's finally (or resetAuthedUi) clears it.
+  pendingFolderId = folderId || null;
+  pendingFolderLoad = true;
+  // The error display (if any) is being replaced by this load;
+  // a failure below re-flags it (round 23). Clearing here keeps
+  // popstate to the pending target a no-op while it runs.
+  directoryLoadFailed = false;
   const directoryList = document.getElementById("directory-list");
   const itemCount = document.getElementById("item-count");
   directoryList.replaceChildren(createArchiveState("Reading archive index"));
@@ -1017,6 +1926,19 @@ async function loadDirectory(folderId = null) {
     const url = new URL(API_URL + "/api/files");
     if (folderId) url.searchParams.set("folder_id", folderId);
     if (!isAuthenticated) {
+      // Reconcile with the displayed state like the failure
+      // branch below (round 24): a reload in folder B with an
+      // expired session adopted B's path from history.state
+      // before this load, and returning without reconciling
+      // left folderHistory describing B while nothing was
+      // displayed — sign-in then loaded the root and titled it
+      // with B's path, poisoning displayedFolderHistory so the
+      // next folder opened under "B / …". The sign-in display
+      // shows no folder, so the path/title go back to the
+      // displayed state (empty on a fresh page); handleLogin
+      // also resets the history entry to the root.
+      folderHistory = displayedFolderHistory.map((entry) => ({ ...entry }));
+      renderDirectoryTitle(displayedFolderHistory);
       directoryList.replaceChildren(createArchiveState("Sign in to open the admin panel"));
       itemCount.textContent = "AUTH REQUIRED";
       return;
@@ -1034,8 +1956,13 @@ async function loadDirectory(folderId = null) {
     if (!res.ok) throw new Error(data.detail || "Failed to load this directory.");
 
     currentFolderId = data.current_folder || null;
-    const path = folderHistory.map((entry) => entry.name).join(" / ");
-    document.getElementById("archive-title").textContent = path ? "Index / " + path : "Index of /";
+    // This folder/path is now what is displayed (round 23):
+    // record it so a later failed navigation can reconcile
+    // folderHistory/title back to it and popstate can tell the
+    // display apart from the history entry.
+    displayedFolderId = currentFolderId;
+    displayedFolderHistory = folderHistory.map((entry) => ({ ...entry }));
+    renderDirectoryTitle();
 
     if (data.message) {
       currentListing = null;
@@ -1052,15 +1979,46 @@ async function loadDirectory(folderId = null) {
     itemCount.textContent = files.length + (files.length === 1 ? " ITEM" : " ITEMS") + (data.truncated ? "+" : "");
   } catch (err) {
     if (seq !== directorySeq) return;
+    // Reconcile with the displayed state (round 23):
+    // currentFolderId still names the folder being left, so
+    // folderHistory/title go back to that folder's path instead
+    // of describing the folder that failed — otherwise a
+    // post-create/upload reload of the old folder is titled
+    // with the failed folder's path. The error display itself
+    // is flagged so popstate reloads rather than comparing
+    // equal to the folder being left and doing nothing. The
+    // browser entry still describes the failed folder; Back/
+    // Forward re-adopts its path in popstate.
+    directoryLoadFailed = true;
+    currentListing = null;
+    folderHistory = displayedFolderHistory.map((entry) => ({ ...entry }));
+    renderDirectoryTitle(displayedFolderHistory);
     directoryList.replaceChildren(createArchiveState(err.message || "Failed to load the archive.", true));
     itemCount.textContent = "LOAD ERROR";
   } finally {
-    if (seq === directorySeq) directoryList.setAttribute("aria-busy", "false");
+    if (seq === directorySeq) {
+      pendingFolderId = null;
+      pendingFolderLoad = false;
+      directoryList.setAttribute("aria-busy", "false");
+    }
   }
 }
 
 function handleParentNavigation() {
-  if (history.state && history.state.folderHistory && history.state.folderHistory.length > 0) history.back();
+  // history.back() only when the current entry actually
+  // describes the folder being shown/navigated to (round 24).
+  // After a failed navigation to B from A, the browser entry
+  // still describes B while the display is A; a create/upload
+  // reload then re-renders A (with its parent row) under B's
+  // entry, and an unconditional back() landed on A's entry,
+  // where popstate compared equal and no-oped — the first
+  // parent click was dead. On an entry/display mismatch, pop
+  // folderHistory and load the parent directly instead. In
+  // the normal case the entry matches and back() keeps
+  // Back/Forward consistent with the parent row.
+  const state = history.state;
+  if (state && state.folderHistory && state.folderHistory.length > 0 &&
+      (state.currentFolderId || null) === navigationFolderId()) history.back();
   else if (folderHistory.length > 0) { const prev = folderHistory.pop(); loadDirectory(prev.id); }
 }
 
@@ -1086,7 +2044,43 @@ let archiveUploadQueue = [];
 let archiveUploading = false;
 let archiveUploadDone = 0;
 let archiveUploadFailed = 0;
-const archiveFolderCache = new Map(); // parentId\nname -> folderId
+let activeUploadXhr = null; // in-flight upload, aborted on logout/reset
+let uploadLoopSeq = 0; // invalidates a superseded queue loop's cleanup
+const archiveFolderCache = new Map(); // parentId\nname -> {id, at}
+const FOLDER_CACHE_TTL_MS = 10 * 60 * 1000;
+// Folder-create retry budget, sized against the server: one request
+// may wait up to 30s for the find-or-create slot
+// (folderCreateWaitTimeout) and the holder may then hold it for up
+// to 30s total (single recheck+find+create deadline,
+// folderCreateCallTimeout), answering 503 folder_create_busy with
+// Retry-After: 5 when the wait expires. Retrying for ~2 minutes
+// total therefore covers several queued creations; a fixed small
+// attempt count gave up while the queue was still legitimately
+// draining.
+const FOLDER_CREATE_RETRY_BUDGET_MS = 120 * 1000;
+
+// Folder-cache invalidation: cached IDs go stale when a folder is
+// renamed/moved/trashed or the archive root changes; without this an
+// upload could silently land in a renamed-away or trashed folder (or
+// fail against a dead ID) until reload.
+function invalidateFolderCacheKey(parentId, name) {
+  archiveFolderCache.delete((parentId || "root") + "\n" + name);
+}
+
+function invalidateFolderCacheForId(folderId) {
+  if (!folderId) return;
+  for (const [key, entry] of archiveFolderCache) {
+    if (entry.id === folderId || key.startsWith(folderId + "\n")) {
+      archiveFolderCache.delete(key);
+    }
+  }
+}
+
+function seedFolderCache(parentId, name, folderId) {
+  if (folderId) {
+    archiveFolderCache.set((parentId || "root") + "\n" + name, { id: folderId, at: Date.now() });
+  }
+}
 let pendingArchiveSelection = [];
 
 function updateFileLabel(input) {
@@ -1177,28 +2171,95 @@ function updateArchiveQueueStatus(extra = "") {
   el.textContent = [base, extra].filter(Boolean).join(" · ");
 }
 
+function parseRetryAfterMs(value, fallbackMs) {
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(Math.max(seconds, 1), 60) * 1000;
+  }
+  const when = Date.parse(value || "");
+  if (Number.isFinite(when)) {
+    return Math.min(Math.max(when - Date.now(), 1000), 60000);
+  }
+  return fallbackMs;
+}
+
+// Abortable-by-epoch sleep for 429 backoff: resolves false when the
+// session ended (logout/expiry) while waiting.
+function sleepUnlessSignedOut(ms, epoch) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const tick = () => {
+      if (epoch !== authEpoch || !isAuthenticated) { resolve(false); return; }
+      const left = ms - (Date.now() - started);
+      if (left <= 0) { resolve(true); return; }
+      setTimeout(tick, Math.min(left, 250));
+    };
+    tick();
+  });
+}
+
 async function ensureArchiveFolder(parentId, name) {
   const parentKey = parentId || "root";
   const cacheKey = parentKey + "\n" + name;
-  if (archiveFolderCache.has(cacheKey)) return archiveFolderCache.get(cacheKey);
+  const cached = archiveFolderCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < FOLDER_CACHE_TTL_MS) return cached.id;
+  if (cached) archiveFolderCache.delete(cacheKey);
 
-  const formData = new FormData();
-  formData.append("name", name);
-  if (parentId) formData.append("parent_id", parentId);
-
-  const res = await apiFetch(API_URL + "/api/folder", {
-    method: "POST",
-    body: formData
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.folder || !data.folder.id) {
-    throw new Error(data.detail || ('Failed to create folder "' + name + '"'));
+  // Find-or-create on the server, so retrying a 429 (rate limit) or
+  // a 503 folder_create_busy (another creation holds the slot)
+  // cannot create a duplicate folder. Other 503s (no account
+  // connected) are not retried.
+  const epoch = authEpoch;
+  const retryDeadline = Date.now() + FOLDER_CREATE_RETRY_BUDGET_MS;
+  for (let attempt = 0; ; attempt++) {
+    const formData = new FormData();
+    formData.append("name", name);
+    if (parentId) formData.append("parent_id", parentId);
+    const res = await apiFetch(API_URL + "/api/folder", {
+      method: "POST",
+      body: formData
+    });
+    const data = await res.json().catch(() => ({}));
+    const busy = res.status === 503 && data.code === "folder_create_busy";
+    if ((res.status === 429 || busy) && Date.now() < retryDeadline) {
+      // A sign-out/reset during the request cleared the queue
+      // status (and the folder cache below): a late busy answer
+      // must not write into the signed-out or a newer session's
+      // queue (round 23, mirroring handleCreateFolder). The
+      // upload loop observes the epoch change and stops.
+      if (!authEpochCurrent(epoch)) {
+        throw new Error("Signed out while waiting to retry.");
+      }
+      const waitMs = Math.min(
+        parseRetryAfterMs(res.headers.get("Retry-After"),
+          Math.min(2000 * 2 ** attempt, 16000)),
+        Math.max(retryDeadline - Date.now(), 0));
+      updateArchiveQueueStatus((busy ? "folder creation busy" : "rate limited") +
+        ", retrying folder in " + Math.ceil(waitMs / 1000) + "s");
+      if (!await sleepUnlessSignedOut(waitMs, epoch)) {
+        throw new Error("Signed out while waiting to retry.");
+      }
+      continue;
+    }
+    if (!res.ok || !data.folder || !data.folder.id) {
+      throw new Error(data.detail || ('Failed to create folder "' + name + '"'));
+    }
+    // Seed the cache only for the session that asked
+    // (round 23): resetAuthedUi cleared it on sign-out/reset,
+    // and a late success re-seeding the dead session's folder
+    // ID let the next sign-in reuse it for the cache TTL
+    // without a server find-or-create. The ID is still
+    // returned; the upload loop's epoch check stops it from
+    // uploading under a newer session, so the queue ends
+    // instead of hanging.
+    if (authEpochCurrent(epoch)) {
+      archiveFolderCache.set(cacheKey, { id: data.folder.id, at: Date.now() });
+    }
+    return data.folder.id;
   }
-  archiveFolderCache.set(cacheKey, data.folder.id);
-  return data.folder.id;
 }
 
-async function resolveArchiveUploadFolderId(relativePath, fileName, destinationFolderId = currentFolderId) {
+async function resolveArchiveUploadFolderId(relativePath, fileName, destinationFolderId = navigationFolderId()) {
   const { dirs } = normalizeArchiveRelPath(relativePath, fileName);
   let parentId = destinationFolderId || null;
   for (const dir of dirs) {
@@ -1258,6 +2319,10 @@ function uploadSingleArchiveFile(file, folderId) {
       }
     });
 
+    const finish = (result) => {
+      if (activeUploadXhr === xhr) activeUploadXhr = null;
+      resolve(result);
+    };
     xhr.addEventListener("load", () => {
       if (xhr.status >= 200 && xhr.status < 300) {
         let data = {};
@@ -1268,22 +2333,30 @@ function uploadSingleArchiveFile(file, folderId) {
         progressSpeed.textContent = "100% Done";
         progressTarget.textContent = "Stored on: " + (data.account_used || "-");
         progressBar?.setAttribute("aria-valuetext", "Upload complete");
-        resolve({ ok: true, data });
+        finish({ ok: true, status: xhr.status, data });
       } else {
         let errMsg = "Failed to upload file.";
         try {
           const d = JSON.parse(xhr.responseText);
           errMsg = d.detail || errMsg;
         } catch (e) {}
-        resolve({ ok: false, error: errMsg });
+        finish({
+          ok: false,
+          status: xhr.status,
+          retryAfter: xhr.getResponseHeader("Retry-After"),
+          error: xhr.status === 429
+            ? (errMsg || "Too many requests.")
+            : errMsg
+        });
       }
     });
 
-    xhr.addEventListener("error", () => resolve({ ok: false, error: "Failed to upload file (connection lost)." }));
-    xhr.addEventListener("abort", () => resolve({ ok: false, error: "Upload canceled." }));
+    xhr.addEventListener("error", () => finish({ ok: false, status: 0, error: "Failed to upload file (connection lost)." }));
+    xhr.addEventListener("abort", () => finish({ ok: false, status: 0, aborted: true, error: "Upload canceled." }));
 
     xhr.open("POST", BACKEND_URL + "/api/upload");
     xhr.withCredentials = true;
+    activeUploadXhr = xhr;
     xhr.send(formData);
   });
 }
@@ -1292,39 +2365,69 @@ async function processArchiveUploadQueue() {
   if (archiveUploading) return;
   if (!archiveUploadQueue.length) return;
   const epoch = authEpoch;
+  const loopId = ++uploadLoopSeq;
 
   archiveUploading = true;
   updateArchiveQueueStatus();
 
   while (archiveUploadQueue.length) {
     if (epoch !== authEpoch || !isAuthenticated) {
-      // Signed out mid-queue: drop the rest instead of uploading (or
-      // erroring) under a dead session.
-      archiveUploadQueue.length = 0;
+      // Signed out mid-queue: resetAuthedUi already dropped the old
+      // queue and aborted the transfer; anything queued now belongs to
+      // a newer session and must not be cleared here.
       break;
     }
     const item = archiveUploadQueue.shift();
     updateArchiveQueueStatus(item.file.name);
     try {
       const folderId = await resolveArchiveUploadFolderId(item.relativePath, item.file.name, item.destinationFolderId);
-      const result = await uploadSingleArchiveFile(item.file, folderId);
+      if (epoch !== authEpoch || !isAuthenticated) break;
+      // 429 = rejected before processing (concurrency semaphore / rate
+      // limit), so resending the file cannot duplicate it. Back off by
+      // Retry-After when sent, else exponential 2s/4s/8s/16s + jitter.
+      // Other failures are NOT auto-retried: the server may already
+      // have stored the file.
+      let result = null;
+      for (let attempt = 0; ; attempt++) {
+        result = await uploadSingleArchiveFile(item.file, folderId);
+        if (result.ok || result.status !== 429 || attempt >= 4) break;
+        if (epoch !== authEpoch || !isAuthenticated) break;
+        const waitMs = parseRetryAfterMs(result.retryAfter,
+          Math.min(2000 * 2 ** attempt, 16000)) + Math.floor(Math.random() * 500);
+        updateArchiveQueueStatus(item.file.name + " — rate limited (429), retry " +
+          (attempt + 1) + "/4 in " + Math.ceil(waitMs / 1000) + "s");
+        if (!await sleepUnlessSignedOut(waitMs, epoch)) break;
+        updateArchiveQueueStatus(item.file.name);
+      }
+      if (epoch !== authEpoch || !isAuthenticated) break;
       if (result.ok) archiveUploadDone += 1;
       else {
         archiveUploadFailed += 1;
+        // A dead cached folder ID (trashed/renamed away) must not
+        // poison the next file in the queue.
+        if (result.status === 404 || result.status === 410) {
+          invalidateFolderCacheForId(folderId);
+        }
         toast("Failed: " + item.file.name + " — " + result.error, "error");
       }
     } catch (err) {
+      if (epoch !== authEpoch || !isAuthenticated) break;
       archiveUploadFailed += 1;
       toast("Failed: " + item.file.name + " — " + (err.message || err), "error");
     }
     updateArchiveQueueStatus();
   }
 
+  // A reset (logout/expiry) superseded this loop and already cleared
+  // flags/counters/progress; a newer session's loop may own them now.
+  if (loopId !== uploadLoopSeq) return;
   archiveUploading = false;
   if (epoch !== authEpoch) {
     archiveUploadDone = 0;
     archiveUploadFailed = 0;
     document.getElementById("upload-progress-container")?.classList.add("hidden");
+    const queueStatus = document.getElementById("upload-queue-status");
+    if (queueStatus) queueStatus.textContent = "";
     return;
   }
   const done = archiveUploadDone;
@@ -1332,7 +2435,7 @@ async function processArchiveUploadQueue() {
   archiveUploadDone = 0;
   archiveUploadFailed = 0;
 
-  loadDirectory(currentFolderId);
+  loadDirectory(navigationFolderId());
 
   if (failed === 0) showSuccessModal("Uploaded " + done + " files successfully");
   else showSuccessModal("Done: " + done + " succeeded, " + failed + " failed", true);
@@ -1375,7 +2478,11 @@ function handleUpload(event) {
     return;
   }
 
-  const destinationFolderId = currentFolderId;
+  // Capture the destination at submit (round 22): an upload
+  // submitted while a navigation load runs goes to the folder
+  // being navigated to, not the one being left, and later
+  // navigation does not retarget the queued files.
+  const destinationFolderId = navigationFolderId();
   archiveUploadQueue.push(...items.map((item) => ({ ...item, destinationFolderId })));
   toast(items.length + " files added to upload queue.");
   if (fileInput) fileInput.value = "";
@@ -1385,30 +2492,53 @@ function handleUpload(event) {
 }
 
 async function deleteItem(fileId, filename) {
+  // Epoch captured before the confirm (round 22): signing out
+  // (or expiry/revocation) under the confirm, the delete, or the
+  // Undo toast must not let the trash/restore run under, toast
+  // into, reload, or clear a newer session — a stale 401
+  // included.
+  const epoch = authEpoch;
   const ok = await showConfirmDialog({
     title: "Move to Trash",
     message: "Move '" + filename + "' to the Drive trash? You can undo right after, or restore it later from Google Drive.",
     okText: "Move to trash",
     danger: true
   });
-  if (!ok) return;
+  if (!ok || !authEpochCurrent(epoch)) return;
+  let sessionExpired = false;
   try {
     const res = await apiFetch(API_URL + "/api/files/" + fileId, {
       method: "DELETE",
     });
+    if (!authEpochCurrent(epoch)) return;
+    if (res.status === 401) {
+      sessionExpired = true;
+      clearExpiredSession();
+      throw new Error("Your admin session expired. Sign in again.");
+    }
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
+      if (!authEpochCurrent(epoch)) return;
       throw new Error(errData.detail || "Failed to delete file.");
     }
+    invalidateFolderCacheForId(fileId);
     toastWithAction("Moved to trash: " + filename, "Undo", async () => {
+      if (!authEpochCurrent(epoch)) return;
       const undo = await apiFetch(API_URL + "/api/files/" + fileId + "/restore", { method: "POST" });
+      if (!authEpochCurrent(epoch)) return;
+      if (undo.status === 401) {
+        clearExpiredSession();
+        throw new Error("Your admin session expired. Sign in again.");
+      }
       if (!undo.ok) throw new Error("Restore failed.");
       toast("Restored: " + filename);
-      loadDirectory(currentFolderId);
+      loadDirectory(navigationFolderId());
     });
-    loadDirectory(currentFolderId);
+    loadDirectory(navigationFolderId());
   } catch (err) {
-    showSuccessModal(err.message, true);
+    if (authEpochCurrent(epoch) || sessionExpired) {
+      showSuccessModal(err.message, true);
+    }
   }
 }
 
@@ -1424,6 +2554,7 @@ function closeRenameModal() {
 }
 
 function showRenameModal(file) {
+  renameModalSeq++;
   renameTargetId = file.id;
   document.getElementById("rename-modal-title").textContent = "Rename '" + file.name + "'";
   openGlassModal("rename-modal");
@@ -1447,12 +2578,22 @@ async function handleRenameSubmit(event) {
     input?.focus();
     return;
   }
+  // Capture the target and modal generation at submit (round
+  // 21): closing and reopening for another item while this runs
+  // replaces the rename target, and this completion must neither
+  // invalidate that item's cache entry nor close/reset its modal
+  // or re-enable a button its own submit disabled.
+  const targetId = renameTargetId;
+  const seq = renameModalSeq;
+  const epoch = authEpoch;
+  const modalCurrent = () => seq === renameModalSeq && epoch === authEpoch;
+  let sessionExpired = false;
   if (btn) {
     btn.disabled = true;
     btn.textContent = "Renaming...";
   }
   try {
-    const res = await apiFetch(API_URL + "/api/files/" + renameTargetId, {
+    const res = await apiFetch(API_URL + "/api/files/" + targetId, {
       method: "PATCH",
       headers: {
         "Content-Type": "application/json"
@@ -1461,16 +2602,26 @@ async function handleRenameSubmit(event) {
     });
     const data = await res.json().catch(() => ({}));
     if (res.status === 401) {
-      clearExpiredSession();
+      // Only clear the session this submit belonged to: a stale
+      // 401 must not sign out a newer session.
+      if (epoch === authEpoch) {
+        sessionExpired = true;
+        clearExpiredSession();
+      }
       throw new Error("Your admin session expired. Sign in again.");
     }
     if (!res.ok) throw new Error(data.detail || "Failed to rename item.");
-    closeRenameModal();
-    toast("Item renamed.");
-    loadDirectory(currentFolderId);
+    invalidateFolderCacheForId(targetId);
+    if (modalCurrent()) closeRenameModal();
+    if (authEpochCurrent(epoch)) {
+      toast("Item renamed.");
+      loadDirectory(navigationFolderId());
+    }
   } catch (err) {
-    toast(err.message || "Failed to rename item.", "error");
-    if (btn) {
+    if (authEpochCurrent(epoch) || sessionExpired) {
+      toast(err.message || "Failed to rename item.", "error");
+    }
+    if (btn && modalCurrent()) {
       btn.disabled = false;
       btn.textContent = "Rename";
     }
@@ -1488,7 +2639,9 @@ function closeMoveModal() {
 }
 
 function showMoveModal(file) {
+  moveModalSeq++;
   moveTargetId = file.id;
+  moveTargetName = file.name || "";
   moveFolderHistory = [];
   moveFolderId = null;
   document.getElementById("move-modal-title").textContent = "Move '" + file.name + "'";
@@ -1565,30 +2718,55 @@ async function handleMoveHere() {
     return;
   }
   const btn = document.getElementById("move-here-btn");
+  // Capture the target, destination and modal generation at
+  // submit (round 21): closing and reopening for another item —
+  // or navigating the destination picker — while this runs
+  // replaces the move target/destination, and this completion must
+  // invalidate the entries for the move it actually made and
+  // must not close/reset the reopened modal or re-enable a
+  // button its own submit disabled.
+  const targetId = moveTargetId;
+  const targetName = moveTargetName;
+  const destinationId = moveFolderId;
+  const seq = moveModalSeq;
+  const epoch = authEpoch;
+  const modalCurrent = () => seq === moveModalSeq && epoch === authEpoch;
+  let sessionExpired = false;
   if (btn) {
     btn.disabled = true;
     btn.textContent = "Moving...";
   }
   try {
-    const res = await apiFetch(API_URL + "/api/files/" + moveTargetId, {
+    const res = await apiFetch(API_URL + "/api/files/" + targetId, {
       method: "PATCH",
       headers: {
         "Content-Type": "application/json"
       },
-      body: JSON.stringify({ parent_id: moveFolderId })
+      body: JSON.stringify({ parent_id: destinationId })
     });
     const data = await res.json().catch(() => ({}));
     if (res.status === 401) {
-      clearExpiredSession();
+      // Only clear the session this submit belonged to: a stale
+      // 401 must not sign out a newer session.
+      if (epoch === authEpoch) {
+        sessionExpired = true;
+        clearExpiredSession();
+      }
       throw new Error("Your admin session expired. Sign in again.");
     }
     if (!res.ok) throw new Error(data.detail || "Failed to move item.");
-    closeMoveModal();
-    toast("Item moved.");
-    loadDirectory(currentFolderId);
+    invalidateFolderCacheForId(targetId);
+    if (targetName) invalidateFolderCacheKey(destinationId, targetName);
+    if (modalCurrent()) closeMoveModal();
+    if (authEpochCurrent(epoch)) {
+      toast("Item moved.");
+      loadDirectory(navigationFolderId());
+    }
   } catch (err) {
-    toast(err.message || "Failed to move item.", "error");
-    if (btn) {
+    if (authEpochCurrent(epoch) || sessionExpired) {
+      toast(err.message || "Failed to move item.", "error");
+    }
+    if (btn && modalCurrent()) {
       btn.disabled = false;
       btn.textContent = "Move here";
     }
@@ -1600,22 +2778,198 @@ async function handleMoveHere() {
 // preselects that account instead of whichever one the browser defaults
 // to (connecting the wrong account would not heal the dead grant). The
 // backend must pass it through as the OAuth login_hint parameter.
-function connectGoogleDrive(loginHint) {
+async function connectGoogleDrive(loginHint) {
+  // Epoch captured at entry (round 23): signing out (or expiry/
+  // revocation, then possibly a new sign-in) while the step-up
+  // prompt/fetch runs must not let the completion navigate the
+  // pre-opened popup, toast, or start a quota refresh poll
+  // under the newer session. The expiry this attempt itself
+  // detects (a 401 under the same epoch) still reports, like
+  // removeStorageAccount (round 22).
+  const epoch = authEpoch;
+  let sessionExpired = false;
   const url = new URL(AUTH_URL + "/api/auth/google/login");
   if (typeof loginHint === "string" && loginHint) {
     url.searchParams.set("login_hint", loginHint);
   }
-  fetchWithStepUp(url.toString(), {}).then(res => res.json()).then(data => {
-    if (data.url) window.open(data.url, "_blank");
-    else showSuccessModal("Failed to start Google Drive connection.", true);
-  }).catch(() => showSuccessModal("Failed to start Google Drive connection.", true));
+  // Pre-open the popup inside the click gesture: opening it only after
+  // the step-up prompt + fetch is exactly what popup blockers reject.
+  // (An async function body runs synchronously until its first
+  // await, so this is still inside the gesture.)
+  let popup = null;
+  try { popup = window.open("about:blank", "_blank"); } catch (error) {}
+  if (popup) {
+    try {
+      popup.document.title = "Connecting Google Drive";
+      popup.document.body.textContent = "Preparing Google sign-in...";
+    } catch (error) {}
+  }
+  try {
+    const res = await fetchWithStepUp(url.toString(), {});
+    if (!authEpochCurrent(epoch)) {
+      // Dead session's completion: close the pre-opened popup
+      // silently — no navigation, no toast, no poll.
+      if (popup && !popup.closed) popup.close();
+      return;
+    }
+    if (res.status === 401) {
+      sessionExpired = true;
+      clearExpiredSession();
+      throw new Error("Your admin session expired. Sign in again.");
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!authEpochCurrent(epoch)) {
+      if (popup && !popup.closed) popup.close();
+      return;
+    }
+    if (!data.url) {
+      if (popup && !popup.closed) popup.close();
+      showSuccessModal(data.detail || "Failed to start Google Drive connection.", true);
+      return;
+    }
+    if (popup && !popup.closed) {
+      popup.location.href = data.url;
+    } else {
+      popup = window.open(data.url, "_blank");
+      if (!popup) {
+        showSuccessModal("Popup blocked. Allow popups for this site, then try Connect Drive again.", true);
+        return;
+      }
+    }
+    // Fallback if the success page's postMessage never arrives (wrong
+    // target origin, split panel/auth hosts): when the popup closes,
+    // refresh the pool view anyway. No success toast here — the user
+    // may have cancelled in the popup; the quota/banner state shows
+    // whether the account actually connected. The poll belongs to
+    // the session that started it: an epoch change stops it
+    // instead of refreshing quota under a newer session.
+    const startedAt = Date.now();
+    const poll = setInterval(() => {
+      if (!authEpochCurrent(epoch)) {
+        clearInterval(poll);
+        return;
+      }
+      if (!popup || popup.closed || Date.now() - startedAt > 10 * 60 * 1000) {
+        clearInterval(poll);
+        loadStoragePoolQuota();
+      }
+    }, 1000);
+  } catch (err) {
+    if (popup && !popup.closed) popup.close();
+    if (authEpochCurrent(epoch) || sessionExpired) {
+      showSuccessModal(
+        sessionExpired ? err.message : "Failed to start Google Drive connection.",
+        true);
+    }
+  }
 }
 
 const WIZARD_STEP_COUNT = 4;
 let wizardStep = 1;
+// Validated-credentials snapshot (round 22): validation used to
+// enable Save for whatever the inputs held when Save was clicked,
+// so editing a credential during (or after) validation saved
+// values Google never checked. A successful validation snapshots
+// the exact payload it checked; editing any input clears the
+// snapshot and disables Save, and saving re-compares the current
+// inputs against it before sending. Inputs are also disabled
+// while a validate/save runs, so the payload cannot change
+// underneath the request.
+let wizardValidatedPayload = null;
+const WIZARD_CREDENTIAL_INPUT_IDS = [
+  "wizard-client-id", "wizard-client-secret", "wizard-redirect-uri"
+];
+// Credential fields the admin has typed in since openWizard
+// (round 23): the settings prefill GET can land after typing
+// (or after validation), and overwriting a typed client ID /
+// redirect URI unbound the validated snapshot and bounced Save
+// back to revalidation. Prefill now fills only untouched
+// fields and never lands over a validated snapshot or a
+// running validate/save.
+const wizardDirtyInputIds = new Set();
+// Shared validate/save operation token (round 23): Back stayed
+// enabled during a save, so Back -> Validate overlapped it —
+// the save's finally re-enabled the inputs mid-validation,
+// edits during that window did not invalidate anything, and
+// validation enabled Save for mismatched inputs (and the
+// mirror: a validate landing after a successful save
+// re-enabled Save with the secret wiped). One operation at a
+// time now: claiming locks step navigation, validate and save
+// refuse to start while the other runs, and only the token
+// owner unlocks — a stale finally after close/reopen (which
+// revokes the token) cannot unlock a newer operation.
+let wizardOperationSeq = 0;
+let wizardOperationToken = 0; // 0 = no validate/save running
+const WIZARD_NAV_BUTTON_IDS = [
+  "wizard-cancel-1", "wizard-next-1", "wizard-back-2", "wizard-back-3"
+];
+
+function wizardCredentialPayload() {
+  return {
+    client_id: document.getElementById("wizard-client-id").value.trim(),
+    client_secret: document.getElementById("wizard-client-secret").value,
+    redirect_uri: document.getElementById("wizard-redirect-uri").value.trim()
+  };
+}
+
+function wizardPayloadMatches(payload, snapshot) {
+  return !!snapshot &&
+    payload.client_id === snapshot.client_id &&
+    payload.client_secret === snapshot.client_secret &&
+    payload.redirect_uri === snapshot.redirect_uri;
+}
+
+function setWizardCredentialInputsDisabled(disabled) {
+  WIZARD_CREDENTIAL_INPUT_IDS.forEach((id) => {
+    const input = document.getElementById(id);
+    if (input) input.disabled = disabled;
+  });
+}
+
+// setWizardNavDisabled locks/unlocks step navigation for a
+// running validate/save (round 23). Next additionally depends
+// on the prepare checkbox, so unlocking never enables it
+// unchecked.
+function setWizardNavDisabled(disabled) {
+  WIZARD_NAV_BUTTON_IDS.forEach((id) => {
+    const btn = document.getElementById(id);
+    if (!btn) return;
+    btn.disabled = disabled ||
+      (id === "wizard-next-1" &&
+        !document.getElementById("wizard-prepare-check")?.checked);
+  });
+}
+
+// claimWizardOperation starts a validate/save if none is
+// running, locking step navigation; returns the operation
+// token, or 0 when another operation already owns the wizard.
+function claimWizardOperation() {
+  if (wizardOperationToken !== 0) return 0;
+  wizardOperationToken = ++wizardOperationSeq;
+  setWizardNavDisabled(true);
+  return wizardOperationToken;
+}
+
+// releaseWizardOperation unlocks step navigation only for the
+// operation that still owns the token; a stale finally (the
+// wizard was closed/reopened and a newer operation claimed, or
+// the token was revoked on close) unlocks nothing. Returns
+// whether this operation owned the lock.
+function releaseWizardOperation(token) {
+  if (token === 0 || token !== wizardOperationToken) return false;
+  wizardOperationToken = 0;
+  setWizardNavDisabled(false);
+  return true;
+}
 
 function closeWizardModal() {
   wizardSeq++;
+  wizardValidatedPayload = null;
+  // Revoke any running validate/save's operation token
+  // (round 23): its finally must not unlock step navigation or
+  // controls a reopened wizard (or a newer operation) owns.
+  wizardOperationToken = 0;
+  setWizardNavDisabled(false);
   clearFieldValue("wizard-client-secret");
   closeGlassModal("oauth-wizard-modal");
 }
@@ -1638,6 +2992,19 @@ async function openWizard() {
   document.getElementById("wizard-client-secret").value = "";
   document.getElementById("wizard-prepare-check").checked = false;
   document.getElementById("wizard-next-1").disabled = true;
+  // Fresh generation, fresh binding (round 22): no validated
+  // snapshot survives a reopen, Save starts disabled, and inputs
+  // a stale validate/save left disabled are usable again (its
+  // guarded finally will not touch this generation's controls).
+  // Dirty tracking and the operation token reset with it
+  // (round 23): prefill may fill every field again, and step
+  // navigation a stale operation locked is usable (Next stays
+  // disabled until the prepare box is checked again).
+  wizardValidatedPayload = null;
+  wizardDirtyInputIds.clear();
+  wizardOperationToken = 0;
+  setWizardNavDisabled(false);
+  setWizardCredentialInputsDisabled(false);
   document.getElementById("wizard-save-btn").disabled = true;
   document.getElementById("wizard-validation-results").replaceChildren();
   const validateBtn = document.getElementById("wizard-validate-btn");
@@ -1653,8 +3020,19 @@ async function openWizard() {
     if (seq !== wizardSeq) return; // wizard closed/reopened meanwhile
     if (res.ok) {
       const data = await res.json();
-      if (data.client_id) document.getElementById("wizard-client-id").value = data.client_id;
-      if (data.redirect_uri) {
+      if (seq !== wizardSeq) return; // closed/reopened during the parse
+      // A slow prefill must not overwrite what the admin typed
+      // or validated meanwhile (round 23): once a validated
+      // snapshot exists, or a validate/save is running, the
+      // form is the admin's and prefill drops entirely;
+      // otherwise it fills only fields still untouched. The
+      // redirect suggestion follows the redirect field, so it
+      // only moves when that field is prefilled.
+      if (wizardValidatedPayload || wizardOperationToken !== 0) return;
+      if (data.client_id && !wizardDirtyInputIds.has("wizard-client-id")) {
+        document.getElementById("wizard-client-id").value = data.client_id;
+      }
+      if (data.redirect_uri && !wizardDirtyInputIds.has("wizard-redirect-uri")) {
         document.getElementById("wizard-redirect-uri").value = data.redirect_uri;
         if (suggestionEl) suggestionEl.textContent = data.redirect_uri;
       }
@@ -1699,78 +3077,149 @@ function createWizardResultRow(ok, message) {
 }
 
 async function validateWizardCredentials() {
+  // One wizard operation at a time (round 23): validation must
+  // not overlap a running save (Back during the save used to
+  // reach here), and claiming locks step navigation until this
+  // operation's finally releases it.
+  const operationToken = claimWizardOperation();
+  if (!operationToken) return;
   const btn = document.getElementById("wizard-validate-btn");
   const results = document.getElementById("wizard-validation-results");
   const saveBtn = document.getElementById("wizard-save-btn");
-  const payload = {
-    client_id: document.getElementById("wizard-client-id").value.trim(),
-    client_secret: document.getElementById("wizard-client-secret").value,
-    redirect_uri: document.getElementById("wizard-redirect-uri").value.trim()
-  };
+  const payload = wizardCredentialPayload();
 
   const seq = wizardSeq;
+  let sessionExpired = false;
+  // A new validation unbinds any earlier snapshot until it
+  // succeeds, and the inputs lock while it runs (round 22), so
+  // the payload checked is the payload still in the form when
+  // Save is enabled.
+  wizardValidatedPayload = null;
   btn.disabled = true;
   btn.textContent = "Validating...";
   saveBtn.disabled = true;
+  setWizardCredentialInputsDisabled(true);
   results.replaceChildren(createArchiveState("Checking credentials with Google"));
 
   try {
     const res = await fetchWithStepUp(AUTH_URL + "/api/admin/oauth/validate", { method: "POST" }, payload);
     if (seq !== wizardSeq) return;
     if (res.status === 401) {
+      sessionExpired = true;
       clearExpiredSession();
       throw new Error("Your admin session expired. Sign in again.");
     }
     const data = await res.json().catch(() => ({}));
+    if (seq !== wizardSeq) return; // closed/reopened during the parse
     if (!res.ok) throw new Error(data.detail || "Validation failed.");
 
     results.replaceChildren();
     (data.checks || []).forEach((check) => {
       results.appendChild(createWizardResultRow(check.ok, check.message));
     });
+    // Bind Save to exactly what was validated (round 22).
+    wizardValidatedPayload = data.valid ? { ...payload } : null;
     saveBtn.disabled = !data.valid;
     goWizardStep(3);
     if (!data.valid) {
       toast("Credential validation failed. Review the checks above.", "error");
     }
   } catch (err) {
+    // A stale completion (wizard closed/reopened, or signed out
+    // under it) must not write results into, or disable Save on,
+    // the newer generation; the expiry this attempt itself
+    // detected still reports (round 22).
+    if (seq !== wizardSeq && !sessionExpired) return;
+    wizardValidatedPayload = null;
     results.replaceChildren();
     results.appendChild(createWizardResultRow(false, err.message || "Validation failed."));
     saveBtn.disabled = true;
   } finally {
-    btn.disabled = false;
-    btn.textContent = "Validate credentials";
+    // Only the operation that still owns the token unlocks
+    // navigation/controls (round 23): owning it implies this
+    // generation is still current, since close/reopen revokes
+    // the token — so a stale finally cannot unlock a newer
+    // operation or re-enable Save/inputs on a reopened wizard
+    // (round 22). The expiry this attempt itself detected
+    // still restores the closed wizard's controls.
+    const ownsOperation = releaseWizardOperation(operationToken);
+    if (ownsOperation || sessionExpired) {
+      btn.disabled = false;
+      btn.textContent = "Validate credentials";
+      setWizardCredentialInputsDisabled(false);
+    }
   }
 }
 
 async function saveWizardCredentials() {
+  // One wizard operation at a time (round 23), claimed before
+  // the snapshot compare: a save attempted while validation
+  // runs must not toast, step back, or disable Save underneath
+  // it, and claiming locks Back/step navigation so validation
+  // cannot be started over this save either.
+  const operationToken = claimWizardOperation();
+  if (!operationToken) return;
   const btn = document.getElementById("wizard-save-btn");
-  const payload = {
-    client_id: document.getElementById("wizard-client-id").value.trim(),
-    client_secret: document.getElementById("wizard-client-secret").value,
-    redirect_uri: document.getElementById("wizard-redirect-uri").value.trim()
-  };
+  const validateBtn = document.getElementById("wizard-validate-btn");
+  const payload = wizardCredentialPayload();
+  // Save only the credentials validation approved (round 22):
+  // anything edited since — during validation, after it, or
+  // after a previous save cleared the secret — must be
+  // revalidated, however Save came to be enabled.
+  if (!wizardPayloadMatches(payload, wizardValidatedPayload)) {
+    releaseWizardOperation(operationToken);
+    wizardValidatedPayload = null;
+    btn.disabled = true;
+    toast("Credentials changed since validation. Validate them again before saving.", "error");
+    goWizardStep(2);
+    return;
+  }
 
   const seq = wizardSeq;
+  let sessionExpired = false;
   btn.disabled = true;
   btn.textContent = "Saving...";
+  validateBtn.disabled = true;
+  setWizardCredentialInputsDisabled(true);
   try {
     const res = await fetchWithStepUp(AUTH_URL + "/api/admin/oauth/credentials", { method: "POST" }, payload);
     if (seq !== wizardSeq) return;
     if (res.status === 401) {
+      sessionExpired = true;
       clearExpiredSession();
       throw new Error("Your admin session expired. Sign in again.");
     }
     const data = await res.json().catch(() => ({}));
+    if (seq !== wizardSeq) return; // closed/reopened during the parse
     if (!res.ok) throw new Error(data.detail || "Failed to save credentials.");
+    wizardValidatedPayload = null;
     clearFieldValue("wizard-client-secret");
     toast("Google OAuth credentials saved.");
     goWizardStep(4);
   } catch (err) {
-    toast(err.message || "Failed to save credentials.", "error");
+    // No toast into a closed/reopened wizard or a newer session;
+    // the expiry this save itself detected still reports. The
+    // snapshot survives a failed save so it can be retried as-is.
+    if (seq === wizardSeq || sessionExpired) {
+      toast(err.message || "Failed to save credentials.", "error");
+    }
   } finally {
-    btn.disabled = false;
-    btn.textContent = "Save credentials";
+    // Guarded like validate (rounds 22-23): only the operation
+    // that still owns the token unlocks navigation/controls, so
+    // a stale save cannot re-enable Save (or the inputs) on a
+    // reopened wizard or unlock a newer validation. Save
+    // re-enables only while the validated snapshot still
+    // matches, so a successful save (snapshot cleared, secret
+    // wiped) cannot be replayed, while a failed save keeps its
+    // snapshot and can be retried as-is.
+    const ownsOperation = releaseWizardOperation(operationToken);
+    if (ownsOperation || sessionExpired) {
+      btn.disabled = !wizardPayloadMatches(wizardCredentialPayload(), wizardValidatedPayload);
+      btn.textContent = "Save credentials";
+      validateBtn.disabled = false;
+      validateBtn.textContent = "Validate credentials";
+      setWizardCredentialInputsDisabled(false);
+    }
   }
 }
 
@@ -1804,35 +3253,46 @@ function fallbackCopyText(value, done) {
 }
 
 async function removeStorageAccount(email, button) {
+  // Epoch captured before the confirm (round 22): signing out
+  // (or expiry/revocation) under the confirm or the request must
+  // not let the removal run under, toast into, or clear a newer
+  // session — a stale 401 included.
+  const epoch = authEpoch;
   const ok = await showConfirmDialog({
     title: "Remove Drive Account",
     message: "Remove '" + email + "' from this storage pool? The Google account and its Drive files will not be deleted.",
     okText: "Remove Account",
     danger: true
   });
-  if (!ok) return;
+  if (!ok || !authEpochCurrent(epoch)) return;
 
   if (button) {
     button.disabled = true;
     button.textContent = "Removing...";
   }
 
+  let sessionExpired = false;
   try {
     const res = await fetchWithStepUp(
       AUTH_URL + "/api/storage/accounts/" + encodeURIComponent(email), { method: "DELETE" });
     const data = await res.json().catch(() => ({}));
+    if (!authEpochCurrent(epoch)) return;
     if (res.status === 401) {
+      sessionExpired = true;
       clearExpiredSession();
       throw new Error("Session expired. Please sign in again.");
     }
     if (!res.ok) throw new Error(data.detail || "Failed to remove account.");
+    archiveFolderCache.clear(); // pool composition changed under the cache
     toast("Account removed from the storage pool.");
     loadStoragePoolQuota();
   } catch (err) {
-    toast(err.message || "Failed to remove account.", "error");
-    if (button) {
-      button.disabled = false;
-      button.textContent = "Remove";
+    if (authEpochCurrent(epoch) || sessionExpired) {
+      toast(err.message || "Failed to remove account.", "error");
+      if (button) {
+        button.disabled = false;
+        button.textContent = "Remove";
+      }
     }
   }
 }
@@ -2106,12 +3566,32 @@ async function previewFile(file) {
     } else if (mime === "application/pdf") {
       el = document.createElement("iframe");
       el.title = file.name;
+      // Escape inside the frame never reaches the parent document's
+      // modal handler. When the frame document is accessible
+      // (same-origin, non-viewer), forward Escape to closePreview.
+      // A cross-origin frame or the browser's PDF viewer exposes no
+      // document: that limitation stands (see the sentinel comment
+      // in bindGlassModalChrome) — Tab exits the frame to Close,
+      // where Escape works, and the Close button always works.
+      el.addEventListener("load", () => {
+        try {
+          el.contentDocument?.addEventListener("keydown", (e) => {
+            if (e.key === "Escape" && activeGlassModalId === "preview-modal" && !e.isComposing) closePreview();
+          });
+        } catch (error) { /* cross-origin frame: no access */ }
+      });
       el.src = url;
     } else {
       const textRes = await apiFetch(url);
       if (seq !== previewSeq) return;
       if (!textRes.ok) throw new Error("Failed to load preview.");
       el = document.createElement("pre");
+      // Keyboard-scrollable (round 18): the pre overflows
+      // (overflow:auto) but was not focusable, so keyboard users
+      // could not scroll it. tabindex=0 puts it in the modal Tab
+      // cycle (visibleFocusableElements) before Close.
+      el.tabIndex = 0;
+      el.setAttribute("aria-label", file.name);
       el.textContent = (await textRes.text()).slice(0, 200000);
     }
     if (seq !== previewSeq) return;
@@ -2144,25 +3624,85 @@ document.querySelector('[data-close-modal="preview-modal"]')
 
 // ---- Security settings: session revocation, TOTP, backup ----
 
+// In-flight guard for the security actions. None of them disabled
+// their button while running, so a double-click — or clicking a
+// second action while the first waited on its confirm/step-up
+// prompt — fired overlapping requests: two TOTP setups racing to
+// overwrite pendingTOTPSecret, an export downloading while an
+// import replaced the config, a second revoke/import confirmation
+// stacked over the first. runSecurityAction admits one action at a
+// time and disables ALL six buttons for its whole run (the
+// confirm/RESTORE prompt and any step-up retry included, since the
+// handler awaits them), then re-enables them in finally, so early
+// validation returns, cancels and errors cannot leave the panel
+// stuck disabled. None of the six is disabled for any other
+// reason, so unconditional re-enable is safe; success paths that
+// sign out (revoke, import) or hide their area (TOTP enable)
+// re-enable into a hidden/signed-out UI, ready for the next
+// sign-in or setup.
+//
+// Round 17: the run also disables Save settings / Cancel / Logout /
+// wizard launch and refuses to start during a settings save, so the
+// admin cannot save over, close Settings under, or sign out under a
+// running action (closeSettingsModal/handleLogout/handleSaveSettings
+// refuse too, for Escape/backdrop/implicit-submit paths a disabled
+// button cannot block). Sign-out from elsewhere (expiry, another
+// tab) is still possible, so each handler also re-checks its
+// captured authEpoch after every await and drops its completion —
+// no TOTP secret repopulated and no backup downloaded into a
+// signed-out panel.
+const SECURITY_ACTION_BUTTON_IDS = [
+  "revoke-sessions-btn", "totp-setup-btn", "totp-enable-btn",
+  "totp-disable-btn", "backup-export-btn", "backup-import-btn"
+];
+const SECURITY_ACTION_BLOCKED_BUTTON_IDS = [
+  "settings-submit-btn", "settings-cancel-btn", "auth-btn", "launch-wizard-btn"
+];
+
+async function runSecurityAction(action) {
+  if (securityActionInFlight) return;
+  if (settingsSaveInFlight) {
+    toast("Wait for settings to finish saving before running a security action.", "info");
+    return;
+  }
+  securityActionInFlight = true;
+  const buttons = SECURITY_ACTION_BUTTON_IDS
+    .concat(SECURITY_ACTION_BLOCKED_BUTTON_IDS)
+    .map((id) => document.getElementById(id))
+    .filter(Boolean);
+  buttons.forEach((btn) => { btn.disabled = true; });
+  try {
+    await action();
+  } finally {
+    securityActionInFlight = false;
+    buttons.forEach((btn) => { btn.disabled = false; });
+  }
+}
+
 async function handleRevokeSessions() {
+  const epoch = authEpoch;
   const ok = await showConfirmDialog({
     title: "Sign out everywhere",
     message: "Revoke every admin session, including this one? You will need to sign in again.",
     okText: "Sign out everywhere",
     danger: true
   });
-  if (!ok) return;
+  if (!ok || !authEpochCurrent(epoch)) return;
   try {
     const res = await fetchWithStepUp(AUTH_URL + "/api/auth/revoke-sessions", { method: "POST" }, {});
+    if (!authEpochCurrent(epoch)) return;
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
+      if (!authEpochCurrent(epoch)) return;
       throw new Error(data.detail || "Failed to revoke sessions.");
     }
     resetAuthedUi();
     toast("All sessions revoked. Sign in again.");
     loadDirectory(null);
   } catch (err) {
-    toast(err.message || "Failed to revoke sessions.", "error");
+    if (authEpochCurrent(epoch)) {
+      toast(err.message || "Failed to revoke sessions.", "error");
+    }
   }
 }
 
@@ -2179,9 +3719,13 @@ function renderTOTPSettings(enabled) {
 }
 
 async function handleTOTPSetup() {
+  const epoch = authEpoch;
   try {
     const res = await fetchWithStepUp(AUTH_URL + "/api/admin/totp/setup", { method: "POST" }, {});
     const data = await res.json().catch(() => ({}));
+    // Signed out while setup was in flight: never repopulate the
+    // pending secret or its DOM text into the signed-out panel.
+    if (!authEpochCurrent(epoch)) return;
     if (!res.ok) throw new Error(data.detail || "Failed to start two-factor setup.");
     pendingTOTPSecret = data.secret;
     document.getElementById("totp-secret-value").textContent = data.secret;
@@ -2189,11 +3733,14 @@ async function handleTOTPSetup() {
     document.getElementById("totp-setup-area")?.classList.remove("hidden");
     document.getElementById("totp-enable-code")?.focus();
   } catch (err) {
-    toast(err.message || "Failed to start two-factor setup.", "error");
+    if (authEpochCurrent(epoch)) {
+      toast(err.message || "Failed to start two-factor setup.", "error");
+    }
   }
 }
 
 async function handleTOTPEnable() {
+  const epoch = authEpoch;
   const code = document.getElementById("totp-enable-code")?.value.trim() || "";
   if (!pendingTOTPSecret) {
     toast("Start the setup first to get a secret.", "error");
@@ -2201,45 +3748,67 @@ async function handleTOTPEnable() {
   }
   try {
     const res = await fetchWithStepUp(AUTH_URL + "/api/admin/totp/enable",
-      { method: "POST" }, { secret: pendingTOTPSecret, code });
+      { method: "POST" }, { secret: pendingTOTPSecret, code },
+      { requirement: { password: true, totp: false } });
     const data = await res.json().catch(() => ({}));
+    if (!authEpochCurrent(epoch)) return;
     if (!res.ok) throw new Error(data.detail || "Failed to enable two-factor authentication.");
     clearTOTPSecretDom();
+    totpEnabledKnown = true;
     renderTOTPSettings(true);
     toast("Two-factor authentication enabled.");
   } catch (err) {
-    toast(err.message || "Failed to enable two-factor authentication.", "error");
+    if (authEpochCurrent(epoch)) {
+      toast(err.message || "Failed to enable two-factor authentication.", "error");
+    }
   }
 }
 
 async function handleTOTPDisable() {
-  const proof = document.getElementById("totp-disable-proof")?.value || "";
-  if (!proof) {
-    toast("Enter the admin password or a valid authenticator code.", "error");
+  const epoch = authEpoch;
+  // Both factor fields are offered up front; fill whichever the server
+  // requires (both, when it demands both). If the proof is missing or
+  // wrong, fetchWithStepUp re-prompts in the step-up dialog.
+  const password = document.getElementById("totp-disable-password")?.value || "";
+  const code = document.getElementById("totp-disable-code")?.value.trim() || "";
+  if (!password && !code) {
+    toast("Enter the admin password and/or a valid authenticator code.", "error");
     return;
   }
-  // A 6-digit numeric proof is treated as a code, anything else as password.
-  const payload = /^\d{6}$/.test(proof.trim()) ? { code: proof.trim() } : { password: proof };
+  const payload = {};
+  if (password) payload.step_up_password = password;
+  if (code) payload.step_up_totp = code;
   try {
     const res = await fetchWithStepUp(AUTH_URL + "/api/admin/totp/disable", { method: "POST" }, payload);
     const data = await res.json().catch(() => ({}));
+    if (!authEpochCurrent(epoch)) return;
     if (!res.ok) throw new Error(data.detail || "Failed to disable two-factor authentication.");
-    clearFieldValue("totp-disable-proof");
+    clearFieldValue("totp-disable-password");
+    clearFieldValue("totp-disable-code");
+    totpEnabledKnown = false;
     renderTOTPSettings(false);
     toast("Two-factor authentication disabled.");
   } catch (err) {
-    toast(err.message || "Failed to disable two-factor authentication.", "error");
+    if (authEpochCurrent(epoch)) {
+      toast(err.message || "Failed to disable two-factor authentication.", "error");
+    }
   }
 }
 
 async function handleBackupExport() {
+  const epoch = authEpoch;
   try {
     const res = await fetchWithStepUp(AUTH_URL + "/api/admin/backup", {});
+    if (!authEpochCurrent(epoch)) return;
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
+      if (!authEpochCurrent(epoch)) return;
       throw new Error(data.detail || "Failed to export backup.");
     }
     const blob = await res.blob();
+    // Signed out while the backup streamed in: drop it instead of
+    // downloading the secret-bearing file into a signed-out panel.
+    if (!authEpochCurrent(epoch)) return;
     const disposition = res.headers.get("Content-Disposition") || "";
     const match = disposition.match(/filename="([^"]+)"/);
     const link = document.createElement("a");
@@ -2251,11 +3820,14 @@ async function handleBackupExport() {
     setTimeout(() => URL.revokeObjectURL(link.href), 5000);
     toast("Backup downloaded. Store it like a password.");
   } catch (err) {
-    toast(err.message || "Failed to export backup.", "error");
+    if (authEpochCurrent(epoch)) {
+      toast(err.message || "Failed to export backup.", "error");
+    }
   }
 }
 
 async function handleBackupImport() {
+  const epoch = authEpoch;
   const input = document.getElementById("backup-import-file");
   const file = input?.files?.[0];
   if (!file) {
@@ -2269,22 +3841,57 @@ async function handleBackupImport() {
     return;
   }
   try {
-    const text = await file.text();
-    let parsed = null;
-    try { parsed = JSON.parse(text); } catch (error) { /* backend reports it */ }
-    const res = (parsed && typeof parsed === "object")
-      ? await fetchWithStepUp(AUTH_URL + "/api/admin/backup", { method: "POST" }, parsed)
-      : await fetchWithStepUp(AUTH_URL + "/api/admin/backup", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: text
-        });
+    // Send the file's raw bytes untouched, with step-up proof in
+    // headers (no jsonBody, so fetchWithStepUp never merges proof
+    // into the backup object). Parsing and re-stringifying here
+    // would collapse duplicate keys, and reading the file as text
+    // would repair invalid UTF-8 to U+FFFD, before the server's
+    // raw-key check could see them — silently dropping or
+    // renaming an entry the check exists to refuse. The File/Blob body is reusable,
+    // so a step-up retry resends the exact same bytes, and any
+    // server refusal (raw-key, validation, step-up) surfaces via
+    // data.detail below.
+    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/backup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: file
+    });
     const data = await res.json().catch(() => ({}));
+    // Signed out while the import ran: the panel is already reset;
+    // do not reset again or toast the result/warnings into it.
+    if (!authEpochCurrent(epoch)) return;
     if (!res.ok) throw new Error(data.detail || "Failed to import backup.");
     resetAuthedUi();
     toast(data.message || "Backup restored. Sign in again.");
+    // The import response carries warnings the admin must not miss
+    // (env-locked settings keeping their environment values, an
+    // older backup keeping existing service accounts, a rotated
+    // session key, warnings recorded in the backup itself). Show
+    // every one — as a toast list via textContent, so
+    // backup-supplied strings stay inert — instead of dropping them
+    // behind the success toast. The toast body scrolls, so a long
+    // list (a backup may carry up to 32 warnings) cannot overflow
+    // the viewport unreadably; and when the warnings are long
+    // (more than one, or over 240 characters total) the toast
+    // persists until dismissed instead of vanishing after 15s
+    // mid-read. A single short warning still auto-dismisses, and
+    // hovering/focusing it pauses that countdown.
+    const importWarnings = Array.isArray(data.warnings)
+      ? data.warnings.filter((w) => typeof w === "string" && w.trim() !== "")
+      : [];
+    if (importWarnings.length) {
+      const warningChars = importWarnings.reduce((n, w) => n + w.length, 0);
+      const longWarnings = importWarnings.length > 1 || warningChars > 240;
+      toast(importWarnings.length === 1
+        ? "Backup import warning"
+        : "Backup import warnings (" + importWarnings.length + ")",
+        "info", longWarnings ? 0 : 15000,
+        { items: importWarnings, persist: longWarnings });
+    }
     loadDirectory(null);
   } catch (err) {
-    toast(err.message || "Failed to import backup.", "error");
+    if (authEpochCurrent(epoch)) {
+      toast(err.message || "Failed to import backup.", "error");
+    }
   }
 }

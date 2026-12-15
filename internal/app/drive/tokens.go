@@ -2,6 +2,7 @@ package drive
 
 import (
 	"bytes"
+	"context"
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/hex"
@@ -9,8 +10,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
+
+	"xarchive/internal/app/config"
 )
 
 // ReadTokens parses oauth_tokens.json and decrypts every stored secret (empty
@@ -61,7 +67,7 @@ func (p *Pool) readTokensLocked() (map[string]TokenRecord, error) {
 	for email, rec := range out {
 		dec, derr := decryptRecord(aead, rec)
 		if derr != nil {
-			logErr("Skipping account "+email+" (token cannot be decrypted):", derr)
+			logErr("Skipping account "+safeKeyForLog(email)+" (token cannot be decrypted):", derr)
 			delete(out, email)
 			continue
 		}
@@ -74,6 +80,8 @@ func (p *Pool) readTokensLocked() (map[string]TokenRecord, error) {
 // (backup export/import), so the snapshot cannot tear against a
 // concurrent mutation. A missing store reports os.IsNotExist.
 func (p *Pool) SnapshotTokensRaw() ([]byte, error) {
+	unlock := p.cfg.LockTokens()
+	defer unlock()
 	p.tokenMu.Lock()
 	defer p.tokenMu.Unlock()
 	return os.ReadFile(p.tokensPath())
@@ -82,6 +90,8 @@ func (p *Pool) SnapshotTokensRaw() ([]byte, error) {
 // RemoveTokensFile deletes the token store under tokenMu (backup
 // rollback to a previously-absent store).
 func (p *Pool) RemoveTokensFile() error {
+	unlock := p.cfg.LockTokens()
+	defer unlock()
 	p.tokenMu.Lock()
 	defer p.tokenMu.Unlock()
 	err := os.Remove(p.tokensPath())
@@ -91,20 +101,117 @@ func (p *Pool) RemoveTokensFile() error {
 	return err
 }
 
+// NormalizeAccountEmail is the one account-email canonicalizer:
+// surrounding whitespace trimmed, then lowercased. Token-store keys,
+// service-account emails, primary_download_account and every mutator
+// comparison (delete, reconnect cleanup, RemoveAccount, rotation
+// CAS) go through it, so a legacy/hand-edited store holding the same
+// account under case/whitespace variants is one account everywhere —
+// not just at pool load. EqualFold alone is not enough: it does not
+// trim, so a " a@example.com " key survived deletion while Load kept
+// pooling it as a@example.com.
+func NormalizeAccountEmail(email string) string {
+	return strings.ToLower(config.TrimIdentifier(email))
+}
+
+// accountEmailRe is the account-email shape the panel can address:
+// one @, no whitespace and no U+FEFF anywhere (Go's \s does not
+// cover U+FEFF, which the panel's JS trim strips only at the
+// edges — an internal one can never be typed back).
+var accountEmailRe = regexp.MustCompile(`^[^\s@\x{FEFF}]+@[^\s@\x{FEFF}]+$`)
+
+// ValidAccountEmail reports whether a NORMALIZED account email
+// (NormalizeAccountEmail output) is one the panel can address and
+// remove: the exact validity DeleteAccount and backup token
+// export/import enforce, length cap included. Pool load uses it
+// to skip hand-edited token-store keys that normalize to
+// something unusable ("a\uFEFF@x.com", "a b@x.com",
+// "not-an-email") instead of pooling a live account the panel
+// shows but can never delete (400) and backup export refuses.
+func ValidAccountEmail(email string) bool {
+	return email != "" && len(email) <= 320 && accountEmailRe.MatchString(email)
+}
+
+// tokenKeyTier ranks a raw store key against its normalized email
+// for deterministic variant preference: exact canonical key first,
+// then keys differing only in surrounding whitespace, then only in
+// case, then any other variant (lexicographic by raw key within a
+// tier). Shared by pool load and MutateTokens normalization so both
+// pick the same surviving record.
+func tokenKeyTier(email, raw string) int {
+	switch {
+	case raw == email:
+		return 0
+	case config.TrimIdentifier(raw) == email:
+		return 1
+	case strings.ToLower(raw) == email:
+		return 2
+	default:
+		return 3
+	}
+}
+
 // MutateTokens implements mutateOAuthTokens(): serialized read-modify-
 // write with atomic 0600 temp-file rename. A store that cannot be read
 // (other than simply absent) or parsed fails the mutation — it is never
 // overwritten with just the mutated subset.
+//
+// The mutator sees the store as stored (every case/whitespace variant
+// key, plaintext secrets), so a delete can capture and revoke every
+// variant grant atomically. Before writing, the result is normalized
+// centrally (see normalizeTokenStore): keys trimmed+lowercased,
+// variants of one account deduped deterministically, blank keys
+// dropped, unusable (non-email) keys preserved verbatim — so no
+// mutator can leave a variant behind for Load to resurrect,
+// whichever spelling it touched, and none silently destroys a
+// credential whose key the panel cannot address.
 func (p *Pool) MutateTokens(mutator func(map[string]TokenRecord) error) error {
+	return p.mutateTokensEx(func(data map[string]TokenRecord, _ map[string]bool) error {
+		return mutator(data)
+	})
+}
+
+// mutateTokensEx is MutateTokens with the set of raw keys whose
+// record could not be decrypted also handed to the mutator (rotation
+// CAS must judge the same record Load pooled, which skips
+// undecryptable variants). The set is a copy; mutating it has no
+// effect on the write.
+func (p *Pool) mutateTokensEx(mutator func(map[string]TokenRecord, map[string]bool) error) error {
+	// Shared lock with backup export/import: a connect/delete/refresh
+	// mutation must never interleave with a backup snapshot/replace.
+	unlock := p.cfg.LockTokens()
+	defer unlock()
 	p.tokenMu.Lock()
 	defer p.tokenMu.Unlock()
-	return p.mutateTokensLocked(mutator)
+	return p.mutateTokensLockedEx(mutator)
 }
 
 // EnsureTokensEncrypted rewrites oauth_tokens.json with every secret sealed.
 // It is a no-op once the store is fully encrypted, so calling it on every pool
 // load migrates a legacy plaintext store on the first start after the upgrade.
 func (p *Pool) EnsureTokensEncrypted() error {
+	return p.ensureTokensEncrypted(context.Background())
+}
+
+// ensureTokensEncrypted is EnsureTokensEncrypted with the caller's
+// context: backup import/export already hold the shared token lock
+// and mark the context (config.WithTokenLockHeld) so the migration
+// step of pool.Load does not deadlock against itself; every other
+// caller takes the lock so plaintext sealing cannot race a backup
+// replacement (and seal old tokens under an imported key).
+func (p *Pool) ensureTokensEncrypted(ctx context.Context) error {
+	if !config.TokenLockHeld(ctx) {
+		// Try-lock only: pool.Load holds loadMu here, and a backup
+		// import holds the token lock while waiting for loadMu —
+		// blocking would deadlock. Skipping is safe: the migration
+		// is opportunistic and the next load retries it, while the
+		// backup replacement proceeds unsealed-by-us.
+		unlock, ok := p.cfg.TryLockTokens()
+		if !ok {
+			return nil
+		}
+		defer unlock()
+	}
 	p.tokenMu.Lock()
 	defer p.tokenMu.Unlock()
 	path := p.tokensPath()
@@ -142,6 +249,12 @@ func tokensFullyEncrypted(tokens map[string]TokenRecord) bool {
 }
 
 func (p *Pool) mutateTokensLocked(mutator func(map[string]TokenRecord) error) error {
+	return p.mutateTokensLockedEx(func(data map[string]TokenRecord, _ map[string]bool) error {
+		return mutator(data)
+	})
+}
+
+func (p *Pool) mutateTokensLockedEx(mutator func(map[string]TokenRecord, map[string]bool) error) error {
 	path := p.tokensPath()
 	tokens := map[string]TokenRecord{}
 	data, err := os.ReadFile(path)
@@ -173,27 +286,39 @@ func (p *Pool) mutateTokensLocked(mutator func(map[string]TokenRecord) error) er
 	for email, rec := range tokens {
 		dec, derr := decryptRecord(aead, rec)
 		if derr != nil {
-			logErr("Skipping account "+email+" (token cannot be decrypted):", derr)
+			logErr("Skipping account "+safeKeyForLog(email)+" (token cannot be decrypted):", derr)
 			undecryptable[email] = true
 			continue
 		}
 		tokens[email] = dec
 	}
-	if err := mutator(tokens); err != nil {
+	// Snapshot for normalizeTokenStore's changed-record preference:
+	// a record the mutator added or rewrote (e.g. a reconnect under
+	// a variant spelling) must win over an untouched variant.
+	before := make(map[string]TokenRecord, len(tokens))
+	for email, rec := range tokens {
+		before[email] = cloneTokenRecord(rec)
+	}
+	undecryptableCopy := make(map[string]bool, len(undecryptable))
+	for email := range undecryptable {
+		undecryptableCopy[email] = true
+	}
+	if err := mutator(tokens, undecryptableCopy); err != nil {
 		return err
 	}
+	tokens, undecryptable = normalizeTokenStore(tokens, before, undecryptable)
 	for email, rec := range tokens {
 		if undecryptable[email] {
 			sealed, serr := sealPlaintextFields(aead, rec)
 			if serr != nil {
-				return fmt.Errorf("gagal mengenkripsi token %s: %w", email, serr)
+				return fmt.Errorf("gagal mengenkripsi token %s: %w", safeKeyForLog(email), serr)
 			}
 			tokens[email] = sealed
 			continue
 		}
 		enc, eerr := encryptRecord(aead, rec)
 		if eerr != nil {
-			return fmt.Errorf("gagal mengenkripsi token %s: %w", email, eerr)
+			return fmt.Errorf("gagal mengenkripsi token %s: %w", safeKeyForLog(email), eerr)
 		}
 		tokens[email] = enc
 	}
@@ -203,6 +328,122 @@ func (p *Pool) mutateTokensLocked(mutator func(map[string]TokenRecord) error) er
 	}
 	out = append(out, '\n')
 	return writeFileAtomicSync(path, out)
+}
+
+// cloneTokenRecord copies a record deeply enough for the
+// before/after comparison in normalizeTokenStore (slices and the
+// Extra map are copied; the raw Extra bytes are shared, as mutators
+// replace entries rather than editing bytes in place).
+func cloneTokenRecord(rec TokenRecord) TokenRecord {
+	out := rec
+	if rec.Scopes != nil {
+		out.Scopes = append([]string(nil), rec.Scopes...)
+	}
+	if rec.Extra != nil {
+		out.Extra = make(map[string]json.RawMessage, len(rec.Extra))
+		for k, v := range rec.Extra {
+			out.Extra[k] = v
+		}
+	}
+	return out
+}
+
+// normalizeTokenStore canonicalizes a mutated token store before it
+// is written: every key is trimmed+lowercased, keys that normalize
+// to empty are dropped (Load ignores them too), and case/whitespace
+// variants of one account collapse to a single record under the
+// canonical key. A group whose normalized key is not a valid
+// account email (ValidAccountEmail — a hand-edited key Load skips
+// loudly and the panel cannot address) is preserved exactly as
+// stored, every variant under its raw key: a mutation must never
+// silently destroy or collapse a credential record just because
+// its key is unusable. The operator fixes or removes the key in
+// oauth_tokens.json by hand (backup export refuses it, naming the
+// problem, until then). Preference within a variant group mirrors Load:
+// decryptable records first (Load skips undecryptable ones, so the
+// pooled grant is the one that must survive), then a record the
+// mutator added/rewrote over untouched variants, then tokenKeyTier,
+// then raw key — fully deterministic regardless of map order.
+//
+// Undecryptable handling is preserved: a group with no decryptable
+// record keeps every variant under its raw key, untouched except
+// plaintext-field sealing at write time, so a grant encrypted under
+// a since-rotated key is never dropped or double-encrypted by an
+// unrelated mutation. In a group with a decryptable record, a
+// non-canonical undecryptable variant is likewise kept under its
+// raw key (targeted mutators — delete, reconnect, RemoveAccount,
+// rotation — remove every variant explicitly, so keeping it here
+// cannot resurrect a removed account); only an undecryptable record
+// sitting on the canonical key itself yields that slot to the
+// decryptable record Load actually pools. The returned
+// undecryptable set is keyed by the keys of the returned map.
+func normalizeTokenStore(tokens, before map[string]TokenRecord, undecryptable map[string]bool) (map[string]TokenRecord, map[string]bool) {
+	type candidate struct {
+		raw           string
+		rec           TokenRecord
+		undecryptable bool
+		changed       bool
+	}
+	groups := map[string][]candidate{}
+	for raw, rec := range tokens {
+		email := NormalizeAccountEmail(raw)
+		if email == "" {
+			continue
+		}
+		prev, existed := before[raw]
+		groups[email] = append(groups[email], candidate{
+			raw:           raw,
+			rec:           rec,
+			undecryptable: undecryptable[raw],
+			changed:       !existed || !reflect.DeepEqual(prev, rec),
+		})
+	}
+	out := make(map[string]TokenRecord, len(tokens))
+	outUndecryptable := map[string]bool{}
+	for email, cands := range groups {
+		if !ValidAccountEmail(email) {
+			// Unusable key: preserve every variant verbatim
+			// under its raw key (see above) — never collapse
+			// two spellings into one surviving record.
+			for _, c := range cands {
+				out[c.raw] = c.rec
+				if c.undecryptable {
+					outUndecryptable[c.raw] = true
+				}
+			}
+			continue
+		}
+		sort.Slice(cands, func(i, j int) bool {
+			a, b := cands[i], cands[j]
+			if a.undecryptable != b.undecryptable {
+				return !a.undecryptable // decryptable first
+			}
+			if a.changed != b.changed {
+				return a.changed // mutator's record first
+			}
+			if ta, tb := tokenKeyTier(email, a.raw), tokenKeyTier(email, b.raw); ta != tb {
+				return ta < tb
+			}
+			return a.raw < b.raw
+		})
+		if cands[0].undecryptable {
+			// No decryptable record in the group: preserve every
+			// variant exactly as stored.
+			for _, c := range cands {
+				out[c.raw] = c.rec
+				outUndecryptable[c.raw] = true
+			}
+			continue
+		}
+		out[email] = cands[0].rec
+		for _, c := range cands[1:] {
+			if c.undecryptable && c.raw != email {
+				out[c.raw] = c.rec
+				outUndecryptable[c.raw] = true
+			}
+		}
+	}
+	return out, outUndecryptable
 }
 
 // sealPlaintextFields encrypts only the secret fields that are not
@@ -305,6 +546,8 @@ func randHex(n int) string {
 // a plaintext refresh token either; corrupt JSON is rejected instead of
 // installed.
 func (p *Pool) ReplaceTokensRaw(data []byte) error {
+	unlock := p.cfg.LockTokens()
+	defer unlock()
 	p.tokenMu.Lock()
 	defer p.tokenMu.Unlock()
 	tokens := map[string]TokenRecord{}
@@ -323,7 +566,7 @@ func (p *Pool) ReplaceTokensRaw(data []byte) error {
 		for email, rec := range tokens {
 			sealed, serr := sealPlaintextFields(aead, rec)
 			if serr != nil {
-				return fmt.Errorf("gagal mengenkripsi token %s: %w", email, serr)
+				return fmt.Errorf("gagal mengenkripsi token %s: %w", safeKeyForLog(email), serr)
 			}
 			tokens[email] = sealed
 		}

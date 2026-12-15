@@ -25,7 +25,7 @@ func (p *Pool) Emails() []string {
 	return out
 }
 
-// OAuthEmailSet returns which pool emails are OAuth2 (removable) accounts.
+// OAuthEmailSet returns which pool emails are OAuth2 accounts.
 func (p *Pool) OAuthEmailSet() map[string]bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -38,18 +38,73 @@ func (p *Pool) OAuthEmailSet() map[string]bool {
 
 // ClientByEmail returns one pooled client.
 func (p *Pool) ClientByEmail(email string) *gdrive.Service {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.clients[email]
+	svc, _ := p.ClientByEmailStamped(email)
+	return svc
 }
 
-// getPrimary returns the client for PRIMARY_DOWNLOAD_ACCOUNT or the first
-// pooled client (mirrors getPrimaryClient()); error when the pool is empty.
-func (p *Pool) getPrimary() (*gdrive.Service, error) {
+// RemovableEmailSet returns which pool emails the panel may remove:
+// every pooled account. DeleteAccount removes OAuth grants,
+// service-account files, or both, so a service-account-only account
+// is removable exactly like an OAuth one (it used to get no Remove
+// button because only OAuth accounts were flagged removable).
+func (p *Pool) RemovableEmailSet() map[string]bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	out := make(map[string]bool, len(p.emails))
+	for _, email := range p.emails {
+		out[email] = true
+	}
+	return out
+}
+
+// ClientByEmailStamped returns one pooled client together with the
+// HealthStamp captured at acquisition, for attributing any Drive
+// error from this client to the grant that actually made the call
+// (see HealthStamp). Client and stamp are captured in ONE critical
+// section: mu.RLock is held across both, and every client swap
+// (Load/SetClient) and health clear (ClearHealth/ClearAllHealth)
+// takes mu.Lock, so neither can land between selection and stamp
+// capture and pair an old client with a fresh grant's stamp.
+func (p *Pool) ClientByEmailStamped(email string) (*gdrive.Service, HealthStamp) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.clients[email], p.CaptureHealthStamp(email)
+}
+
+// SetClient registers (or replaces) one pooled client. Production code
+// builds the pool via Load; this seam exists so handler integration tests
+// can pool a fake Drive service without credential files on disk.
+func (p *Pool) SetClient(email string, svc *gdrive.Service) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.clients == nil {
+		p.clients = map[string]*gdrive.Service{}
+	}
+	if _, ok := p.clients[email]; !ok {
+		p.emails = append(p.emails, email)
+	}
+	p.clients[email] = svc
+}
+
+// getPrimary returns the client (and its email) for
+// PRIMARY_DOWNLOAD_ACCOUNT or the first pooled client (mirrors
+// getPrimaryClient()); error when the pool is empty. The email is
+// decided in the same critical section as the client, so the pair
+// can never straddle a pool reload — callers must not re-derive the
+// primary email at error time.
+func (p *Pool) getPrimary() (*gdrive.Service, string, error) {
+	svc, email, _, err := p.getPrimaryStamped()
+	return svc, email, err
+}
+
+// getPrimaryStamped is getPrimary plus the HealthStamp, all decided
+// in one mu.RLock critical section (see ClientByEmailStamped for why
+// the stamp must not be captured after releasing mu).
+func (p *Pool) getPrimaryStamped() (*gdrive.Service, string, HealthStamp, error) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	if len(p.clients) == 0 {
-		return nil, ErrNoAccounts
+		return nil, "", HealthStamp{}, ErrNoAccounts
 	}
 	healthy := func(email string) bool {
 		status, _ := p.AccountHealth(email)
@@ -57,24 +112,36 @@ func (p *Pool) getPrimary() (*gdrive.Service, error) {
 	}
 	if primary := p.cfg.PrimaryDownloadAccount(); primary != "" {
 		if svc, ok := p.clients[primary]; ok && healthy(primary) {
-			return svc, nil
+			return svc, primary, p.CaptureHealthStamp(primary), nil
 		}
 	}
 	// First healthy account in insertion order (service accounts first);
 	// a dead-grant account is only used when nothing else exists.
 	for _, email := range p.emails {
 		if healthy(email) {
-			return p.clients[email], nil
+			return p.clients[email], email, p.CaptureHealthStamp(email), nil
 		}
 	}
 	if len(p.emails) > 0 {
-		return p.clients[p.emails[0]], nil
+		return p.clients[p.emails[0]], p.emails[0], p.CaptureHealthStamp(p.emails[0]), nil
 	}
-	return nil, ErrNoAccounts
+	return nil, "", HealthStamp{}, ErrNoAccounts
 }
 
 // PrimaryClient is the exported wrapper.
-func (p *Pool) PrimaryClient() (*gdrive.Service, error) { return p.getPrimary() }
+func (p *Pool) PrimaryClient() (*gdrive.Service, error) {
+	svc, _, err := p.getPrimary()
+	return svc, err
+}
+
+// PrimaryClientStamped is PrimaryClient plus the HealthStamp
+// captured at acquisition (see HealthStamp): the stamp's email is
+// the account this client belongs to, decided atomically with the
+// client selection.
+func (p *Pool) PrimaryClientStamped() (*gdrive.Service, HealthStamp, error) {
+	svc, _, stamp, err := p.getPrimaryStamped()
+	return svc, stamp, err
+}
 
 // orderedEmails returns pool emails, primary account first (the ordering used
 // by findFileInPool in the original Node version).
@@ -136,7 +203,9 @@ type UploadReservation struct {
 	mu       sync.Mutex
 	bytes    int64 // bytes currently counted in pool.reserved for this upload
 	last     time.Time
-	released bool // released explicitly or swept after the idle TTL
+	released bool // swept after the idle TTL (Grow may re-reserve)
+	done     bool // explicitly Released: terminal, Grow must not resurrect
+	pins     int  // >0 while the Drive leg runs: never idle-swept
 }
 
 // NewUploadReservation registers a zero-byte reservation for email and
@@ -170,6 +239,34 @@ func (r *UploadReservation) Touch() {
 	r.mu.Unlock()
 }
 
+// Pin marks the reservation as actively in its Drive leg: the idle sweep
+// must never reclaim it there, however long Google takes between chunk
+// reads (the upload watchdog separately bounds a truly stalled leg).
+// Returns the unpin function.
+func (r *UploadReservation) Pin() func() {
+	r.mu.Lock()
+	r.pins++
+	r.last = time.Now()
+	r.mu.Unlock()
+	return func() {
+		r.mu.Lock()
+		if r.pins > 0 {
+			r.pins--
+		}
+		r.last = time.Now()
+		r.mu.Unlock()
+	}
+}
+
+// Ensure re-validates the reservation immediately before the Drive leg:
+// if it was idle-swept while staging finished / the destination was
+// re-checked, the full amount is re-reserved (or Ensure fails, and the
+// upload must not proceed overcommitted). A live reservation is extended
+// (touched) so the sweep clock restarts at the Drive leg.
+func (r *UploadReservation) Ensure(ctx context.Context) bool {
+	return r.Grow(ctx, 0)
+}
+
 // Grow reserves delta more bytes. It fails closed: a missing/expired quota
 // cache entry is re-probed via quotaFor, and if free space still cannot be
 // proven (probe error, unknown account) Grow returns false instead of
@@ -180,14 +277,30 @@ func (r *UploadReservation) Grow(ctx context.Context, delta int64) bool {
 		return false
 	}
 	r.pool.SweepExpiredReservations()
-	if err := r.pool.ensureFreshQuota(ctx, r.email); err != nil {
-		return false
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.done {
+		return false
+	}
 	need := delta
 	if r.released {
 		need += r.bytes // swept while idle: re-claim everything or nothing
+	}
+	if need > 0 {
+		// Fresh quota proof is only required to claim new bytes; a
+		// live reservation being extended (Ensure) already holds its
+		// bytes and must not fail on a transient probe error.
+		r.mu.Unlock()
+		err := r.pool.ensureFreshQuota(ctx, r.email)
+		r.mu.Lock()
+		if err != nil || r.done {
+			return false
+		}
+		// Recompute after the unlocked probe: a sweep may have landed.
+		need = delta
+		if r.released {
+			need += r.bytes
+		}
 	}
 	if need == 0 {
 		r.released = false
@@ -215,6 +328,7 @@ func (r *UploadReservation) Release() {
 	r.mu.Lock()
 	bytes, released := r.bytes, r.released
 	r.released = true
+	r.done = true
 	r.mu.Unlock()
 	reservationRegistry.Lock()
 	delete(reservationRegistry.live, r)
@@ -230,6 +344,42 @@ func (r *UploadReservation) Release() {
 	r.pool.quotaMu.Unlock()
 }
 
+// ReleaseAndAdjustQuota completes a successful upload atomically:
+// the reservation's bytes are released and the cached quota is
+// adjusted down by the uploaded bytes in the same quotaMu critical
+// section. Adjusting while the reservation still counted would
+// double-count the upload (cached Free already reduced, reserved
+// still subtracted by account selection) until the handler returned;
+// releasing first in a separate step would open a window where
+// another upload reserves against pre-upload free space. Terminal
+// like Release: idempotent, and Grow cannot resurrect it. An
+// idle-swept reservation (bytes already reclaimed) only adjusts.
+func (r *UploadReservation) ReleaseAndAdjustQuota(uploadedBytes int64) {
+	r.mu.Lock()
+	if r.done {
+		r.mu.Unlock()
+		return
+	}
+	reservedBytes, released := r.bytes, r.released
+	r.released = true
+	r.done = true
+	r.mu.Unlock()
+	reservationRegistry.Lock()
+	delete(reservationRegistry.live, r)
+	reservationRegistry.Unlock()
+	r.pool.quotaMu.Lock()
+	defer r.pool.quotaMu.Unlock()
+	if !released && reservedBytes > 0 {
+		r.pool.reserved[r.email] -= reservedBytes
+		if r.pool.reserved[r.email] <= 0 {
+			delete(r.pool.reserved, r.email)
+		}
+	}
+	if uploadedBytes > 0 {
+		r.pool.adjustQuotaAfterUploadLocked(r.email, uploadedBytes)
+	}
+}
+
 // SweepExpiredReservations reclaims reservations with no progress for
 // uploadReservationIdleTTL. Called opportunistically by the upload path;
 // there is no background goroutine to leak.
@@ -242,7 +392,7 @@ func (p *Pool) SweepExpiredReservations() {
 			continue
 		}
 		r.mu.Lock()
-		if !r.released && now.Sub(r.last) > uploadReservationIdleTTL {
+		if !r.released && r.pins == 0 && now.Sub(r.last) > uploadReservationIdleTTL {
 			expired = append(expired, r)
 		}
 		r.mu.Unlock()
@@ -251,8 +401,10 @@ func (p *Pool) SweepExpiredReservations() {
 	for _, r := range expired {
 		r.mu.Lock()
 		bytes := r.bytes
-		already := r.released
-		r.released = true
+		already := r.released || r.pins > 0 // pinned after collection: keep it
+		if !already {
+			r.released = true
+		}
 		r.mu.Unlock()
 		if already || bytes <= 0 {
 			continue
@@ -276,11 +428,13 @@ func (p *Pool) ensureFreshQuota(ctx context.Context, email string) error {
 	if ok && time.Now().Before(hit.expires) && hit.val.Free >= 0 {
 		return nil
 	}
-	svc := p.ClientByEmail(email)
+	svc, stamp := p.ClientByEmailStamped(email)
 	if svc == nil {
 		return ErrNoAccounts
 	}
-	val := p.quotaFor(ctx, email, svc)
+	pctx, cancel := context.WithTimeout(ctx, lookupTimeout)
+	defer cancel()
+	val := p.quotaFor(pctx, stamp, svc)
 	if val.Free < 0 {
 		return ErrStorageFull
 	}
@@ -295,6 +449,8 @@ func (p *Pool) BestUploadAccountExcluding(ctx context.Context, exclude map[strin
 		return "", 0, ErrPoolEmpty
 	}
 	p.SweepExpiredReservations()
+	ctx, cancel := context.WithTimeout(ctx, scanTimeout)
+	defer cancel()
 	emails := p.Emails()
 	results := make([]AccountQuota, len(emails))
 	var wg sync.WaitGroup
@@ -310,13 +466,13 @@ func (p *Pool) BestUploadAccountExcluding(ctx context.Context, exclude map[strin
 				return
 			}
 			defer func() { <-sem }()
-			svc := p.ClientByEmail(email)
+			svc, stamp := p.ClientByEmailStamped(email)
 			if svc == nil {
 				return
 			}
 			cctx, cancel := context.WithTimeout(ctx, lookupTimeout)
 			defer cancel()
-			results[i] = p.quotaFor(cctx, email, svc)
+			results[i] = p.quotaFor(cctx, stamp, svc)
 		}(i, email)
 	}
 	wg.Wait()

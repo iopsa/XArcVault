@@ -166,7 +166,7 @@ func TestBackupImportRejectsBadShape(t *testing.T) {
 		"no keys":          `{"version":1,"config":{},"tokens":{}}`,
 		"unknown top key":  `{"version":1,"config":{},"tokens":{},"evil":1}`,
 		"legacy no token":  validBackupJSON(t, map[string]interface{}{"token_encryption_key": nil}, ""),
-		"token equals sec": validBackupJSON(t, map[string]interface{}{"token_encryption_key": "backup-secret-key-0123456789abcde"}, ""),
+		"sv above bound":   validBackupJSON(t, map[string]interface{}{"session_version": 2147483648}, ""),
 		"short secret":     validBackupJSON(t, map[string]interface{}{"secret_key": "short"}, ""),
 		"short token":      validBackupJSON(t, map[string]interface{}{"token_encryption_key": "short"}, ""),
 		"bad bcrypt":       validBackupJSON(t, map[string]interface{}{"admin_password_hash": "h"}, ""),
@@ -296,9 +296,20 @@ func TestTOTPEnableDisableFlow(t *testing.T) {
 		t.Fatal("TOTP secret not encrypted at rest")
 	}
 
-	// The enrollment code cannot be replayed to disable.
+	// Disable requires BOTH factors: code alone is a step_up_required
+	// prompt, not a disable.
 	req = httptest.NewRequest("POST", "/api/admin/totp/disable",
 		strings.NewReader(`{"step_up_totp":"`+code+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	TOTPDisable(cfg).ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "step_up_required") {
+		t.Fatalf("disable with code only: got %d (%s), want 403 step_up_required", rec.Code, rec.Body.String())
+	}
+	// The enrollment code cannot be replayed to disable, even with the
+	// password.
+	req = httptest.NewRequest("POST", "/api/admin/totp/disable",
+		strings.NewReader(`{"step_up_password":"`+testAdminPassword+`","step_up_totp":"`+code+`"}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	TOTPDisable(cfg).ServeHTTP(rec, req)
@@ -308,7 +319,7 @@ func TestTOTPEnableDisableFlow(t *testing.T) {
 	// Disable with the next step's code (inside the drift window, fresh counter).
 	code, _ = crypto.TOTPCode(setup.Secret, time.Now().Add(30*time.Second))
 	req = httptest.NewRequest("POST", "/api/admin/totp/disable",
-		strings.NewReader(`{"step_up_totp":"`+code+`"}`))
+		strings.NewReader(`{"step_up_password":"`+testAdminPassword+`","step_up_totp":"`+code+`"}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	TOTPDisable(cfg).ServeHTTP(rec, req)
@@ -342,31 +353,44 @@ func TestTOTPEnableRejectsWeakSecret(t *testing.T) {
 }
 
 // Password change and OAuth credential change via settings require
-// step-up; a plain settings save does not.
+// step-up; a no-change settings save does not. Every save carries the
+// form-load settings_version.
 func TestSettingsStepUp(t *testing.T) {
+	resetAuthLimitersForTest()
 	cfg := strongTestConfig(t)
 	pool := drive.NewPool(cfg)
-	base := `{"root_folder_id":"abc","account_storage_cap_gib":"13","admin_username":"admin"}`
-	req := httptest.NewRequest("POST", "/api/admin/settings", strings.NewReader(base))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	UpdateSettings(cfg, pool).ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("plain settings save: got %d (%s)", rec.Code, rec.Body.String())
+	settingsBody := func(extra string) string {
+		return `{"root_folder_id":"abc","account_storage_cap_gib":"13","admin_username":"admin","settings_version":"` +
+			cfg.SettingsVersion() + `"` + extra + `}`
+	}
+	post := func(body, stepUpPassword string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/api/admin/settings", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if stepUpPassword != "" {
+			req.Header.Set("X-Step-Up-Password", stepUpPassword)
+		}
+		rec := httptest.NewRecorder()
+		UpdateSettings(cfg, pool).ServeHTTP(rec, req)
+		return rec
 	}
 
-	withPassword := `{"root_folder_id":"abc","account_storage_cap_gib":"13","admin_username":"admin","admin_password":"new-password-123"}`
-	req = httptest.NewRequest("POST", "/api/admin/settings", strings.NewReader(withPassword))
-	req.Header.Set("Content-Type", "application/json")
-	rec = httptest.NewRecorder()
-	UpdateSettings(cfg, pool).ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "step_up_required") {
+	// No-change save: no step-up needed.
+	if rec := post(settingsBody(""), ""); rec.Code != http.StatusOK {
+		t.Fatalf("no-change settings save: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	// Missing settings_version: 409, even for a no-change save.
+	noVersion := `{"root_folder_id":"abc","account_storage_cap_gib":"13","admin_username":"admin"}`
+	if rec := post(noVersion, ""); rec.Code != http.StatusConflict {
+		t.Fatalf("save without settings_version: got %d (%s), want 409", rec.Code, rec.Body.String())
+	}
+
+	withPassword := settingsBody(`,"admin_password":"new-password-123"`)
+	if rec := post(withPassword, ""); rec.Code != http.StatusForbidden ||
+		!strings.Contains(rec.Body.String(), "step_up_required") {
 		t.Fatalf("password change without step-up: got %d (%s)", rec.Code, rec.Body.String())
 	}
 	svBefore := cfg.SessionVersion()
-	rec = httptest.NewRecorder()
-	UpdateSettings(cfg, pool).ServeHTTP(rec, stepUpReq("POST", "/api/admin/settings", withPassword))
-	if rec.Code != http.StatusOK {
+	if rec := post(withPassword, testAdminPassword); rec.Code != http.StatusOK {
 		t.Fatalf("password change with step-up: got %d (%s)", rec.Code, rec.Body.String())
 	}
 	if cfg.SessionVersion() != svBefore+1 {
@@ -378,20 +402,11 @@ func TestSettingsStepUp(t *testing.T) {
 
 	// OAuth credential change through settings also requires step-up
 	// (now against the new password).
-	withOAuth := `{"root_folder_id":"abc","account_storage_cap_gib":"13","admin_username":"admin","client_id":"x.apps.googleusercontent.com","redirect_uri":"https://example.com/cb"}`
-	req = httptest.NewRequest("POST", "/api/admin/settings", strings.NewReader(withOAuth))
-	req.Header.Set("Content-Type", "application/json")
-	rec = httptest.NewRecorder()
-	UpdateSettings(cfg, pool).ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
+	withOAuth := settingsBody(`,"client_id":"x.apps.googleusercontent.com","redirect_uri":"https://example.com/cb"`)
+	if rec := post(withOAuth, ""); rec.Code != http.StatusForbidden {
 		t.Fatalf("oauth change without step-up: got %d (%s)", rec.Code, rec.Body.String())
 	}
-	req = httptest.NewRequest("POST", "/api/admin/settings", strings.NewReader(withOAuth))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Step-Up-Password", "new-password-123")
-	rec = httptest.NewRecorder()
-	UpdateSettings(cfg, pool).ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
+	if rec := post(withOAuth, "new-password-123"); rec.Code != http.StatusOK {
 		t.Fatalf("oauth change with step-up: got %d (%s)", rec.Code, rec.Body.String())
 	}
 }

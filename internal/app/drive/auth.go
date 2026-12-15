@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 
@@ -40,29 +41,82 @@ func isTokenRevoked(err error) bool {
 	return strings.Contains(s, "invalid_grant") || strings.Contains(s, "token has been revoked")
 }
 
-// HandleAuthError records an account as needing reconnection when err shows
-// its OAuth token was revoked. The account stays in the pool (and in the
-// panel, with a Reconnect action) instead of silently disappearing; quota
-// checks keep failing for it, so uploads already skip it. Any other error is
-// ignored so callers can log and continue.
-func (p *Pool) HandleAuthError(email string, err error) {
-	if email == "" || !isTokenRevoked(err) {
-		return
-	}
-	logErr("OAuth token for account "+email+" is invalid/revoked; reconnect required.", err)
-	p.markHealth(email, HealthReconnectRequired,
-		"Google rejected the stored grant (revoked or expired). Reconnect this account.")
-	p.InvalidateQuota(email)
+// CaptureHealthStamp snapshots the current health identity of email.
+// Client-acquisition helpers call it when handing out a client;
+// callers that claim an account without a client yet (upload target
+// selection) call it at claim time and refresh it when the client is
+// actually acquired for the Drive leg.
+func (p *Pool) CaptureHealthStamp(email string) HealthStamp {
+	p.healthMu.Lock()
+	defer p.healthMu.Unlock()
+	return p.captureHealthStampLocked(email)
 }
 
-// markHealth records the last known health of one account.
+// captureHealthStampLocked is CaptureHealthStamp for a caller already
+// holding healthMu.
+func (p *Pool) captureHealthStampLocked(email string) HealthStamp {
+	return HealthStamp{Email: email, epoch: p.healthEpoch, gen: p.healthGen[email]}
+}
+
+// HandleAuthError records an account as needing reconnection when err
+// shows its OAuth token was revoked. stamp must be the HealthStamp
+// captured when the failing client was acquired: if the account was
+// reconnected or a backup imported meanwhile, the verdict describes
+// a grant that no longer exists and is dropped instead of sticking
+// reconnect_required onto the fresh grant. The account stays in the
+// pool (and in the panel, with a Reconnect action) instead of
+// silently disappearing; quota checks keep failing for it, so uploads
+// already skip it. Any other error is ignored so callers can log and
+// continue.
+func (p *Pool) HandleAuthError(stamp HealthStamp, err error) {
+	if stamp.Email == "" || !isTokenRevoked(err) {
+		return
+	}
+	logErr("OAuth token for account "+stamp.Email+" is invalid/revoked; reconnect required.", err)
+	p.markHealthStamp(stamp, HealthReconnectRequired,
+		"Google rejected the stored grant (revoked or expired). Reconnect this account.")
+	p.InvalidateQuota(stamp.Email)
+}
+
+// markHealth records the last known health of one account as of now
+// (immediate marks and tests; probes use markHealthStamp with the
+// stamp captured when they started).
+//
+// Whitewash guard: reconnect_required is sticky. A quota probe that was
+// already in flight when the grant died (or any later ok/error mark) must
+// not overwrite it back to ok/error — only a fresh reconnect
+// (ClearHealth) or a new reconnect_required mark changes it. Without
+// this, a slow successful probe racing HandleAuthError resurrects a dead
+// account in the panel and in upload selection.
 func (p *Pool) markHealth(email, status, message string) {
+	p.markHealthStamp(p.CaptureHealthStamp(email), status, message)
+}
+
+// markHealthStamp is markHealth for a caller that captured the
+// health stamp when its probe/client acquisition started: if the
+// epoch or the account generation moved (backup import, reconnect),
+// the mark is stale and dropped entirely — it must neither re-stick
+// a reconnect_required the clear removed nor heal one recorded since.
+func (p *Pool) markHealthStamp(stamp HealthStamp, status, message string) {
+	if stamp.Email == "" {
+		return
+	}
 	p.healthMu.Lock()
 	defer p.healthMu.Unlock()
 	if p.health == nil {
 		p.health = map[string]accountHealth{}
 	}
-	p.health[email] = accountHealth{status: status, message: message}
+	if p.healthGen == nil {
+		p.healthGen = map[string]uint64{}
+	}
+	if stamp.epoch != p.healthEpoch || stamp.gen != p.healthGen[stamp.Email] {
+		return
+	}
+	if cur, ok := p.health[stamp.Email]; ok && cur.epoch == stamp.epoch && cur.gen == stamp.gen &&
+		cur.status == HealthReconnectRequired && status != HealthReconnectRequired {
+		return
+	}
+	p.health[stamp.Email] = accountHealth{status: status, message: message, epoch: stamp.epoch, gen: stamp.gen}
 }
 
 // AccountHealth returns the last known health of one account ("ok" when no
@@ -90,11 +144,14 @@ func (p *Pool) AccountsNeedingReconnect() int {
 // RemoveAccount deletes one account's stored token and reloads the pool. It is
 // used by the admin "Remove" action and by revoked-token detection.
 func (p *Pool) RemoveAccount(ctx context.Context, email string) error {
+	email = NormalizeAccountEmail(email)
 	if err := p.MutateTokens(func(data map[string]TokenRecord) error {
+		// Every case/whitespace-variant key: deleting only the
+		// first (or only case) match would leave the same account
+		// pooled under another spelling Load normalizes to email.
 		for key := range data {
-			if strings.EqualFold(key, email) {
+			if NormalizeAccountEmail(key) == email {
 				delete(data, key)
-				return nil
 			}
 		}
 		return nil
@@ -104,39 +161,68 @@ func (p *Pool) RemoveAccount(ctx context.Context, email string) error {
 	return p.Load(ctx)
 }
 
-// PrimaryEmail returns the email of the client PrimaryClient() would pick, so
-// callers can attribute a Drive error to an account.
-func (p *Pool) PrimaryEmail() string {
-	p.mu.RLock()
-	emails := make([]string, len(p.emails))
-	copy(emails, p.emails)
-	primary := p.cfg.PrimaryDownloadAccount()
-	_, primaryOK := p.clients[primary]
-	p.mu.RUnlock()
-	if len(emails) == 0 {
-		return ""
-	}
-	healthy := func(email string) bool {
-		status, _ := p.AccountHealth(email)
-		return status != HealthReconnectRequired
-	}
-	if primary != "" && primaryOK && healthy(primary) {
-		return primary
-	}
-	for _, email := range emails {
-		if healthy(email) {
-			return email
-		}
-	}
-	return emails[0]
-}
-
 // ClearHealth drops the recorded health of one account (fresh reconnect:
-// the new grant gets a clean slate instead of the old dead-grant mark).
+// the new grant gets a clean slate instead of the old dead-grant mark)
+// and bumps its health generation, invalidating stamps captured
+// before the clear.
+//
+// It takes the pool write lock (mu, then healthMu — the established
+// order) even though it only mutates health state: stamped client
+// acquisition holds mu.RLock across client selection + stamp capture,
+// so the clear can never land between the two and pair a pre-clear
+// client with a post-clear stamp (whose errors would then mark the
+// fresh grant). Client swaps (Load/SetClient) hold mu.Lock for the
+// same reason.
 func (p *Pool) ClearHealth(email string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.healthMu.Lock()
 	defer p.healthMu.Unlock()
+	if p.healthGen == nil {
+		p.healthGen = map[string]uint64{}
+	}
 	delete(p.health, email)
+	p.healthGen[email]++
+}
+
+// ClearAllHealth drops every account's recorded health and
+// invalidates every outstanding HealthStamp (backup import: the
+// restored grants start clean, and probes/clients from before the
+// restore cannot mark health afterwards). It bumps the pool-wide
+// epoch AND the per-account generation of every pooled account and
+// every account with a health/generation entry — an account that
+// was pooled but had no health mark yet, or had a mark but was
+// since removed, must not keep a live pre-import stamp either. A
+// successful probe after the import therefore heals the account
+// instead of being blocked by a sticky reconnect_required from the
+// old grant.
+func (p *Pool) ClearAllHealth() {
+	// mu (write) -> healthMu, held across the pooled snapshot and
+	// the generation bump: like ClearHealth, this must not interleave
+	// with a stamped acquisition's client selection + stamp capture,
+	// or a pre-import client could carry a post-import stamp.
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pooled := make([]string, len(p.emails))
+	copy(pooled, p.emails)
+	p.healthMu.Lock()
+	defer p.healthMu.Unlock()
+	if p.healthGen == nil {
+		p.healthGen = map[string]uint64{}
+	}
+	p.healthEpoch++
+	for _, email := range pooled {
+		p.healthGen[email]++
+	}
+	for email := range p.health {
+		p.healthGen[email]++
+	}
+	for email := range p.healthGen {
+		// Already-bumped keys bump again; harmless. The point is
+		// no pre-clear generation survives for any known key.
+		p.healthGen[email]++
+	}
+	p.health = map[string]accountHealth{}
 }
 
 // persistingTokenSource wraps an oauth2 token source and persists any
@@ -158,33 +244,93 @@ func (s *persistingTokenSource) Token() (*oauth2.Token, error) {
 	if err != nil || tok == nil || tok.RefreshToken == "" {
 		return tok, err
 	}
+	// Serialize rotation persistence so concurrent Token() calls cannot
+	// interleave compare-and-swap attempts for the same account.
 	s.mu.Lock()
-	rotated := tok.RefreshToken != s.current
-	if rotated {
-		s.current = tok.RefreshToken
+	defer s.mu.Unlock()
+	if tok.RefreshToken == s.current {
+		return tok, nil
 	}
-	s.mu.Unlock()
-	if rotated {
-		refresh := tok.RefreshToken
-		if merr := s.pool.MutateTokens(func(data map[string]TokenRecord) error {
-			for key, rec := range data {
-				if strings.EqualFold(key, s.email) {
-					rec.RefreshToken = refresh
-					data[key] = rec
-					return nil
-				}
+	expected := s.current
+	refresh := tok.RefreshToken
+	applied, merr := s.pool.persistRotatedRefreshToken(s.email, expected, refresh)
+	if merr != nil {
+		logErr("Failed to persist rotated refresh token for "+s.email+":", merr)
+		// s.current stays at expected, so a later refresh retries the
+		// same compare-and-swap instead of losing the rotation.
+		return tok, nil
+	}
+	// Whether applied or superseded by a newer grant, this source's
+	// latest known rotation is refresh: a future rotation CASes against
+	// it and still cannot overwrite the newer stored grant.
+	_ = applied
+	s.current = refresh
+	return tok, nil
+}
+
+// persistRotatedRefreshToken stores a rotated refresh token only if the
+// stored value is still expected (compare-and-swap). If the account was
+// reconnected meanwhile, the stored grant is newer than this token
+// source's and must not be overwritten by its stale rotation; if the
+// account was removed, it is not resurrected. Returns whether the
+// rotation was applied.
+//
+// The CAS is judged on the record Load would pool — the
+// deterministic-preference decryptable variant (tokenKeyTier order) —
+// not whichever variant map iteration finds first. On a match every
+// case/whitespace variant is deleted and the updated record is
+// written under the canonical key: updating only the matched
+// spelling would leave a stale variant that preference order could
+// resurrect over the rotation. On a mismatch nothing is touched
+// (MutateTokens still dedupes the variants to the preferred record,
+// which is the newer grant).
+func (p *Pool) persistRotatedRefreshToken(email, expected, refresh string) (bool, error) {
+	email = NormalizeAccountEmail(email)
+	applied := false
+	err := p.mutateTokensEx(func(data map[string]TokenRecord, undecryptable map[string]bool) error {
+		var variants []string
+		for key := range data {
+			if NormalizeAccountEmail(key) == email {
+				variants = append(variants, key)
 			}
+		}
+		if len(variants) == 0 {
 			// Account was removed while refreshing; do not resurrect it.
 			return nil
-		}); merr != nil {
-			logErr("Failed to persist rotated refresh token for "+s.email+":", merr)
-			// Allow a later refresh to retry persisting.
-			s.mu.Lock()
-			if s.current == refresh {
-				s.current = ""
-			}
-			s.mu.Unlock()
 		}
-	}
-	return tok, nil
+		sort.Slice(variants, func(i, j int) bool {
+			if ti, tj := tokenKeyTier(email, variants[i]), tokenKeyTier(email, variants[j]); ti != tj {
+				return ti < tj
+			}
+			return variants[i] < variants[j]
+		})
+		// Preferred decryptable variant, mirroring Load (which
+		// skips undecryptable records entirely).
+		preferred := ""
+		for _, key := range variants {
+			if !undecryptable[key] {
+				preferred = key
+				break
+			}
+		}
+		if preferred == "" {
+			// Only undecryptable variants remain; this source's
+			// grant is not the stored one. Leave them preserved.
+			return nil
+		}
+		rec := data[preferred]
+		if rec.RefreshToken != expected && rec.RefreshToken != refresh {
+			// Stored grant changed under us (reconnect):
+			// keep the newer one.
+			return nil
+		}
+		for _, key := range variants {
+			delete(data, key)
+		}
+		rec.RefreshToken = refresh
+		data[email] = rec
+		applied = true
+		return nil
+	})
+	return applied, err
 }

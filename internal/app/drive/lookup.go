@@ -16,12 +16,21 @@ type Found struct {
 	Service *gdrive.Service
 	Email   string
 	File    *gdrive.File
+	// Stamp is the HealthStamp captured when Service was acquired
+	// from the pool snapshot, for HandleAuthError attribution.
+	Stamp HealthStamp
 }
 
 // lookupTimeout bounds one account's files.get during a pool scan, so a
 // single dead/slow account cannot stall the whole lookup (the scan waits
 // for every account to classify a miss as definitive or transient).
 var lookupTimeout = 15 * time.Second
+
+// scanTimeout bounds a whole pool scan. Per-account lookups already time
+// out at lookupTimeout, but with more accounts than parallelScanLimit the
+// queued batches could stack several lookupTimeouts; the scan as a whole
+// must still answer promptly. A var so tests can shrink it.
+var scanTimeout = 30 * time.Second
 
 // FindFile locates a file across the whole pool, parallelized and preferring
 // the primary account (parity behavior, achieved faster than the serial loop
@@ -50,68 +59,118 @@ func (p *Pool) FindFile(ctx context.Context, fileID string) *Found {
 // FindFileOwner mirrors findFileOwnerInPool(): only the
 // owning account may permanently delete, although every pooled account can
 // see shared files. Owners are probed in parallel; owner selection stays
-// deterministic (insertion order, primary first).
+// deterministic (insertion order, primary first). The scan exits early
+// once the winning result is determined — a qualifying owner result whose
+// earlier accounts have all resolved — cancelling the remaining probes
+// instead of waiting for every account (one dead account must not stall
+// delete/restore/rename).
 func (p *Pool) FindFileOwner(ctx context.Context, fileID string) *Found {
 	if !isValidDriveIDLocal(fileID) {
 		return nil
 	}
 	snap := p.snapshot()
+	ctx, cancel := context.WithTimeout(ctx, scanTimeout)
+	defer cancel()
 	type result struct {
 		f     *gdrive.File
 		email string
 		svc   *gdrive.Service
+		stamp HealthStamp
+	}
+	type outcome struct {
+		idx int
+		r   *result
 	}
 	results := make([]*result, len(snap.emails))
-	var wg sync.WaitGroup
+	resolved := make([]bool, len(snap.emails))
+	outcomes := make(chan outcome, len(snap.emails))
 	sem := make(chan struct{}, parallelScanLimit)
 	for i, email := range snap.emails {
 		svc := snap.clients[email]
-		wg.Add(1)
-		go func(i int, email string, svc *gdrive.Service) {
-			defer wg.Done()
+		stamp := snap.stamps[email]
+		go func(i int, email string, svc *gdrive.Service, stamp HealthStamp) {
+			var r *result
+			defer func() { outcomes <- outcome{i, r} }()
 			if !acquireScanSlot(ctx, sem) {
 				return
 			}
 			defer func() { <-sem }()
-			cctx, cancel := context.WithTimeout(ctx, lookupTimeout)
-			defer cancel()
+			cctx, ccancel := context.WithTimeout(ctx, lookupTimeout)
+			defer ccancel()
 			f, err := svc.Files.Get(fileID).Fields("name, mimeType, size, parents, trashed, owners(emailAddress)").Context(cctx).Do()
 			if err != nil || f == nil {
-				if err != nil {
-					p.HandleAuthError(email, err)
+				if err != nil && ctx.Err() == nil {
+					p.HandleAuthError(stamp, err)
 				}
 				return
 			}
-			results[i] = &result{f: f, email: email, svc: svc}
-		}(i, email, svc)
+			r = &result{f: f, email: email, svc: svc, stamp: stamp}
+		}(i, email, svc, stamp)
 	}
-	wg.Wait()
 
-	var seen *result
-	for _, r := range results {
+	// qualify applies the owner-selection rule to one result: it wins when
+	// its account owns the file, or the owner is another pooled account.
+	qualify := func(r *result) *Found {
 		if r == nil {
-			continue
-		}
-		if seen == nil {
-			seen = r
+			return nil
 		}
 		owner := ""
 		if len(r.f.Owners) > 0 && r.f.Owners[0] != nil {
 			owner = r.f.Owners[0].EmailAddress
 		}
 		if owner != "" && owner == r.email {
-			return &Found{Service: r.svc, Email: r.email, File: r.f}
+			return &Found{Service: r.svc, Email: r.email, File: r.f, Stamp: r.stamp}
 		}
 		if owner != "" {
-			if ownerSvc := p.ClientByEmail(owner); ownerSvc != nil {
-				return &Found{Service: ownerSvc, Email: owner, File: r.f}
+			if ownerSvc, ownerStamp := p.ClientByEmailStamped(owner); ownerSvc != nil {
+				return &Found{Service: ownerSvc, Email: owner, File: r.f, Stamp: ownerStamp}
 			}
 		}
+		return nil
 	}
-	if seen != nil {
-		return &Found{Service: seen.svc, Email: seen.email, File: seen.f}
+	// determined returns the final answer once it cannot change: the
+	// first qualifying result in snapshot order with every earlier
+	// account resolved, or (all resolved) the first seen result.
+	determined := func() (*Found, bool) {
+		var seen *result
+		for i, r := range results {
+			if !resolved[i] {
+				return nil, false
+			}
+			if r == nil {
+				continue
+			}
+			if seen == nil {
+				seen = r
+			}
+			if found := qualify(r); found != nil {
+				return found, true
+			}
+		}
+		if seen != nil {
+			return &Found{Service: seen.svc, Email: seen.email, File: seen.f, Stamp: seen.stamp}, true
+		}
+		return nil, true
 	}
-	return nil
+
+	remaining := len(snap.emails)
+	for remaining > 0 {
+		o := <-outcomes
+		remaining--
+		resolved[o.idx] = true
+		results[o.idx] = o.r
+		if found, done := determined(); done {
+			// Cancel stragglers and drain their outcomes so no
+			// goroutine outlives the scan.
+			cancel()
+			for ; remaining > 0; remaining-- {
+				<-outcomes
+			}
+			return found
+		}
+	}
+	found, _ := determined()
+	return found
 }
 
 // acquireScanSlot takes a parallel-scan slot or gives up when ctx ends, so
@@ -129,11 +188,14 @@ func acquireScanSlot(ctx context.Context, sem chan struct{}) bool {
 type poolSnapshot struct {
 	emails  []string
 	clients map[string]*gdrive.Service
+	// stamps are the HealthStamps captured with the snapshot: every
+	// client in the scan is attributed to the grant state at
+	// acquisition, even if a reconnect/import lands mid-scan.
+	stamps map[string]HealthStamp
 }
 
 func (p *Pool) snapshot() poolSnapshot {
 	p.mu.RLock()
-	defer p.mu.RUnlock()
 	// Primary account first for deterministic preference (parity with the
 	// sort in findFileInPool).
 	primary := p.cfg.PrimaryDownloadAccount()
@@ -152,44 +214,85 @@ func (p *Pool) snapshot() poolSnapshot {
 	for k, v := range p.clients {
 		clients[k] = v
 	}
-	return poolSnapshot{emails: emails, clients: clients}
+	// Stamps captured while mu is still held, atomically with the
+	// client snapshot: a swap or health clear (both mu.Lock) cannot
+	// pair these clients with a later grant's stamp.
+	stamps := make(map[string]HealthStamp, len(clients))
+	for email := range clients {
+		stamps[email] = p.CaptureHealthStamp(email)
+	}
+	p.mu.RUnlock()
+	return poolSnapshot{emails: emails, clients: clients, stamps: stamps}
 }
 
 // scanPool runs files.get against every account in parallel and returns the
 // first successful hit in snapshot order (primary first). definitiveMissing
 // is true only when every account answered a definitive 404 (and at least
 // one account was asked): any transient failure makes the miss unproven.
+//
+// Early exit: once a hit exists and every earlier account has resolved
+// (missed), the winner cannot change, so remaining probes are cancelled
+// instead of waited on — a dead/slow account no longer stalls downloads
+// of files the primary already found. The whole scan is bounded by
+// scanTimeout.
 func (p *Pool) scanPool(ctx context.Context, snap poolSnapshot, fields googleapi.Field, fileID string) (*Found, bool) {
-	hits := make([](*Found), len(snap.emails))
-	definitive := make([]bool, len(snap.emails))
-	var wg sync.WaitGroup
+	ctx, cancel := context.WithTimeout(ctx, scanTimeout)
+	defer cancel()
+	type outcome struct {
+		idx        int
+		found      *Found
+		definitive bool
+	}
+	outcomes := make(chan outcome, len(snap.emails))
 	sem := make(chan struct{}, parallelScanLimit)
 	for idx, email := range snap.emails {
 		svc := snap.clients[email]
-		wg.Add(1)
-		go func(idx int, email string, svc *gdrive.Service) {
-			defer wg.Done()
+		stamp := snap.stamps[email]
+		go func(idx int, email string, svc *gdrive.Service, stamp HealthStamp) {
+			o := outcome{idx: idx}
+			defer func() { outcomes <- o }()
 			if !acquireScanSlot(ctx, sem) {
 				return
 			}
 			defer func() { <-sem }()
-			cctx, cancel := context.WithTimeout(ctx, lookupTimeout)
-			defer cancel()
+			cctx, ccancel := context.WithTimeout(ctx, lookupTimeout)
+			defer ccancel()
 			f, err := svc.Files.Get(fileID).Fields(fields).Context(cctx).Do()
 			if err != nil || f == nil {
 				if err != nil {
-					p.HandleAuthError(email, err)
-					definitive[idx] = isDefinitiveNotFound(err)
+					if ctx.Err() == nil {
+						p.HandleAuthError(stamp, err)
+					}
+					o.definitive = isDefinitiveNotFound(err)
 				}
 				return
 			}
-			hits[idx] = &Found{Service: svc, Email: email, File: f}
-		}(idx, email, svc)
+			o.found = &Found{Service: svc, Email: email, File: f, Stamp: stamp}
+		}(idx, email, svc, stamp)
 	}
-	wg.Wait()
-	for _, h := range hits {
-		if h != nil {
-			return h, false
+
+	hits := make([]*Found, len(snap.emails))
+	definitive := make([]bool, len(snap.emails))
+	resolved := make([]bool, len(snap.emails))
+	remaining := len(snap.emails)
+	for remaining > 0 {
+		o := <-outcomes
+		remaining--
+		resolved[o.idx] = true
+		hits[o.idx] = o.found
+		definitive[o.idx] = o.definitive
+		// Winner determined? First hit with all earlier accounts resolved.
+		for i, h := range hits {
+			if !resolved[i] {
+				break
+			}
+			if h != nil {
+				cancel()
+				for ; remaining > 0; remaining-- {
+					<-outcomes
+				}
+				return h, false
+			}
 		}
 	}
 	if len(snap.emails) == 0 {

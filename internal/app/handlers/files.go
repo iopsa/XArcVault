@@ -1,8 +1,10 @@
 package handlers
 
 import (
+	"context"
 	"log"
 	"net/http"
+	"time"
 
 	"xarchive/internal/app/config"
 	"xarchive/internal/app/drive"
@@ -62,11 +64,19 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		client, err := pool.PrimaryClient()
+		client, stamp, err := pool.PrimaryClientStamped()
 		if err != nil {
+			// IsRoot follows the requested folder, as on the
+			// success path (round 25): the pool can empty (or a
+			// reload can land) while a subfolder is displayed,
+			// and is_root:true there suppressed the frontend's
+			// parent-directory row, stranding the user in the
+			// subfolder with only the no-account message. The
+			// placeholder branch above stays IsRoot:true — the
+			// placeholder is not a real folder with a parent.
 			writeJSON(w, http.StatusOK, rootUnconfiguredResponse{
 				CurrentFolder: target,
-				IsRoot:        true,
+				IsRoot:        target == cfg.RootFolderID(),
 				Files:         []fileItem{},
 				Message:       "No Google Drive account is connected yet. Sign in to the admin panel and connect a storage account.",
 			})
@@ -75,7 +85,7 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 		// The folder must be inside the archive subtree, not trashed, and
 		// actually a folder.
-		if status, detail, ok := checkDestFolder(r.Context(), cfg, pool, client, target, pool.PrimaryEmail()); !ok {
+		if status, detail, ok := checkDestFolder(r.Context(), cfg, pool, client, target, stamp); !ok {
 			if status == http.StatusForbidden {
 				detail = "Folder is outside the archive."
 			}
@@ -95,14 +105,15 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 				Q(query).
 				PageSize(1000).
 				Fields("nextPageToken, files(id, name, mimeType, size, modifiedTime, webContentLink, owners)").
-				OrderBy("folder, name").
-				Context(r.Context())
+				OrderBy("folder, name")
 			if pageToken != "" {
 				call = call.PageToken(pageToken)
 			}
-			res, err := call.Do()
+			pageCtx, pageCancel := context.WithTimeout(r.Context(), 30*time.Second)
+			res, err := call.Context(pageCtx).Do()
+			pageCancel()
 			if err != nil {
-				pool.HandleAuthError(pool.PrimaryEmail(), err)
+				pool.HandleAuthError(stamp, err)
 				log.Printf("Failed to list folder %s: %v", target, err)
 				writeErr(w, http.StatusInternalServerError, "Failed to load files.")
 				return

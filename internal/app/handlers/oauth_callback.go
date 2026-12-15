@@ -9,6 +9,7 @@ import (
 
 	"xarchive/internal/app/config"
 	"xarchive/internal/app/drive"
+	"xarchive/internal/app/middleware"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -31,7 +32,7 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 		if errParam := r.URL.Query().Get("error"); errParam != "" {
-			renderOauthPage(w, false, escapeHTML("Google authorization was not completed ("+errParam+")."), "*")
+			renderOauthPage(w, false, escapeHTML("Google authorization was not completed ("+errParam+")."))
 			return
 		}
 		code := r.URL.Query().Get("code")
@@ -44,16 +45,10 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// /login, and both cookies must carry a valid MAC bound to
 		// this admin session. The verifier is needed to check the
 		// state MAC and vice versa, so split both first, then verify.
-		signedState := ""
-		signedVerifier := ""
-		for _, c := range r.Cookies() {
-			switch c.Name {
-			case "oauth_state":
-				signedState = c.Value
-			case "oauth_verifier":
-				signedVerifier = c.Value
-			}
-		}
+		// __Host--prefixed on Secure requests, plain fallback on HTTP
+		// (middleware.CookieValue prefers the host-locked form).
+		signedState, _ := middleware.CookieValue(r, "oauth_state")
+		signedVerifier, _ := middleware.CookieValue(r, "oauth_verifier")
 		rawVerifier, _, _ := strings.Cut(signedVerifier, ".")
 		cookieState, stateOK := verifyOAuthCookie(cfg, sessionToken, "state", signedState, rawVerifier)
 		cookieVerifier, verifierOK := verifyOAuthCookie(cfg, sessionToken, "verifier", signedVerifier, cookieState)
@@ -63,24 +58,33 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 			htmlError(w, http.StatusBadRequest, "OAuth security verification failed.")
 			return
 		}
-		http.SetCookie(w, &http.Cookie{
-			Name: "oauth_state", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode,
-		})
-		http.SetCookie(w, &http.Cookie{
-			Name: "oauth_verifier", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode,
-		})
+		// Clear both name variants; the __Host- expiry must itself be
+		// Secure + Path=/ or browsers ignore it.
+		for _, base := range []string{"oauth_state", "oauth_verifier"} {
+			for _, secure := range []bool{true, false} {
+				http.SetCookie(w, &http.Cookie{
+					Name: middleware.HostPrefixedCookieName(base, secure), Value: "", Path: "/",
+					MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: secure,
+				})
+			}
+		}
 
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 60*time.Second)
+		ctx, cancel := context.WithTimeout(drive.WithOAuthHTTPClient(context.WithoutCancel(r.Context())), 60*time.Second)
 		defer cancel()
+		// Snapshot the OAuth credentials atomically: the exchange,
+		// the stored record and the pre-save re-check below must all
+		// describe the same client, never a mix of old/new values
+		// from separate getters.
+		credSnap := cfg.SettingsSnapshot()
 		conf := &oauth2.Config{
-			ClientID:     cfg.ClientID(),
-			ClientSecret: cfg.ClientSecret(),
-			RedirectURL:  cfg.RedirectURI(),
+			ClientID:     credSnap.ClientID,
+			ClientSecret: credSnap.ClientSecret,
+			RedirectURL:  credSnap.RedirectURI,
 			Endpoint:     google.Endpoint,
 		}
 		tokens, err := conf.Exchange(ctx, code, oauth2.SetAuthURLParam("code_verifier", cookieVerifier))
 		if err != nil {
-			renderOauthPage(w, false, escapeHTML(err.Error()), "*")
+			renderOauthPage(w, false, escapeHTML(err.Error()))
 			return
 		}
 
@@ -89,18 +93,18 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// not enter the pool. Missing scope information fails closed.
 		scopes := oauthGrantedScopes(tokens)
 		if !containsScope(scopes, driveScope) {
-			renderOauthPage(w, false, escapeHTML("Google did not grant the required Drive scope. Nothing was saved; connect again and approve Drive access."), "*")
+			renderOauthPage(w, false, escapeHTML("Google did not grant the required Drive scope. Nothing was saved; connect again and approve Drive access."))
 			return
 		}
 		if tokens.RefreshToken == "" {
-			renderOauthPage(w, false, escapeHTML("Google did not return a refresh token. Remove XArchive from your Google account permissions and connect again."), "*")
+			renderOauthPage(w, false, escapeHTML("Google did not return a refresh token. Remove XArchive from your Google account permissions and connect again."))
 			return
 		}
 		email := ""
-		var tokenSource = conf.TokenSource(context.Background(), tokens)
+		var tokenSource = conf.TokenSource(drive.OAuthHTTPContext(), tokens)
 		svc, err := newDriveService(ctx, tokenSource)
 		if err == nil {
-			about, aerr := svc.About.Get().Fields("user(emailAddress)").Do()
+			about, aerr := svc.About.Get().Fields("user(emailAddress)").Context(ctx).Do()
 			if aerr == nil && about.User != nil {
 				email = about.User.EmailAddress
 			}
@@ -108,44 +112,70 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 		if email == "" {
 			// Never store an account we cannot identify: it would shadow
 			// other accounts under a placeholder key and report success.
-			renderOauthPage(w, false, escapeHTML("Could not read the Google account email. Nothing was saved; try connecting again."), "*")
+			renderOauthPage(w, false, escapeHTML("Could not read the Google account email. Nothing was saved; try connecting again."))
 			return
 		}
 
-		email = strings.ToLower(strings.TrimSpace(email))
-		clientID := cfg.ClientID()
-		clientSecret := cfg.ClientSecret()
+		email = drive.NormalizeAccountEmail(email)
 		rec := drive.TokenRecord{
 			Token:        tokens.AccessToken,
 			RefreshToken: tokens.RefreshToken,
 			TokenURI:     "https://oauth2.googleapis.com/token",
-			ClientID:     clientID,
-			ClientSecret: clientSecret,
+			ClientID:     credSnap.ClientID,
+			ClientSecret: credSnap.ClientSecret,
 			Scopes:       scopes,
 		}
-		if err := pool.MutateTokens(func(data map[string]drive.TokenRecord) error {
-			// One canonical lowercase key per account: drop any
-			// case-variant duplicate from older stores.
+		// Re-verify before saving, under the config write lock (held
+		// across the check and MutateTokens, lock order writeMu ->
+		// tokenMu): the exchange took seconds, during which the
+		// admin session may have been revoked (password change,
+		// revoke-sessions, backup import) or the OAuth credentials
+		// rotated. Saving then would inject an account authorized
+		// under a dead session, or store a grant minted for the old
+		// client under the new client's identity. The session token
+		// must be the very one that started the callback, still at
+		// the current session version and not denylisted.
+		unlockWrites := cfg.LockWrites()
+		currentToken, sessionOK := adminSessionToken(cfg, r)
+		if !sessionOK || currentToken != sessionToken {
+			unlockWrites()
+			renderOauthPage(w, false, escapeHTML("Your admin session changed while connecting. Sign in again and reconnect the Drive account. Nothing was saved."))
+			return
+		}
+		if now := cfg.SettingsSnapshot(); now.ClientID != credSnap.ClientID ||
+			now.ClientSecret != credSnap.ClientSecret || now.RedirectURI != credSnap.RedirectURI {
+			unlockWrites()
+			renderOauthPage(w, false, escapeHTML("The OAuth credentials changed while connecting. Connect the Drive account again. Nothing was saved."))
+			return
+		}
+		err = pool.MutateTokens(func(data map[string]drive.TokenRecord) error {
+			// One canonical key per account: drop every
+			// case/whitespace-variant duplicate from older
+			// stores, so no stale spelling survives the
+			// reconnect for Load to pool.
 			for key := range data {
-				if key != email && strings.EqualFold(key, email) {
+				if key != email && drive.NormalizeAccountEmail(key) == email {
 					delete(data, key)
 				}
 			}
 			data[email] = rec
 			return nil
-		}); err != nil {
-			renderOauthPage(w, false, escapeHTML("Failed to save the OAuth token: "+err.Error()), "*")
+		})
+		unlockWrites()
+		if err != nil {
+			renderOauthPage(w, false, escapeHTML("Failed to save the OAuth token: "+err.Error()))
 			return
 		}
 
 		if err := pool.Load(ctx); err != nil {
-			renderOauthPage(w, false, escapeHTML(err.Error()), "*")
+			renderOauthPage(w, false, escapeHTML(err.Error()))
 			return
 		}
 		// A reconnected account starts with a clean health slate; Load
 		// otherwise preserves the old dead-grant mark.
 		pool.ClearHealth(email)
-		renderOauthPage(w, true, "", "")
+		auditLog(cfg, "account_connected", email)
+		renderOauthPage(w, true, "")
 	})
 }
 
@@ -158,11 +188,15 @@ func htmlError(w http.ResponseWriter, status int, message string) {
 
 // renderOauthPage serves the callback HTML: success ("Drive connected.") or
 // the red failure card, using a fresh nonce for the inline script
-// (parity with the CSP override in the original implementation). openerTarget is the
-// postMessage target origin for the success page: "*" because the admin panel
-// may live on any host under the app domain, and the receiving page filters
-// the sender origin itself.
-func renderOauthPage(w http.ResponseWriter, success bool, message, openerTarget string) {
+// (parity with the CSP override in the original implementation).
+//
+// The success page postMessages the opener with target origin "*":
+// the admin panel may live on any host under the app domain (split
+// panel/auth/backend origins), so no single origin can be named
+// here, and an empty target would silently drop the message. The
+// payload is a bare {type} with no secret, and the receiving panel
+// filters event.origin against its configured origins itself.
+func renderOauthPage(w http.ResponseWriter, success bool, message string) {
 	nonce, err := randomHex(16)
 	if err != nil {
 		http.Error(w, "failed to generate page nonce", http.StatusInternalServerError)
@@ -184,7 +218,7 @@ func renderOauthPage(w http.ResponseWriter, success bool, message, openerTarget 
 </main>
 <script nonce="` + nonce + `">
 document.getElementById('close-btn').addEventListener('click', function () { window.close(); });
-if (window.opener) window.opener.postMessage({ type: 'archive-oauth-complete' }, '` + openerTarget + `');
+if (window.opener) window.opener.postMessage({ type: 'archive-oauth-complete' }, '*');
 window.setTimeout(function () { window.close(); }, 700);
 </script></body></html>`))
 		return

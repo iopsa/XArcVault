@@ -104,7 +104,7 @@ func TestCopyIdleProgressTimeoutAndSuccess(t *testing.T) {
 	defer pr.Close()
 	var buf bytes.Buffer
 	start := time.Now()
-	if err := copyIdleProgress(&buf, pr, 50*time.Millisecond, nil); !errors.Is(err, errIdleTimeout) {
+	if _, err := copyIdleProgress(&buf, pr, 50*time.Millisecond, nil); !errors.Is(err, errIdleTimeout) {
 		t.Fatalf("stalled copy err = %v, want errIdleTimeout", err)
 	}
 	if time.Since(start) > 5*time.Second {
@@ -112,8 +112,8 @@ func TestCopyIdleProgressTimeoutAndSuccess(t *testing.T) {
 	}
 	// Steady source copies fully.
 	buf.Reset()
-	if err := copyIdleProgress(&buf, strings.NewReader("hello"), time.Second, nil); err != nil {
-		t.Fatalf("copy err = %v", err)
+	if n, err := copyIdleProgress(&buf, strings.NewReader("hello"), time.Second, nil); err != nil || n != 5 {
+		t.Fatalf("copy n=%d err = %v", n, err)
 	}
 	if buf.String() != "hello" {
 		t.Fatalf("copied %q", buf.String())

@@ -2,6 +2,7 @@ package drive
 
 import (
 	"context"
+	"errors"
 	"log"
 	"sync"
 	"time"
@@ -11,21 +12,32 @@ import (
 
 // CheckAccountQuota implements checkAccountQuota() (line 606-636):
 // effective limit = min(real quota, ACCOUNT_STORAGE_CAP_BYTES).
-func (p *Pool) CheckAccountQuota(ctx context.Context, email string, svc *gdrive.Service) AccountQuota {
+func (p *Pool) CheckAccountQuota(ctx context.Context, stamp HealthStamp, svc *gdrive.Service) AccountQuota {
+	// stamp was captured when svc was acquired: if the account is
+	// reconnected or a backup is imported while this probe is in
+	// flight, its verdict describes the old grant and must not mark
+	// health afterwards (epoch/generation guard in markHealthStamp).
+	// A probe that starts after the clear captures the new stamp, so
+	// its success heals the account.
+	email := stamp.Email
 	about, err := svc.About.Get().Fields("storageQuota").Context(ctx).Do()
 	if err != nil {
-		p.HandleAuthError(email, err)
+		p.HandleAuthError(stamp, err)
 		log.Printf("Failed to check quota for %s: %v", email, err)
 		q := AccountQuota{Email: email, Limit: 0, Usage: 0, Free: -1, Health: HealthError,
 			HealthMessage: "Failed to check quota: " + err.Error()}
 		if status, message := p.AccountHealth(email); status == HealthReconnectRequired {
 			q.Health, q.HealthMessage = status, message
-		} else {
-			p.markHealth(email, HealthError, q.HealthMessage)
+		} else if !errors.Is(err, context.Canceled) {
+			// A cancelled caller says nothing about the account; do not
+			// record it as an account error.
+			p.markHealthStamp(stamp, HealthError, q.HealthMessage)
 		}
 		return q
 	}
-	p.markHealth(email, HealthOK, "")
+	// Sticky reconnect_required is not whitewashed by this success (see
+	// markHealth); reflect the recorded health in the result too.
+	p.markHealthStamp(stamp, HealthOK, "")
 	q := about.StorageQuota
 	var limit, usage int64
 	if q != nil {
@@ -44,7 +56,7 @@ func (p *Pool) CheckAccountQuota(ctx context.Context, email string, svc *gdrive.
 	if free < 0 {
 		free = 0
 	}
-	return AccountQuota{
+	q2 := AccountQuota{
 		Email:       email,
 		Limit:       effective,
 		Usage:       usage,
@@ -53,6 +65,10 @@ func (p *Pool) CheckAccountQuota(ctx context.Context, email string, svc *gdrive.
 		Cap:         &cap,
 		Health:      HealthOK,
 	}
+	if status, message := p.AccountHealth(email); status == HealthReconnectRequired {
+		q2.Health, q2.HealthMessage = status, message
+	}
+	return q2
 }
 
 // quotaErrorTTL caches failed quota probes only briefly: a transient
@@ -67,21 +83,39 @@ func quotaCacheTTL(q AccountQuota) time.Duration {
 	return quotaTTL
 }
 
-// quotaFor returns the cached quota when fresh, otherwise refreshes it.
-func (p *Pool) quotaFor(ctx context.Context, email string, svc *gdrive.Service) AccountQuota {
+func (p *Pool) quotaGeneration() uint64 {
 	p.quotaMu.Lock()
-	hit, ok := p.quota[email]
-	p.quotaMu.Unlock()
-	if ok && time.Now().Before(hit.expires) {
-		return hit.val
+	defer p.quotaMu.Unlock()
+	return p.quotaGen
+}
+
+// storeQuotaGen caches a probed quota only if the quota generation is
+// unchanged since the probe started: an invalidate/adjust/clear racing
+// the probe must not be overwritten by its stale result.
+func (p *Pool) storeQuotaGen(email string, val AccountQuota, gen uint64) {
+	p.quotaMu.Lock()
+	defer p.quotaMu.Unlock()
+	if gen != p.quotaGen {
+		return
 	}
-	val := p.CheckAccountQuota(ctx, email, svc)
-	p.quotaMu.Lock()
 	if p.quota == nil {
 		p.quota = map[string]quotaEntry{}
 	}
 	p.quota[email] = quotaEntry{val: val, expires: time.Now().Add(quotaCacheTTL(val))}
+}
+
+// quotaFor returns the cached quota when fresh, otherwise refreshes it.
+func (p *Pool) quotaFor(ctx context.Context, stamp HealthStamp, svc *gdrive.Service) AccountQuota {
+	email := stamp.Email
+	p.quotaMu.Lock()
+	hit, ok := p.quota[email]
+	gen := p.quotaGen
 	p.quotaMu.Unlock()
+	if ok && time.Now().Before(hit.expires) {
+		return hit.val
+	}
+	val := p.CheckAccountQuota(ctx, stamp, svc)
+	p.storeQuotaGen(email, val, gen)
 	return val
 }
 
@@ -92,68 +126,88 @@ type storageStatusCall struct {
 	results []AccountQuota
 }
 
+// quotaProbeTimeout bounds one account's quota probe inside a
+// StorageStatus round, so a single dead account cannot stall the panel
+// (or hold the singleflight) for the whole round deadline. A var so
+// tests can shrink it.
+var quotaProbeTimeout = 15 * time.Second
+
+// storageStatusRoundTimeout bounds a whole shared probe round.
+var storageStatusRoundTimeout = 60 * time.Second
+
 // StorageStatus lists quotas for all pooled accounts in parallel.
 // Concurrent callers share a single probe round (the panel polls this
-// endpoint; each round is one Google call per account). The probe runs
-// on a detached timeout context so one caller disconnecting does not
-// poison the shared result for the others.
+// endpoint; each round is one Google call per account).
+//
+// Cancellation: the shared round runs detached (one caller disconnecting
+// does not poison it for the others), but every caller — including the
+// one that started the round — returns promptly with nil when its own
+// context ends instead of waiting for the round. Per-account probes have
+// their own timeout (quotaProbeTimeout) inside the round deadline.
 func (p *Pool) StorageStatus(ctx context.Context) []AccountQuota {
 	p.statusMu.Lock()
-	if p.statusCall != nil {
-		call := p.statusCall
-		p.statusMu.Unlock()
-		select {
-		case <-call.done:
-			return call.results
-		case <-ctx.Done():
-			// Caller went away; the shared round continues for others.
-			<-call.done
-			return call.results
-		}
+	if p.statusCall == nil {
+		call := &storageStatusCall{done: make(chan struct{})}
+		p.statusCall = call
+		go func() {
+			probeCtx, cancel := context.WithTimeout(context.Background(), storageStatusRoundTimeout)
+			results := p.storageStatusProbe(probeCtx)
+			cancel()
+			p.statusMu.Lock()
+			if p.statusCall == call {
+				p.statusCall = nil
+			}
+			p.statusMu.Unlock()
+			call.results = results
+			close(call.done)
+		}()
 	}
-	call := &storageStatusCall{done: make(chan struct{})}
-	p.statusCall = call
+	call := p.statusCall
 	p.statusMu.Unlock()
 
-	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
-	call.results = p.storageStatusProbe(probeCtx)
-	cancel()
-
-	p.statusMu.Lock()
-	p.statusCall = nil
-	p.statusMu.Unlock()
-	close(call.done)
-	return call.results
+	select {
+	case <-call.done:
+		return call.results
+	case <-ctx.Done():
+		return nil
+	}
 }
 
 func (p *Pool) storageStatusProbe(ctx context.Context) []AccountQuota {
 	emails := p.Emails()
-	oauth := p.ObservableRemovable()
+	removable := p.ObservableRemovable()
 	results := make([]AccountQuota, len(emails))
+	gen := p.quotaGeneration()
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, parallelScanLimit)
 	for i, email := range emails {
 		wg.Add(1)
 		go func(i int, email string) {
 			defer wg.Done()
-			sem <- struct{}{}
+			if !acquireScanSlot(ctx, sem) {
+				results[i] = AccountQuota{Email: email, Free: -1, Health: HealthError,
+					Removable:     removable[email],
+					HealthMessage: "Quota check timed out."}
+				return
+			}
 			defer func() { <-sem }()
-			svc := p.ClientByEmail(email)
+			svc, stamp := p.ClientByEmailStamped(email)
 			if svc == nil {
 				results[i] = AccountQuota{Email: email, Free: -1, Health: HealthError,
+					Removable:     removable[email],
 					HealthMessage: "Account client unavailable."}
 				return
 			}
-			q := p.CheckAccountQuota(ctx, email, svc)
+			// Per-account timeout: one hung account gets an error row,
+			// the rest of the round proceeds.
+			pctx, cancel := context.WithTimeout(ctx, quotaProbeTimeout)
+			q := p.CheckAccountQuota(pctx, stamp, svc)
+			cancel()
 			// Feed the upload quota cache so BestUploadAccount does
-			// not immediately re-probe what the panel just learned.
-			p.quotaMu.Lock()
-			if p.quota == nil {
-				p.quota = map[string]quotaEntry{}
-			}
-			p.quota[email] = quotaEntry{val: q, expires: time.Now().Add(quotaCacheTTL(q))}
-			p.quotaMu.Unlock()
-			q.Removable = oauth[email]
+			// not immediately re-probe what the panel just learned —
+			// unless an invalidate/adjust raced this probe.
+			p.storeQuotaGen(email, q, gen)
+			q.Removable = removable[email]
 			results[i] = q
 		}(i, email)
 	}
@@ -161,8 +215,9 @@ func (p *Pool) storageStatusProbe(ctx context.Context) []AccountQuota {
 	return results
 }
 
-// ObservableRemovable exposes the OAuth account set for handlers.
-func (p *Pool) ObservableRemovable() map[string]bool { return p.OAuthEmailSet() }
+// ObservableRemovable exposes the removable account set for handlers:
+// every pooled account, service-account-only included.
+func (p *Pool) ObservableRemovable() map[string]bool { return p.RemovableEmailSet() }
 
 // BestUploadAccount mirrors getBestUploadAccount() with a 60s quota cache:
 // the account with the most effective free bytes wins.
@@ -170,6 +225,8 @@ func (p *Pool) BestUploadAccount(ctx context.Context) (string, int64, error) {
 	if p.Size() == 0 {
 		return "", 0, ErrPoolEmpty
 	}
+	ctx, cancel := context.WithTimeout(ctx, scanTimeout)
+	defer cancel()
 	emails := p.Emails()
 	results := make([]AccountQuota, len(emails))
 	var wg sync.WaitGroup
@@ -178,13 +235,17 @@ func (p *Pool) BestUploadAccount(ctx context.Context) (string, int64, error) {
 		wg.Add(1)
 		go func(i int, email string) {
 			defer wg.Done()
-			sem <- struct{}{}
+			if !acquireScanSlot(ctx, sem) {
+				return
+			}
 			defer func() { <-sem }()
-			svc := p.ClientByEmail(email)
+			svc, stamp := p.ClientByEmailStamped(email)
 			if svc == nil {
 				return
 			}
-			results[i] = p.quotaFor(ctx, email, svc)
+			cctx, ccancel := context.WithTimeout(ctx, lookupTimeout)
+			defer ccancel()
+			results[i] = p.quotaFor(cctx, stamp, svc)
 		}(i, email)
 	}
 	wg.Wait()
@@ -255,10 +316,13 @@ func (p *Pool) ReleaseUpload(email string, bytes int64) {
 }
 
 // InvalidateQuota drops cached quota entries so the next upload re-probes
-// Google (used after a storageQuotaExceeded upload failure).
+// Google (used after a storageQuotaExceeded upload failure). The
+// generation bump stops an in-flight probe from re-caching its stale
+// result over the invalidation.
 func (p *Pool) InvalidateQuota(emails ...string) {
 	p.quotaMu.Lock()
 	defer p.quotaMu.Unlock()
+	p.quotaGen++
 	if len(emails) == 0 {
 		p.quota = make(map[string]quotaEntry)
 		return
@@ -266,4 +330,35 @@ func (p *Pool) InvalidateQuota(emails ...string) {
 	for _, e := range emails {
 		delete(p.quota, e)
 	}
+}
+
+// AdjustQuotaAfterUpload accounts a successful upload against the cached
+// quota immediately: without it the cache keeps advertising the pre-upload
+// free space for the rest of its TTL and parallel/next uploads overcommit
+// the account, failing late at Google. The cached entry's Free/Usage are
+// adjusted in place (expiry unchanged); when there is no usable cached
+// entry, or the adjustment would drive Free negative (cache was already
+// stale), the entry is invalidated so the next upload re-probes. The
+// generation bump keeps an in-flight pre-upload probe from overwriting
+// the adjustment.
+func (p *Pool) AdjustQuotaAfterUpload(email string, bytes int64) {
+	if bytes <= 0 {
+		return
+	}
+	p.quotaMu.Lock()
+	defer p.quotaMu.Unlock()
+	p.adjustQuotaAfterUploadLocked(email, bytes)
+}
+
+// adjustQuotaAfterUploadLocked is AdjustQuotaAfterUpload under quotaMu.
+func (p *Pool) adjustQuotaAfterUploadLocked(email string, bytes int64) {
+	p.quotaGen++
+	hit, ok := p.quota[email]
+	if !ok || hit.val.Free < 0 || !time.Now().Before(hit.expires) || hit.val.Free < bytes {
+		delete(p.quota, email)
+		return
+	}
+	hit.val.Free -= bytes
+	hit.val.Usage += bytes
+	p.quota[email] = hit
 }

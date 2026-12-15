@@ -70,30 +70,30 @@ func TestTrashedGuards(t *testing.T) {
 	svc := fakeDriveSvc(t)
 	ctx := context.Background()
 
-	if v := p.CheckWithinArchiveRoot(ctx, svc, "file1", "a@example.com"); !v.Allowed || v.Trashed {
+	if v := p.CheckWithinArchiveRoot(ctx, svc, "file1", p.CaptureHealthStamp("a@example.com")); !v.Allowed || v.Trashed {
 		t.Fatalf("file1 verdict = %+v, want allowed", v)
 	}
 	// Trashed ancestor blocks, and reports the trashed reason.
-	if v := p.CheckWithinArchiveRoot(ctx, svc, "file2", "a@example.com"); v.Allowed || !v.Trashed {
+	if v := p.CheckWithinArchiveRoot(ctx, svc, "file2", p.CaptureHealthStamp("a@example.com")); v.Allowed || !v.Trashed {
 		t.Fatalf("file2 verdict = %+v, want trashed rejection", v)
 	}
 	// Trashed file itself blocks.
-	if v := p.CheckWithinArchiveRoot(ctx, svc, "file3", "a@example.com"); v.Allowed || !v.Trashed {
+	if v := p.CheckWithinArchiveRoot(ctx, svc, "file3", p.CaptureHealthStamp("a@example.com")); v.Allowed || !v.Trashed {
 		t.Fatalf("file3 verdict = %+v, want trashed rejection", v)
 	}
 	// Restore path: membership still holds despite trash.
-	if !p.IsWithinArchiveRootAllowTrashed(ctx, svc, "file2", "a@example.com") {
+	if !p.IsWithinArchiveRootAllowTrashed(ctx, svc, "file2", p.CaptureHealthStamp("a@example.com")) {
 		t.Fatal("restore check for file2 should allow trashed ancestor")
 	}
-	if !p.IsWithinArchiveRootAllowTrashed(ctx, svc, "file3", "a@example.com") {
+	if !p.IsWithinArchiveRootAllowTrashed(ctx, svc, "file3", p.CaptureHealthStamp("a@example.com")) {
 		t.Fatal("restore check for file3 should allow trashed file")
 	}
 	// Destination-folder mime check data.
-	info, err := p.NodeInfo(ctx, svc, "folder1", "a@example.com")
+	info, err := p.NodeInfo(ctx, svc, "folder1", p.CaptureHealthStamp("a@example.com"))
 	if err != nil || !info.IsFolder || info.Trashed {
 		t.Fatalf("folder1 info = %+v err=%v", info, err)
 	}
-	info, err = p.NodeInfo(ctx, svc, "file1", "a@example.com")
+	info, err = p.NodeInfo(ctx, svc, "file1", p.CaptureHealthStamp("a@example.com"))
 	if err != nil || info.IsFolder {
 		t.Fatalf("file1 info = %+v err=%v, want non-folder", info, err)
 	}
@@ -104,13 +104,13 @@ func TestIsDescendantOrSelf(t *testing.T) {
 	svc := fakeDriveSvc(t)
 	ctx := context.Background()
 
-	if ok, err := p.IsDescendantOrSelf(ctx, svc, "folder1", "file1", "a@example.com"); err != nil || !ok {
+	if ok, err := p.IsDescendantOrSelf(ctx, svc, "folder1", "file1", p.CaptureHealthStamp("a@example.com")); err != nil || !ok {
 		t.Fatalf("file1 under folder1: ok=%v err=%v", ok, err)
 	}
-	if ok, err := p.IsDescendantOrSelf(ctx, svc, "folder1", "folder1", "a@example.com"); err != nil || !ok {
+	if ok, err := p.IsDescendantOrSelf(ctx, svc, "folder1", "folder1", p.CaptureHealthStamp("a@example.com")); err != nil || !ok {
 		t.Fatalf("folder1 under itself: ok=%v err=%v", ok, err)
 	}
-	if ok, err := p.IsDescendantOrSelf(ctx, svc, "file1", "folder1", "a@example.com"); err != nil || ok {
+	if ok, err := p.IsDescendantOrSelf(ctx, svc, "file1", "folder1", p.CaptureHealthStamp("a@example.com")); err != nil || ok {
 		t.Fatalf("folder1 under file1: ok=%v err=%v, want false", ok, err)
 	}
 }

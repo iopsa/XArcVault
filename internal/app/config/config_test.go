@@ -138,15 +138,25 @@ func TestLoadCorruptSessionVersionFails(t *testing.T) {
 	for name, content := range map[string]string{
 		"string garbage": `{"secret_key":"k","token_encryption_key":"t","session_version":"abc"}`,
 		"negative":       `{"secret_key":"k","token_encryption_key":"t","session_version":-1}`,
-		"float":          `{"secret_key":"k","token_encryption_key":"t","session_version":1.5}`,
 		"bool":           `{"secret_key":"k","token_encryption_key":"t","session_version":true}`,
+		"above bound":    `{"secret_key":"k","token_encryption_key":"t","session_version":2147483648}`,
 	} {
 		path := writeConfig(t, content)
 		if _, err := Load(path); err == nil {
 			t.Errorf("%s: Load succeeded, want fail-fast error", name)
 		}
 	}
-	path := writeConfig(t, `{"secret_key":"k","token_encryption_key":"t","session_version":3}`)
+	// A legacy fractional session_version is migrated (rounded) with a
+	// warning, not fatal.
+	path := writeConfig(t, `{"secret_key":"k","token_encryption_key":"t","session_version":1.5}`)
+	cfgF, err := Load(path)
+	if err != nil {
+		t.Fatalf("fractional session_version: %v", err)
+	}
+	if cfgF.SessionVersion() != 2 || len(cfgF.Warnings()) == 0 {
+		t.Fatalf("fractional sv migrated to %d warnings=%v, want 2 with warning", cfgF.SessionVersion(), cfgF.Warnings())
+	}
+	path = writeConfig(t, `{"secret_key":"k","token_encryption_key":"t","session_version":3}`)
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
@@ -165,16 +175,16 @@ func TestConsumeTOTPCounterReplay(t *testing.T) {
 	if err := cfg.SetTOTPSecretWithCounter("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 100); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.ConsumeTOTPCounter(100) {
+	if cfg.ConsumeTOTPCounter(100, TOTPSecretHash("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")) {
 		t.Fatal("enrollment counter replayed")
 	}
-	if cfg.ConsumeTOTPCounter(99) {
+	if cfg.ConsumeTOTPCounter(99, TOTPSecretHash("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")) {
 		t.Fatal("older counter accepted")
 	}
-	if !cfg.ConsumeTOTPCounter(101) {
+	if !cfg.ConsumeTOTPCounter(101, TOTPSecretHash("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")) {
 		t.Fatal("fresh counter rejected")
 	}
-	if cfg.ConsumeTOTPCounter(101) {
+	if cfg.ConsumeTOTPCounter(101, TOTPSecretHash("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")) {
 		t.Fatal("same counter accepted twice")
 	}
 	// Persisted across reload.
@@ -182,7 +192,7 @@ func TestConsumeTOTPCounterReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg2.ConsumeTOTPCounter(101) {
+	if cfg2.ConsumeTOTPCounter(101, TOTPSecretHash("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")) {
 		t.Fatal("replay accepted after reload")
 	}
 }
@@ -251,10 +261,7 @@ func TestEnvPrecedenceAndNonPersistence(t *testing.T) {
 
 func TestLoadTypeConfusedAndUnknownKeys(t *testing.T) {
 	for name, content := range map[string]string{
-		"client_id number":    `{"secret_key":"k","token_encryption_key":"t","client_id":42}`,
 		"admin_domain object": `{"secret_key":"k","token_encryption_key":"t","admin_domain_only":{}}`,
-		"cap negative":        `{"secret_key":"k","token_encryption_key":"t","account_storage_cap_bytes":-5}`,
-		"cap float":           `{"secret_key":"k","token_encryption_key":"t","account_storage_cap_bytes":1.5}`,
 		"top level array":     `[]`,
 		"top level null":      `null`,
 	} {

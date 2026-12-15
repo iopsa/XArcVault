@@ -16,6 +16,7 @@ import (
 
 	"xarchive/internal/app/config"
 	"xarchive/internal/app/drive"
+	"xarchive/internal/app/middleware"
 
 	gdrive "google.golang.org/api/drive/v3"
 	"google.golang.org/api/googleapi"
@@ -35,11 +36,22 @@ const (
 	maxMultipartParts  = 20
 	maxMultipartFields = 10
 	maxFieldBytes      = 4096
-	// Bounded drains for rejected/extra parts and the post-response tail.
-	drainPartCapBytes = 16 << 20
-	drainRestCapBytes = 32 << 20
+	// Bounded drains for rejected/extra parts and the post-response
+	// tail. The budgets are deliberately short: the response is
+	// already written, so draining only helps a client that is
+	// nearly done sending finish cleanly — a client with megabytes
+	// still to send gets its connection closed instead of pinning
+	// the handler (the upload semaphore slot is released before the
+	// drain either way, see drainRest).
+	drainPartCapBytes = 8 << 20
+	drainPartTimeout  = 10 * time.Second
+	drainRestCapBytes = 8 << 20
 	drainRestMaxParts = 16
-	drainRestTimeout  = 30 * time.Second
+	drainRestTimeout  = 10 * time.Second
+	// drainIdleTimeout bounds a stall between drain chunks: a client that
+	// stopped sending after seeing the response must not hold the handler
+	// for the full drainRestTimeout.
+	drainIdleTimeout = 5 * time.Second
 	// multipartOverheadAllowance covers boundaries/headers/fields when
 	// comparing a declared Content-Length against the file-size limit.
 	multipartOverheadAllowance = 64 << 10
@@ -54,6 +66,52 @@ type uploadTarget struct {
 	email       string
 	free        int64
 	reservation *drive.UploadReservation
+	// stamp is the health identity captured when this account was
+	// claimed, refreshed when its client is acquired for the Drive
+	// leg (see drive.HealthStamp).
+	stamp drive.HealthStamp
+}
+
+// declaredReservationNeed is the up-front quota reservation for a
+// declared Content-Length: the declared total includes multipart
+// overhead (boundaries/headers/fields) that never reaches Drive, so
+// reserving it verbatim rejects a file that exactly fits the free
+// space. Reserve declared-minus-overhead-allowance instead, clamped
+// to the account's free bytes; staging grows the reservation to the
+// true staged size if the estimate was short.
+func declaredReservationNeed(declared, free int64) int64 {
+	need := declared - multipartOverheadAllowance
+	if need < 0 {
+		need = 0
+	}
+	if need > free {
+		need = free
+	}
+	return need
+}
+
+// roundedReservationNeed is the reservation target for staged bytes:
+// chunked uploads reserve in reserveChunkBytes increments, but the
+// rounded figure is clamped to the account limit (and never below
+// the staged bytes themselves), so a file that exactly fits the
+// free space is not rejected for the rounding slack.
+func roundedReservationNeed(staged, limit int64, declared bool) int64 {
+	rounded := staged
+	if !declared {
+		// Saturating round-up: staged near math.MaxInt64 (a huge
+		// configured limit) must not wrap negative.
+		rounded = middleware.SaturatingAdd(staged, reserveChunkBytes-1) / reserveChunkBytes * reserveChunkBytes
+		if rounded < staged {
+			rounded = staged
+		}
+	}
+	if rounded > limit {
+		rounded = limit
+	}
+	if rounded < staged {
+		rounded = staged
+	}
+	return rounded
 }
 
 // Upload mirrors POST /api/upload: receive one multipart
@@ -159,7 +217,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			fail(http.StatusInsufficientStorage, "Not enough local disk space to stage this upload.")
 			return
 		}
-		if perFileLimit > 0 && declaredBytes > perFileLimit+multipartOverheadAllowance {
+		if perFileLimit > 0 && declaredBytes > middleware.SaturatingAdd(perFileLimit, multipartOverheadAllowance) {
 			fail(http.StatusRequestEntityTooLarge,
 				fmt.Sprintf("File exceeds the %s limit.", formatBytes(perFileLimit)))
 			return
@@ -184,7 +242,8 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 					if target != nil {
 						target.reservation.Release()
 					}
-					target = &uploadTarget{email: email, free: free, reservation: res}
+					target = &uploadTarget{email: email, free: free, reservation: res,
+						stamp: pool.CaptureHealthStamp(email)}
 					return true
 				}
 				res.Release()
@@ -194,7 +253,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 		initialNeed := func(free int64) int64 {
 			if declaredBytes > 0 {
-				return declaredBytes
+				return declaredReservationNeed(declaredBytes, free)
 			}
 			if free < reserveChunkBytes {
 				return free
@@ -214,7 +273,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 			return limit
 		}
-		if declaredBytes > limitFor(target.free)+multipartOverheadAllowance {
+		if declaredBytes > middleware.SaturatingAdd(limitFor(target.free), multipartOverheadAllowance) {
 			fail(http.StatusRequestEntityTooLarge, fmt.Sprintf(
 				"Not enough storage left. The per-account cap of %s is reached; %s remains.",
 				formatBytes(cfg.AccountStorageCapBytes()), formatBytes(target.free)))
@@ -240,16 +299,21 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				}
 				lastDiskTarget = targetBytes
 			}
-			rounded := targetBytes
-			if declaredBytes <= 0 {
-				rounded = ((targetBytes + reserveChunkBytes - 1) / reserveChunkBytes) * reserveChunkBytes
-			}
+			rounded := roundedReservationNeed(targetBytes, limitFor(target.free), declaredBytes > 0)
 			if rounded > target.reservation.Bytes() {
 				delta := rounded - target.reservation.Bytes()
 				if !target.reservation.Grow(ctx, delta) {
 					// Retry the next account: it must claim everything
-					// staged so far (rounded) in one reservation.
-					if !pickTarget(func(free int64) int64 { return rounded }) {
+					// staged so far in one reservation, with the same
+					// exact-fit clamping against ITS free space (an
+					// account that cannot hold the staged bytes is
+					// skipped via a need above its free space).
+					if !pickTarget(func(free int64) int64 {
+						if free < targetBytes {
+							return middleware.SaturatingAdd(free, 1)
+						}
+						return roundedReservationNeed(targetBytes, limitFor(free), declaredBytes > 0)
+					}) {
 						return errReserveFailed
 					}
 					if targetBytes > limitFor(target.free) {
@@ -292,7 +356,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			if partsSeen > maxMultipartParts {
 				part.Close()
 				fail(http.StatusBadRequest, "Failed to read upload: too many parts.")
-				drainRest(mr)
+				drainRest(r, rc, mr)
 				return
 			}
 			if part.FileName() == "" {
@@ -300,7 +364,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				if fieldsSeen > maxMultipartFields {
 					part.Close()
 					fail(http.StatusBadRequest, "Failed to read upload: too many form fields.")
-					drainRest(mr)
+					drainRest(r, rc, mr)
 					return
 				}
 				resetReadIdle()
@@ -309,23 +373,23 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				if ferr != nil {
 					log.Printf("[Upload] field read failed: %v", ferr)
 					fail(http.StatusBadRequest, "Failed to read upload.")
-					drainRest(mr)
+					drainRest(r, rc, mr)
 					return
 				}
 				if len(val) > maxFieldBytes {
 					fail(http.StatusBadRequest, "Failed to read upload: field too large.")
-					drainRest(mr)
+					drainRest(r, rc, mr)
 					return
 				}
 				if part.FormName() == "folder_id" {
 					if fileSeen {
 						fail(http.StatusBadRequest, "folder_id must be sent before the file part.")
-						drainRest(mr)
+						drainRest(r, rc, mr)
 						return
 					}
 					if folderIDSeen {
 						fail(http.StatusBadRequest, "folder_id was sent more than once.")
-						drainRest(mr)
+						drainRest(r, rc, mr)
 						return
 					}
 					folderIDSeen = true
@@ -337,10 +401,10 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 
 			if fileSeen {
-				drainBounded(part, drainPartCapBytes)
+				drainPart(rc, part)
 				part.Close()
 				fail(http.StatusBadRequest, "Only one file per upload is allowed.")
-				drainRest(mr)
+				drainRest(r, rc, mr)
 				return
 			}
 			fileSeen = true
@@ -355,10 +419,10 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 
 			reject := func(status int, detail string) {
-				drainBounded(part, drainPartCapBytes)
+				drainPart(rc, part)
 				part.Close()
 				fail(status, detail)
-				drainRest(mr)
+				drainRest(r, rc, mr)
 			}
 
 			if uploadFolder == rootPlaceholder || uploadFolder == "" {
@@ -373,12 +437,13 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				part.Close()
 				return
 			}
-			svc := pool.ClientByEmail(target.email)
+			svc, stamp := pool.ClientByEmailStamped(target.email)
 			if svc == nil {
 				reject(http.StatusInternalServerError, "Upload preparation failed: the upload account is no longer available.")
 				return
 			}
-			if status, detail, ok := checkDestFolder(ctx, cfg, pool, svc, uploadFolder, target.email); !ok {
+			target.stamp = stamp
+			if status, detail, ok := checkDestFolder(ctx, cfg, pool, svc, uploadFolder, stamp); !ok {
 				reject(status, detail)
 				return
 			}
@@ -423,7 +488,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 					log.Printf("[Upload] receive failed: %v", cerr)
 					fail(http.StatusBadRequest, "Failed to receive the file.")
 				}
-				drainRest(mr)
+				drainRest(r, rc, mr)
 				return
 			}
 			stagedSize = written
@@ -431,7 +496,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				removeTmp()
 				log.Printf("[Upload] temp close failed: %v", err)
 				fail(http.StatusInternalServerError, "Failed to stage the upload.")
-				drainRest(mr)
+				drainRest(r, rc, mr)
 				return
 			}
 			// Keep reading: trailing parts are validated before the Drive
@@ -454,19 +519,38 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 		stagedPath := tmpPath
 		stateMu.Unlock()
 
-		svc := pool.ClientByEmail(target.email)
+		svc, stamp := pool.ClientByEmailStamped(target.email)
 		if svc == nil {
 			removeTmp()
 			fail(http.StatusInternalServerError, "Upload preparation failed: the upload account is no longer available.")
 			return
 		}
-		// The account may have switched during staging; re-verify the
-		// destination through the account that will actually upload.
-		if status, detail, ok := checkDestFolder(ctx, cfg, pool, svc, uploadFolder, target.email); !ok {
+		target.stamp = stamp
+		// The account may have switched during staging, and the
+		// destination may have been trashed/moved (or the root
+		// changed) while the file was receiving: re-verify FRESH
+		// (uncached Drive reads) through the account that will
+		// actually upload, immediately before the Drive leg. A
+		// cached verdict from before staging must not land the
+		// file in a folder that is no longer in the archive.
+		if status, detail, ok := checkDestFolderFresh(ctx, cfg, pool, svc, uploadFolder, stamp); !ok {
 			removeTmp()
 			fail(status, detail)
 			return
 		}
+
+		// Re-validate/extend the reservation right before the Drive leg
+		// (it may have been idle-swept while staging finished), then pin
+		// it so the sweep cannot reclaim it mid-leg however long Google
+		// takes between chunk reads.
+		if !target.reservation.Ensure(ctx) {
+			removeTmp()
+			fail(http.StatusRequestEntityTooLarge,
+				"Storage is fully reserved by uploads already in progress. Try again shortly.")
+			return
+		}
+		unpin := target.reservation.Pin()
+		defer unpin()
 
 		log.Printf("[Upload] Sending '%s' to Google Drive (%s)", filename, target.email)
 		src, oerr := os.Open(stagedPath)
@@ -514,7 +598,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			if isQuotaExceeded(uerr) {
 				pool.InvalidateQuota(target.email)
 			}
-			pool.HandleAuthError(target.email, uerr)
+			pool.HandleAuthError(target.stamp, uerr)
 			removeTmp()
 			// Never relay Google's error verbatim (paths/quota internals).
 			log.Printf("[Upload] Google Drive upload failed: %v", uerr)
@@ -522,6 +606,18 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
+		// Account the uploaded bytes against the cached quota now, so
+		// the next upload does not see pre-upload free space.
+		uploadedBytes := stagedSize
+		if uploaded.Size > uploadedBytes {
+			uploadedBytes = uploaded.Size
+		}
+		// Release the reservation and adjust the cached quota in
+		// one atomic step: adjusting while the reservation still
+		// counted would double-count these bytes in account
+		// selection until the handler returned. The deferred
+		// Release above is then an idempotent no-op.
+		target.reservation.ReleaseAndAdjustQuota(uploadedBytes)
 		pool.MarkInArchive(uploaded.Id)
 		auditLog(cfg, "upload", filename+" -> "+target.email)
 		removeTmp()
@@ -607,22 +703,66 @@ func baseName(name string) string {
 	return name
 }
 
-// drainRest consumes the remaining multipart parts in the background so the
-// response already written reaches the client while it finishes its body
-// (parity with busboy continuing after fail()). It is strictly bounded —
-// total bytes, part count and wall time — after which the connection is
-// simply closed by the server.
-func drainRest(mr *multipart.Reader) {
-	go func() {
-		deadline := time.Now().Add(drainRestTimeout)
-		var drained int64
-		for parts := 0; parts < drainRestMaxParts && drained < drainRestCapBytes && time.Now().Before(deadline); parts++ {
-			part, err := mr.NextPart()
-			if err != nil {
-				return
-			}
-			drained += drainBounded(part, drainRestCapBytes-drained)
-			part.Close()
+// drainRest consumes the remaining multipart parts so the response
+// already written reaches the client while it finishes its body (parity
+// with busboy continuing after fail()).
+//
+// It runs synchronously in the handler: the previous background goroutine
+// kept reading the request body after the handler returned, racing the
+// server's connection teardown/reuse. It is strictly bounded — total
+// bytes, part count, wall time, and a per-chunk idle read deadline —
+// after which the handler returns and the server closes the connection
+// with the unread remainder. The response is flushed first so the client
+// sees the verdict even while its body is still draining.
+func drainRest(r *http.Request, rc *http.ResponseController, mr *multipart.Reader) {
+	// The response is already written; only the drain remains, so
+	// the upload concurrency slot goes back now — a slow-draining
+	// rejected upload must not starve real uploads.
+	middleware.ReleaseSemaphore(r)
+	// Extend the write deadline past the drain so the flushed
+	// response cannot be cut off by the deadline fail() set, and
+	// clear it before returning (below) so keep-alive is not left
+	// with an expired/near-expired write deadline.
+	_ = rc.SetWriteDeadline(time.Now().Add(drainRestTimeout + 30*time.Second))
+	_ = rc.Flush()
+	deadline := time.Now().Add(drainRestTimeout)
+	var drained int64
+	buf := make([]byte, 64<<10)
+	for parts := 0; parts < drainRestMaxParts && drained < drainRestCapBytes && time.Now().Before(deadline); parts++ {
+		_ = rc.SetReadDeadline(minTime(time.Now().Add(drainIdleTimeout), deadline))
+		part, err := mr.NextPart()
+		if err != nil {
+			break
 		}
-	}()
+		for drained < drainRestCapBytes && time.Now().Before(deadline) {
+			_ = rc.SetReadDeadline(minTime(time.Now().Add(drainIdleTimeout), deadline))
+			want := int64(len(buf))
+			if rem := drainRestCapBytes - drained; rem < want {
+				want = rem
+			}
+			n, rerr := part.Read(buf[:want])
+			drained += int64(n)
+			if rerr != nil {
+				break
+			}
+		}
+		part.Close()
+	}
+	_ = rc.SetReadDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
+}
+
+// drainPart discards one rejected part, bounded in bytes and wall time
+// (a slow-trickle part must not pin the handler before the response).
+func drainPart(rc *http.ResponseController, part *multipart.Part) {
+	_ = rc.SetReadDeadline(time.Now().Add(drainPartTimeout))
+	drainBounded(part, drainPartCapBytes)
+	_ = rc.SetReadDeadline(time.Time{})
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
 }

@@ -8,7 +8,7 @@
     <link rel="alternate icon" href="/favicon.svg">
     <meta name="description" content="Administrative control surface for XArchive.">
     <title>XArchive — Operations</title>
-    <link rel="stylesheet" href="/style.css?v=13">
+    <link rel="stylesheet" href="/style.css?v=14">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Space+Grotesk:wght@400;500;600&amp;display=swap" rel="stylesheet">
@@ -185,10 +185,16 @@
         <div class="modal-content modal-content-wide" tabindex="-1">
             <p class="modal-index">PREVIEW</p>
             <h3 id="preview-title">Preview</h3>
+            <!-- Focus sentinels: invisible guards bracketing the media
+                 and Close so Tab cycles through the media's native/
+                 frame stops and wraps instead of escaping the modal.
+                 Focus is redirected off them immediately (app.js). -->
+            <div data-focus-sentinel="start" tabindex="0" aria-hidden="true"></div>
             <div id="preview-body" class="preview-body"></div>
             <div class="modal-actions">
                 <button type="button" class="btn btn-action" data-close-modal="preview-modal">Close</button>
             </div>
+            <div data-focus-sentinel="end" tabindex="0" aria-hidden="true"></div>
         </div>
     </div>
 
@@ -213,7 +219,7 @@
                 </div>
                 <div class="modal-actions">
                     <button type="button" class="btn" id="auth-cancel-btn">Cancel</button>
-                    <button type="submit" class="btn btn-primary">Sign in</button>
+                    <button type="submit" class="btn btn-primary" id="auth-submit-btn">Sign in</button>
                 </div>
             </form>
         </div>
@@ -303,6 +309,7 @@
                     <label for="setting-cap-gib">Account storage cap (GiB)</label>
                     <input type="number" id="setting-cap-gib" required min="0" max="1048576" step="any" placeholder="13">
                     <small class="field-hint">Each pooled account stops receiving new uploads above this. Use 0 for no cap.</small>
+                    <small class="field-hint env-locked-note hidden" id="env-locked-account-storage-cap">Set by the ACCOUNT_STORAGE_CAP_BYTES environment variable &mdash; edits here are discarded. Unset it and restart to change this in the panel.</small>
                 </div>
 
                 <p class="settings-group">Admin access</p>
@@ -321,6 +328,7 @@
                         <span>Restrict admin panel to domain</span>
                     </label>
                     <small class="field-hint">Block localhost/IP access. Applies immediately &mdash; open the panel from a domain host afterwards.</small>
+                    <small class="field-hint env-locked-note hidden" id="env-locked-admin-domain-only">Set by the ADMIN_DOMAIN_ONLY environment variable &mdash; edits here are discarded. Unset it and restart to change this in the panel.</small>
                 </div>
 
                 <p class="settings-group">Google OAuth</p>
@@ -350,11 +358,13 @@
                     <label for="setting-backend-url">Backend URL</label>
                     <input type="url" id="setting-backend-url" maxlength="1024" autocomplete="off" spellcheck="false" placeholder="https://api.example.com:8065">
                     <small class="field-hint">Optional nginx proxy for uploads/downloads. Leave empty to use this page's origin.</small>
+                    <small class="field-hint env-locked-note hidden" id="env-locked-backend-url">Set by the BACKEND_URL environment variable &mdash; edits here are discarded. Unset it and restart to change this in the panel.</small>
                 </div>
                 <div class="form-group">
                     <label for="setting-auth-url">Auth URL</label>
                     <input type="url" id="setting-auth-url" maxlength="1024" autocomplete="off" spellcheck="false" placeholder="https://upload.example.com">
                     <small class="field-hint">Receives login and API requests. Leave empty to use this page's origin.</small>
+                    <small class="field-hint env-locked-note hidden" id="env-locked-auth-url">Set by the AUTH_URL environment variable &mdash; edits here are discarded. Unset it and restart to change this in the panel.</small>
                 </div>
 
                 <p class="settings-group">Security</p>
@@ -374,8 +384,11 @@
                     </div>
                     <button type="button" class="btn" id="totp-setup-btn">Enable two-factor authentication</button>
                     <div id="totp-disable-area" class="hidden">
-                        <label for="totp-disable-proof">Admin password or authenticator code</label>
-                        <input type="password" id="totp-disable-proof" autocomplete="current-password" placeholder="Password or 6-digit code">
+                        <label for="totp-disable-password">Admin password</label>
+                        <input type="password" id="totp-disable-password" autocomplete="current-password" placeholder="Enter password">
+                        <label for="totp-disable-code">Authenticator code</label>
+                        <input type="text" id="totp-disable-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit code">
+                        <small class="field-hint">Fill in whichever proof is asked for &mdash; both fields when both are required.</small>
                         <button type="button" class="btn" id="totp-disable-btn">Disable two-factor authentication</button>
                     </div>
                 </div>
@@ -496,13 +509,14 @@
         <div class="modal-content" tabindex="-1">
             <p class="modal-index">AUTH // STEP-UP</p>
             <h3 id="stepup-modal-title">Confirm it is you.</h3>
-            <p class="modal-sub">This action needs a fresh proof of identity. Enter your admin password, a two-factor code, or both.</p>
+            <p class="modal-sub" id="stepup-modal-sub">This action needs a fresh proof of identity. Enter your admin password, a two-factor code, or both.</p>
             <form id="stepup-form">
-                <div class="form-group">
+                <p class="field-hint stepup-error hidden" id="stepup-error" role="alert"></p>
+                <div class="form-group" id="stepup-password-group">
                     <label for="stepup-password">Admin password</label>
                     <input type="password" id="stepup-password" autocomplete="current-password" placeholder="Enter password">
                 </div>
-                <div class="form-group">
+                <div class="form-group" id="stepup-totp-group">
                     <label for="stepup-totp">Two-factor code</label>
                     <input type="text" id="stepup-totp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit code">
                 </div>
@@ -516,6 +530,6 @@
 
     <div id="toast-container" aria-live="polite" aria-atomic="true"></div>
     <script src="/config.js"></script>
-    <script src="/app.js?v=15"></script>
+    <script src="/app.js?v=16"></script>
 </body>
 </html>

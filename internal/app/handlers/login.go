@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log"
@@ -21,23 +22,52 @@ import (
 // bcrypt compare, 120m JWT. Failure responds 400 after a 1500ms delay.
 func Login(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// The hostCheck middleware already limits the host to the app domain
-		// or loopback; admin_domain_only additionally blocks loopback access.
-		if cfg.AdminDomainOnly() && isLocalHost(hostHeader(r)) {
-			writeErr(w, http.StatusForbidden, "Access denied.")
-			return
-		}
+		// Parse the body FIRST: it can trickle in slowly, and a
+		// snapshot taken before it would verify/sign against
+		// credential state from before the wait — including an
+		// admin_domain_only gate that was switched on while the
+		// body was still arriving.
 		body, ok := parseTextBody(cfg, w, r)
 		if !ok {
 			return
 		}
+		// One atomic auth snapshot for the whole login: host gate,
+		// credential/TOTP verification and the signed session version
+		// all describe the same moment. Reading the fields through
+		// separate getters could verify the old password and then
+		// sign with a session version bumped by the concurrent
+		// credential change, minting a valid session from stale
+		// proofs; signing with the snapshot version makes that
+		// token dead on arrival instead.
+		snap := cfg.AuthSnapshot()
+		// The hostCheck middleware already limits the host to the app domain
+		// or loopback; admin_domain_only additionally blocks loopback access.
+		domainBlocked := func() bool {
+			return cfg.AdminDomainOnly() && isLocalHost(hostHeader(r))
+		}
+		if snap.AdminDomainOnly && isLocalHost(hostHeader(r)) {
+			writeErr(w, http.StatusForbidden, "Access denied.")
+			return
+		}
 		username := body["username"]
 		password := body["password"]
-		credentialsOk := crypto.CompareHashPassword(cfg.AdminPasswordHash(), password) &&
-			username == cfg.AdminUsername()
-		if os.Getenv("XARCHIVE_DEBUG") == "1" {
+		// Global failure budget (all IPs, login + step-up combined):
+		// reserve before the bcrypt compare so distributed guessing
+		// and parallel attempts are bounded in aggregate, not just
+		// per IP. Released on success / the neutral totp_required
+		// prompt; kept as a recorded failure otherwise.
+		slot, budgetOK := globalAuthBudget.reserve()
+		if !budgetOK {
+			auditLog(cfg, "login_rate_limited", "global failure budget exhausted")
+			w.Header().Set("Retry-After", "900")
+			writeErr(w, http.StatusTooManyRequests, "Too many failed sign-in attempts. Try again in 15 minutes.")
+			return
+		}
+		credentialsOk := crypto.CompareHashPassword(snap.AdminPasswordHash, password) &&
+			username == snap.AdminUsername
+		if config.TrimIdentifier(os.Getenv("XARCHIVE_DEBUG")) == "1" {
 			log.Printf("[debug] login user=%q pwLen=%d hashSet=%v ok=%v userMatch=%v",
-				username, len(password), cfg.AdminPasswordHash() != "", credentialsOk, username == cfg.AdminUsername())
+				truncateRunes(username, 64), len(password), snap.AdminPasswordHash != "", credentialsOk, username == snap.AdminUsername)
 		}
 
 		// Audit details are capped: the username is attacker-controlled
@@ -46,16 +76,27 @@ func Login(cfg *config.Config) http.Handler {
 		if len(auditUser) > 64 {
 			auditUser = auditUser[:64]
 		}
-		if credentialsOk && cfg.TOTPSecret() != "" {
+		if credentialsOk && domainBlocked() {
+			// The gate was switched on during the bcrypt compare:
+			// do not prompt for (or burn) a TOTP code, and do not
+			// sign. Neutral for the failure budget.
+			globalAuthBudget.release(slot)
+			writeErr(w, http.StatusForbidden, "Access denied.")
+			return
+		}
+		if credentialsOk && snap.TOTPSecret != "" {
 			code := body["totp_code"]
 			if code == "" {
 				// Two-step login: password verified, now ask for the
-				// authenticator code. No session is issued yet.
+				// authenticator code. No session is issued yet. The
+				// prompt is neutral for every limiter/budget.
+				globalAuthBudget.release(slot)
+				middleware.MarkLimiterNeutral(r)
 				writeJSON(w, http.StatusOK, map[string]bool{"totp_required": true})
 				return
 			}
-			counter, valid := crypto.VerifyTOTPCounter(cfg.TOTPSecret(), code, time.Now())
-			if !valid || !cfg.ConsumeTOTPCounter(counter) {
+			counter, valid := crypto.VerifyTOTPCounter(snap.TOTPSecret, code, time.Now())
+			if !valid || !cfg.ConsumeTOTPCounter(counter, snap.TOTPSecretHash) {
 				auditLog(cfg, "login_failed", auditUser+" (bad TOTP code)")
 				time.Sleep(1500 * time.Millisecond)
 				writeErr(w, http.StatusBadRequest, "The two-factor code is incorrect.")
@@ -64,7 +105,16 @@ func Login(cfg *config.Config) http.Handler {
 		}
 
 		if credentialsOk {
-			token, err := crypto.SignAdmin(cfg.SecretKey(), 120*time.Minute, cfg.SessionVersion())
+			// Final gate recheck immediately before signing: the
+			// domain-only setting may have been enabled while the
+			// password/TOTP proofs were being verified.
+			if domainBlocked() {
+				globalAuthBudget.release(slot)
+				writeErr(w, http.StatusForbidden, "Access denied.")
+				return
+			}
+			globalAuthBudget.release(slot)
+			token, err := crypto.SignAdmin(snap.SecretKey, 120*time.Minute, snap.SessionVersion)
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, err.Error())
 				return
@@ -90,6 +140,14 @@ type loginResponse struct {
 // json/urlencoded parsers: JSON, x-www-form-urlencoded and multipart are all
 // accepted; multipart file parts are drained, never stored.
 func parseTextBody(cfg *config.Config, w http.ResponseWriter, r *http.Request) (map[string]string, bool) {
+	// Total body-read deadline (round 18, see body.go): these
+	// bodies are tiny, so a trickling client gets
+	// smallBodyReadTimeout for the whole form/JSON/multipart
+	// read — file-part drains included — instead of holding the
+	// handler and its limiter slot indefinitely. Cleared on
+	// return so later handler work / keep-alive reads are free.
+	setBodyReadDeadline(w, time.Now().Add(smallBodyReadTimeout))
+	defer clearBodyReadDeadline(w)
 	out := map[string]string{}
 	ct := r.Header.Get("Content-Type")
 	mt, _, _ := mime.ParseMediaType(ct)
@@ -177,22 +235,55 @@ func parseTextBody(cfg *config.Config, w http.ResponseWriter, r *http.Request) (
 // (direct or via a trusted reverse proxy header); plain localhost stays
 // usable for development. The cookie is host-only (no Domain attribute):
 // sibling subdomains never receive the admin session.
+//
+// On Secure requests the name carries the __Host- prefix (browsers then
+// enforce Secure + Path=/ + no Domain, so a sibling subdomain cannot plant
+// or shadow it). Plain HTTP uses the unprefixed fallback name because
+// browsers reject __Host- cookies without Secure — see
+// middleware.SessionCookieName. The other variant is expired on every set
+// so a stale cookie from the other scheme cannot linger as a fallback.
 func setSessionCookie(cfg *config.Config, w http.ResponseWriter, r *http.Request, value string, maxAge int) {
+	secure := middleware.IsSecureRequest(r)
 	http.SetCookie(w, &http.Cookie{
-		Name:     "xarchive_session",
+		Name:     middleware.SessionCookieNameFor(secure),
 		Value:    value,
 		Path:     "/",
 		MaxAge:   maxAge,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   middleware.IsSecureRequest(r),
+		Secure:   secure,
+	})
+	// Expire the other-scheme variant. The __Host- expiry must itself be
+	// Secure + Path=/ or browsers ignore it.
+	http.SetCookie(w, &http.Cookie{
+		Name:     middleware.SessionCookieNameFor(!secure),
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   !secure,
 	})
 }
 
-// Logout clears the session cookie. Idempotent and unauthenticated: clearing
-// a cookie needs no proof, and the JWT itself expires on its own schedule.
+// Logout clears the session cookie and revokes the presented session
+// token itself via the persisted jti denylist, so a copied Bearer/
+// cookie token stops working immediately instead of living out its
+// 120m TTL; other sessions are untouched. Idempotent: an absent or
+// invalid token still just clears the cookie. Pre-jti tokens (issued
+// before per-token revocation existed) cannot be individually
+// revoked; they expire on schedule, and RevokeSessions kills them.
 func Logout(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if token, ok := adminSessionToken(cfg, r); ok {
+			if claims, err := crypto.Verify(cfg.SecretKey(), token); err == nil && claims.JTI != "" {
+				if err := cfg.RevokeJTI(claims.JTI, claims.Exp); err != nil {
+					writeErr(w, http.StatusInternalServerError, "Failed to revoke the session: "+err.Error())
+					return
+				}
+				auditLog(cfg, "logout", cfg.AdminUsername())
+			}
+		}
 		setSessionCookie(cfg, w, r, "", -1)
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
@@ -227,40 +318,132 @@ func RevokeSessions(cfg *config.Config) http.Handler {
 
 // --- Step-up authentication -------------------------------------------------
 //
-// Sensitive actions (password change, OAuth credential change, backup
-// export/import, TOTP enroll/disable) require fresh proof beyond the
-// session cookie, so a stolen session alone cannot take over the
-// account. The client sends the current admin password and/or a fresh
-// TOTP code as body fields "step_up_password" / "step_up_totp", or as
-// headers "X-Step-Up-Password" / "X-Step-Up-Totp" (the only option for
-// the GET backup export, and preferred for import so the backup file
-// itself stays untouched). Either proof suffices when TOTP is enabled;
-// enrollment requires the password (no TOTP secret exists yet).
+// Sensitive actions (any auth/routing/pool-affecting settings change,
+// OAuth credential change, backup export/import, TOTP enroll/disable,
+// pool account connect/delete) require fresh proof beyond the session
+// cookie, so a stolen session alone cannot take over the account.
+// The client sends the current admin password and/or a fresh TOTP
+// code as body fields "step_up_password" / "step_up_totp", or as
+// headers (the only option for GET/DELETE routes, and preferred
+// for backup import so the backup file itself stays untouched):
+// "X-Step-Up-Totp" for the code, and for the password
+// "X-Step-Up-Password-B64" — standard base64 of the password's
+// UTF-8 bytes — because a raw header value cannot carry a
+// non-ASCII password (fetch header values are Latin-1 ByteStrings:
+// a CJK/emoji password throws in the browser, and a Latin-1 one
+// arrives as the wrong bytes for the UTF-8 bcrypt hash). The panel
+// always sends the B64 form; the legacy raw "X-Step-Up-Password"
+// header is still accepted for API clients with ASCII passwords.
+// Either proof suffices for
+// most actions; password change and TOTP disable require BOTH when
+// TOTP is enabled; enrollment requires the password (no TOTP secret
+// exists yet).
 //
 // Responses: missing proof -> 403 {"detail":..., "code":
-// "step_up_required", "step_up_required": true} (not counted against
-// the limiter, so the UI can prompt and resubmit); wrong proof -> 403
-// {"detail":..., "code": "step_up_failed"}; too many wrong proofs ->
-// 429 {"detail":..., "code": "step_up_rate_limited"}. A TOTP code used
-// for step-up is consumed (replay-protected) even if the action then
-// fails for another reason.
+// "step_up_required", "step_up_required": true} (counted against no
+// limiter or budget, so the UI can prompt and resubmit); wrong proof
+// -> 403 {"detail":..., "code": "step_up_failed"}; too many wrong
+// proofs -> 429 {"detail":..., "code": "step_up_rate_limited"}. A
+// TOTP code used for step-up is consumed (replay-protected) even if
+// the action then fails for another reason — except settings saves,
+// where consumption is deferred into the CAS apply so a conflicted
+// save does not burn the code.
 
 const (
 	stepUpMaxFailures = 5
 	stepUpWindow      = 15 * time.Minute
+	// Global login+step-up failure budget across all IPs: per-IP
+	// limits alone do not bound distributed guessing against the
+	// single admin account. Generous enough that one admin's typos
+	// never trip it; an attacker who burns it locks sign-in for the
+	// window, which is the deliberate trade for bounding aggregate
+	// guessing (and aggregate bcrypt work).
+	globalAuthMaxFailures = 40
+	globalAuthWindow      = 15 * time.Minute
 )
 
-// stepUpLimiter is a per-IP failure limiter with reserve-before-verify
-// semantics: in-flight attempts occupy slots, so parallel guessing
-// cannot slip past the cap while bcrypt comparisons are running.
+// failureBudget is a sliding-window failure counter with
+// reserve-before-verify semantics: in-flight attempts occupy slots,
+// so parallel guessing cannot slip past the cap while bcrypt
+// comparisons are running. Success releases the caller's slot;
+// earlier failures stay recorded.
+type failureBudget struct {
+	mu     sync.Mutex
+	max    int
+	window time.Duration
+	hits   []time.Time
+}
+
+func (b *failureBudget) reserve() (time.Time, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now()
+	kept := b.hits[:0]
+	for _, t := range b.hits {
+		if now.Sub(t) <= b.window {
+			kept = append(kept, t)
+		}
+	}
+	b.hits = kept
+	if len(b.hits) >= b.max {
+		return time.Time{}, false
+	}
+	b.hits = append(b.hits, now)
+	return now, true
+}
+
+func (b *failureBudget) release(slot time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i, t := range b.hits {
+		if t.Equal(slot) {
+			b.hits = append(b.hits[:i], b.hits[i+1:]...)
+			return
+		}
+	}
+}
+
+func (b *failureBudget) reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.hits = nil
+}
+
+// globalAuthBudget is shared by login and step-up verification.
+var globalAuthBudget = &failureBudget{max: globalAuthMaxFailures, window: globalAuthWindow}
+
+const (
+	// stepUpMaxBuckets caps the step-up bucket map (round 18,
+	// mirroring middleware.Limiter): distinct IPs are
+	// attacker-controlled, so the map must not grow without
+	// bound within the failure window.
+	stepUpMaxBuckets = 4096
+	// stepUpFullScanInterval throttles expired-bucket reclaim
+	// scans while the map is at the cap.
+	stepUpFullScanInterval = time.Second
+)
+
+// stepUpLimiter is the per-IP step-up failure limiter, same
+// reserve-before-verify semantics as failureBudget.
 type stepUpLimiter struct {
 	mu   sync.Mutex
 	hits map[string][]time.Time
+	// maxBuckets caps len(hits); <=0 means stepUpMaxBuckets.
+	maxBuckets   int
+	lastFullScan time.Time
 }
 
 var globalStepUpLimiter = &stepUpLimiter{hits: map[string][]time.Time{}}
 
-// reserve claims a slot; ok=false when the IP is already at the cap.
+// reserve claims a slot; ok=false when the IP is already at the
+// failure cap, or when it is a new IP and the bucket map is full
+// of live buckets (round 18). The old opportunistic GC only ran
+// past 4096 buckets, rescanned the whole map on every reserve
+// while over that size, and still let the map grow without bound
+// within the window; now expired buckets are reclaimed in a
+// throttled scan at the cap and a new IP is denied (429) rather
+// than evicting a live bucket, which would let a flood flush
+// recorded failures. Existing buckets are never affected.
 func (l *stepUpLimiter) reserve(ip string) (time.Time, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -276,16 +459,29 @@ func (l *stepUpLimiter) reserve(ip string) (time.Time, bool) {
 		l.hits[ip] = kept
 		return time.Time{}, false
 	}
-	l.hits[ip] = append(kept, now)
-	// Opportunistic GC so the map cannot grow unboundedly.
-	if len(l.hits) > 4096 {
-		for k, v := range l.hits {
-			if len(v) == 0 || now.Sub(v[len(v)-1]) > stepUpWindow {
-				delete(l.hits, k)
+	if _, exists := l.hits[ip]; !exists && len(l.hits) >= l.bucketCap() {
+		if now.Sub(l.lastFullScan) >= stepUpFullScanInterval {
+			l.lastFullScan = now
+			for k, v := range l.hits {
+				if len(v) == 0 || now.Sub(v[len(v)-1]) > stepUpWindow {
+					delete(l.hits, k)
+				}
 			}
 		}
+		if len(l.hits) >= l.bucketCap() {
+			return time.Time{}, false
+		}
 	}
+	l.hits[ip] = append(kept, now)
 	return now, true
+}
+
+// bucketCap is the effective bucket-map cap.
+func (l *stepUpLimiter) bucketCap() int {
+	if l.maxBuckets > 0 {
+		return l.maxBuckets
+	}
+	return stepUpMaxBuckets
 }
 
 // release returns a reserved slot after a successful proof; earlier
@@ -296,13 +492,39 @@ func (l *stepUpLimiter) release(ip string, slot time.Time) {
 	arr := l.hits[ip]
 	for i, t := range arr {
 		if t.Equal(slot) {
-			l.hits[ip] = append(arr[:i], arr[i+1:]...)
+			arr = append(arr[:i], arr[i+1:]...)
+			// An emptied bucket is deleted at once, freeing cap
+			// space instead of lingering until a reclaim scan.
+			if len(arr) == 0 {
+				delete(l.hits, ip)
+			} else {
+				l.hits[ip] = arr
+			}
 			return
 		}
 	}
 }
 
-func writeStepUpErr(w http.ResponseWriter, status int, code, detail string) {
+func (l *stepUpLimiter) reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.hits = map[string][]time.Time{}
+	l.lastFullScan = time.Time{}
+}
+
+// resetAuthLimitersForTest clears the process-global auth limiters;
+// tests share one source IP and would otherwise trip each other.
+func resetAuthLimitersForTest() {
+	globalStepUpLimiter.reset()
+	globalAuthBudget.reset()
+}
+
+func writeStepUpErr(w http.ResponseWriter, r *http.Request, status int, code, detail string) {
+	if code == "step_up_required" {
+		// The prompt is not a failure: route limiters must not count
+		// it, or prompt+resubmit would burn the admin's budget.
+		middleware.MarkLimiterNeutral(r)
+	}
 	writeJSON(w, status, map[string]interface{}{
 		"detail":           detail,
 		"code":             code,
@@ -310,55 +532,203 @@ func writeStepUpErr(w http.ResponseWriter, status int, code, detail string) {
 	})
 }
 
-// verifyStepUp checks the step-up proof in body (may be nil) or headers.
-// allowTOTP=false forces the password (TOTP enrollment). It writes the
-// error response and returns false when proof is missing/wrong/limited.
+// stepUpMode selects which proofs satisfy step-up.
+type stepUpMode int
+
+const (
+	// stepUpEither: password or TOTP (when enabled).
+	stepUpEither stepUpMode = iota
+	// stepUpPasswordOnly: enrollment, where no TOTP secret exists yet.
+	stepUpPasswordOnly
+	// stepUpBoth: password AND TOTP when TOTP is enabled (password
+	// change, TOTP disable); password alone when it is not.
+	stepUpBoth
+)
+
+// verifyStepUp checks the step-up proof in body (may be nil) or
+// headers, consuming a used TOTP code immediately. allowTOTP=false
+// forces the password (TOTP enrollment).
 func verifyStepUp(cfg *config.Config, w http.ResponseWriter, r *http.Request, body map[string]string, allowTOTP bool) bool {
+	mode := stepUpEither
+	if !allowTOTP {
+		mode = stepUpPasswordOnly
+	}
+	_, _, _, ok := verifyStepUpMode(cfg, w, r, body, mode, false)
+	return ok
+}
+
+// verifyStepUpLocked is verifyStepUp for a caller already holding
+// cfg.LockWrites() across verification and the apply it authorizes
+// (backup export/import, TOTP enable/disable, OAuth credentials,
+// account delete): the credential state cannot change between proof
+// and apply, and a consumed TOTP counter goes through the Locked
+// variant instead of deadlocking on writeMu.
+func verifyStepUpLocked(cfg *config.Config, w http.ResponseWriter, r *http.Request, body map[string]string, allowTOTP bool) bool {
+	mode := stepUpEither
+	if !allowTOTP {
+		mode = stepUpPasswordOnly
+	}
+	_, _, _, ok := verifyStepUpModeLocked(cfg, w, r, body, mode, false)
+	return ok
+}
+
+// verifyStepUpModeLocked is verifyStepUpMode under LockWrites.
+func verifyStepUpModeLocked(cfg *config.Config, w http.ResponseWriter, r *http.Request, body map[string]string, mode stepUpMode, deferTOTP bool) (counter int64, consume bool, secretHash string, ok bool) {
+	return verifyStepUpModeImpl(cfg, w, r, body, mode, deferTOTP, true)
+}
+
+// verifyStepUpMode is verifyStepUp with an explicit mode. With
+// deferTOTP the TOTP code is validated but NOT consumed; the returned
+// counter must be consumed atomically by the caller's apply (settings
+// CAS), so a conflicted apply does not burn the one-time code.
+// consume reports whether the caller still owes that consumption
+// (false when the password alone satisfied an either-mode check).
+func verifyStepUpMode(cfg *config.Config, w http.ResponseWriter, r *http.Request, body map[string]string, mode stepUpMode, deferTOTP bool) (counter int64, consume bool, secretHash string, ok bool) {
+	return verifyStepUpModeImpl(cfg, w, r, body, mode, deferTOTP, false)
+}
+
+// stepUpPasswordFromHeaders returns the password proof carried in
+// headers: X-Step-Up-Password-B64 (base64 of the UTF-8 bytes, what
+// the panel sends — see the step-up section comment) takes
+// precedence over the legacy raw X-Step-Up-Password header, which
+// stays accepted for API clients. A present-but-malformed B64 value
+// (undecodable, or decoding to empty) is a wrong proof, not a
+// missing one: it returns a sentinel that can never match, so the
+// caller answers step_up_failed and counts the attempt instead of
+// re-prompting with step_up_required forever. Unpadded and URL-safe
+// spellings are accepted alongside standard padded base64.
+func stepUpPasswordFromHeaders(r *http.Request) string {
+	encoded := r.Header.Get("X-Step-Up-Password-B64")
+	if encoded == "" {
+		return r.Header.Get("X-Step-Up-Password")
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding, base64.RawStdEncoding,
+		base64.URLEncoding, base64.RawURLEncoding,
+	} {
+		if decoded, err := enc.DecodeString(encoded); err == nil && len(decoded) > 0 {
+			return string(decoded)
+		}
+	}
+	return "\x00invalid-step-up-password-b64"
+}
+
+// verifyStepUpModeImpl is verifyStepUpMode; writesLocked selects the
+// ConsumeTOTPCounter variant matching the caller's lock state. The
+// proof itself is verified against one atomic AuthSnapshot, so the
+// password hash and TOTP secret it checks always belong to the same
+// credential generation.
+func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Request, body map[string]string, mode stepUpMode, deferTOTP, writesLocked bool) (counter int64, consume bool, secretHash string, ok bool) {
+	snap := cfg.AuthSnapshot()
+	consumeCounter := cfg.ConsumeTOTPCounter
+	if writesLocked {
+		consumeCounter = cfg.ConsumeTOTPCounterLocked
+	}
 	password := body["step_up_password"]
 	if password == "" {
-		password = r.Header.Get("X-Step-Up-Password")
+		password = stepUpPasswordFromHeaders(r)
 	}
 	code := ""
-	if allowTOTP {
+	if mode != stepUpPasswordOnly {
 		code = body["step_up_totp"]
 		if code == "" {
 			code = r.Header.Get("X-Step-Up-Totp")
 		}
 	}
-	totpUsable := allowTOTP && cfg.TOTPSecret() != ""
-	if password == "" && (code == "" || !totpUsable) {
+	totpEnabled := snap.TOTPSecret != ""
+	both := mode == stepUpBoth && totpEnabled
+	missing := false
+	switch {
+	case both:
+		missing = password == "" || code == ""
+	case mode == stepUpPasswordOnly || !totpEnabled:
+		missing = password == ""
+	default: // either, TOTP enabled
+		missing = password == "" && code == ""
+	}
+	if missing {
 		detail := "Step-up authentication required: enter the current admin password"
-		if totpUsable {
+		if both {
+			detail += " and a two-factor code"
+		} else if mode != stepUpPasswordOnly && totpEnabled {
 			detail += " or a two-factor code"
 		}
 		detail += " to confirm this action."
-		writeStepUpErr(w, http.StatusForbidden, "step_up_required", detail)
-		return false
+		writeStepUpErr(w, r, http.StatusForbidden, "step_up_required", detail)
+		return 0, false, "", false
 	}
 	ip := middleware.ClientIP(r)
-	slot, ok := globalStepUpLimiter.reserve(ip)
-	if !ok {
-		writeStepUpErr(w, http.StatusTooManyRequests, "step_up_rate_limited",
+	ipSlot, ipOK := globalStepUpLimiter.reserve(ip)
+	if !ipOK {
+		writeStepUpErr(w, r, http.StatusTooManyRequests, "step_up_rate_limited",
 			"Too many failed step-up attempts. Try again in 15 minutes.")
-		return false
+		return 0, false, "", false
 	}
-	proofOK := false
-	if password != "" && crypto.CompareHashPassword(cfg.AdminPasswordHash(), password) {
-		proofOK = true
+	globalSlot, globalOK := globalAuthBudget.reserve()
+	if !globalOK {
+		globalStepUpLimiter.release(ip, ipSlot)
+		auditLog(cfg, "step_up_rate_limited", "global failure budget exhausted")
+		writeStepUpErr(w, r, http.StatusTooManyRequests, "step_up_rate_limited",
+			"Too many failed authentication attempts. Try again in 15 minutes.")
+		return 0, false, "", false
 	}
-	if !proofOK && code != "" && totpUsable {
-		if counter, valid := crypto.VerifyTOTPCounter(cfg.TOTPSecret(), code, time.Now()); valid &&
-			cfg.ConsumeTOTPCounter(counter) {
-			proofOK = true
+	fail := func() (int64, bool, string, bool) {
+		// Reserved slots stay as recorded failures.
+		auditLog(cfg, "step_up_failed", cfg.AdminUsername())
+		writeStepUpErr(w, r, http.StatusForbidden, "step_up_failed",
+			"Step-up authentication failed: the password or two-factor code is incorrect.")
+		return 0, false, "", false
+	}
+	passwordOK := false
+	if password != "" {
+		passwordOK = crypto.CompareHashPassword(snap.AdminPasswordHash, password)
+	}
+	if both || mode == stepUpPasswordOnly || !totpEnabled {
+		if !passwordOK {
+			return fail()
+		}
+		if !both {
+			globalStepUpLimiter.release(ip, ipSlot)
+			globalAuthBudget.release(globalSlot)
+			return 0, false, "", true
+		}
+		// Both factors: password proven, now the TOTP code. A wrong
+		// password above never reaches here, so it cannot burn codes.
+		ctr, valid := crypto.VerifyTOTPCounter(snap.TOTPSecret, code, time.Now())
+		if !valid {
+			return fail()
+		}
+		if deferTOTP {
+			globalStepUpLimiter.release(ip, ipSlot)
+			globalAuthBudget.release(globalSlot)
+			return ctr, true, snap.TOTPSecretHash, true
+		}
+		if !consumeCounter(ctr, snap.TOTPSecretHash) {
+			return fail()
+		}
+		globalStepUpLimiter.release(ip, ipSlot)
+		globalAuthBudget.release(globalSlot)
+		return 0, false, "", true
+	}
+	// Either factor, TOTP enabled.
+	if passwordOK {
+		globalStepUpLimiter.release(ip, ipSlot)
+		globalAuthBudget.release(globalSlot)
+		return 0, false, "", true
+	}
+	if code != "" {
+		if ctr, valid := crypto.VerifyTOTPCounter(snap.TOTPSecret, code, time.Now()); valid {
+			if deferTOTP {
+				globalStepUpLimiter.release(ip, ipSlot)
+				globalAuthBudget.release(globalSlot)
+				return ctr, true, snap.TOTPSecretHash, true
+			}
+			if consumeCounter(ctr, snap.TOTPSecretHash) {
+				globalStepUpLimiter.release(ip, ipSlot)
+				globalAuthBudget.release(globalSlot)
+				return 0, false, "", true
+			}
 		}
 	}
-	if !proofOK {
-		// The reserved slot stays as a recorded failure.
-		auditLog(cfg, "step_up_failed", cfg.AdminUsername())
-		writeStepUpErr(w, http.StatusForbidden, "step_up_failed",
-			"Step-up authentication failed: the password or two-factor code is incorrect.")
-		return false
-	}
-	globalStepUpLimiter.release(ip, slot)
-	return true
+	return fail()
 }

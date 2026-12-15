@@ -4,14 +4,32 @@
 .forgejo
 .gitea
 
-# Secrets and runtime state — never bake these into an image
+# Secrets and runtime state — never bake these into an image.
+# Patterns are listed at the root AND with **/ because a bare "*.bak"
+# only matches the build-context root; state files also live in
+# credentials/ and wherever a backup was downloaded to.
 oauth_config.json
+**/oauth_config.json
+oauth_tokens.json
+**/oauth_tokens.json
 credentials/
+**/credentials/
+*.bak
+**/*.bak
+*backup*.json
+**/*backup*.json
+xarchive-backup*.json
+**/xarchive-backup*.json
 *.log
+**/*.log
 audit.log*
+**/audit.log*
 .env
 .env.*
+**/.env
+**/.env.*
 upload_*
+**/upload_*
 
 # Build outputs and local artifacts
 xarchive
@@ -21,3 +39,18 @@ docs/
 *.md
 LICENSE
 oauth_config.example.json
+
+# Atomic-write temp files hold secrets mid-write (config/token/SA
+# ".<name>.tmp-*" and the backup ".import-check-*" trial config);
+# the instance lock file is runtime state too.
+.*.tmp-*
+**/.*.tmp-*
+*.tmp-*
+**/*.tmp-*
+.import-check-*
+**/.import-check-*
+.sa-delete-*
+**/.sa-delete-*
+oauth_config.json.lock
+**/oauth_config.json.lock
+.dist-staging.*

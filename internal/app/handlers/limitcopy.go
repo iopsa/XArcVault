@@ -26,7 +26,10 @@ type stagingSink struct {
 }
 
 func (s *stagingSink) Write(p []byte) (int, error) {
-	if s.limit > 0 && s.written+int64(len(p)) > s.limit {
+	// Compare without adding: written+len(p) could overflow for a
+	// limit near math.MaxInt64 (huge MAX_UPLOAD_BYTES, clamped in
+	// config but not assumed here).
+	if s.limit > 0 && int64(len(p)) > s.limit-s.written {
 		allowed := s.limit - s.written
 		if allowed > 0 {
 			if s.ensure != nil {
@@ -82,21 +85,41 @@ func listenCopy(dst io.Writer, src io.Reader, limit int64) (int64, error) {
 	return copyStaging(dst, src, limit, nil, nil)
 }
 
+// errShortBody means the upstream body ended before the promised
+// Content-Length: the client must not be left with a silently truncated
+// file (or a hung keep-alive connection waiting for the rest).
+var errShortBody = errors.New("upstream body shorter than promised content length")
+
 // copyIdleProgress copies src to dst, failing with errIdleTimeout when no
 // chunk arrives for idle. onProgress fires before each write (the caller
-// resets the connection write deadline there). The caller must close src /
-// cancel its context on return so the reader goroutine can exit.
-func copyIdleProgress(dst io.Writer, src io.Reader, idle time.Duration, onProgress func()) error {
+// resets the connection write deadline there). It returns the byte count
+// so the caller can detect a short body against the promised length.
+//
+// Goroutine cleanup: the reader goroutine never blocks forever on send —
+// returning closes done, unblocking its select — and a src that is an
+// io.Closer is closed on return so a blocked Read wakes up. Callers that
+// wrap the real body (LimitReader/NopCloser) must still close/cancel the
+// underlying body themselves, as Download does.
+func copyIdleProgress(dst io.Writer, src io.Reader, idle time.Duration, onProgress func()) (int64, error) {
 	type chunk struct {
 		buf []byte
 		err error
 	}
 	ch := make(chan chunk, 1)
+	done := make(chan struct{})
+	defer close(done)
+	if closer, ok := src.(io.Closer); ok {
+		defer func() { _ = closer.Close() }()
+	}
 	go func() {
 		for {
 			buf := make([]byte, 256<<10)
 			n, err := src.Read(buf)
-			ch <- chunk{buf: buf[:n], err: err}
+			select {
+			case ch <- chunk{buf: buf[:n], err: err}:
+			case <-done:
+				return
+			}
 			if err != nil {
 				return
 			}
@@ -104,6 +127,7 @@ func copyIdleProgress(dst io.Writer, src io.Reader, idle time.Duration, onProgre
 	}()
 	timer := time.NewTimer(idle)
 	defer timer.Stop()
+	var written int64
 	for {
 		select {
 		case c := <-ch:
@@ -111,15 +135,20 @@ func copyIdleProgress(dst io.Writer, src io.Reader, idle time.Duration, onProgre
 				if onProgress != nil {
 					onProgress()
 				}
-				if _, err := dst.Write(c.buf); err != nil {
-					return err
+				n, err := dst.Write(c.buf)
+				written += int64(n)
+				if err != nil {
+					return written, err
+				}
+				if n != len(c.buf) {
+					return written, io.ErrShortWrite
 				}
 			}
 			if c.err != nil {
 				if c.err == io.EOF {
-					return nil
+					return written, nil
 				}
-				return c.err
+				return written, c.err
 			}
 			if !timer.Stop() {
 				select {
@@ -129,7 +158,7 @@ func copyIdleProgress(dst io.Writer, src io.Reader, idle time.Duration, onProgre
 			}
 			timer.Reset(idle)
 		case <-timer.C:
-			return errIdleTimeout
+			return written, errIdleTimeout
 		}
 	}
 }

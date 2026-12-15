@@ -77,24 +77,35 @@ func rotateAuditIfNeeded(cfg *config.Config, nextBytes int64) {
 // AuditTrail returns the most recent audit entries, newest first.
 func AuditTrail(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Hold auditMu while reading so a concurrent rotation cannot
-		// duplicate or drop entries mid-read.
+		// Snapshot under auditMu: open both generations while holding
+		// the lock so the pair is consistent (a concurrent rotation
+		// cannot duplicate or drop entries between the two opens).
+		// The open file descriptors pin the inodes, so scanning and
+		// writing the response happen outside the mutex — a slow
+		// client or a large log must not block auditLog writers.
 		auditMu.Lock()
-		defer auditMu.Unlock()
+		var files []*os.File
+		for _, path := range []string{auditPath(cfg) + ".1", auditPath(cfg)} {
+			if f, err := os.Open(path); err == nil {
+				files = append(files, f)
+			}
+		}
+		auditMu.Unlock()
+
 		entries := []auditEntry{}
 		// Rotated generation first so a fresh audit.log still fills the
 		// 100-entry window with the entries just before rotation.
-		for _, path := range []string{auditPath(cfg) + ".1", auditPath(cfg)} {
-			f, err := os.Open(path)
-			if err != nil {
-				continue
-			}
+		for _, f := range files {
 			scanner := bufio.NewScanner(f)
 			scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 			for scanner.Scan() {
 				var e auditEntry
 				if json.Unmarshal(scanner.Bytes(), &e) == nil {
 					entries = append(entries, e)
+					// Keep only the tail window in memory.
+					if len(entries) > 200 {
+						entries = append([]auditEntry(nil), entries[len(entries)-100:]...)
+					}
 				}
 			}
 			f.Close()

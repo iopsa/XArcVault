@@ -94,12 +94,70 @@ sudo systemctl enable --now xarchive
 The unit keeps `/opt/xarchive` (binary + `static/`) read-only for the
 service (`ProtectSystem=strict`); writable state (`oauth_config.json`,
 `credentials/`) lives in the systemd state directory `/var/lib/xarchive`,
-the only `ReadWritePaths` entry. Upgrading an install that kept state in
-`/opt/xarchive`: move `oauth_config.json` and `credentials/` into
-`/var/lib/xarchive/` and `chown -R xarchive:xarchive /var/lib/xarchive`
-before enabling the new unit (the unit file repeats these steps).
+the only `ReadWritePaths` entry.
 
-Or with Docker (config and credentials persist on the `/data` volume):
+The server holds advisory instance locks for its lifetime — one on the
+config file, one on the credentials directory — so a second server
+(even with a different config sharing the same `credentials/`), or
+`set-password` against a running server, fails with "stop the server
+first" instead of interleaving writes. Lock paths are canonicalised
+(symlinks resolved, base name case-folded), so alternate spellings of
+the same config still collide. **Read-only state directory:** an
+existing lock file is opened read-only and locked for real (Unix);
+only if a lock file cannot be created because the directory is
+read-only does the server warn and continue *only* when the
+configuration is already complete
+(secret/token keys and an admin password present — nothing to mint);
+an incomplete config in a read-only directory still refuses to start,
+and a lock held by another process is always fatal. Continuing
+without a lock means concurrent `set-password`/second-server runs are
+no longer excluded, and any write (settings, TOTP counter, token
+refresh) will fail loudly until the directory is writable again.
+
+**Migrating an install that kept state in `/opt/xarchive`** — do this
+by hand before enabling the new unit, and stop at the first failure.
+Do not start the service against a half-moved state directory: it would
+mint fresh secret keys and orphan every stored OAuth token. The
+`test` checks fail loudly on purpose — a missing source file or a
+destination that already exists means "look before you move", not
+"overwrite and hope":
+
+```bash
+sudo systemctl stop xarchive
+sudo test -f /opt/xarchive/oauth_config.json
+sudo test -d /opt/xarchive/credentials
+sudo test ! -e /var/lib/xarchive/oauth_config.json
+sudo test ! -e /var/lib/xarchive/credentials
+sudo install -d -o xarchive -g xarchive -m 0700 /var/lib/xarchive
+sudo mv /opt/xarchive/oauth_config.json /var/lib/xarchive/
+sudo mv /opt/xarchive/credentials /var/lib/xarchive/
+sudo chown -R xarchive:xarchive /var/lib/xarchive
+sudo test -f /var/lib/xarchive/oauth_config.json
+sudo test -d /var/lib/xarchive/credentials
+sudo systemctl daemon-reload && sudo systemctl enable --now xarchive
+sudo systemctl status xarchive   # must be active; journalctl -u xarchive on failure
+```
+
+Fresh installs skip the migration: the service creates its config and
+credentials under `/var/lib/xarchive` on first start.
+
+**`ADMIN_DOMAIN_ONLY` is no longer set in the unit.** An environment
+value overrides the Settings-panel checkbox and locks it (env-locked
+settings neither take effect nor persist from the panel), so the old
+unit's `ADMIN_DOMAIN_ONLY=0` silently forced domain-only mode off no
+matter what the panel said. Leave it unset to let `oauth_config.json` /
+the panel decide; add `Environment=ADMIN_DOMAIN_ONLY=1` only to force
+the restriction on regardless of the panel (and make sure domain
+access works first, or you lock yourself out of loopback). Migration
+warning: if the panel checkbox was ticked while the old `=0` masked
+it, removing the env lets the stored `true` take effect on the next
+start and loopback panel access stops working — check the checkbox
+(or `admin_domain_only` in the config) before restarting.
+
+Or with Docker (config and credentials persist on the `/data` volume;
+`.dockerignore` keeps `oauth_config.json`, `oauth_tokens.json`,
+`credentials/`, `*.bak` files and `*backup*.json` exports out of the
+build context so secrets are never baked into an image):
 
 ```bash
 docker build -t xarchive .
@@ -132,7 +190,10 @@ Useful environment variables: `PORT`, `BIND_ADDR`, `APP_DOMAIN`,
 upload/download and login/API; leave both empty for single-origin use.
 If you set them, keep them on the **same host**: the session cookie is
 host-only, so a cookie set by the auth host is not sent to a different
-backend host.
+backend host. Settings overridden by an environment variable
+(`BACKEND_URL`, `AUTH_URL`, `ADMIN_DOMAIN_ONLY`,
+`ACCOUNT_STORAGE_CAP_BYTES`) are shown disabled and labelled in the
+panel; unset the variable and restart to edit them there.
 
 ## Google OAuth setup
 
@@ -170,7 +231,9 @@ accounts you control.
 | Command | Purpose |
 |---|---|
 | `./xarchive` | Run the server |
-| `./xarchive set-password` | Set the admin password (prompted, min. 8 characters) |
+| `./xarchive set-password` | Set the admin password (prompted, min. 8 characters; `--clear-totp` / `--clear-client-secret` optional, a password argument starting with `-` goes after `--`) |
+| `./xarchive --help` | Show CLI usage (also `-h`) |
+| `./xarchive --version` | Print the version |
 | `go build -o xarchive .` | Build from source |
 | `./scripts/build.sh` | Production build (static, stripped) |
 | `./scripts/build-release.sh` | Release binaries for linux/amd64, linux/arm64, darwin/arm64 into `dist/` with `SHA256SUMS` |
@@ -215,10 +278,44 @@ accounts you control.
   (then it includes pool detail), and `/config.js` no longer discloses
   the admin username. API responses are `Cache-Control: no-store`; HSTS
   is sent on HTTPS responses.
-- **Step-up re-authentication.** Sensitive actions may demand a fresh
-  proof (`403 step_up_required`); the panel prompts for the admin
-  password and/or a TOTP code and retries once with
-  `step_up_password` / `step_up_totp`.
+- **Step-up re-authentication.** Sensitive actions (password or OAuth
+  credential changes, backup export/import, TOTP enroll/disable, and
+  any endpoint the server marks sensitive) demand a fresh proof beyond
+  the session cookie: the server answers `403 step_up_required` and
+  the panel prompts, then retries with `step_up_password` /
+  `step_up_totp` in the JSON body (or, for bodyless requests, the
+  `X-Step-Up-Password-B64` header — base64 of the password's UTF-8
+  bytes, so non-ASCII passwords survive header transport — and
+  `X-Step-Up-Totp`; API clients can do the same, and the legacy raw
+  `X-Step-Up-Password` header is still accepted). Depending on the
+  action the server may accept either proof, require the password
+  only (TOTP enrollment), or require
+  **both** the password and a TOTP code; the prompt shows exactly the
+  fields required and refuses to submit a missing factor. A wrong
+  proof (`403 step_up_failed`) re-prompts in place — up to 3 prompts,
+  with a fresh TOTP code each time (codes are replay-protected and a
+  used code is consumed) — instead of failing the whole action;
+  cancelling aborts the action. Repeated failures are rate-limited
+  (`429 step_up_rate_limited`).
+- **Settings compare-and-swap.** The settings form echoes the
+  version/etag it was loaded with (`If-Match` plus
+  `settings_version`/`version`/`etag` fields); if the settings changed
+  concurrently the save is rejected with `409 settings_conflict`
+  instead of silently overwriting the other change, and the panel
+  offers to reload the current values.
+- **OAuth completion signal.** The Google callback page posts
+  `archive-oauth-complete` back to the panel, which accepts it only
+  from the configured redirect/auth/panel origins (never `*`). If that
+  message is ever missed (split panel/auth hosts), the panel also
+  refreshes the storage view when the OAuth popup closes, so a
+  connected account still appears without a manual reload.
+- **Upload backoff.** An upload rejected with `429` (concurrency
+  semaphore / rate limit — rejected before processing, so resending
+  cannot duplicate the file) is retried automatically with
+  `Retry-After`-aware exponential backoff; other failures are not
+  auto-retried because the server may already have stored the file.
+  Signing out aborts the in-flight upload and clears the queue,
+  toasts, banners and every trace of the session from the page.
 
 - Always serve the panel over **HTTPS** when it is reachable remotely.
 - `oauth_config.json` and `credentials/` contain secrets — never commit or
@@ -271,7 +368,9 @@ Tests live next to the code they cover; run them with `go test ./...`.
 | New file does not appear | Listing cache — wait about 30 seconds and reload |
 | "Reconnect required" banner | That account's Google grant was revoked/expired — click Reconnect (the account is preselected via `login_hint`) and sign in with that account again |
 | Panel loads but API calls fail cross-origin | The panel origin is not in the exact-origin CORS list — serve it from the apex or loopback at `PORT`, and check `BACKEND_URL`/`AUTH_URL` |
-| `429 Too many requests` | A rate-limit bucket is exhausted (see trust model); wait for the `Retry-After` window |
+| `429 Too many requests` | A rate-limit bucket is exhausted (see trust model); wait for the `Retry-After` window. Uploads retry `429` automatically with backoff |
+| Settings save says "changed elsewhere" | The settings were modified after the form was loaded (`409 settings_conflict`); reload the settings and re-apply your edit |
+| Loopback panel stopped working after a unit upgrade | The old unit forced `ADMIN_DOMAIN_ONLY=0`; a stored `admin_domain_only: true` now takes effect — use the domain, or set it to `false` in the config |
 | Uploads return `401` only via `BACKEND_URL` | `BACKEND_URL` and `AUTH_URL` are on different hosts, so the host-only session cookie is not sent — use one host |
 | Locked out by 2FA | Delete `totp_secret` from `oauth_config.json` and restart (see Security) |
 

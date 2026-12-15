@@ -5,13 +5,16 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"xarchive/internal/app/config"
 )
 
-const googleTokenURL = "https://oauth2.googleapis.com/token"
+// googleTokenURL is a var so tests can point the probe at a local
+// server; production always uses Google's token endpoint.
+var googleTokenURL = "https://oauth2.googleapis.com/token"
 
 // oauthCheck is one automatic check reported to the setup wizard.
 type oauthCheck struct {
@@ -37,16 +40,16 @@ func ValidateOAuth(cfg *config.Config) http.Handler {
 			return
 		}
 
-		clientID := strings.TrimSpace(body["client_id"])
+		clientID := config.TrimIdentifier(body["client_id"])
 		clientSecret := body["client_secret"]
-		redirectURI := strings.TrimSpace(body["redirect_uri"])
+		redirectURI := config.TrimIdentifier(body["redirect_uri"])
 
 		checks := make([]oauthCheck, 0, 4)
 		add := func(name string, ok bool, message string) {
 			checks = append(checks, oauthCheck{Name: name, OK: ok, Message: message})
 		}
 
-		idOK := clientID != "" && strings.HasSuffix(clientID, ".apps.googleusercontent.com") && len(clientID) <= 512
+		idOK := config.ValidGoogleClientID(clientID)
 		if idOK {
 			add("client_id_format", true, "Client ID looks like a Google OAuth client ID.")
 		} else {
@@ -60,7 +63,11 @@ func ValidateOAuth(cfg *config.Config) http.Handler {
 			add("client_secret_format", false, "Client secret is required (max 256 characters).")
 		}
 
-		uriOK := redirectURI != "" && validRedirectURI(redirectURI)
+		canonURI, canonErr := config.CanonicalRedirectURL(redirectURI)
+		uriOK := canonErr == nil && canonURI != ""
+		if uriOK {
+			redirectURI = canonURI
+		}
 		if uriOK {
 			add("redirect_uri_format", true, "Redirect URI is a valid HTTPS address.")
 		} else {
@@ -106,10 +113,23 @@ func probeGoogleCredentials(clientID, clientSecret, redirectURI string) (bool, s
 		Description string `json:"error_description"`
 	}
 	_ = json.Unmarshal(data, &parsed)
+	return classifyProbeResult(resp.StatusCode, parsed.Error, parsed.Description)
+}
 
-	switch parsed.Error {
+// classifyProbeResult maps the token endpoint's answer to a verdict.
+// Success is only: a 2xx with no error field, or the known
+// invalid_grant answer to the bogus code (Google authenticated the
+// client, then rejected the code). A non-2xx with no/unknown error —
+// a 5xx HTML page, a proxy error, an unrecognized code — is a
+// FAILURE, never "accepted": previously any body without an "error"
+// field (including a 500) reported valid credentials.
+func classifyProbeResult(status int, probeErr, description string) (bool, string) {
+	switch probeErr {
 	case "":
-		return true, "Google accepted the client credentials."
+		if status >= 200 && status < 300 {
+			return true, "Google accepted the client credentials."
+		}
+		return false, "Google's token endpoint answered HTTP " + strconv.Itoa(status) + " without confirming the credentials; try again."
 	case "invalid_grant":
 		return true, "Google accepted the client credentials (the test code was rejected as expected)."
 	case "invalid_client":
@@ -119,8 +139,8 @@ func probeGoogleCredentials(clientID, clientSecret, redirectURI string) (bool, s
 	case "unauthorized_client":
 		return false, "This client ID is not a Web application client."
 	case "invalid_request":
-		return false, "Google rejected the request: " + parsed.Description
+		return false, "Google rejected the request: " + description
 	default:
-		return false, "Google rejected the credentials: " + parsed.Error
+		return false, "Google rejected the credentials: " + probeErr
 	}
 }

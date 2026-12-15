@@ -53,11 +53,11 @@ func TestChooseBestAccountSkipsReconnectRequired(t *testing.T) {
 
 func TestHandleAuthErrorMarksReconnect(t *testing.T) {
 	p := &Pool{health: map[string]accountHealth{}, quota: map[string]quotaEntry{}}
-	p.HandleAuthError("a@example.com", errString("oauth2: cannot fetch token: invalid_grant"))
+	p.HandleAuthError(p.CaptureHealthStamp("a@example.com"), errString("oauth2: cannot fetch token: invalid_grant"))
 	if status, _ := p.AccountHealth("a@example.com"); status != HealthReconnectRequired {
 		t.Fatalf("health = %s, want reconnect_required", status)
 	}
-	p.HandleAuthError("b@example.com", errString("connection reset"))
+	p.HandleAuthError(p.CaptureHealthStamp("b@example.com"), errString("connection reset"))
 	if status, _ := p.AccountHealth("b@example.com"); status != HealthOK {
 		t.Fatalf("unrelated error marked health %s, want ok", status)
 	}

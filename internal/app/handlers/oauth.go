@@ -7,7 +7,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"xarchive/internal/app/config"
 	"xarchive/internal/app/crypto"
@@ -28,15 +30,15 @@ func adminSessionToken(cfg *config.Config, r *http.Request) (string, bool) {
 	token := ""
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		token = h[len("Bearer "):]
-	} else if c, err := r.Cookie(middleware.SessionCookieName); err == nil {
-		token = c.Value
+	} else if v, ok := middleware.SessionCookieValue(r); ok {
+		token = v
 	}
 	if token == "" {
 		return "", false
 	}
 	claims, err := crypto.Verify(cfg.SecretKey(), token)
 	if err != nil || claims.Scope != "" || claims.Sub != "admin" ||
-		claims.SessionVersion != cfg.SessionVersion() {
+		claims.SessionVersion != cfg.SessionVersion() || cfg.IsTokenRevoked(claims.JTI) {
 		return "", false
 	}
 	return token, true
@@ -48,28 +50,59 @@ func adminSessionToken(cfg *config.Config, r *http.Request) (string, bool) {
 // therefore cannot satisfy the callback: without the secret an attacker
 // cannot forge the MAC, and a flow started under a different session
 // does not verify under the victim's.
-func oauthCookieMAC(cfg *config.Config, sessionToken, kind, value, other string) string {
+//
+// The expiry is embedded in the signed payload and enforced
+// server-side: cookie MaxAge alone is a browser hint, and a captured
+// cookie pair replayed by hand after the flow window must not verify
+// just because the MAC is genuine. Format: value.expiryUnix.mac,
+// where the MAC covers kind, session, value, the paired value and
+// the expiry. Legacy two-part cookies (pre-expiry builds) are
+// rejected; the flow is 10 minutes, so restarting it is the remedy.
+const oauthCookieTTL = 600 * time.Second
+
+func oauthCookieMAC(cfg *config.Config, sessionToken, kind, value, other string, expiry int64) string {
 	sessHash := sha256.Sum256([]byte(sessionToken))
 	mac := hmac.New(sha256.New, []byte(cfg.SecretKey()))
-	mac.Write([]byte("xarchive-oauth-v1\x00" + kind + "\x00"))
+	mac.Write([]byte("xarchive-oauth-v2\x00" + kind + "\x00"))
 	mac.Write(sessHash[:])
-	mac.Write([]byte("\x00" + value + "\x00" + other))
+	mac.Write([]byte("\x00" + value + "\x00" + other + "\x00" + strconv.FormatInt(expiry, 10)))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func signOAuthCookie(cfg *config.Config, sessionToken, kind, value, other string) string {
-	return value + "." + oauthCookieMAC(cfg, sessionToken, kind, value, other)
+	return signOAuthCookieAt(cfg, sessionToken, kind, value, other, time.Now().Add(oauthCookieTTL))
 }
 
-// verifyOAuthCookie splits a signed cookie value and checks its MAC in
-// constant time. Returns the unsigned value.
+func signOAuthCookieAt(cfg *config.Config, sessionToken, kind, value, other string, expiry time.Time) string {
+	exp := expiry.Unix()
+	return value + "." + strconv.FormatInt(exp, 10) + "." +
+		oauthCookieMAC(cfg, sessionToken, kind, value, other, exp)
+}
+
+// verifyOAuthCookie splits a signed cookie value, checks its MAC in
+// constant time, and enforces the embedded expiry (with a small
+// clock-skew allowance on the not-too-far-future side, so a cookie
+// minted with a forged far-future expiry cannot verify even if a
+// MAC oracle existed). Returns the unsigned value.
 func verifyOAuthCookie(cfg *config.Config, sessionToken, kind, signed, other string) (string, bool) {
-	value, macHex, found := strings.Cut(signed, ".")
-	if !found || value == "" || macHex == "" {
+	return verifyOAuthCookieAt(cfg, sessionToken, kind, signed, other, time.Now())
+}
+
+func verifyOAuthCookieAt(cfg *config.Config, sessionToken, kind, signed, other string, now time.Time) (string, bool) {
+	parts := strings.Split(signed, ".")
+	if len(parts) != 3 || parts[0] == "" || parts[2] == "" {
 		return "", false
 	}
-	want := oauthCookieMAC(cfg, sessionToken, kind, value, other)
+	value, macHex := parts[0], parts[2]
+	expiry, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil {
+		return "", false
+	}
+	want := oauthCookieMAC(cfg, sessionToken, kind, value, other, expiry)
 	if !hmac.Equal([]byte(macHex), []byte(want)) {
+		return "", false
+	}
+	if now.Unix() > expiry || expiry > now.Add(oauthCookieTTL+time.Minute).Unix() {
 		return "", false
 	}
 	return value, true
@@ -79,15 +112,23 @@ func verifyOAuthCookie(cfg *config.Config, sessionToken, kind, signed, other str
 // requireAuth at the route level; generates a CSRF state HttpOnly cookie and
 // returns the Google consent URL: {"url": ...}. The handler also
 // verifies the session itself so the state can be bound to it.
+// Connecting a pool account requires step-up proof via the
+// X-Step-Up-Password / X-Step-Up-Totp headers, so a stolen session
+// alone cannot add an attacker's Drive account to the pool; the
+// completed connection is audit-logged in the callback.
 func OAuthLogin(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if cfg.ClientID() == "" || cfg.ClientSecret() == "" {
+		credSnap := cfg.SettingsSnapshot()
+		if credSnap.ClientID == "" || credSnap.ClientSecret == "" {
 			writeErr(w, http.StatusInternalServerError, "client_id or client_secret is not configured in oauth_config.json")
 			return
 		}
 		sessionToken, ok := adminSessionToken(cfg, r)
 		if !ok {
 			writeErr(w, http.StatusUnauthorized, "Invalid token credentials")
+			return
+		}
+		if !verifyStepUp(cfg, w, r, nil, true) {
 			return
 		}
 		state, err := randomHex(24)
@@ -104,28 +145,29 @@ func OAuthLogin(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// PKCE verifier travels in a second HttpOnly cookie so the callback can
 		// prove the same client started the flow. Both are HMAC-signed and
 		// bound to the admin session (see oauthCookieMAC).
+		secure := middleware.IsSecureRequest(r)
 		http.SetCookie(w, &http.Cookie{
-			Name:     "oauth_state",
+			Name:     middleware.HostPrefixedCookieName("oauth_state", secure),
 			Value:    signOAuthCookie(cfg, sessionToken, "state", state, verifier),
 			Path:     "/",
 			HttpOnly: true,
 			SameSite: http.SameSiteLaxMode,
-			Secure:   middleware.IsSecureRequest(r),
-			MaxAge:   600,
+			Secure:   secure,
+			MaxAge:   int(oauthCookieTTL / time.Second),
 		})
 		http.SetCookie(w, &http.Cookie{
-			Name:     "oauth_verifier",
+			Name:     middleware.HostPrefixedCookieName("oauth_verifier", secure),
 			Value:    signOAuthCookie(cfg, sessionToken, "verifier", verifier, state),
 			Path:     "/",
 			HttpOnly: true,
 			SameSite: http.SameSiteLaxMode,
-			Secure:   middleware.IsSecureRequest(r),
-			MaxAge:   600,
+			Secure:   secure,
+			MaxAge:   int(oauthCookieTTL / time.Second),
 		})
 		conf := &oauth2.Config{
-			ClientID:     cfg.ClientID(),
-			ClientSecret: cfg.ClientSecret(),
-			RedirectURL:  cfg.RedirectURI(),
+			ClientID:     credSnap.ClientID,
+			ClientSecret: credSnap.ClientSecret,
+			RedirectURL:  credSnap.RedirectURI,
 			Endpoint:     google.Endpoint,
 			Scopes:       []string{driveScope},
 		}
@@ -139,7 +181,7 @@ func OAuthLogin(cfg *config.Config, pool *drive.Pool) http.Handler {
 			oauth2.SetAuthURLParam("code_challenge", oauthChallenge(verifier)),
 			oauth2.SetAuthURLParam("code_challenge_method", "S256"),
 		}
-		if hint := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("login_hint"))); hint != "" && len(hint) <= 320 && emailRe.MatchString(hint) {
+		if hint := drive.NormalizeAccountEmail(r.URL.Query().Get("login_hint")); drive.ValidAccountEmail(hint) {
 			authOpts = append(authOpts, oauth2.SetAuthURLParam("login_hint", hint))
 		}
 		authURL := conf.AuthCodeURL(state, authOpts...)

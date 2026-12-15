@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -19,7 +20,6 @@ import (
 
 var (
 	driveIDRe     = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)       // the original Node version isValidDriveId
-	emailRe       = regexp.MustCompile(`^[^\s@]+@[^\s@]+$`)      // the original Node version /api/storage/accounts
 	rangeRe       = regexp.MustCompile(`^bytes=(\d*)-(\d*)$`)    // the original Node version parseRange
 	encodeNonSafe = regexp.MustCompile(`[^A-Za-z0-9\-_.!~*'()]`) // encodeURIComponent equivalent
 )
@@ -190,10 +190,18 @@ func hostHeader(r *http.Request) string {
 	return middleware.HostOnly(r.Host)
 }
 
-// isLocalHost reports whether the host is a loopback/empty host (localhost or
-// an IP), as opposed to a domain host under APP_DOMAIN.
+// isLocalHost reports whether the host is a loopback/empty host, as
+// opposed to a domain host under APP_DOMAIN. It must agree with
+// middleware.IsLoopbackHost — including [::1] — so admin_domain_only
+// cannot be bypassed by reaching the panel over IPv6 loopback.
 func isLocalHost(host string) bool {
-	return host == "" || host == "localhost" || host == "127.0.0.1"
+	if middleware.IsLoopbackHost(host) {
+		return true
+	}
+	if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return strings.HasSuffix(host, ".localhost")
 }
 
 // oauthURLHost parses the origin of a URL (used for /config.js).

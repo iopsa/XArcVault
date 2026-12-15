@@ -3,14 +3,27 @@
 # Usage: VERSION=v1.3.2 ./scripts/build-release.sh
 # The test suite gates the release: a failing vet/test aborts before any
 # artifact is built. Set SKIP_TESTS=1 only for a local dry run.
+#
+# Artifacts are built into a staging directory and swapped into dist/
+# only after every target + SHA256SUMS succeeded, so a failed or
+# interrupted run never leaves a half-built dist/ that looks like a
+# release, and stale tarballs from a previous version/target set can
+# never leak into SHA256SUMS.
 set -euo pipefail
+# Predictable artifact permissions regardless of the builder's
+# umask (a 077 umask must not produce unreadable release files).
+umask 022
 cd "$(dirname "$0")/.."
 
 VERSION="${VERSION:-$(git describe --tags --always 2>/dev/null || echo dev)}"
 DIST="dist"
 
+# Clean stale staging dirs from crashed/interrupted previous runs.
+rm -rf .dist-staging.*
+
 # Clean up every staging directory even when a build fails midway.
 STAGES=()
+OUT_STAGE=""
 cleanup() {
   local stage
   for stage in "${STAGES[@]:-}"; do
@@ -18,6 +31,9 @@ cleanup() {
       rm -rf "$stage"
     fi
   done
+  if [ -n "$OUT_STAGE" ]; then
+    rm -rf "$OUT_STAGE"
+  fi
 }
 trap cleanup EXIT
 
@@ -27,8 +43,7 @@ if [ "${SKIP_TESTS:-0}" != "1" ]; then
   go test ./...
 fi
 
-rm -rf "$DIST"
-mkdir -p "$DIST"
+OUT_STAGE="$(mktemp -d .dist-staging.XXXXXX)"
 
 # os/arch pairs shipped per release.
 TARGETS=(
@@ -37,6 +52,7 @@ TARGETS=(
   "darwin/arm64"
 )
 
+ARTIFACTS=()
 for target in "${TARGETS[@]}"; do
   os="${target%/*}"
   arch="${target#*/}"
@@ -54,15 +70,48 @@ for target in "${TARGETS[@]}"; do
   cp -r static "${stage}/static"
   cp README.md LICENSE CHANGELOG.md oauth_config.example.json "${stage}/"
 
-  tar -czf "${DIST}/${name}.tar.gz" -C "$stage" .
+  # mktemp -d stages are 0700 and cp -r preserves source modes
+  # (the repo may be 660/770): normalize the whole stage so the
+  # tarball extracts world-readable with the binary executable.
+  chmod -R a+rX "$stage"
+  chmod 755 "$stage"
+  tar -czf "${OUT_STAGE}/${name}.tar.gz" -C "$stage" .
+  ARTIFACTS+=("${name}.tar.gz")
   rm -rf "$stage"
 done
 
+# SHA256SUMS covers exactly the artifacts built above — never a glob,
+# so nothing stale can be listed (or a fresh artifact silently missed).
 # sha256sum on Linux, shasum on macOS.
 if command -v sha256sum >/dev/null 2>&1; then
-  (cd "$DIST" && sha256sum xarchive-* > SHA256SUMS)
+  (cd "$OUT_STAGE" && sha256sum "${ARTIFACTS[@]}" > SHA256SUMS)
 else
-  (cd "$DIST" && shasum -a 256 xarchive-* > SHA256SUMS)
+  (cd "$OUT_STAGE" && shasum -a 256 "${ARTIFACTS[@]}" > SHA256SUMS)
 fi
+
+# Artifacts + checksums are plain downloadable files: 644 exactly,
+# whatever the umask/cp left behind.
+chmod 644 "${OUT_STAGE}"/*.tar.gz "${OUT_STAGE}/SHA256SUMS"
+
+# Verify the staged set is complete before publishing it as dist/.
+for artifact in "${ARTIFACTS[@]}" SHA256SUMS; do
+  if [ ! -s "${OUT_STAGE}/${artifact}" ]; then
+    echo "error: staged artifact ${artifact} is missing or empty; dist/ left untouched" >&2
+    exit 1
+  fi
+done
+
+# mktemp -d is 0700: dist/ must be readable like any release output
+# directory (a web server / other user serving the artifacts), not
+# locked to the builder.
+chmod 755 "$OUT_STAGE"
+
+# Swap: only now does the previous dist/ go away.
+rm -rf "$DIST"
+mv "$OUT_STAGE" "$DIST"
+OUT_STAGE=""
+chmod 755 "$DIST"
+chmod 644 "$DIST"/*.tar.gz "$DIST/SHA256SUMS"
+
 echo "Release artifacts in ${DIST}/:"
 ls -lh "$DIST"

@@ -68,7 +68,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 		// Only files inside the archive subtree may be downloaded, and a
 		// trashed ancestor blocks the download just like a trashed file.
-		verdict := pool.CheckWithinArchiveRoot(r.Context(), found.Service, fileID, found.Email)
+		verdict := pool.CheckWithinArchiveRoot(r.Context(), found.Service, fileID, found.Stamp)
 		if verdict.Trashed {
 			writeErr(w, http.StatusGone, "File is in the trash.")
 			return
@@ -133,9 +133,14 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			headers["Content-Length"] = "0"
 		}
 
+		// Bound time-to-first-byte: the idle copy deadline only starts
+		// once headers arrive, so a hung upstream initiation must not
+		// pin the handler (client disconnect also cancels via ctx).
+		initTimer := time.AfterFunc(downloadIdleTimeout, cancel)
 		resp, err := call.Download()
+		initTimer.Stop()
 		if err != nil {
-			pool.HandleAuthError(found.Email, err)
+			pool.HandleAuthError(found.Stamp, err)
 			// Ticket holders are not necessarily the admin: never relay
 			// Google's error text (or anything path-like) verbatim.
 			log.Printf("Failed to download file %s: %v", fileID, err)
@@ -173,9 +178,17 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		_ = rc.SetWriteDeadline(time.Now().Add(downloadIdleTimeout))
 		w.WriteHeader(status)
 
-		err = copyIdleProgress(w, resp.Body, downloadIdleTimeout, func() {
+		copied, err := copyIdleProgress(w, resp.Body, downloadIdleTimeout, func() {
 			_ = rc.SetWriteDeadline(time.Now().Add(downloadIdleTimeout))
 		})
+		if err == nil && expectedLen >= 0 && copied < expectedLen {
+			// Upstream ended early despite promising expectedLen bytes
+			// (headers already sent): treat as a mid-stream failure so
+			// the connection is destroyed instead of the client hanging
+			// on the missing tail or accepting a truncated file.
+			err = errShortBody
+			log.Printf("Download %s: short body %d of %d bytes", fileID, copied, expectedLen)
+		}
 		if err != nil {
 			// Mid-stream error, idle stall, or client disconnect: destroy
 			// the response the way res.destroy() did in the original Node
@@ -183,6 +196,10 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			cancel()
 			_ = upstreamBody.Close()
 			log.Printf("Download %s interrupted: %v", fileID, err)
+			// Flush what was already written first, so the client sees
+			// the headers/partial body and then a truncation error
+			// rather than a bare connection reset.
+			_ = rc.Flush()
 			_ = rc.SetWriteDeadline(pastDeadline())
 			return
 		}
