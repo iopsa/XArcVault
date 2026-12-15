@@ -49,7 +49,8 @@ func Login(cfg *config.Config) http.Handler {
 			writeErr(w, http.StatusForbidden, "Access denied.")
 			return
 		}
-		username := body["username"]
+		// Password-only login: a username field, if an older API
+		// client still sends one, is ignored entirely.
 		password := body["password"]
 		// Global failure budget (all IPs, login + step-up combined):
 		// reserve before the bcrypt compare so distributed guessing
@@ -63,19 +64,15 @@ func Login(cfg *config.Config) http.Handler {
 			writeErr(w, http.StatusTooManyRequests, "Too many failed sign-in attempts. Try again in 15 minutes.")
 			return
 		}
-		credentialsOk := crypto.CompareHashPassword(snap.AdminPasswordHash, password) &&
-			username == snap.AdminUsername
+		credentialsOk := crypto.CompareHashPassword(snap.AdminPasswordHash, password)
 		if config.TrimIdentifier(os.Getenv("XARCHIVE_DEBUG")) == "1" {
-			log.Printf("[debug] login user=%q pwLen=%d hashSet=%v ok=%v userMatch=%v",
-				truncateRunes(username, 64), len(password), snap.AdminPasswordHash != "", credentialsOk, username == snap.AdminUsername)
+			log.Printf("[debug] login pwLen=%d hashSet=%v ok=%v",
+				len(password), snap.AdminPasswordHash != "", credentialsOk)
 		}
 
-		// Audit details are capped: the username is attacker-controlled
-		// and must not bloat/forge audit lines.
-		auditUser := username
-		if len(auditUser) > 64 {
-			auditUser = auditUser[:64]
-		}
+		// Audit under the stored admin name (kept in config for
+		// compatibility); never a client-supplied value.
+		auditUser := snap.AdminUsername
 		if credentialsOk && domainBlocked() {
 			// The gate was switched on during the bcrypt compare:
 			// do not prompt for (or burn) a TOTP code, and do not
@@ -127,7 +124,7 @@ func Login(cfg *config.Config) http.Handler {
 
 		auditLog(cfg, "login_failed", auditUser)
 		time.Sleep(1500 * time.Millisecond)
-		writeErr(w, http.StatusBadRequest, "The username or password is incorrect.")
+		writeErr(w, http.StatusBadRequest, "The password is incorrect.")
 	})
 }
 

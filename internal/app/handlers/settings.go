@@ -70,7 +70,7 @@ func GetSettings(cfg *config.Config) http.Handler {
 //
 // ANY auth/routing/pool-affecting change requires step-up proof
 // (step_up_password / step_up_totp fields or X-Step-Up-* headers; see
-// login.go): admin username/password, backend/auth URL, root folder,
+// login.go): admin password, backend/auth URL, root folder,
 // admin_domain_only, primary download account, storage cap, and OAuth
 // credentials. A no-change save needs none. Routing/credential
 // fields (everything except a storage-cap-only change) require BOTH
@@ -139,11 +139,10 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			capBytes = int64(math.Round(gib * 1073741824))
 		}
 
-		username := config.TrimIdentifier(body["admin_username"])
-		if username == "" || len(username) > 64 || strings.ContainsAny(username, " \t\r\n\uFEFF") {
-			writeErr(w, http.StatusBadRequest, "Admin username must be 1-64 characters without spaces.")
-			return
-		}
+		// admin_username is accepted and ignored: login is
+		// password-only, and the stored value is kept only for
+		// config/backup compatibility. It never counts as a
+		// change and never triggers step-up.
 
 		password := body["admin_password"]
 		if password != "" && len(password) < 8 {
@@ -225,7 +224,6 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		if !locked["account_storage_cap_bytes"] {
 			next.AccountStorageCapBytes = capBytes
 		}
-		next.AdminUsername = username
 		// Absent keeps the stored value, so API clients that do not send the
 		// field do not silently reset the setting.
 		domainOnlyDiscarded := false
@@ -312,7 +310,6 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			{"root_folder_id", prev.RootFolderID != next.RootFolderID},
 			{"primary_download_account", prev.PrimaryDownloadAccount != next.PrimaryDownloadAccount},
 			{"account_storage_cap_bytes", prev.AccountStorageCapBytes != next.AccountStorageCapBytes},
-			{"admin_username", prev.AdminUsername != next.AdminUsername},
 			{"admin_password", password != ""},
 			{"admin_domain_only", prev.AdminDomainOnly != next.AdminDomainOnly},
 			{"client_id", prev.ClientID != next.ClientID},
@@ -359,7 +356,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 		rootChanged := prev.RootFolderID != next.RootFolderID
 		capChanged := prev.AccountStorageCapBytes != next.AccountStorageCapBytes
-		credentialChange := password != "" || prev.AdminUsername != next.AdminUsername
+		credentialChange := password != ""
 		// Hold the config write lock across the apply AND the
 		// session-cookie reissue below: a concurrent credential
 		// change (or secret rotation at the session-version bound,
@@ -418,8 +415,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		applied, newVersion, _, envLocked := cfg.SettingsSnapshotWithVersion()
 		reloadRequired := prev.BackendURL != applied.BackendURL ||
-			prev.AuthURL != applied.AuthURL ||
-			prev.AdminUsername != applied.AdminUsername
+			prev.AuthURL != applied.AuthURL
 		w.Header().Set("ETag", `"`+newVersion+`"`)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"status":           "ok",

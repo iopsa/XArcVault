@@ -101,7 +101,9 @@ func TestSettingsFEFFIdentifiers(t *testing.T) {
 	if rec := post(body); rec.Code != http.StatusOK {
 		t.Fatalf("FEFF-padded settings save: got %d (%s)", rec.Code, rec.Body.String())
 	}
-	if cfg.AdminUsername() != "boss" || cfg.RootFolderID() != "root-id" ||
+	// admin_username is ignored (password-only login): the
+	// stored value stays whatever it was.
+	if cfg.AdminUsername() != "admin" || cfg.RootFolderID() != "root-id" ||
 		cfg.PrimaryDownloadAccount() != "user@example.com" ||
 		cfg.ClientID() != "x.apps.googleusercontent.com" ||
 		cfg.RedirectURI() != "https://example.com/cb" ||
@@ -112,11 +114,10 @@ func TestSettingsFEFFIdentifiers(t *testing.T) {
 	}
 
 	for name, override := range map[string][2]string{
-		"username": {"admin_username", "bo\uFEFFss"},
-		"root":     {"root_folder_id", "ro\uFEFFot"},
-		"primary":  {"primary_download_account", "us\uFEFFer@example.com"},
-		"client":   {"client_id", "a\uFEFFb.apps.googleusercontent.com"},
-		"backend":  {"backend_url", "https://api\uFEFF.example.com"},
+		"root":    {"root_folder_id", "ro\uFEFFot"},
+		"primary": {"primary_download_account", "us\uFEFFer@example.com"},
+		"client":  {"client_id", "a\uFEFFb.apps.googleusercontent.com"},
+		"backend": {"backend_url", "https://api\uFEFF.example.com"},
 	} {
 		fields := map[string]string{
 			"root_folder_id":           "root-id",

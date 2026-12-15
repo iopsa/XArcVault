@@ -63,7 +63,6 @@ func TestSettingsSensitiveFieldsRequireStepUp(t *testing.T) {
 		{"root_folder_id": "otherroot"},
 		{"primary_download_account": "a@example.com"},
 		{"account_storage_cap_gib": "14"},
-		{"admin_username": "boss"},
 		{"admin_domain_only": "true"},
 		{"backend_url": "https://api.example.com"},
 		{"auth_url": "https://auth.example.com"},

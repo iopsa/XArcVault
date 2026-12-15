@@ -461,13 +461,11 @@ function resetAuthedUi() {
   closeAllModals();
   clearSecretFields();
   clearAuditDom();
-  // Identity/session traces the modal closers do not own: the
-  // login username (toggleAuthModal re-defaults it), modal
+  // Identity/session traces the modal closers do not own: modal
   // titles that embed a file name (rename/move/preview/confirm),
   // the move picker's path and folder list, the preview body,
   // and the step-up prompt's requirement text. None of these may
   // describe the dead session to whoever opens the panel next.
-  clearFieldValue("login-username");
   document.getElementById("totp-login-group")?.classList.add("hidden");
   const resetText = (id, text) => {
     const el = document.getElementById(id);
@@ -582,7 +580,7 @@ function resetAuthedUi() {
   // Settings form values (emails, client ID, URLs) and the CAS token they
   // were loaded with must not survive into the next session.
   ["setting-root-folder", "setting-primary-account", "setting-cap-gib",
-   "setting-admin-username", "setting-client-id", "setting-redirect-uri",
+   "setting-client-id", "setting-redirect-uri",
    "setting-backend-url", "setting-auth-url", "wizard-client-id",
    "wizard-redirect-uri", "totp-disable-password", "totp-disable-code"]
     .forEach(clearFieldValue);
@@ -1369,11 +1367,6 @@ function toggleAuthModal() {
   const modal = document.getElementById("auth-modal");
   if (!modal) return;
   if (modal.classList.contains("hidden")) {
-    const usernameInput = document.getElementById("login-username");
-    if (usernameInput && !usernameInput.value) {
-      // /config.js no longer discloses the admin username; default only.
-      usernameInput.value = "admin";
-    }
     openGlassModal("auth-modal");
     scheduleModalFocus("auth-modal", "password");
   } else {
@@ -1402,11 +1395,8 @@ async function handleLogin(event) {
     btn.textContent = "Signing in...";
   }
   const password = document.getElementById("password").value;
-  const usernameInput = document.getElementById("login-username");
-  const username = (usernameInput?.value || "").trim() || "admin";
   try {
     const formData = new FormData();
-    formData.append("username", username);
     formData.append("password", password);
     const totpCode = document.getElementById("login-totp")?.value.trim();
     if (totpCode) formData.append("totp_code", totpCode);
@@ -1637,7 +1627,6 @@ async function openSettingsModal() {
     settingsCapOriginalBytes = Number.isFinite(capBytes) && capBytes > 0 ? capBytes : 0;
     settingsCapDisplayed = String(parseFloat((settingsCapOriginalBytes / 1073741824).toFixed(6)) || 0);
     document.getElementById("setting-cap-gib").value = settingsCapDisplayed;
-    document.getElementById("setting-admin-username").value = data.admin_username || "";
     document.getElementById("setting-admin-password").value = "";
     document.getElementById("setting-admin-domain-only").checked = !!data.admin_domain_only;
     document.getElementById("setting-client-id").value = data.client_id || "";
@@ -1704,7 +1693,6 @@ async function handleSaveSettings(event) {
     account_storage_cap_gib: (settingsCapOriginalBytes !== null && capInput === settingsCapDisplayed)
       ? String(settingsCapOriginalBytes / 1073741824)
       : capInput,
-    admin_username: document.getElementById("setting-admin-username").value.trim(),
     admin_password: document.getElementById("setting-admin-password").value,
     admin_domain_only: document.getElementById("setting-admin-domain-only").checked ? "true" : "false",
     client_id: document.getElementById("setting-client-id").value.trim(),

@@ -77,8 +77,8 @@ cp oauth_config.example.json oauth_config.json
 APP_DOMAIN=example.com ./xarchive
 ```
 
-Then open `http://localhost:3098` and log in as `admin` with the
-default password `ChangeMe` — change it immediately in Settings
+Then open `http://localhost:3098` and log in with the
+default password `ChangeMe` (login is password-only, no username) — change it immediately in Settings
 (or beforehand with `./xarchive set-password`). The app binds to
 `127.0.0.1:3098` by default, so for remote access put it behind your HTTPS
 setup of choice and point your domain at it. Any host under `APP_DOMAIN`
@@ -281,7 +281,7 @@ be edited later from the Settings panel.
 | `root_folder_id` | ID of the Drive folder the archive is rooted at |
 | `client_id` / `client_secret` | Google OAuth client credentials |
 | `redirect_uri` | OAuth callback URL, must match Google Cloud exactly |
-| `admin_username` | Admin login username (default `admin`) |
+| `admin_username` | Legacy field kept for config/backup compatibility; login is password-only and ignores it |
 | `admin_domain_only` | `true` blocks localhost access to the panel |
 | `primary_download_account` | Preferred account for downloads (optional) |
 | `secret_key` / `token_encryption_key` | Leave empty — generated on first run |
@@ -319,7 +319,7 @@ to edit them there. The Docker image presets `BASE_DIR=/app`,
 | `BACKEND_URL` | empty (page origin) | Exact origin for upload/download; also editable in Settings |
 | `AUTH_URL` | empty (page origin) | Exact origin for login/API; also editable in Settings |
 | `TOKEN_ENCRYPTION_KEY` | unset (generated into the config on first run) | Encrypts stored OAuth tokens/client secret; use at least 32 characters (backups require it). Changing it makes stored tokens undecryptable |
-| `XARCHIVE_DEBUG` | unset (off) | `1` logs login attempt diagnostics (username, password length, match result — never the password) |
+| `XARCHIVE_DEBUG` | unset (off) | `1` logs login attempt diagnostics (password length, match result — never the password) |
 
 `BACKEND_URL` / `AUTH_URL` name the exact origins used for
 upload/download and login/API; leave both empty for single-origin
@@ -493,7 +493,7 @@ Tests live next to the code they cover; run them with `go test ./...`.
 | Symptom | Likely cause |
 |---|---|
 | `403 Access denied` | Host is not under `APP_DOMAIN` and not localhost, or domain-only mode is on |
-| Login always rejected | Password not set yet, or username does not match |
+| Login always rejected | Wrong password (fresh installs start with `ChangeMe`), or domain-only mode blocks this host |
 | OAuth redirect error | `redirect_uri` does not match the one registered in Google Cloud exactly |
 | Wizard rejects the credentials | Wrong client ID/secret pair, or the client is not a Web application |
 | Upload fails with "storage full" | Raise the per-account cap in Settings or connect another account |
