@@ -39,7 +39,7 @@ Every page requires the admin login; there is no public or viewer mode.
 ## Quick start
 
 ```bash
-git clone https://gitea.com/xinu/XArchive.git
+git clone https://github.com/iopsa/XArchive.git
 cd XArchive
 go build -o xarchive .
 
