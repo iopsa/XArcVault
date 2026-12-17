@@ -1,8 +1,8 @@
-# XArchive
+# XArcVault
 
 **Pool many Google Drive accounts into one storage pool, managed from a single web panel.**
 
-XArchive is a self-hosted admin panel for a pool of Google Drive accounts:
+XArcVault is a self-hosted admin panel for a pool of Google Drive accounts:
 upload files, browse folders, download with range support, monitor
 per-account quota, and connect or disconnect accounts — all from one page.
 It ships as a single lightweight Go binary (about 10–20 MB of RAM) with a
@@ -14,15 +14,15 @@ Every page requires the admin login; there is no public or viewer mode.
 
 **Home**
 
-![XArchive home](docs/screenshot.jpg)
+![XArcVault home](docs/screenshot.jpg)
 
 **File manager** — preview, rename, move, delete with undo
 
-![XArchive file manager](docs/screenshot-files.jpg)
+![XArcVault file manager](docs/screenshot-files.jpg)
 
 **Storage pool** — per-account quota across the pooled Drives
 
-![XArchive storage pool](docs/screenshot-storage.jpg)
+![XArcVault storage pool](docs/screenshot-storage.jpg)
 
 ## Features
 
@@ -58,7 +58,7 @@ Every page requires the admin login; there is no public or viewer mode.
 - A Linux VPS (Debian 12+ or Ubuntu 22.04+, 512 MB RAM is enough), or
   macOS (Apple silicon) for local use. **Windows is not supported**:
   there are no Windows release builds, and Windows support was
-  explicitly dropped — run XArchive on Linux (a VPS, Docker, or WSL2
+  explicitly dropped — run XArcVault on Linux (a VPS, Docker, or WSL2
   with a Linux filesystem) instead
 - Go 1.26+ to build from source
 - A Google account with a Drive folder to use as the archive root
@@ -69,8 +69,8 @@ Every page requires the admin login; there is no public or viewer mode.
 ## Quick start
 
 ```bash
-git clone https://github.com/iopsa/XArchive.git
-cd XArchive
+git clone https://github.com/iopsa/XArcVault.git
+cd XArcVault
 go build -o xarchive .
 
 cp oauth_config.example.json oauth_config.json
