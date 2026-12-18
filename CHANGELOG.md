@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.5.3 — 2026-12-19
+
 ### Changed
 - Delete is now permanent: files/folders are deleted from Google
   Drive immediately (quota freed at once) instead of moving to
