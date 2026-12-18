@@ -670,6 +670,18 @@ var errAncestryTooDeep = errors.New("ancestry walk exceeded maximum depth")
 var errAncestryTooLarge = errors.New("ancestry walk exceeded maximum node count")
 
 func (p *Pool) IsDescendantOrSelf(ctx context.Context, svc *gdrive.Service, ancestorID, id string, stamp HealthStamp) (bool, error) {
+	return p.isDescendantOrSelf(ctx, svc, ancestorID, id, stamp, false)
+}
+
+// IsDescendantOrSelfFresh is IsDescendantOrSelf with uncached node
+// reads, for the move path: a cached parent chain must not let a
+// folder be moved into a descendant it gained after the cache
+// entry was written.
+func (p *Pool) IsDescendantOrSelfFresh(ctx context.Context, svc *gdrive.Service, ancestorID, id string, stamp HealthStamp) (bool, error) {
+	return p.isDescendantOrSelf(ctx, svc, ancestorID, id, stamp, true)
+}
+
+func (p *Pool) isDescendantOrSelf(ctx context.Context, svc *gdrive.Service, ancestorID, id string, stamp HealthStamp, fresh bool) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, ancestryWalkTimeout)
 	defer cancel()
 	visited := map[string]bool{}
@@ -698,7 +710,7 @@ func (p *Pool) IsDescendantOrSelf(ctx context.Context, svc *gdrive.Service, ance
 			return false, errAncestryTooLarge
 		}
 		visited[cur.id] = true
-		node, err := p.cachedNode(ctx, svc, cur.id, stamp)
+		node, err := p.cachedNodeMode(ctx, svc, cur.id, stamp, fresh)
 		if err != nil {
 			return false, err
 		}

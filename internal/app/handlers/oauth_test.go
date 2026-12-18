@@ -40,7 +40,7 @@ func TestOAuthCallbackRejectsUnsignedCookies(t *testing.T) {
 	// Valid admin session, but state/verifier cookies are unsigned
 	// (planted) — must not reach code exchange.
 	req := httptest.NewRequest("GET", "/api/auth/google/callback?code=attacker-code&state=planted", nil)
-	req.AddCookie(&http.Cookie{Name: "xarcvault_session", Value: session})
+	req.AddCookie(&http.Cookie{Name: "__Host-xarcvault_session", Value: session})
 	req.AddCookie(&http.Cookie{Name: "oauth_state", Value: "planted"})
 	req.AddCookie(&http.Cookie{Name: "oauth_verifier", Value: "planted-verifier"})
 	rec := httptest.NewRecorder()
@@ -59,7 +59,7 @@ func TestOAuthCallbackRejectsUnsignedCookies(t *testing.T) {
 	signedState := signOAuthCookie(cfg, otherSession+"x", "state", "planted", "verifier1")
 	signedVerifier := signOAuthCookie(cfg, otherSession+"x", "verifier", "verifier1", "planted")
 	req = httptest.NewRequest("GET", "/api/auth/google/callback?code=attacker-code&state=planted", nil)
-	req.AddCookie(&http.Cookie{Name: "xarcvault_session", Value: session})
+	req.AddCookie(&http.Cookie{Name: "__Host-xarcvault_session", Value: session})
 	req.AddCookie(&http.Cookie{Name: "oauth_state", Value: signedState})
 	req.AddCookie(&http.Cookie{Name: "oauth_verifier", Value: signedVerifier})
 	rec = httptest.NewRecorder()
@@ -80,7 +80,7 @@ func TestOAuthLoginSetsSignedCookies(t *testing.T) {
 	}
 	resetAuthLimitersForTest()
 	req := httptest.NewRequest("GET", "/api/auth/google/login", nil)
-	req.AddCookie(&http.Cookie{Name: "xarcvault_session", Value: session})
+	req.AddCookie(&http.Cookie{Name: "__Host-xarcvault_session", Value: session})
 	// Connecting a pool account requires step-up proof.
 	rec := httptest.NewRecorder()
 	OAuthLogin(cfg, nil).ServeHTTP(rec, req)

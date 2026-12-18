@@ -3,6 +3,19 @@
 ## Unreleased
 
 ### Fixed
+- Audit round 2: must-change gate now also covers direct downloads
+  and health detail, legacy default-password flagging is fail-closed
+  and detected at startup, and `ChangeMe` is rejected as a new
+  password on every path. OAuth credential rotation reloads the
+  live pool; health generation bumps unconditionally on grant
+  change. Backup import verifies step-up before argon2 decryption
+  (semaphore-capped), journal recovery validates its contents
+  against its location, and token secrets are AAD-bound per
+  account/field. Upload relay budget scales with file size;
+  backup passphrase entry is a masked modal with confirmation;
+  Cancel all uploads; split-origin CORS/CORP preview fixes.
+
+### Fixed
 - Total audit fix round: file manager visible after refresh with a
   valid session; graceful shutdown drains in-flight requests;
   OAuth secret rotation reaches existing accounts; pool reload no

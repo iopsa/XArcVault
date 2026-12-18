@@ -51,12 +51,13 @@ func ClientIP(r *http.Request) string {
 }
 
 // parseForwardedIP parses one forwarded-header value, rejecting
-// loopback and unspecified addresses: a proxy asserting either is
-// misconfigured or spoofed, and neither may become a bucket/audit
-// identity distinct from the peer.
+// loopback, unspecified and multicast addresses: a proxy asserting
+// any of those is misconfigured or spoofed (a multicast address is
+// never a client), and none may become a bucket/audit identity
+// distinct from the peer.
 func parseForwardedIP(v string) net.IP {
 	ip := net.ParseIP(strings.TrimSpace(v))
-	if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
+	if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
 		return nil
 	}
 	return ip

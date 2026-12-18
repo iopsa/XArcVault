@@ -72,3 +72,39 @@ func TestServeGracefullyDrainsInFlight(t *testing.T) {
 		t.Fatal("serveGracefully never returned after drain")
 	}
 }
+
+// Round-2: a drain that times out must report failure (nonzero
+// exit via main's log.Fatalf), not claim a clean stop.
+func TestServeGracefullyDrainTimeoutErrors(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+	})
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: handler}
+	ctx, cancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- serveGracefully(server, listener, ctx, 100*time.Millisecond) }()
+	go func() {
+		resp, err := http.Get("http://" + listener.Addr().String() + "/")
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
+	<-started
+	cancel()
+	select {
+	case err := <-serveDone:
+		if err == nil {
+			t.Fatal("serveGracefully = nil after drain timeout, want error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveGracefully never returned after drain timeout")
+	}
+}

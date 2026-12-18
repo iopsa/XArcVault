@@ -111,9 +111,11 @@ func NewLimiter(max int, window time.Duration, message string, failuresOnly bool
 //	flood := middleware.NewFloodLimiter()
 //	return m.Wrap(flood.Wrap(mux))
 //
-// so its 429s still carry security headers and preflights (answered
-// by the CORS layer) are not counted. Route-specific limiters keep
-// their stricter budgets on top of this.
+// so its 429s still carry security headers. Preflights, host-check
+// and CSRF rejections never reach this limiter; Wrap's rejection
+// guard counts those in its own light bucket instead (see
+// middleware.go). Route-specific limiters keep their stricter
+// budgets on top of this.
 func NewFloodLimiter() *Limiter {
 	return NewLimiter(300, time.Minute, "Too many requests. Try again shortly.", true)
 }

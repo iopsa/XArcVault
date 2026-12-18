@@ -306,6 +306,9 @@ func TestValidAccountEmailRejectsControlChars(t *testing.T) {
 		"a\f@example.com",       // form feed
 		"a\xff@example.com",     // invalid UTF-8
 		"a@example.com\x1b",     // trailing ESC
+		"a\u200b@example.com",   // zero-width space (Cf)
+		"a\u202e@example.com",   // bidi override (Cf)
+		"a\ufeff@example.com",   // BOM (Cf)
 	} {
 		if ValidAccountEmail(email) {
 			t.Errorf("ValidAccountEmail(%q) = true, want false", email)
@@ -430,5 +433,77 @@ func TestIsWithinArchiveRootFreshBypassesStaleCache(t *testing.T) {
 	}
 	if v := p.CheckWithinArchiveRootFresh(ctx, svc, "file1", stamp); !v.Allowed || v.Trashed {
 		t.Fatalf("fresh verdict = %+v, want allowed", v)
+	}
+}
+
+// Round-2: health generation bumps unconditionally on grant
+// identity change, even when no reconnect_required mark exists at
+// swap time — a probe of the old grant failing after the swap must
+// not stamp its mark onto the new grant.
+func TestLoadBumpsHealthGenWithoutExistingMark(t *testing.T) {
+	p, _ := ownPool(t)
+	seed := func(refresh string) {
+		t.Helper()
+		if err := p.MutateTokens(func(data map[string]TokenRecord) error {
+			if refresh == "" {
+				delete(data, "a@example.com")
+			} else {
+				data["a@example.com"] = TokenRecord{RefreshToken: refresh}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("refresh-old")
+	if err := p.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	oldStamp := p.CaptureHealthStamp("a@example.com")
+	// No health mark exists when the token changes.
+	seed("refresh-new")
+	if err := p.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	p.markHealthStamp(oldStamp, HealthReconnectRequired, "old grant verdict")
+	if status, _ := p.AccountHealth("a@example.com"); status == HealthReconnectRequired {
+		t.Fatal("old-grant stamp marked the new grant reconnect_required")
+	}
+	// Account removal also bumps: a stamp from the removed
+	// incarnation cannot mark a later re-added account.
+	stamp2 := p.CaptureHealthStamp("a@example.com")
+	seed("")
+	if err := p.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	seed("refresh-new")
+	if err := p.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	p.markHealthStamp(stamp2, HealthReconnectRequired, "removed incarnation verdict")
+	if status, _ := p.AccountHealth("a@example.com"); status == HealthReconnectRequired {
+		t.Fatal("removed-incarnation stamp marked the re-added account")
+	}
+}
+
+// Round-2: completed-upload deductions survive quota invalidation
+// via pending deductions, so a fresh probe that does not yet
+// reflect the upload cannot re-advertise its bytes.
+func TestPendingQuotaDeductionSurvivesInvalidation(t *testing.T) {
+	p, _ := ownPool(t)
+	p.quotaMu.Lock()
+	p.quota["a@example.com"] = quotaEntry{
+		val:     AccountQuota{Email: "a@example.com", Free: 1000, Usage: 0, Health: HealthOK},
+		expires: time.Now().Add(time.Minute),
+	}
+	p.quotaMu.Unlock()
+	p.AdjustQuotaAfterUpload("a@example.com", 400)
+	p.InvalidateQuota("a@example.com")
+	// Fresh probe still reports pre-upload free space.
+	got := p.storeQuotaGen("a@example.com",
+		AccountQuota{Email: "a@example.com", Free: 1000, Usage: 0, Health: HealthOK},
+		p.quotaGeneration())
+	if got.Free != 600 || got.Usage != 400 {
+		t.Fatalf("probe after invalidation = free %d usage %d, want 600/400", got.Free, got.Usage)
 	}
 }

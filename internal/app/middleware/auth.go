@@ -51,9 +51,20 @@ func SessionCookieNameFor(secure bool) string {
 // outright: a plain cookie planted via a sibling subdomain (Domain=
 // attribute) must never shadow the host-locked one, so a present-but-
 // invalid __Host- value does not fall through to the plain cookie.
+//
+// The plain fallback is accepted only on a non-secure request,
+// mirroring the setter (login/oauth use IsSecureRequest to pick the
+// name): on a secure app-domain request the legitimate cookie is
+// always the __Host- form, so a plain cookie arriving there can
+// only be a sibling-subdomain plant (Domain= attribute) or a stale
+// leftover, and must not authenticate. Plain HTTP loopback dev,
+// where browsers reject __Host- cookies, keeps the fallback.
 func CookieValue(r *http.Request, base string) (string, bool) {
 	if c, err := r.Cookie(HostPrefixedCookieName(base, true)); err == nil {
 		return c.Value, true
+	}
+	if IsSecureRequest(r) {
+		return "", false
 	}
 	if c, err := r.Cookie(base); err == nil {
 		return c.Value, true
@@ -156,10 +167,20 @@ func RequireAuth(cfg *config.Config) func(http.Handler) http.Handler {
 // arrive via ?ticket= or the Authorization header; either way it is only
 // valid for its own file. A stale/invalid session cookie does not block a
 // valid ?ticket=.
+//
+// While the forced default-password change is pending, an admin
+// session credential does NOT authorize downloads (the
+// MustChangePasswordGate only wraps the auth() routes, and this
+// route is not one of them — without this check a ChangeMe session
+// could download any file whose ID it knew). A download ticket
+// still passes: issuance is gated, so a live ticket was minted by
+// a session that was allowed to use the panel.
 func RequireDownloadAuth(cfg *config.Config) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			fileID := r.PathValue("file_id")
+			mustChange := cfg.MustChangePassword()
+			sawGatedAdmin := false
 			cookieTok, _ := SessionCookieValue(r)
 			candidates := []string{bearerToken(r), cookieTok, r.URL.Query().Get("ticket")}
 			seen := map[string]bool{}
@@ -173,21 +194,34 @@ func RequireDownloadAuth(cfg *config.Config) func(http.Handler) http.Handler {
 					continue
 				}
 				if isAdminClaims(cfg, claims) {
+					if mustChange {
+						sawGatedAdmin = true
+						continue
+					}
 					next.ServeHTTP(w, r)
 					return
 				}
 				// Tickets are bound to the issuing session:
 				// sv must still be current (revoke-sessions /
 				// password change bump it) and the session jti
-				// must not be denylisted (logout). Legacy
-				// tickets without sv/jti read as sv=0/no jti,
-				// matching a never-bumped config only.
+				// must not be denylisted (logout). A ticket
+				// without a jti is a legacy unbound ticket: it
+				// would survive logout, so it is rejected
+				// outright (issuance has required a jti since
+				// the fail-closed ticket fix; TTL is 60s, so
+				// no live ticket is affected).
 				if claims.Scope == "download" && claims.FileID == fileID &&
+					claims.JTI != "" &&
 					claims.SessionVersion == cfg.SessionVersion() &&
 					!cfg.IsTokenRevoked(claims.JTI) {
 					next.ServeHTTP(w, r)
 					return
 				}
+			}
+			if sawGatedAdmin {
+				jsonError(w, http.StatusForbidden,
+					"The default password must be changed before using the panel. Change it in Settings.")
+				return
 			}
 			jsonError(w, http.StatusUnauthorized, "Invalid token credentials")
 		})

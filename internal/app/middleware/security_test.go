@@ -13,10 +13,7 @@ import (
 // Regression: a download ticket must never act as an admin session.
 func TestDownloadTicketRejectedAsAdmin(t *testing.T) {
 	cfg := testConfig(t)
-	ticket, err := crypto.SignDownloadTicket(cfg.SecretKey(), "file123", time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ticket := boundTicket(t, cfg, "file123")
 	handler := RequireAuth(cfg)(okHandler())
 	for name, req := range map[string]*http.Request{
 		"bearer": func() *http.Request {
@@ -42,10 +39,7 @@ func TestDownloadTicketRejectedAsAdmin(t *testing.T) {
 // and a stale session cookie does not block a valid ?ticket=.
 func TestDownloadAuthTicketScopeAndStaleCookie(t *testing.T) {
 	cfg := testConfig(t)
-	ticket, err := crypto.SignDownloadTicket(cfg.SecretKey(), "file123", time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ticket := boundTicket(t, cfg, "file123")
 	handler := RequireDownloadAuth(cfg)(okHandler())
 	serve := func(req *http.Request, fileID string) int {
 		req.SetPathValue("file_id", fileID)

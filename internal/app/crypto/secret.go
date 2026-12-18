@@ -49,7 +49,13 @@ func IsEncryptedSecret(stored string) bool {
 	return ok
 }
 
-// secretVersion extracts N from an "enc:vN:" prefix.
+// secretVersion extracts N from an "enc:vN:" prefix. Any N —
+// including values far beyond the versions this build knows
+// (enc:v1000:, enc:v99999999999999999999:) — counts as encrypted:
+// an unknown future version must be an explicit decrypt error,
+// never silently read as legacy plaintext. N saturates instead of
+// overflowing; the exact value only matters for the error message
+// and for distinguishing v1/v2 from everything else.
 func secretVersion(stored string) (int, bool) {
 	rest, ok := strings.CutPrefix(stored, "enc:v")
 	if !ok {
@@ -64,9 +70,8 @@ func secretVersion(stored string) (int, bool) {
 		if c < '0' || c > '9' {
 			return 0, false
 		}
-		n = n*10 + int(c-'0')
-		if n > 999 {
-			return 0, false
+		if n <= 999999 {
+			n = n*10 + int(c-'0')
 		}
 	}
 	return n, true
@@ -133,8 +138,16 @@ func EncryptSecret(aead cipher.AEAD, plain string) (string, error) {
 	return EncryptSecretAAD(aead, plain, "")
 }
 
+// EncryptSecretBound is the preferred name for EncryptSecretAAD:
+// seal plain bound to the field it belongs in (binding, e.g.
+// "config:client_secret", "drive:<email>:refresh_token"). Open it
+// with DecryptSecretBound and the same binding.
+func EncryptSecretBound(aead cipher.AEAD, plain, binding string) (string, error) {
+	return EncryptSecretAAD(aead, plain, binding)
+}
+
 // EncryptSecretAAD seals one secret in the v2 format, binding it to
-// binding (e.g. "config:secret_key", "drive:<email>:refresh_token").
+// binding (e.g. "config:client_secret", "drive:<email>:refresh_token").
 // DecryptSecretAAD must be given the same binding to open it; the
 // plain DecryptSecret only opens values sealed with the empty
 // binding. Callers that know which field a secret belongs in should
@@ -159,12 +172,68 @@ func DecryptSecret(aead cipher.AEAD, stored string) (string, error) {
 
 var legacyPlaintextWarnOnce sync.Once
 
-// DecryptSecretAAD opens one stored secret. v2 values must carry the
-// same binding they were sealed with; v1 values (no AAD) open
-// regardless of binding so existing stores keep working and migrate
-// to v2 on the next write. Legacy plaintext is returned as-is, with
-// a once-per-process warning: a plaintext secret at rest should be
-// visible in the logs, not silent.
+// DecryptSecretBound opens one stored secret for the field named
+// by binding, migrating legacy forms transparently:
+//
+//   - v2 sealed with this binding: opens (the current form).
+//   - v2 sealed with the empty binding (written before field
+//     binding existed): opens via the unbound fallback, so an
+//     existing store keeps working; the caller re-seals bound on
+//     its next write.
+//   - v1 (no AAD) and legacy plaintext: open as before, likewise
+//     re-sealed on the next write.
+//
+// The fallback does not weaken transplant resistance for bound
+// values: a ciphertext sealed for field A opened as field B fails
+// both the B-binding attempt and the empty-binding fallback (its
+// AAD is neither), so it is rejected. Only genuinely unbound
+// legacy values — which carry no field claim at all — are
+// accepted under any binding, and only until they are re-sealed.
+func DecryptSecretBound(aead cipher.AEAD, stored, binding string) (string, error) {
+	plain, err := DecryptSecretAAD(aead, stored, binding)
+	if err == nil || binding == "" {
+		return plain, err
+	}
+	// Bound attempt failed: try the legacy unbound (v2
+	// empty-binding) form before giving up. v1/plaintext already
+	// succeeded above regardless of binding, and unknown versions
+	// fail identically on both attempts.
+	if legacy, lerr := DecryptSecretAAD(aead, stored, ""); lerr == nil {
+		return legacy, nil
+	}
+	return "", err
+}
+
+// SecretNeedsReseal reports whether a stored value is not in the
+// current bound v2 form for binding: legacy plaintext, v1, a v2
+// value sealed with the empty (or another) binding, or an unknown
+// version. Callers that have just decrypted a value successfully
+// (DecryptSecretBound) use it to decide whether to proactively
+// re-seal on load/persist instead of waiting for an unrelated
+// write. An empty stored value needs nothing.
+func SecretNeedsReseal(aead cipher.AEAD, stored, binding string) bool {
+	if stored == "" {
+		return false
+	}
+	version, encrypted := secretVersion(stored)
+	if !encrypted || version != 2 {
+		return true
+	}
+	// v2: current only if it opens under exactly this binding
+	// (DecryptSecretAAD is strict — no unbound fallback).
+	_, err := DecryptSecretAAD(aead, stored, binding)
+	return err != nil
+}
+
+// DecryptSecretAAD opens one stored secret strictly: v2 values
+// must carry the same binding they were sealed with (no fallback
+// to the empty binding — see DecryptSecretBound for the migrating
+// variant); v1 values (no AAD) open regardless of binding so
+// existing stores keep working and migrate to v2 on the next
+// write. Legacy plaintext is returned as-is, with a
+// once-per-process warning: a plaintext secret at rest should be
+// visible in the logs, not silent. Unknown enc:vN: versions are
+// an explicit error, never plaintext.
 func DecryptSecretAAD(aead cipher.AEAD, stored, binding string) (string, error) {
 	if stored == "" {
 		return "", nil

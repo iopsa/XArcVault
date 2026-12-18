@@ -13,15 +13,15 @@ import (
 // (alongside the legacy raw header API clients may still use), or
 // the browser blocks the retry before it is sent.
 func TestCORSPreflightAllowsStepUpB64Header(t *testing.T) {
-	t.Setenv("APP_DOMAIN", "https://Example.com/")
+	t.Setenv("APP_DOMAIN", "https://Vault.test/")
 	t.Setenv("PORT", "3098")
 	cfg := testConfig(t)
 	handler := New(cfg).Wrap(okHandler())
 
 	req := httptest.NewRequest("OPTIONS", "/api/admin/backup", nil)
-	req.Host = "api.example.com"
+	req.Host = "api.vault.test"
 	req.RemoteAddr = "127.0.0.1:1234"
-	req.Header.Set("Origin", "https://example.com")
+	req.Header.Set("Origin", "https://vault.test")
 	req.Header.Set("Access-Control-Request-Method", "GET")
 	req.Header.Set("Access-Control-Request-Headers", "X-Step-Up-Password-B64")
 	rec := httptest.NewRecorder()

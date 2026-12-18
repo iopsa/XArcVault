@@ -124,7 +124,11 @@ func AppJS(cfg *config.Config) http.Handler {
 // 200 while serving so healthchecks do not flap on a degraded pool.
 func Health(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !middleware.IsAdminRequest(cfg, r) {
+		// Detail (account counts, RAM) is admin-only AND withheld
+		// while the forced default-password change is pending: a
+		// ChangeMe session gets the same minimal body as an
+		// unauthenticated caller.
+		if cfg.MustChangePassword() || !middleware.IsAdminRequest(cfg, r) {
 			writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok"})
 			return
 		}

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/drive"
 )
 
 // UpdateOAuthCredentials mirrors POST /api/admin/oauth/credentials: validates
@@ -16,7 +17,7 @@ import (
 // X-Step-Up-* headers; see login.go), like other credential fields.
 // Format validation runs before step-up so a malformed form does not
 // burn a TOTP code. The change is audit-logged by field name.
-func UpdateOAuthCredentials(cfg *config.Config) http.Handler {
+func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, ok := parseTextBody(cfg, w, r)
 		if !ok {
@@ -50,7 +51,12 @@ func UpdateOAuthCredentials(cfg *config.Config) http.Handler {
 		// change cannot be silently overwritten by a proof checked
 		// against the previous state.
 		unlockWrites := cfg.LockWrites()
-		defer unlockWrites()
+		locked := true
+		defer func() {
+			if locked {
+				unlockWrites()
+			}
+		}()
 		prev := cfg.SettingsSnapshot()
 		var changed []string
 		if clientID != prev.ClientID {
@@ -73,6 +79,31 @@ func UpdateOAuthCredentials(cfg *config.Config) http.Handler {
 		if len(changed) > 0 {
 			auditLog(cfg, "oauth_credentials_updated", cfg.AdminUsername()+" changed "+strings.Join(changed, ","))
 		}
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		// Reload the live pool after a client_id/client_secret
+		// rotation: pooled OAuth clients captured the old secret in
+		// their oauth2.Config at Load time, so without this every
+		// refresh keeps using the (possibly just-deleted) old secret
+		// until a restart/connect/delete happens to reload. Done
+		// after releasing the write lock; a reload failure is logged
+		// and reported but does not undo the stored credentials.
+		reloadFailed := false
+		needsReload := false
+		for _, name := range changed {
+			if name == "client_id" || name == "client_secret" {
+				needsReload = true
+			}
+		}
+		unlockWrites()
+		locked = false
+		if needsReload && pool != nil {
+			if err := pool.Load(r.Context()); err != nil {
+				log.Printf("pool reload after OAuth credential change failed: %v", err)
+				reloadFailed = true
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"status":             "ok",
+			"pool_reload_failed": reloadFailed,
+		})
 	})
 }

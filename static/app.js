@@ -108,6 +108,8 @@ function ensureToastContainer() {
 //                    The body scrolls (see .glass-toast-body), so
 //                    every item stays readable however many there
 //                    are or however long each one is.
+//   options.id / options.className: identify a toast so a later
+//                    state change can dismiss that exact toast.
 //   options.persist: keep the toast until the close button is
 //                    clicked instead of auto-dismissing after
 //                    `duration` ms (a non-positive duration also
@@ -118,7 +120,12 @@ function ensureToastContainer() {
 function toast(message, type = "success", duration = 2800, options = {}) {
   const container = ensureToastContainer();
   const el = document.createElement("div");
-  el.className = "glass-toast " + type;
+  el.className = "glass-toast " + type +
+    (options.className ? " " + options.className : "");
+  if (options.id) {
+    document.getElementById(options.id)?.remove();
+    el.id = options.id;
+  }
 
   const icons = {
     success: '<svg class="glass-toast-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>',
@@ -185,6 +192,10 @@ function toast(message, type = "success", duration = 2800, options = {}) {
   schedule();
 }
 
+function dismissToastById(id) {
+  document.getElementById(id)?.remove();
+}
+
 function showSuccessModal(message, isError = false) {
   toast(message, isError ? "error" : "success");
 }
@@ -238,6 +249,8 @@ let lastOAuthCompleteAt = 0;
 // popups / step-up prompts racing each other.
 let connectDriveInFlight = false;
 let stepUpResolver = null;
+let backupPassphraseResolver = null;
+let backupPassphraseMode = "export";
 // Modal stack: confirm/step-up dialogs open OVER settings/wizard, so a
 // single "active modal" variable loses the one underneath (Escape/backdrop
 // then close the wrong dialog and focus/body scroll state break). The top
@@ -403,6 +416,7 @@ function closeModalById(id, force = false) {
   else if (id === "move-modal") closeMoveModal();
   else if (id === "preview-modal") closePreview();
   else if (id === "stepup-modal") resolveStepUp(null);
+  else if (id === "backup-passphrase-modal") resolveBackupPassphrase(null);
   else closeGlassModal(id);
 }
 
@@ -437,7 +451,8 @@ function clearTOTPSecretDom() {
 function clearSecretFields() {
   ["password", "login-totp", "setting-admin-password", "setting-client-secret",
    "wizard-client-secret", "totp-disable-password", "totp-disable-code",
-   "stepup-password", "stepup-totp"]
+   "stepup-password", "stepup-totp",
+   "backup-passphrase", "backup-passphrase-confirm"]
     .forEach(clearFieldValue);
   clearTOTPSecretDom();
 }
@@ -479,6 +494,7 @@ function resetAuthedUi() {
   settingsSeq++;
   wizardSeq++;
   isAuthenticated = false;
+  mustChangePassword = false;
   closeAllModals();
   clearSecretFields();
   clearAuditDom();
@@ -572,6 +588,8 @@ function resetAuthedUi() {
   if (title) title.textContent = "Index of /";
   archiveFolderCache.clear();
   archiveUploadQueue.length = 0;
+  uploadCancelAllLoopId = 0;
+  syncUploadCancelButtons(false);
   resetFileLabel();
   const fileInput = document.getElementById("file-input");
   if (fileInput) fileInput.value = "";
@@ -1076,7 +1094,7 @@ function bindGlassModalChrome() {
     });
   });
 
-  ["folder-modal", "rename-modal", "move-modal", "confirm-modal", "settings-modal", "oauth-wizard-modal", "preview-modal", "stepup-modal"].forEach((id) => {
+  ["folder-modal", "rename-modal", "move-modal", "confirm-modal", "settings-modal", "oauth-wizard-modal", "preview-modal", "stepup-modal", "backup-passphrase-modal"].forEach((id) => {
     const modal = document.getElementById(id);
     modal?.addEventListener("click", (e) => {
       // Backdrop clicks act only on the top modal of the stack; clicking
@@ -1240,6 +1258,8 @@ function bindUiHandlers() {
 
   document.getElementById("stepup-form")?.addEventListener("submit", submitStepUp);
   document.getElementById("stepup-cancel-btn")?.addEventListener("click", () => resolveStepUp(null));
+  document.getElementById("backup-passphrase-form")?.addEventListener("submit", submitBackupPassphrase);
+  document.getElementById("backup-passphrase-cancel-btn")?.addEventListener("click", () => resolveBackupPassphrase(null));
   document.getElementById("audit-load-btn")?.addEventListener("click", loadAuditLog);
   document.getElementById("audit-clear-btn")?.addEventListener("click", clearAuditLog);
 
@@ -1278,6 +1298,7 @@ function bindUiHandlers() {
       try { activeUploadXhr.abort(); } catch (error) {}
     }
   });
+  document.getElementById("upload-cancel-all-btn")?.addEventListener("click", cancelAllUploads);
   document.getElementById("create-folder-btn")?.addEventListener("click", showCreateFolderPrompt);
   document.getElementById("connect-drive-btn")?.addEventListener("click", connectGoogleDrive);
 
@@ -1367,9 +1388,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (initialAuthCurrent()) isAuthenticated = false;
   }
   checkAuthStatus();
-  if (isAuthenticated && mustChangePassword) promptMustChangePassword();
-  loadDirectory(history.state.currentFolderId || null);
-  if (isAuthenticated) loadStoragePoolQuota();
+  if (isAuthenticated && mustChangePassword) {
+    promptMustChangePassword();
+  } else {
+    loadDirectory(history.state.currentFolderId || null);
+    if (isAuthenticated) loadStoragePoolQuota();
+  }
 });
 
 // RAM pill (bottom-left, mirroring the XArcVault label bottom-right):
@@ -1381,8 +1405,10 @@ async function updateRamPill() {
   if (!pill || !isAuthenticated || ramPillInFlight) return;
   const epoch = authEpoch;
   ramPillInFlight = true;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
   try {
-    const res = await apiFetch(API_URL + "/api/health");
+    const res = await apiFetch(API_URL + "/api/health", { signal: controller.signal });
     if (!res.ok || !authEpochCurrent(epoch)) return;
     const data = await res.json().catch(() => ({}));
     if (!authEpochCurrent(epoch)) return;
@@ -1392,7 +1418,10 @@ async function updateRamPill() {
     pill.textContent = "RAM " + (mb >= 1 ? mb.toFixed(1) + " MB" : Math.round(bytes / 1024) + " KB");
     pill.classList.remove("hidden");
   } catch (_) { /* pill just keeps its last value */ }
-  finally { ramPillInFlight = false; }
+  finally {
+    clearTimeout(timeout);
+    ramPillInFlight = false;
+  }
 }
 setInterval(() => {
   if (isAuthenticated && !document.hidden) updateRamPill();
@@ -1401,7 +1430,8 @@ setInterval(() => {
 // Forced default-password change: the API blocks everything except
 // settings until the password changes; surface that immediately.
 function promptMustChangePassword() {
-  toast("You are using the default password. Set a new admin password in Settings to continue.", "error", 0, { persist: true });
+  toast("You are using the default password. Set a new admin password in Settings to continue.",
+    "error", 0, { persist: true, id: "must-change-password-toast", className: "must-change-password-toast" });
   openSettingsModal().then(() => {
     document.getElementById("setting-admin-password")?.focus();
   }).catch(() => {});
@@ -1561,8 +1591,10 @@ async function handleLogin(event) {
     displayedFolderId = null;
     displayedFolderHistory = [];
     try { history.replaceState({ folderHistory: [], currentFolderId: null }, ""); } catch (error) {}
-    loadDirectory(null);
-    loadStoragePoolQuota();
+    if (!mustChangePassword) {
+      loadDirectory(null);
+      loadStoragePoolQuota();
+    }
   } catch (err) {
     clearFieldValue("login-totp");
     // A cancelled attempt's failure is not news: no error toast
@@ -1873,8 +1905,10 @@ async function handleSaveSettings(event) {
     // to the old tree.
     archiveFolderCache.clear();
 
+    const wasMustChangePassword = mustChangePassword;
     closeSettingsModal(true);
     mustChangePassword = false;
+    dismissToastById("must-change-password-toast");
     toast("Settings saved.");
     if (discardedEnvLocked.length) {
       const labels = discardedEnvLocked.map((key) =>
@@ -1906,7 +1940,8 @@ async function handleSaveSettings(event) {
     displayedFolderHistory = [];
     history.replaceState({ folderHistory: [], currentFolderId: null }, "");
     loadDirectory(null);
-    if (!document.getElementById("storage-pool-pane")?.classList.contains("hidden")) {
+    if (wasMustChangePassword ||
+        !document.getElementById("storage-pool-pane")?.classList.contains("hidden")) {
       loadStoragePoolQuota();
     }
   } catch (err) {
@@ -1986,9 +2021,10 @@ async function clearAuditLog() {
       if (data.code === "step_up_cancelled") return;
       throw new Error(data.detail || "Failed to clear the audit log.");
     }
-    auditSeq++;
-    document.getElementById("audit-list")?.replaceChildren(createArchiveState("No audit entries yet"));
     toast("Audit log cleared.");
+    // The backend leaves an audit_cleared entry as the fresh
+    // log's first row; reload instead of showing an empty list.
+    loadAuditLog();
   } catch (err) {
     if (authEpochCurrent(epoch)) toast(err.message || "Failed to clear the audit log.", "error");
   }
@@ -2418,6 +2454,30 @@ let archiveUploadDone = 0;
 let archiveUploadFailed = 0;
 let activeUploadXhr = null; // in-flight upload, aborted on logout/reset
 let uploadLoopSeq = 0; // invalidates a superseded queue loop's cleanup
+let currentUploadLoopId = 0;
+let uploadCancelAllLoopId = 0; // loop whose queue Cancel all stopped
+
+function syncUploadCancelButtons(visible = archiveUploading) {
+  document.getElementById("upload-cancel-btn")?.classList.toggle("hidden", !visible);
+  document.getElementById("upload-cancel-all-btn")?.classList.toggle("hidden", !visible);
+}
+
+function uploadCancelAllRequested(loopId = currentUploadLoopId) {
+  return loopId !== 0 && uploadCancelAllLoopId === loopId;
+}
+
+function cancelAllUploads() {
+  if (!archiveUploading && !archiveUploadQueue.length) return;
+  // Mark only the running loop: files submitted after this click
+  // are a new intent and start once the current loop settles.
+  uploadCancelAllLoopId = currentUploadLoopId;
+  archiveUploadQueue.length = 0;
+  updateArchiveQueueStatus("canceling uploads");
+  if (activeUploadXhr) {
+    try { activeUploadXhr.abort(); } catch (error) {}
+  }
+  toast("Upload queue canceled.", "info");
+}
 const archiveFolderCache = new Map(); // parentId\nname -> {id, at}
 const FOLDER_CACHE_TTL_MS = 10 * 60 * 1000;
 // Folder-create retry budget, sized against the server: one request
@@ -2657,13 +2717,16 @@ function parseRetryAfterMs(value, fallbackMs) {
   return fallbackMs;
 }
 
-// Abortable-by-epoch sleep for 429 backoff: resolves false when the
-// session ended (logout/expiry) while waiting.
+// Abortable sleep for 429/folder-create backoff: resolves false
+// when the session ended (logout/expiry) or Cancel all was clicked
+// while waiting.
 function sleepUnlessSignedOut(ms, epoch) {
   return new Promise((resolve) => {
     const started = Date.now();
     const tick = () => {
-      if (epoch !== authEpoch || !isAuthenticated) { resolve(false); return; }
+      if (epoch !== authEpoch || !isAuthenticated || uploadCancelAllRequested()) {
+        resolve(false); return;
+      }
       const left = ms - (Date.now() - started);
       if (left <= 0) { resolve(true); return; }
       setTimeout(tick, Math.min(left, 250));
@@ -2755,8 +2818,7 @@ function uploadSingleArchiveFile(file, folderId) {
     const progressFilename = document.getElementById("upload-filename");
     const progressSpeed = document.getElementById("upload-speed");
     const progressTarget = document.getElementById("upload-target-drive");
-    const cancelBtn = document.getElementById("upload-cancel-btn");
-    cancelBtn?.classList.remove("hidden");
+    syncUploadCancelButtons(true);
 
     progressContainer.classList.remove("hidden");
     progressFilename.textContent = file.name;
@@ -2776,14 +2838,18 @@ function uploadSingleArchiveFile(file, folderId) {
     // minutes without a single progress byte means the connection
     // is dead and the queue would hang forever. Once the body is
     // fully sent, the server is relaying to Google Drive with no
-    // progress events at all, so that phase gets a far longer
-    // budget. A generous xhr.timeout is only a backstop.
+    // progress events at all, so that phase gets a size-scaled
+    // budget (at least 15 minutes, then 2 MiB/s) instead of a
+    // flat cap that false-canceled large legitimate relays. A
+    // generous xhr.timeout is only a backstop.
     let lastLoaded = 0;
     let lastProgressAt = Date.now();
     let bodySent = false;
     let stalled = false;
+    const relayLimitMs = Math.max(15 * 60 * 1000,
+      Math.ceil((Number(file.size) || 0) / (2 * 1024 * 1024)) * 1000);
     const stallTimer = setInterval(() => {
-      const limitMs = bodySent ? 15 * 60 * 1000 : 120 * 1000;
+      const limitMs = bodySent ? relayLimitMs : 120 * 1000;
       if (Date.now() - lastProgressAt > limitMs) {
         stalled = true;
         try { xhr.abort(); } catch (error) {}
@@ -2835,7 +2901,9 @@ function uploadSingleArchiveFile(file, folderId) {
       if (settled) return;
       settled = true;
       clearInterval(stallTimer);
-      cancelBtn?.classList.add("hidden");
+      // Keep Cancel/Cancel all visible through backoff and the
+      // gap between files; the queue loop hides them at the end.
+      syncUploadCancelButtons(archiveUploading);
       if (activeUploadXhr === xhr) activeUploadXhr = null;
       resolve(result);
     };
@@ -2892,9 +2960,13 @@ async function processArchiveUploadQueue() {
   const loopId = ++uploadLoopSeq;
 
   archiveUploading = true;
+  currentUploadLoopId = loopId;
+  document.getElementById("upload-progress-container")?.classList.remove("hidden");
+  syncUploadCancelButtons(true);
   updateArchiveQueueStatus();
 
   while (archiveUploadQueue.length) {
+    if (uploadCancelAllRequested(loopId)) break;
     if (epoch !== authEpoch || !isAuthenticated) {
       // Signed out mid-queue: resetAuthedUi already dropped the old
       // queue and aborted the transfer; anything queued now belongs to
@@ -2905,6 +2977,7 @@ async function processArchiveUploadQueue() {
     updateArchiveQueueStatus(item.file.name);
     try {
       const folderId = await resolveArchiveUploadFolderId(item.relativePath, item.file.name, item.destinationFolderId);
+      if (uploadCancelAllRequested(loopId)) break;
       if (epoch !== authEpoch || !isAuthenticated) break;
       // 429 = rejected before processing (concurrency semaphore / rate
       // limit), so resending the file cannot duplicate it. Back off by
@@ -2914,6 +2987,7 @@ async function processArchiveUploadQueue() {
       let result = null;
       for (let attempt = 0; ; attempt++) {
         result = await uploadSingleArchiveFile(item.file, folderId);
+        if (uploadCancelAllRequested(loopId)) break;
         if (result.ok || result.status !== 429 || attempt >= 4) break;
         if (epoch !== authEpoch || !isAuthenticated) break;
         const waitMs = parseRetryAfterMs(result.retryAfter,
@@ -2923,6 +2997,7 @@ async function processArchiveUploadQueue() {
         if (!await sleepUnlessSignedOut(waitMs, epoch)) break;
         updateArchiveQueueStatus(item.file.name);
       }
+      if (uploadCancelAllRequested(loopId)) break;
       if (epoch !== authEpoch || !isAuthenticated) break;
       if (result.ok) archiveUploadDone += 1;
       else {
@@ -2935,6 +3010,7 @@ async function processArchiveUploadQueue() {
         toast("Failed: " + item.file.name + " — " + result.error, "error");
       }
     } catch (err) {
+      if (uploadCancelAllRequested(loopId)) break;
       if (epoch !== authEpoch || !isAuthenticated) break;
       archiveUploadFailed += 1;
       toast("Failed: " + item.file.name + " — " + (err.message || err), "error");
@@ -2945,7 +3021,26 @@ async function processArchiveUploadQueue() {
   // A reset (logout/expiry) superseded this loop and already cleared
   // flags/counters/progress; a newer session's loop may own them now.
   if (loopId !== uploadLoopSeq) return;
+  const cancelled = uploadCancelAllRequested(loopId);
   archiveUploading = false;
+  if (currentUploadLoopId === loopId) currentUploadLoopId = 0;
+  syncUploadCancelButtons(false);
+  if (epoch === authEpoch && isAuthenticated && archiveUploadQueue.length) {
+    // Submitted after Cancel all (or while this loop was settling):
+    // a fresh queue, not part of the canceled one.
+    archiveUploadDone = 0;
+    archiveUploadFailed = 0;
+    processArchiveUploadQueue();
+    return;
+  }
+  if (cancelled && epoch === authEpoch) {
+    archiveUploadDone = 0;
+    archiveUploadFailed = 0;
+    document.getElementById("upload-progress-container")?.classList.add("hidden");
+    const queueStatus = document.getElementById("upload-queue-status");
+    if (queueStatus) queueStatus.textContent = "";
+    return;
+  }
   if (epoch !== authEpoch) {
     archiveUploadDone = 0;
     archiveUploadFailed = 0;
@@ -4079,7 +4174,10 @@ function toastWithAction(message, actionLabel, onAction, duration = 8000) {
 }
 
 function isPreviewable(file) {
-  const mime = file.mime_type || "";
+  const mime = (file.mime_type || "").toLowerCase();
+  // SVG is served as an attachment by design (anti-XSS), so a
+  // Preview button for it could never render — download-only.
+  if (mime === "image/svg+xml" || /\.svg$/i.test(file.name || "")) return false;
   return mime.startsWith("image/") || mime.startsWith("video/") ||
     mime.startsWith("audio/") || mime.startsWith("text/") ||
     mime === "application/pdf";
@@ -4189,7 +4287,13 @@ async function previewFile(file) {
     // a blank frame with no explanation. Seq/epoch-guarded so the
     // error fired by closePreview detaching the source (seq already
     // bumped) cannot paint into a newer preview or signed-out panel.
-    const onMediaError = () => {
+    const onMediaError = (event) => {
+      const el = event?.currentTarget;
+      // A transient error after media has loaded/started playing
+      // must not destroy a working player; only a failure to load
+      // at all replaces the preview with the error state.
+      if (el && typeof el.readyState === "number" && el.readyState > 0) return;
+      if (el?.tagName === "IMG" && el.complete && el.naturalWidth > 0) return;
       if (seq === previewSeq && epoch === authEpoch) {
         body.replaceChildren(createArchiveState(
           "Failed to load preview. The download link may have expired — close and try again.", true));
@@ -4527,18 +4631,94 @@ function showBackupWarningsToast(title, warnings) {
     { items: warnings, persist: longWarnings });
 }
 
+// Backup passphrase entry is a masked modal, never window.prompt:
+// a prompt echoes the passphrase on screen, and export needs a
+// confirmation entry — one typo would otherwise produce an
+// encrypted backup that can never be restored. Resolves the
+// passphrase ("" = plaintext) or null when canceled.
+function encodeBackupPassphrase(passphrase) {
+  const bytes = new TextEncoder().encode(passphrase);
+  let binary = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
+}
+
+function promptBackupPassphrase(mode) {
+  return new Promise((resolve) => {
+    if (backupPassphraseResolver) {
+      const stale = backupPassphraseResolver;
+      backupPassphraseResolver = null;
+      stale(null);
+    }
+    backupPassphraseMode = mode;
+    const exporting = mode === "export";
+    document.getElementById("backup-passphrase-title").textContent =
+      exporting ? "Encrypt this backup?" : "Backup passphrase.";
+    document.getElementById("backup-passphrase-sub").textContent = exporting
+      ? "Enter a passphrase (at least 12 bytes) to encrypt the backup, or leave it empty for a plaintext backup."
+      : "If this backup is passphrase-encrypted, enter its passphrase. Leave empty for a plaintext backup.";
+    document.getElementById("backup-passphrase-confirm-group")
+      ?.classList.toggle("hidden", !exporting);
+    const input = document.getElementById("backup-passphrase");
+    const confirm = document.getElementById("backup-passphrase-confirm");
+    input.value = "";
+    confirm.value = "";
+    input.autocomplete = exporting ? "new-password" : "current-password";
+    confirm.autocomplete = "new-password";
+    input.placeholder = "Leave empty for plaintext";
+    const error = document.getElementById("backup-passphrase-error");
+    error.textContent = "";
+    error.classList.add("hidden");
+    backupPassphraseResolver = resolve;
+    openGlassModal("backup-passphrase-modal");
+    scheduleModalFocus("backup-passphrase-modal", "backup-passphrase");
+  });
+}
+
+function resolveBackupPassphrase(value) {
+  clearFieldValue("backup-passphrase");
+  clearFieldValue("backup-passphrase-confirm");
+  closeGlassModal("backup-passphrase-modal");
+  if (backupPassphraseResolver) {
+    const resolve = backupPassphraseResolver;
+    backupPassphraseResolver = null;
+    resolve(value);
+  }
+}
+
+function submitBackupPassphrase(event) {
+  event.preventDefault();
+  const passphrase = document.getElementById("backup-passphrase").value;
+  const error = document.getElementById("backup-passphrase-error");
+  const fail = (message, focusId) => {
+    error.textContent = message;
+    error.classList.remove("hidden");
+    document.getElementById(focusId)?.focus();
+  };
+  if (backupPassphraseMode === "export" && passphrase) {
+    // The backend minimum is 12 BYTES, not characters.
+    if (new TextEncoder().encode(passphrase).length < 12) {
+      fail("Passphrase must be at least 12 bytes.", "backup-passphrase");
+      return;
+    }
+    if (document.getElementById("backup-passphrase-confirm").value !== passphrase) {
+      fail("Passphrases do not match.", "backup-passphrase-confirm");
+      return;
+    }
+  }
+  resolveBackupPassphrase(passphrase);
+}
+
 async function handleBackupExport() {
   const epoch = authEpoch;
-  const passphrase = window.prompt(
-    "Optional: enter a passphrase (12+ characters) to encrypt the backup, or leave empty for a plaintext backup:");
-  if (passphrase === null) return;
-  if (passphrase && passphrase.length < 12) {
-    toast("Passphrase must be at least 12 characters.", "error");
-    return;
-  }
+  const passphrase = await promptBackupPassphrase("export");
+  if (passphrase === null || !authEpochCurrent(epoch)) return;
   try {
     const headers = passphrase
-      ? { "X-Backup-Passphrase-B64": btoa(String.fromCharCode(...new TextEncoder().encode(passphrase))) }
+      ? { "X-Backup-Passphrase-B64": encodeBackupPassphrase(passphrase) }
       : {};
     const res = await fetchWithStepUp(AUTH_URL + "/api/admin/backup", { headers }, null,
       bothFactorsStepUpHint());
@@ -4604,9 +4784,8 @@ async function handleBackupImport() {
     toast("Import canceled.", "info");
     return;
   }
-  const passphrase = window.prompt(
-    "If this backup is passphrase-encrypted, enter its passphrase. Leave empty for a plaintext backup:");
-  if (passphrase === null) return;
+  const passphrase = await promptBackupPassphrase("import");
+  if (passphrase === null || !authEpochCurrent(epoch)) return;
   try {
     // Send the file's raw bytes untouched, with step-up proof in
     // headers (no jsonBody, so fetchWithStepUp never merges proof
@@ -4623,7 +4802,7 @@ async function handleBackupImport() {
       headers: {
         "Content-Type": "application/json",
         ...(passphrase
-          ? { "X-Backup-Passphrase-B64": btoa(String.fromCharCode(...new TextEncoder().encode(passphrase))) }
+          ? { "X-Backup-Passphrase-B64": encodeBackupPassphrase(passphrase) }
           : {})
       },
       body: file

@@ -71,7 +71,7 @@ func (p *Pool) readTokensLocked() (map[string]TokenRecord, error) {
 		return nil, fmt.Errorf("token encryption key unavailable: %w", err)
 	}
 	for email, rec := range out {
-		dec, derr := decryptRecord(aead, rec)
+		dec, derr := decryptRecord(aead, email, rec)
 		if derr != nil {
 			logErr("Skipping account "+safeKeyForLog(email)+" (token cannot be decrypted):", derr)
 			delete(out, email)
@@ -204,7 +204,10 @@ func ValidAccountEmail(email string) bool {
 		return false
 	}
 	for _, r := range email {
-		if unicode.IsControl(r) || unicode.IsSpace(r) {
+		// Cf format characters (zero-width joiner/space, bidi
+		// controls, BOM) are log/terminal forging material too and
+		// make addresses untypeable back into the panel.
+		if unicode.IsControl(r) || unicode.IsSpace(r) || unicode.In(r, unicode.Cf) {
 			return false
 		}
 	}
@@ -382,7 +385,7 @@ func (p *Pool) mutateTokensLockedEx(mutator func(map[string]TokenRecord, map[str
 	// in plaintext just because a sibling field is undecryptable.
 	undecryptable := map[string]bool{}
 	for email, rec := range tokens {
-		dec, derr := decryptRecord(aead, rec)
+		dec, derr := decryptRecord(aead, email, rec)
 		if derr != nil {
 			logErr("Skipping account "+safeKeyForLog(email)+" (token cannot be decrypted):", derr)
 			undecryptable[email] = true
@@ -407,14 +410,14 @@ func (p *Pool) mutateTokensLockedEx(mutator func(map[string]TokenRecord, map[str
 	tokens, undecryptable = normalizeTokenStore(tokens, before, undecryptable)
 	for email, rec := range tokens {
 		if undecryptable[email] {
-			sealed, serr := sealPlaintextFields(aead, rec)
+			sealed, serr := sealPlaintextFields(aead, email, rec)
 			if serr != nil {
 				return fmt.Errorf("gagal mengenkripsi token %s: %w", safeKeyForLog(email), serr)
 			}
 			tokens[email] = sealed
 			continue
 		}
-		enc, eerr := encryptRecord(aead, rec)
+		enc, eerr := encryptRecord(aead, email, rec)
 		if eerr != nil {
 			return fmt.Errorf("gagal mengenkripsi token %s: %w", safeKeyForLog(email), eerr)
 		}
@@ -554,7 +557,7 @@ func normalizeTokenStore(tokens, before map[string]TokenRecord, undecryptable ma
 
 // sealPlaintextFields encrypts only the secret fields that are not
 // already sealed (any enc:vN: version), leaving existing ciphertext untouched.
-func sealPlaintextFields(aead cipher.AEAD, rec TokenRecord) (TokenRecord, error) {
+func sealPlaintextFields(aead cipher.AEAD, email string, rec TokenRecord) (TokenRecord, error) {
 	// Delegates to encryptRecord on a copy with sealed fields blanked,
 	// then restores them, so no field is ever double-encrypted.
 	sealed := rec
@@ -571,7 +574,7 @@ func sealPlaintextFields(aead cipher.AEAD, rec TokenRecord) (TokenRecord, error)
 		restore["secret"] = rec.ClientSecret
 		sealed.ClientSecret = ""
 	}
-	enc, err := encryptRecord(aead, sealed)
+	enc, err := encryptRecord(aead, email, sealed)
 	if err != nil {
 		return rec, err
 	}
@@ -686,7 +689,7 @@ func (p *Pool) ReplaceTokensRaw(data []byte) error {
 			return err
 		}
 		for email, rec := range tokens {
-			sealed, serr := sealPlaintextFields(aead, rec)
+			sealed, serr := sealPlaintextFields(aead, email, rec)
 			if serr != nil {
 				return fmt.Errorf("gagal mengenkripsi token %s: %w", safeKeyForLog(email), serr)
 			}

@@ -117,7 +117,7 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 			// Moving a folder into itself is rejected above; into its own
 			// descendant would orphan the subtree, so reject that too.
-			descendant, derr := pool.IsDescendantOrSelf(r.Context(), found.Service, fileID, parentID, found.Stamp)
+			descendant, derr := pool.IsDescendantOrSelfFresh(r.Context(), found.Service, fileID, parentID, found.Stamp)
 			if derr != nil {
 				log.Printf("Failed to verify move destination %s: %v", parentID, derr)
 				writeErr(w, http.StatusInternalServerError, "Failed to verify the destination folder.")

@@ -333,6 +333,11 @@ type Pool struct {
 	quota    map[string]quotaEntry
 	quotaGen uint64
 	reserved map[string]int64 // bytes promised to in-flight uploads, per account
+	// pendingDeductions are completed-upload bytes Google's quota
+	// probe may not reflect yet (see quota.go): fresh probes have
+	// them subtracted until they expire, so invalidating the quota
+	// cache can never re-claim bytes a just-finished upload used.
+	pendingDeductions map[string][]pendingQuotaDeduction
 
 	tokenMu sync.Mutex // serializes oauth_tokens.json mutations
 	// tokenStoreGen is bumped after every successful token-store
@@ -361,18 +366,19 @@ type Pool struct {
 // NewPool creates an empty pool.
 func NewPool(cfg *config.Config) *Pool {
 	return &Pool{
-		cfg:          cfg,
-		clients:      map[string]*gdrive.Service{},
-		oauthSet:     map[string]bool{},
-		oauthTokenFP: map[string]string{},
-		ancestry:     map[string]ancestryEntry{},
-		ancestrySeq:  map[string]uint64{},
-		meta:         map[string]metaEntry{},
-		metaSeq:      map[string]uint64{},
-		quota:        map[string]quotaEntry{},
-		reserved:     map[string]int64{},
-		health:       map[string]accountHealth{},
-		healthGen:    map[string]uint64{},
+		cfg:               cfg,
+		clients:           map[string]*gdrive.Service{},
+		oauthSet:          map[string]bool{},
+		oauthTokenFP:      map[string]string{},
+		ancestry:          map[string]ancestryEntry{},
+		ancestrySeq:       map[string]uint64{},
+		meta:              map[string]metaEntry{},
+		metaSeq:           map[string]uint64{},
+		quota:             map[string]quotaEntry{},
+		reserved:          map[string]int64{},
+		pendingDeductions: map[string][]pendingQuotaDeduction{},
+		health:            map[string]accountHealth{},
+		healthGen:         map[string]uint64{},
 	}
 }
 
@@ -405,7 +411,14 @@ func (p *Pool) Load(ctx context.Context) error {
 	p.loadMu.Lock()
 	defer p.loadMu.Unlock()
 
-	for {
+	// Bounded retries with backoff: each retry is caused by a real
+	// token-store write during construction, but a pathological
+	// write storm must not spin Load (holding loadMu, starving
+	// every other reload) forever. On exhaustion the previous
+	// snapshot stays installed and the caller sees the error.
+	const maxLoadAttempts = 10
+	backoff := 10 * time.Millisecond
+	for attempt := 1; ; attempt++ {
 		storeGen := p.tokenStoreGen.Load()
 		tokens, err := p.ReadTokensErr()
 		if err != nil {
@@ -498,6 +511,13 @@ func (p *Pool) Load(ctx context.Context) error {
 		p.tokenMu.Lock()
 		if p.tokenStoreGen.Load() != storeGen {
 			p.tokenMu.Unlock()
+			if attempt >= maxLoadAttempts {
+				return fmt.Errorf("pool load: token store kept changing after %d attempts", maxLoadAttempts)
+			}
+			time.Sleep(backoff)
+			if backoff < 200*time.Millisecond {
+				backoff *= 2
+			}
 			continue
 		}
 		// Swap and health prune in one mu.Lock section (mu -> healthMu):
@@ -505,6 +525,7 @@ func (p *Pool) Load(ctx context.Context) error {
 		// its stamps or the whole new one, never a mix.
 		p.mu.Lock()
 		oldTokenFP := p.oauthTokenFP
+		oldClients := p.clients
 		p.clients = clients
 		p.emails = emails
 		p.oauthSet = oauthSet
@@ -532,16 +553,35 @@ func (p *Pool) Load(ctx context.Context) error {
 				delete(p.health, email)
 			}
 		}
+		// Bump the health generation UNCONDITIONALLY whenever the
+		// grant identity changed — token fingerprint changed or
+		// appeared/disappeared (OAuth<->service-account transition),
+		// or the account left the pool. The previous conditional
+		// bump (only when a reconnect_required mark already existed
+		// at swap time) let a probe of the OLD grant that failed
+		// after the swap stamp its mark onto the NEW grant, where
+		// the whitewash guard then made it unhealable. A changed
+		// grant also clears any sticky reconnect_required mark.
+		bumpHealth := map[string]bool{}
 		for email, oldFP := range oldTokenFP {
-			if oldFP == "" || tokenFP[email] == oldFP {
-				continue
+			if tokenFP[email] != oldFP {
+				bumpHealth[email] = true
 			}
+		}
+		for email := range tokenFP {
+			if _, ok := oldTokenFP[email]; !ok {
+				bumpHealth[email] = true
+			}
+		}
+		for email := range oldClients {
 			if _, ok := clients[email]; !ok {
-				continue
+				bumpHealth[email] = true
 			}
+		}
+		for email := range bumpHealth {
+			p.healthGen[email]++
 			if h, ok := p.health[email]; ok && h.status == HealthReconnectRequired {
 				delete(p.health, email)
-				p.healthGen[email]++
 			}
 		}
 		p.healthMu.Unlock()

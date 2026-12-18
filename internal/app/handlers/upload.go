@@ -417,7 +417,17 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// it would let the next declared upload overcommit.
 			picked := false
 			if declaredBytes <= 0 {
-				pool.InvalidateQuota()
+				// Invalidate only the accounts actually tried:
+				// dropping every account's cache also dropped
+				// completed-upload deductions pool-wide (now
+				// preserved by pending deductions, but there is
+				// still no reason to force re-probes of accounts
+				// this upload never considered).
+				triedEmails := make([]string, 0, len(tried))
+				for email := range tried {
+					triedEmails = append(triedEmails, email)
+				}
+				pool.InvalidateQuota(triedEmails...)
 				tried = map[string]bool{}
 				picked = pickTarget(initialNeed)
 			}
@@ -459,17 +469,36 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return roundedReservationNeed(targetBytes, limitCap, declaredBytes > 0)
 		}
 		// switchAccount re-picks an account for everything staged so
-		// far against FRESH quota (M7): all cached quotas are
-		// invalidated and the tried set is reset to just the current
-		// account, so accounts tried earlier in this upload are
-		// reconsidered — their snapshot free space may have been
-		// stale. The current account is excluded here because its
-		// fresh grow was already attempted (and a new reservation on
-		// it would double-count the existing one); pickTarget only
-		// releases the current reservation once a successor claims
-		// the staged bytes, so a failed switch keeps the old claim.
+		// far against FRESH quota (M7): the tried accounts' cached
+		// quotas are invalidated (only theirs — a pool-wide
+		// invalidation forced re-probes everywhere and used to drop
+		// completed-upload deductions; pending deductions in the
+		// pool now preserve those regardless) and the tried set is
+		// reset to just the current account, so accounts tried
+		// earlier in this upload are reconsidered — their snapshot
+		// free space may have been stale. The current account is
+		// excluded here because its fresh grow was already attempted
+		// (and a new reservation on it would double-count the
+		// existing one); pickTarget only releases the current
+		// reservation once a successor claims the staged bytes, so a
+		// failed switch keeps the old claim. Switches are capped:
+		// two accounts ping-ponging (each fresh probe alternately
+		// looking roomier) must not re-probe Google per chunk for
+		// the whole upload.
+		switches := 0
+		const maxAccountSwitches = 8
 		switchAccount := func(targetBytes int64) bool {
-			pool.InvalidateQuota()
+			if switches >= maxAccountSwitches {
+				return false
+			}
+			switches++
+			triedEmails := make([]string, 0, len(tried))
+			for email := range tried {
+				if email != target.email {
+					triedEmails = append(triedEmails, email)
+				}
+			}
+			pool.InvalidateQuota(triedEmails...)
 			tried = map[string]bool{target.email: true}
 			return pickTarget(func(_ string, free int64) int64 {
 				if free < targetBytes {

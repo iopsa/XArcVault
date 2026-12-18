@@ -128,6 +128,7 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
 .upload-queue-status{font:12.5px ui-monospace,Menlo,monospace;color:var(--muted);margin-top:8px}
 .upload-progress-footer{align-items:center}
 .upload-cancel-btn{margin-left:auto}
+.upload-cancel-btn + .upload-cancel-btn{margin-left:0}
 
 /* Directory: viewer table look */
 .directory-frame{margin-top:8px}
@@ -260,6 +261,10 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
   .btn{white-space:normal;text-align:center}
 }
 @media (max-width:400px){
+  .toprow{flex-wrap:wrap}
+  .kicker{font-size:9px;letter-spacing:.12em;min-width:0}
+  .auth-panel{flex-wrap:wrap;justify-content:flex-end;margin-left:auto}
+  .auth-panel .btn-compact{padding:5px 8px}
   h1{font-size:27px}
   .row-action-group{gap:4px}
   .row-action-btn,.btn-delete{height:24px;padding:3px 7px}

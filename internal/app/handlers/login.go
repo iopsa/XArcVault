@@ -6,11 +6,13 @@ import (
 	"io"
 	"log"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"xarcvault/internal/app/config"
@@ -114,6 +116,39 @@ func Login(cfg *config.Config) http.Handler {
 				writeErr(w, http.StatusForbidden, "Access denied.")
 				return
 			}
+			// Legacy installs still on the public default password
+			// (predating the persisted flag) are gated from this
+			// login on; fresh installs already carry the flag.
+			// Flagging is fail-closed: if the flag cannot be
+			// persisted, no session is issued at all (a session
+			// minted here would pass the gate on every route,
+			// since the gate reads the persisted flag), and the
+			// in-memory override gates any session issued by a
+			// concurrent login until the password is changed.
+			mustChange := snap.MustChangePassword || mustChangeOverride.Load()
+			if password == config.DefaultAdminPassword {
+				mustChange = true
+				if !snap.MustChangePassword {
+					if err := cfg.MarkMustChangePassword(); err != nil {
+						mustChangeOverride.Store(true)
+						globalAuthBudget.release(slot)
+						log.Printf("persisting must_change_password: %v", err)
+						auditLogReq(cfg, r, "login_must_change_persist_failed", auditUser)
+						writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+							"detail":               "The default password must be changed, but the forced-change flag could not be saved, so sign-in was refused. Check the server log and disk, then try again.",
+							"code":                 "must_change_password",
+							"must_change_password": true,
+						})
+						return
+					}
+				}
+			} else if mustChangeOverride.Load() && !snap.MustChangePassword {
+				// The default password is no longer in use (changed
+				// out of band, e.g. set-password): the unpersisted
+				// override is stale and must not gate forever.
+				mustChangeOverride.Store(false)
+				mustChange = false
+			}
 			globalAuthBudget.release(slot)
 			token, err := crypto.SignAdmin(snap.SecretKey, 120*time.Minute, snap.SessionVersion)
 			if err != nil {
@@ -121,18 +156,14 @@ func Login(cfg *config.Config) http.Handler {
 				writeErr(w, http.StatusInternalServerError, "Failed to sign in.")
 				return
 			}
-			// Legacy installs still on the public default password
-			// (predating the persisted flag) are gated from this
-			// login on; fresh installs already carry the flag.
-			mustChange := snap.MustChangePassword
-			if password == "ChangeMe" && !mustChange {
-				if err := cfg.MarkMustChangePassword(); err != nil {
-					log.Printf("persisting must_change_password: %v", err)
-				} else {
-					mustChange = true
-				}
+			// A default-password / must-change login must not earn
+			// the success-IP exemption from the global failure
+			// budget: the credential is public knowledge, so the
+			// exemption would hand it to whoever signs in first
+			// with ChangeMe.
+			if !mustChange {
+				recordAuthSuccessIP(clientIP)
 			}
-			recordAuthSuccessIP(clientIP)
 			auditLogReq(cfg, r, "login", auditUser)
 			setSessionCookie(cfg, w, r, token, 120*60)
 			// No access_token in the body: the session lives only in
@@ -309,9 +340,17 @@ func Logout(cfg *config.Config) http.Handler {
 				tokens = append(tokens, t)
 			}
 		}
-		if v, ok := middleware.SessionCookieValue(r); ok && v != "" && !seen[v] {
-			seen[v] = true
-			tokens = append(tokens, v)
+		// Both cookie name variants, read directly: revocation
+		// must accept any presented token, including a plain-name
+		// cookie on a secure request (SessionCookieValue rightly
+		// refuses that for authentication, but refusing it here
+		// would leave the copied token alive).
+		for _, secure := range []bool{true, false} {
+			if c, err := r.Cookie(middleware.SessionCookieNameFor(secure)); err == nil &&
+				c.Value != "" && !seen[c.Value] {
+				seen[c.Value] = true
+				tokens = append(tokens, c.Value)
+			}
 		}
 		revoked := false
 		var revokeErr error
@@ -348,7 +387,7 @@ func Me(cfg *config.Config) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"authenticated":        true,
 			"username":             cfg.AdminUsername(),
-			"must_change_password": cfg.MustChangePassword(),
+			"must_change_password": mustChangeEffective(cfg),
 		})
 	})
 }
@@ -386,6 +425,20 @@ func RevokeSessions(cfg *config.Config) http.Handler {
 	})
 }
 
+// mustChangeOverride is the handler-level in-memory forced-change
+// flag, set when a legacy ChangeMe login could not persist
+// must_change_password (see Login). It gates sessions exactly like
+// the persisted flag until the password is changed through settings
+// (which clears it) or a non-default login proves the default is
+// gone. It never clears on its own while the default is in use.
+var mustChangeOverride atomic.Bool
+
+// mustChangeEffective reports the forced-change state every handler
+// must consult: the persisted flag OR the in-memory override.
+func mustChangeEffective(cfg *config.Config) bool {
+	return cfg.MustChangePassword() || mustChangeOverride.Load()
+}
+
 // MustChangePasswordGate blocks authenticated API routes while the
 // public default password is still in use, except the routes needed
 // to fix it: session probe, logout (not behind auth), and settings
@@ -394,7 +447,7 @@ func RevokeSessions(cfg *config.Config) http.Handler {
 // carry code "must_change_password" so the panel can surface it.
 func MustChangePasswordGate(cfg *config.Config, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if cfg.MustChangePassword() {
+		if mustChangeEffective(cfg) {
 			allowed := (r.Method == http.MethodGet && r.URL.Path == "/api/auth/me") ||
 				(r.URL.Path == "/api/admin/settings" &&
 					(r.Method == http.MethodGet || r.Method == http.MethodPost))
@@ -478,11 +531,25 @@ type failureBudget struct {
 const authSuccessIPTTL = 7 * 24 * time.Hour
 const authSuccessIPCap = 1024
 
+// authBucketKey normalises a client IP for auth bookkeeping,
+// mirroring middleware's rate-limit bucketing: IPv6 clients bucket
+// by /64, so rotating addresses inside one delegated prefix cannot
+// mint fresh step-up buckets or dodge the success-IP exemption
+// bookkeeping. IPv4 and unparseable identities bucket as themselves.
+func authBucketKey(ip string) string {
+	parsed := net.ParseIP(ip)
+	if parsed == nil || parsed.To4() != nil {
+		return ip
+	}
+	return parsed.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
 // recordAuthSuccessIP remembers ip as recently authenticated.
 func recordAuthSuccessIP(ip string) {
 	if ip == "" {
 		return
 	}
+	ip = authBucketKey(ip)
 	b := globalAuthBudget
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -529,7 +596,7 @@ func (b *failureBudget) reserve(ip string) (time.Time, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := time.Now()
-	if b.exemptLocked(ip, now) {
+	if b.exemptLocked(authBucketKey(ip), now) {
 		return time.Time{}, true
 	}
 	kept := b.hits[:0]
@@ -603,6 +670,7 @@ var globalStepUpLimiter = &stepUpLimiter{hits: map[string][]time.Time{}}
 // than evicting a live bucket, which would let a flood flush
 // recorded failures. Existing buckets are never affected.
 func (l *stepUpLimiter) reserve(ip string) (time.Time, bool) {
+	ip = authBucketKey(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
@@ -649,6 +717,7 @@ func (l *stepUpLimiter) bucketCap() int {
 // release returns a reserved slot after a successful proof; earlier
 // failures stay recorded.
 func (l *stepUpLimiter) release(ip string, slot time.Time) {
+	ip = authBucketKey(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	arr := l.hits[ip]
@@ -679,6 +748,7 @@ func (l *stepUpLimiter) reset() {
 func resetAuthLimitersForTest() {
 	globalStepUpLimiter.reset()
 	globalAuthBudget.reset()
+	mustChangeOverride.Store(false)
 }
 
 func writeStepUpErr(w http.ResponseWriter, r *http.Request, status int, code, detail string) {
@@ -843,6 +913,14 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 			"Step-up authentication failed: the password or two-factor code is incorrect.")
 		return 0, false, "", false
 	}
+	// A step-up proof under the public default password (the
+	// forced-change save itself) must not earn the success-IP
+	// exemption either — see Login.
+	recordSuccess := func() {
+		if !snap.MustChangePassword && !mustChangeOverride.Load() {
+			recordAuthSuccessIP(ip)
+		}
+	}
 	passwordOK := false
 	if password != "" {
 		passwordOK = crypto.CompareHashPassword(snap.AdminPasswordHash, password)
@@ -854,7 +932,7 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 		if !both {
 			globalStepUpLimiter.release(ip, ipSlot)
 			globalAuthBudget.release(globalSlot)
-			recordAuthSuccessIP(ip)
+			recordSuccess()
 			return 0, false, "", true
 		}
 		// Both factors: password proven, now the TOTP code. A wrong
@@ -873,14 +951,14 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 		}
 		globalStepUpLimiter.release(ip, ipSlot)
 		globalAuthBudget.release(globalSlot)
-		recordAuthSuccessIP(ip)
+		recordSuccess()
 		return 0, false, "", true
 	}
 	// Either factor, TOTP enabled.
 	if passwordOK {
 		globalStepUpLimiter.release(ip, ipSlot)
 		globalAuthBudget.release(globalSlot)
-		recordAuthSuccessIP(ip)
+		recordSuccess()
 		return 0, false, "", true
 	}
 	if code != "" {

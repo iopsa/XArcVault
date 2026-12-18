@@ -12,11 +12,11 @@ import (
 // CSRF: cookie-auth mutating requests from a foreign origin / cross-site
 // fetch metadata are blocked; same-origin, Bearer, and safe methods pass.
 func TestCSRFCookieAuthMutating(t *testing.T) {
-	t.Setenv("APP_DOMAIN", "example.com")
+	t.Setenv("APP_DOMAIN", "vault.test")
 	t.Setenv("PORT", "3098")
 	// api origin is trusted here because it is the configured
 	// backend; unconfigured api trust is denied (middleware_test).
-	t.Setenv("BACKEND_URL", "https://api.example.com")
+	t.Setenv("BACKEND_URL", "https://api.vault.test")
 	cfg := testConfig(t)
 	handler := New(cfg).Wrap(okHandler())
 	token, err := crypto.SignAdmin(cfg.SecretKey(), time.Minute, cfg.SessionVersion())
@@ -26,7 +26,7 @@ func TestCSRFCookieAuthMutating(t *testing.T) {
 
 	serve := func(method string, mutate func(*http.Request)) int {
 		req := httptest.NewRequest(method, "/api/folder", nil)
-		req.Host = "example.com"
+		req.Host = "vault.test"
 		req.RemoteAddr = "127.0.0.1:1234"
 		req.Header.Set("X-Forwarded-Proto", "https")
 		req.AddCookie(&http.Cookie{Name: SecureSessionCookieName, Value: token})
@@ -48,16 +48,16 @@ func TestCSRFCookieAuthMutating(t *testing.T) {
 			r.Header.Set("Origin", "https://evil.com")
 		}, http.StatusForbidden},
 		{"sibling subdomain origin", "POST", func(r *http.Request) {
-			r.Header.Set("Origin", "https://evil.example.com")
+			r.Header.Set("Origin", "https://evil.vault.test")
 		}, http.StatusForbidden},
 		{"null origin", "POST", func(r *http.Request) {
 			r.Header.Set("Origin", "null")
 		}, http.StatusForbidden},
 		{"same origin", "POST", func(r *http.Request) {
-			r.Header.Set("Origin", "https://example.com")
+			r.Header.Set("Origin", "https://vault.test")
 		}, http.StatusOK},
 		{"allowlisted api origin", "DELETE", func(r *http.Request) {
-			r.Header.Set("Origin", "https://api.example.com")
+			r.Header.Set("Origin", "https://api.vault.test")
 		}, http.StatusOK},
 		{"sec-fetch cross-site, no origin", "POST", func(r *http.Request) {
 			r.Header.Set("Sec-Fetch-Site", "cross-site")
@@ -84,7 +84,7 @@ func TestCSRFCookieAuthMutating(t *testing.T) {
 
 	// Bearer auth is not ambient: foreign Origin does not block it.
 	req := httptest.NewRequest("POST", "/api/folder", nil)
-	req.Host = "example.com"
+	req.Host = "vault.test"
 	req.RemoteAddr = "127.0.0.1:1234"
 	req.Header.Set("X-Forwarded-Proto", "https")
 	req.Header.Set("Origin", "https://evil.com")
@@ -97,7 +97,7 @@ func TestCSRFCookieAuthMutating(t *testing.T) {
 
 	// No cookie at all: CSRF check does not apply (auth will 401 later).
 	req = httptest.NewRequest("POST", "/api/auth/login", nil)
-	req.Host = "example.com"
+	req.Host = "vault.test"
 	req.RemoteAddr = "127.0.0.1:1234"
 	req.Header.Set("Origin", "https://evil.com")
 	rec = httptest.NewRecorder()
@@ -118,6 +118,10 @@ func TestSessionCookieHostPrefixPreference(t *testing.T) {
 	handler := RequireAuth(cfg)(okHandler())
 	serve := func(cookies ...*http.Cookie) int {
 		req := httptest.NewRequest("GET", "/api/files", nil)
+		// Plain-HTTP loopback: the only context where the plain
+		// fallback name is accepted (secure requests require
+		// __Host-; see CookieValue).
+		req.Host = "localhost:3098"
 		for _, c := range cookies {
 			req.AddCookie(c)
 		}

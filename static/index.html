@@ -9,7 +9,7 @@
     <link rel="alternate icon" href="/favicon.svg">
     <meta name="description" content="Administrative control surface for XArcVault.">
     <title>XArcVault</title>
-    <link rel="stylesheet" href="/style.css?v=21">
+    <link rel="stylesheet" href="/style.css?v=22">
     <script src="/theme-init.js?v=17"></script>
 </head>
 <body class="admin-page">
@@ -137,6 +137,7 @@
                         <span id="upload-speed">0 MB/s</span>
                         <span id="upload-target-drive">Determining target drive</span>
                         <button type="button" class="btn btn-compact upload-cancel-btn hidden" id="upload-cancel-btn">Cancel upload</button>
+                        <button type="button" class="btn btn-compact upload-cancel-btn hidden" id="upload-cancel-all-btn">Cancel all</button>
                     </div>
                     <div id="upload-queue-status" class="upload-queue-status"></div>
                 </div>
@@ -497,8 +498,30 @@
         </div>
     </div>
 
+    <div id="backup-passphrase-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="backup-passphrase-title">
+        <div class="modal-content" tabindex="-1">
+            <h3 id="backup-passphrase-title">Backup passphrase.</h3>
+            <p class="modal-sub" id="backup-passphrase-sub">Enter a passphrase to encrypt this backup, or leave it empty for a plaintext backup.</p>
+            <form id="backup-passphrase-form">
+                <p class="field-hint stepup-error hidden" id="backup-passphrase-error" role="alert"></p>
+                <div class="form-group">
+                    <label for="backup-passphrase">Passphrase</label>
+                    <input type="password" id="backup-passphrase" autocomplete="new-password" placeholder="Leave empty for plaintext">
+                </div>
+                <div class="form-group" id="backup-passphrase-confirm-group">
+                    <label for="backup-passphrase-confirm">Confirm passphrase</label>
+                    <input type="password" id="backup-passphrase-confirm" autocomplete="new-password" placeholder="Repeat passphrase">
+                </div>
+                <div class="modal-actions">
+                    <button type="button" class="btn" id="backup-passphrase-cancel-btn">Cancel</button>
+                    <button type="submit" class="btn btn-primary" id="backup-passphrase-submit-btn">Continue</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
     <div id="toast-container" aria-live="polite" aria-atomic="true"></div>
     <script src="/config.js"></script>
-    <script src="/app.js?v=26"></script>
+    <script src="/app.js?v=27"></script>
 </body>
 </html>

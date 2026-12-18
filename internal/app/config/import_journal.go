@@ -6,11 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 // Backup-import crash journal. A backup import replaces three
@@ -21,17 +26,32 @@ import (
 // config) holding the exact pre-import bytes of all three.
 // Phases:
 //
-//   - "prepared": written before the first mutation. If the
-//     process dies (crash, kill, power loss) anywhere before the
-//     import verifies, the next startup (loadCommon, i.e. Load /
-//     LoadRecovery) restores the pre-import snapshot from the
-//     journal and removes it, instead of starting on a mix of
-//     old config + restored tokens (or vice versa) that may be
-//     undecryptable or resurrect revoked sessions.
-//   - "committed": rewritten after the import fully verified,
-//     before the journal/.bak cleanup. Startup recovery then
-//     only cleans up; it never rolls back an import the operator
-//     was told succeeded.
+//   - "prepared": written before the first mutation, with a
+//     no-replace create — a second import (or a leftover journal
+//     from a crashed one) can never overwrite the snapshot a
+//     pending recovery still needs. If the process dies (crash,
+//     kill, power loss) anywhere before the import verifies, the
+//     next startup (loadCommon, i.e. Load / LoadRecovery, under
+//     the credentials lock) restores the pre-import snapshot
+//     from the journal and removes it, instead of starting on a
+//     mix of old config + restored tokens (or vice versa) that
+//     may be undecryptable or resurrect revoked sessions.
+//   - "committed": after the import fully verified, the importer
+//     calls MarkCommitted, which durably creates a separate
+//     committed-marker file (O_EXCL + fsync + directory fsync)
+//     before anything is cleaned up or success is reported. The
+//     marker — not a rewrite of the journal — is the commit
+//     point, so there is no ambiguous window where a crash could
+//     resurrect the "prepared" journal after success was
+//     reported, or a "committed" journal after a rollback.
+//     Startup recovery with the marker present (or a legacy
+//     journal whose phase field already says "committed") only
+//     cleans up; it never rolls back an import the operator was
+//     told succeeded. Clear also creates the marker before
+//     deleting a prepared journal (after a successful in-process
+//     rollback), so a crash mid-Clear can only resurrect a
+//     committed cleanup, never a second rollback over state
+//     changed since.
 //
 // The journal contains the same secrets as the config/token
 // store, so it is 0600 and deleted on success, on in-process
@@ -39,11 +59,38 @@ import (
 // retained backup. In-process rollback on error still happens
 // first (handlers/backup.go); the journal only covers the
 // process dying before rollback could run.
+//
+// Recovery validates the journal before touching anything: its
+// ConfigPath must be the config actually being loaded, its
+// token store must be <credentials>/oauth_tokens.json in the
+// credentials directory being locked, and every service-account
+// snapshot name must be a plain .json filename (no traversal,
+// no oauth_tokens.json / config filename, no folded duplicates)
+// holding service-account JSON. An invalid journal is a startup
+// error with the journal kept and nothing deleted or restored.
 
 const (
 	ImportJournalPrepared  = "prepared"
 	ImportJournalCommitted = "committed"
 )
+
+// ErrImportJournalExists reports that a prepared (or committed
+// but not yet cleaned) import journal already exists: a previous
+// import crashed or is still in flight, and its snapshot must be
+// recovered (restart) or manually resolved before another import
+// may start. WriteImportJournal never overwrites it.
+var ErrImportJournalExists = errors.New("a backup import journal already exists; restart the server to run journal recovery (or inspect and remove the journal manually) before importing again")
+
+// ErrImportJournalCommitAmbiguous reports that MarkCommitted
+// failed AND the committed marker could not be removed again, so
+// the import may already be committed as far as startup recovery
+// is concerned. The caller must NOT roll back in this case
+// (recovery would treat the rolled-back state as a completed
+// import); it should report the import as committed-but-unverified
+// and let the next startup clean up. This is distinct from a
+// plain MarkCommitted error, which guarantees the marker is
+// absent and rollback is safe.
+var ErrImportJournalCommitAmbiguous = errors.New("backup import journal commit state is ambiguous (committed marker could not be removed); do not roll back")
 
 // ImportJournal is the pre-import snapshot. []byte fields marshal
 // as base64 in the journal file.
@@ -73,22 +120,256 @@ func ImportJournalPath(configPath string) string {
 	return configPath + ".import-journal"
 }
 
-// WriteImportJournal atomically writes the journal in "prepared"
-// phase (temp file + fsync + rename + directory fsync, 0600).
-// The importer must call it before the first mutation and abort
-// the import if it fails.
-func WriteImportJournal(j *ImportJournal) error {
-	j.Version = 1
-	j.Phase = ImportJournalPrepared
-	return j.write()
+// ImportJournalCommittedMarkerPath returns the committed-marker
+// path for a config path (see MarkCommitted).
+func ImportJournalCommittedMarkerPath(configPath string) string {
+	return configPath + ".import-journal.committed"
 }
 
-// MarkCommitted rewrites the journal in "committed" phase after
-// the import verified. Only after this may the importer delete
-// the journal/.bak copies and report success.
-func (j *ImportJournal) MarkCommitted() error {
-	j.Phase = ImportJournalCommitted
-	return j.write()
+// foldJournalFilename is the comparison form for service-account
+// filenames (NFC + full Unicode case folding), mirroring
+// drive.FoldServiceAccountFilename — duplicated because config
+// cannot import drive (drive imports config).
+var journalFilenameFolder = cases.Fold()
+
+func foldJournalFilename(name string) string {
+	return norm.NFC.String(journalFilenameFolder.String(norm.NFC.String(name)))
+}
+
+// canonicalJournalPath resolves a path (absolute, symlinks in the
+// final component and parents) for identity comparison.
+func canonicalJournalPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	return resolveConfigPath(abs)
+}
+
+// canonicalJournalDirOfFile resolves only the parent directory of
+// path, keeping the base name: the token store may legitimately
+// be a symlink, and recovery replaces the link itself (atomic
+// rename), so its target is not part of its identity.
+func canonicalJournalDirOfFile(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	dir, err := resolveConfigPath(filepath.Dir(abs))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, filepath.Base(abs)), nil
+}
+
+// validateServiceAccountSnapshotName checks one snapshot filename
+// before it is ever used to write or delete a file: a plain
+// .json basename, no traversal or separators (either OS), no
+// control characters, and never the token store or the config
+// file (folded, so case/normalization variants count too).
+func validateServiceAccountSnapshotName(name, configPath string) error {
+	if name == "" || !utf8.ValidString(name) || name != filepath.Base(name) ||
+		strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, 0) {
+		return fmt.Errorf("journal service account filename %q is invalid", name)
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] < 0x20 || name[i] == 0x7f {
+			return fmt.Errorf("journal service account filename %q is invalid", name)
+		}
+	}
+	folded := foldJournalFilename(name)
+	if !strings.HasSuffix(folded, ".json") || folded == ".json" {
+		return fmt.Errorf("journal service account filename %q does not end in .json", name)
+	}
+	if folded == "oauth_tokens.json" || folded == "oauth_config.json" ||
+		folded == foldJournalFilename(filepath.Base(configPath)) {
+		return fmt.Errorf("journal service account filename %q is a reserved config/token filename", name)
+	}
+	return nil
+}
+
+// validate checks the journal's internal consistency: paths
+// present and related as the importer writes them (token store
+// inside the credentials directory), snapshot names valid and
+// folded-unique, payloads consistent with their Exists flags,
+// and service-account payloads actually service-account JSON.
+// It runs before any write or deletion, on both the write and
+// the recovery path.
+func (j *ImportJournal) validate() error {
+	if j.ConfigPath == "" || j.TokensPath == "" || j.CredentialsDir == "" {
+		return fmt.Errorf("journal is missing config/tokens/credentials paths")
+	}
+	if filepath.Base(j.TokensPath) != "oauth_tokens.json" {
+		return fmt.Errorf("journal tokens path %q is not an oauth_tokens.json", j.TokensPath)
+	}
+	credDir, err := canonicalJournalPath(j.CredentialsDir)
+	if err != nil {
+		return fmt.Errorf("journal credentials directory: %w", err)
+	}
+	tokensPath, err := canonicalJournalDirOfFile(j.TokensPath)
+	if err != nil {
+		return fmt.Errorf("journal tokens path: %w", err)
+	}
+	if tokensPath != filepath.Join(credDir, "oauth_tokens.json") {
+		return fmt.Errorf("journal tokens path %q is not inside its credentials directory %q", j.TokensPath, j.CredentialsDir)
+	}
+	if j.ConfigExists != (len(j.Config) > 0) {
+		return fmt.Errorf("journal config snapshot is inconsistent (exists=%v, %d bytes)", j.ConfigExists, len(j.Config))
+	}
+	if j.TokensExists != (len(j.Tokens) > 0) {
+		return fmt.Errorf("journal token snapshot is inconsistent (exists=%v, %d bytes)", j.TokensExists, len(j.Tokens))
+	}
+	if !j.ServiceAccountsManaged && len(j.ServiceAccounts) > 0 {
+		return fmt.Errorf("journal carries service accounts but is not marked as managing them")
+	}
+	seen := map[string]string{}
+	for name, data := range j.ServiceAccounts {
+		if err := validateServiceAccountSnapshotName(name, j.ConfigPath); err != nil {
+			return err
+		}
+		folded := foldJournalFilename(name)
+		if prev, dup := seen[folded]; dup {
+			return fmt.Errorf("journal service account filenames %q and %q collide on a case- or normalization-insensitive filesystem", prev, name)
+		}
+		seen[folded] = name
+		var probe struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(data, &probe) != nil || probe.Type != "service_account" {
+			return fmt.Errorf("journal service account %q does not hold service-account JSON", name)
+		}
+	}
+	return nil
+}
+
+// validateAgainst checks the journal belongs to the config (and,
+// when expectedCredDir is non-empty, the credentials directory)
+// actually being loaded — a journal copied from another install,
+// or left behind after the config/credentials paths moved, must
+// not restore its snapshot over this install's files.
+func (j *ImportJournal) validateAgainst(configPath, expectedCredDir string) error {
+	if err := j.validate(); err != nil {
+		return err
+	}
+	wantConfig, err := canonicalJournalPath(configPath)
+	if err != nil {
+		return err
+	}
+	gotConfig, err := canonicalJournalPath(j.ConfigPath)
+	if err != nil {
+		return err
+	}
+	if gotConfig != wantConfig {
+		return fmt.Errorf("journal belongs to config %q, not the config being loaded (%q)", j.ConfigPath, configPath)
+	}
+	if expectedCredDir != "" {
+		wantCred, err := canonicalJournalPath(expectedCredDir)
+		if err != nil {
+			return err
+		}
+		gotCred, err := canonicalJournalPath(j.CredentialsDir)
+		if err != nil {
+			return err
+		}
+		if gotCred != wantCred {
+			return fmt.Errorf("journal belongs to credentials directory %q, not the configured one (%q); restore the original CREDENTIALS_DIR or resolve the journal manually", j.CredentialsDir, expectedCredDir)
+		}
+	}
+	return nil
+}
+
+// WriteImportJournal writes the journal in "prepared" phase
+// (temp file + fsync + no-replace link into place + directory
+// fsync, 0600). It refuses with ErrImportJournalExists when a
+// journal (or a committed marker with its journal) already
+// exists — overwriting it would destroy the only snapshot a
+// pending recovery needs. A stale committed marker WITHOUT a
+// journal (a previous Clear that died after deleting the
+// journal) is cleaned up first, since it would otherwise make
+// the new prepared journal look committed. The importer must
+// call it before the first mutation and abort the import if it
+// fails.
+func WriteImportJournal(j *ImportJournal) error {
+	if err := j.validate(); err != nil {
+		return err
+	}
+	journalPath := ImportJournalPath(j.ConfigPath)
+	markerPath := ImportJournalCommittedMarkerPath(j.ConfigPath)
+	if _, err := os.Lstat(markerPath); err == nil {
+		if _, jerr := os.Lstat(journalPath); jerr == nil {
+			return ErrImportJournalExists
+		} else if !os.IsNotExist(jerr) {
+			return jerr
+		}
+		// Stale marker, no journal: the previous import committed
+		// and its journal is already gone; removing the marker is
+		// the cleanup its Clear did not finish.
+		if err := os.Remove(markerPath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("removing stale committed import marker %s: %w", markerPath, err)
+		}
+		if err := syncDir(filepath.Dir(j.ConfigPath)); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	j.Version = 1
+	j.Phase = ImportJournalPrepared
+	data, err := json.Marshal(j)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomicSyncNoReplace(journalPath, append(data, '\n'))
+}
+
+// writeFileAtomicSyncNoReplace is writeFileAtomicSync with a
+// no-replace final step: the temp file is hard-linked into place
+// (link(2) fails with EEXIST instead of replacing), so an
+// existing destination is never overwritten, even racing another
+// writer. Filesystems without hard links fall back to an
+// existence check + rename (the instance/credentials locks make
+// that race theoretical for the journal's callers).
+func writeFileAtomicSyncNoReplace(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmpFile, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := tmpFile.Name()
+	defer os.Remove(tmp)
+	if err := tmpFile.Chmod(0o600); err != nil {
+		tmpFile.Close()
+		return err
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Link(tmp, path); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return ErrImportJournalExists
+		}
+		if _, serr := os.Lstat(path); serr == nil {
+			return ErrImportJournalExists
+		} else if !os.IsNotExist(serr) {
+			return serr
+		}
+		log.Printf("WARNING: hard link unavailable for %s (%v); falling back to check-then-rename", path, err)
+		if err := os.Rename(tmp, path); err != nil {
+			return err
+		}
+	}
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("fsyncing directory %s after writing %s: %w", dir, filepath.Base(path), err)
+	}
+	return nil
 }
 
 func (j *ImportJournal) write() error {
@@ -99,29 +380,240 @@ func (j *ImportJournal) write() error {
 	return writeFileAtomicSync(ImportJournalPath(j.ConfigPath), append(data, '\n'))
 }
 
-// Clear removes the journal (after commit, or after a successful
-// in-process rollback) and fsyncs the directory.
-func (j *ImportJournal) Clear() error {
-	if err := os.Remove(ImportJournalPath(j.ConfigPath)); err != nil && !os.IsNotExist(err) {
+// createCommittedMarker durably creates the committed marker
+// (O_EXCL, fsync, directory fsync). An already-existing regular
+// marker is success (idempotent commit/clear). On failure after
+// the marker was created it tries to remove the marker again
+// (un-commit) so the caller may safely roll back; if that also
+// fails the error wraps ErrImportJournalCommitAmbiguous.
+func (j *ImportJournal) createCommittedMarker() error {
+	markerPath := ImportJournalCommittedMarkerPath(j.ConfigPath)
+	f, err := os.OpenFile(markerPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			info, serr := os.Lstat(markerPath)
+			if serr != nil {
+				return serr
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("committed import marker %s exists and is not a regular file (%s); refusing to guess the import state", markerPath, info.Mode().Type())
+			}
+			// Already committed; make sure the marker's
+			// existence is durable before relying on it.
+			return syncDir(filepath.Dir(j.ConfigPath))
+		}
 		return err
 	}
-	return syncDir(filepath.Dir(j.ConfigPath))
+	fail := func(cause error) error {
+		_ = f.Close()
+		if rerr := os.Remove(markerPath); rerr != nil && !os.IsNotExist(rerr) {
+			return fmt.Errorf("%w: creating committed marker failed (%v) and removing it failed (%v)", ErrImportJournalCommitAmbiguous, cause, rerr)
+		}
+		if serr := syncDir(filepath.Dir(j.ConfigPath)); serr != nil {
+			return fmt.Errorf("%w: creating committed marker failed (%v) and fsyncing its removal failed (%v)", ErrImportJournalCommitAmbiguous, cause, serr)
+		}
+		return cause
+	}
+	if _, err := f.WriteString("committed\n"); err != nil {
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		// Close after a successful Sync: the marker content is
+		// durable; treat a close error as the ambiguous case via
+		// the same un-commit attempt.
+		if rerr := os.Remove(markerPath); rerr != nil && !os.IsNotExist(rerr) {
+			return fmt.Errorf("%w: closing committed marker failed (%v) and removing it failed (%v)", ErrImportJournalCommitAmbiguous, err, rerr)
+		}
+		if serr := syncDir(filepath.Dir(j.ConfigPath)); serr != nil {
+			return fmt.Errorf("%w: closing committed marker failed (%v) and fsyncing its removal failed (%v)", ErrImportJournalCommitAmbiguous, err, serr)
+		}
+		return err
+	}
+	if err := syncDir(filepath.Dir(j.ConfigPath)); err != nil {
+		if rerr := os.Remove(markerPath); rerr != nil && !os.IsNotExist(rerr) {
+			return fmt.Errorf("%w: fsyncing committed marker failed (%v) and removing it failed (%v)", ErrImportJournalCommitAmbiguous, err, rerr)
+		}
+		_ = syncDir(filepath.Dir(j.ConfigPath))
+		return err
+	}
+	return nil
 }
 
-// RecoverPendingImport is the startup recovery hook, called by
-// loadCommon before the config file is read (never for strict
-// trial loads). No journal: no-op. "committed": clean up the
-// journal and any .bak copies the import left. "prepared":
-// restore the pre-import config, token store and (when managed)
-// service-account set byte-for-byte, then clean up. A corrupt
-// journal or a failed restore is a startup error with the
-// journal kept — starting on a possibly mixed state silently
-// would be worse than refusing to start with instructions.
+// MarkCommitted durably marks the import committed after it
+// fully verified: the committed marker is created and fsynced
+// (the commit point), then the journal's phase field is
+// rewritten best-effort for human inspection. Only after this
+// returns nil may the importer delete the journal/.bak copies
+// and report success. A plain error guarantees the marker is
+// absent, so rolling back is safe; an error wrapping
+// ErrImportJournalCommitAmbiguous means the marker may be
+// present and the caller must not roll back. Idempotent.
+func (j *ImportJournal) MarkCommitted() error {
+	if j.ConfigPath == "" {
+		return fmt.Errorf("journal has no config path")
+	}
+	if err := j.createCommittedMarker(); err != nil {
+		if errors.Is(err, ErrImportJournalCommitAmbiguous) {
+			j.Phase = ImportJournalCommitted
+		}
+		return err
+	}
+	j.Phase = ImportJournalCommitted
+	// Best-effort: the marker is authoritative, so a failed
+	// phase rewrite (or a crash during it) changes nothing —
+	// recovery sees marker+prepared or marker+committed and
+	// cleans up either way.
+	if err := j.write(); err != nil {
+		log.Printf("WARNING: rewriting committed import journal phase failed (%v); the committed marker still applies", err)
+	}
+	return nil
+}
+
+// Clear removes the journal (after commit, or after a successful
+// in-process rollback) crash-safely: the committed marker is
+// made durable first, then the journal is removed and the
+// directory fsynced, then the marker is removed and fsynced
+// again. A crash at any point therefore resurrects at most a
+// committed cleanup (marker with or without journal), never a
+// prepared rollback over state changed since. Idempotent: a
+// missing journal/marker is success.
+func (j *ImportJournal) Clear() error {
+	_, err := j.clear()
+	return err
+}
+
+// clear is Clear plus whether the committed marker is present
+// when it returns, so recovery can decide whether a Clear
+// failure is safe to serve past (marker present: no re-rollback
+// can happen) or must refuse startup (no marker: the prepared
+// journal could still resurrect).
+func (j *ImportJournal) clear() (markerPresent bool, err error) {
+	if j.ConfigPath == "" {
+		return false, fmt.Errorf("journal has no config path")
+	}
+	if err := j.createCommittedMarker(); err != nil {
+		_, serr := os.Lstat(ImportJournalCommittedMarkerPath(j.ConfigPath))
+		return serr == nil, err
+	}
+	j.Phase = ImportJournalCommitted
+	if err := os.Remove(ImportJournalPath(j.ConfigPath)); err != nil && !os.IsNotExist(err) {
+		return true, err
+	}
+	if err := syncDir(filepath.Dir(j.ConfigPath)); err != nil {
+		return true, err
+	}
+	if err := os.Remove(ImportJournalCommittedMarkerPath(j.ConfigPath)); err != nil && !os.IsNotExist(err) {
+		return true, err
+	}
+	if err := syncDir(filepath.Dir(j.ConfigPath)); err != nil {
+		_, serr := os.Lstat(ImportJournalCommittedMarkerPath(j.ConfigPath))
+		return serr == nil, err
+	}
+	return false, nil
+}
+
+// RecoverPendingImport is the startup recovery entry point for
+// callers that only know the config path. It acquires the
+// credentials lock (for the credentials directory named in the
+// journal) around recovery — the caller must not already hold
+// that lock, except in the instance/credentials lock-collision
+// case where the one held lock file is both. loadCommon uses
+// the internal variant with the configured credentials
+// directory, which additionally verifies the journal belongs to
+// that directory.
 func RecoverPendingImport(configPath string) error {
+	journalPath := ImportJournalPath(configPath)
+	data, err := os.ReadFile(journalPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			// No journal: at most a stale committed marker to
+			// clean (handled inside).
+			return recoverPendingImport(configPath, "")
+		}
+		return fmt.Errorf("reading backup import journal %s: %w", journalPath, err)
+	}
+	var peek ImportJournal
+	if json.Unmarshal(data, &peek) != nil || peek.CredentialsDir == "" {
+		// Corrupt/unreadable journal: recovery refuses without
+		// mutating anything, so no lock is needed to report it.
+		return recoverPendingImport(configPath, "")
+	}
+	return recoverPendingImportUnderCredentialsLock(configPath, peek.CredentialsDir)
+}
+
+// recoverPendingImportUnderCredentialsLock runs recovery under
+// the credentials lock so a second process sharing the
+// credentials directory (different config, holding that lock
+// for its lifetime) cannot have its live token/service-account
+// state rolled back underneath it: if the lock is held,
+// recovery refuses and startup fails instead. The lock is
+// released after recovery; the server then acquires it for its
+// own lifetime, and a process that slips in between simply
+// makes that later acquisition fail — no state is clobbered.
+// Read-only deployments where the lock file cannot be created
+// (ErrInstanceLockUnavailable) proceed with a warning, matching
+// the server's warn-and-continue rule; a held lock never does.
+func recoverPendingImportUnderCredentialsLock(configPath, credDir string) error {
+	if _, err := os.Lstat(ImportJournalPath(configPath)); os.IsNotExist(err) {
+		if _, merr := os.Lstat(ImportJournalCommittedMarkerPath(configPath)); os.IsNotExist(merr) {
+			return nil
+		}
+	}
+	collide, err := InstanceAndCredentialsLocksCollide(configPath, credDir)
+	if err != nil {
+		return fmt.Errorf("checking credentials lock path for import journal recovery: %w", err)
+	}
+	if collide {
+		// The instance lock (held by the server / set-password
+		// around Load) IS the credentials lock file; acquiring
+		// it again would self-contend.
+		return recoverPendingImport(configPath, credDir)
+	}
+	lock, err := AcquireCredentialsLock(credDir)
+	if err != nil {
+		if errors.Is(err, ErrInstanceLockUnavailable) {
+			log.Printf("WARNING: %v; running backup import journal recovery WITHOUT the credentials lock. Do not run a second server sharing this credentials directory.", err)
+			return recoverPendingImport(configPath, credDir)
+		}
+		return fmt.Errorf("refusing backup import journal recovery without the credentials lock: %w", err)
+	}
+	defer lock.Release()
+	return recoverPendingImport(configPath, credDir)
+}
+
+// recoverPendingImport is the startup recovery hook, called by
+// loadCommon (under the credentials lock) before the config
+// file is read, never for strict trial loads. No journal: no-op
+// (a stale committed marker is cleaned). Committed (marker
+// present, or legacy phase field): clean up the journal and any
+// .bak copies the import left; a cleanup failure warns and
+// serving continues, since no rollback can result. Prepared:
+// validate, restore the pre-import config, token store and
+// (when managed) service-account set byte-for-byte, then clean
+// up; the restore is idempotent, so a crash mid-recovery simply
+// re-runs it. A corrupt/invalid journal or a failed restore is
+// a startup error with the journal kept — starting on a
+// possibly mixed state silently would be worse than refusing to
+// start with instructions.
+func recoverPendingImport(configPath, expectedCredDir string) error {
 	path := ImportJournalPath(configPath)
+	markerPath := ImportJournalCommittedMarkerPath(configPath)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			if _, merr := os.Lstat(markerPath); merr == nil {
+				log.Printf("WARNING: removing stale committed backup import marker %s (its journal is already gone)", markerPath)
+				if rerr := os.Remove(markerPath); rerr != nil && !os.IsNotExist(rerr) {
+					log.Printf("WARNING: could not remove stale committed import marker %s (%v); it will be cleaned before the next import", markerPath, rerr)
+					return nil
+				}
+				if serr := syncDir(filepath.Dir(configPath)); serr != nil {
+					log.Printf("WARNING: fsyncing config directory after stale marker removal: %v", serr)
+				}
+			}
 			return nil
 		}
 		return fmt.Errorf("reading backup import journal %s: %w", path, err)
@@ -135,33 +627,70 @@ func RecoverPendingImport(configPath string) error {
 	if _, err := dec.Token(); err != io.EOF {
 		return fmt.Errorf("backup import journal %s has trailing data; refusing to guess — inspect it, restore from the .bak copies if present, then remove the journal and restart", path)
 	}
-	if j.Version != 1 || j.ConfigPath == "" || j.TokensPath == "" {
+	if j.Version != 1 {
 		return fmt.Errorf("backup import journal %s is not a recognized journal; refusing to guess — inspect it, restore from the .bak copies if present, then remove the journal and restart", path)
 	}
-	switch j.Phase {
-	case ImportJournalCommitted:
-		log.Printf("WARNING: cleaning up committed backup import journal %s (import had completed before shutdown)", path)
-		j.removeBakCopies()
-		return j.Clear()
-	case ImportJournalPrepared:
-		log.Printf("WARNING: interrupted backup import detected (%s); restoring the pre-import configuration, token store and service accounts", path)
-		if err := j.restore(); err != nil {
-			return fmt.Errorf("restoring pre-import state from %s failed (%w); journal kept for manual recovery — fix the cause and restart, or restore oauth_config.json / oauth_tokens.json from their .bak copies, remove the journal, and restart", path, err)
-		}
-		j.removeBakCopies()
-		if err := j.Clear(); err != nil {
-			return fmt.Errorf("pre-import state restored but removing journal %s failed: %w", path, err)
-		}
-		log.Printf("WARNING: pre-import configuration restored; the interrupted backup import was rolled back — import again if still wanted")
-		return nil
-	default:
+	if j.Phase != ImportJournalPrepared && j.Phase != ImportJournalCommitted {
 		return fmt.Errorf("backup import journal %s has unknown phase %q; refusing to guess — inspect it, restore from the .bak copies if present, then remove the journal and restart", path, j.Phase)
 	}
+	// Validate BEFORE any deletion or restore: a journal that
+	// does not belong to this config/credentials directory, or
+	// whose snapshot names are unsafe, must not touch anything.
+	if err := j.validateAgainst(configPath, expectedCredDir); err != nil {
+		return fmt.Errorf("backup import journal %s is invalid (%v); refusing to restore or delete anything — inspect it, restore oauth_config.json / oauth_tokens.json from their .bak copies if present, then remove the journal (and its .committed marker if present) and restart", path, err)
+	}
+	markerPresent := false
+	if info, merr := os.Lstat(markerPath); merr == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("committed import marker %s exists and is not a regular file (%s); refusing to guess the import state — inspect it, then remove the journal and marker and restart", markerPath, info.Mode().Type())
+		}
+		markerPresent = true
+	} else if !os.IsNotExist(merr) {
+		return fmt.Errorf("checking committed import marker %s: %w", markerPath, merr)
+	}
+	if markerPresent || j.Phase == ImportJournalCommitted {
+		log.Printf("WARNING: cleaning up committed backup import journal %s (import had completed before shutdown)", path)
+		j.removeBakCopies()
+		if _, cerr := j.clear(); cerr != nil {
+			// The import is committed; a cleanup failure must
+			// not brick startup or ever cause a rollback. The
+			// journal/marker left behind only blocks the next
+			// import (ErrImportJournalExists) until cleaned.
+			log.Printf("WARNING: could not fully clean committed backup import journal %s (%v); it contains secrets — remove it and its .committed marker manually", path, cerr)
+		}
+		return nil
+	}
+	log.Printf("WARNING: interrupted backup import detected (%s); restoring the pre-import configuration, token store and service accounts", path)
+	// Preflight the service-account restore (name collisions
+	// with non-SA files) before mutating config/tokens, so an
+	// unrestorable SA set cannot leave a half-restored state.
+	if j.ServiceAccountsManaged {
+		if err := checkServiceAccountRestore(j.CredentialsDir, j.ServiceAccounts); err != nil {
+			return fmt.Errorf("restoring pre-import state from %s failed (%w); journal kept for manual recovery — fix the cause and restart, or restore oauth_config.json / oauth_tokens.json from their .bak copies, remove the journal, and restart", path, err)
+		}
+	}
+	if err := j.restore(); err != nil {
+		return fmt.Errorf("restoring pre-import state from %s failed (%w); journal kept for manual recovery — fix the cause and restart, or restore oauth_config.json / oauth_tokens.json from their .bak copies, remove the journal, and restart", path, err)
+	}
+	j.removeBakCopies()
+	if markerPresent, cerr := j.clear(); cerr != nil {
+		if markerPresent {
+			// Clear made the committed marker durable before
+			// failing, so no later startup can re-roll-back
+			// over state changed from now on; serving is safe.
+			log.Printf("WARNING: pre-import state restored but cleaning journal %s failed (%v); it contains secrets — remove it and its .committed marker manually", path, cerr)
+		} else {
+			return fmt.Errorf("pre-import state restored but removing journal %s failed and no committed marker could be made durable (%w); refusing to start because a resurrected prepared journal would roll back later changes — fix the cause and restart", path, cerr)
+		}
+	}
+	log.Printf("WARNING: pre-import configuration restored; the interrupted backup import was rolled back — import again if still wanted")
+	return nil
 }
 
 // removeBakCopies best-effort deletes the .bak copies an import
 // wrote (config, tokens, previous service accounts). They hold
 // secrets and must not linger once the journal has done its job.
+// Only called after validate(), so every derived path is safe.
 func (j *ImportJournal) removeBakCopies() {
 	paths := []string{j.ConfigPath + ".bak", j.TokensPath + ".bak"}
 	if j.ServiceAccountsManaged {
@@ -176,11 +705,15 @@ func (j *ImportJournal) removeBakCopies() {
 			log.Printf("WARNING: could not remove %s (%v); it contains secrets — remove it manually", p, err)
 		}
 	}
+	_ = syncDir(filepath.Dir(j.ConfigPath))
+	_ = syncDir(j.CredentialsDir)
 }
 
 // restore writes the snapshot back: config first (so the keys on
 // disk are the previous ones before token bytes move), then the
-// token store verbatim, then the service-account set.
+// token store verbatim, then the service-account set. Every
+// step writes the same snapshot bytes, so re-running restore
+// after a crash mid-recovery is idempotent.
 func (j *ImportJournal) restore() error {
 	var errs []error
 	if j.ConfigExists {
@@ -189,6 +722,8 @@ func (j *ImportJournal) restore() error {
 		}
 	} else if err := os.Remove(j.ConfigPath); err != nil && !os.IsNotExist(err) {
 		errs = append(errs, fmt.Errorf("removing imported config: %w", err))
+	} else if err := syncDir(filepath.Dir(j.ConfigPath)); err != nil {
+		errs = append(errs, err)
 	}
 	if err := os.MkdirAll(filepath.Dir(j.TokensPath), 0o700); err != nil {
 		errs = append(errs, err)
@@ -198,26 +733,114 @@ func (j *ImportJournal) restore() error {
 		}
 	} else if err := os.Remove(j.TokensPath); err != nil && !os.IsNotExist(err) {
 		errs = append(errs, fmt.Errorf("removing imported token store: %w", err))
+	} else if err := syncDir(filepath.Dir(j.TokensPath)); err != nil {
+		errs = append(errs, err)
 	}
 	if j.ServiceAccountsManaged {
-		if err := restoreServiceAccounts(j.CredentialsDir, j.ServiceAccounts); err != nil {
+		if err := restoreServiceAccounts(j.CredentialsDir, j.ServiceAccounts, j.ConfigPath); err != nil {
 			errs = append(errs, fmt.Errorf("restoring service accounts: %w", err))
 		}
 	}
 	return errors.Join(errs...)
 }
 
+// isServiceAccountCandidateName mirrors the pool's candidate
+// criterion: folded .json suffix, never the token store.
+func isServiceAccountCandidateName(name string) bool {
+	folded := foldJournalFilename(name)
+	return strings.HasSuffix(folded, ".json") && folded != "oauth_tokens.json"
+}
+
+// probeServiceAccountFile reports whether the regular file at
+// path holds service-account JSON, reading at most 4 MiB (a real
+// service-account key file is a few KiB; anything larger is not
+// probed unbounded).
+func probeServiceAccountFile(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 4<<20+1))
+	if err != nil {
+		return false, err
+	}
+	if len(data) > 4<<20 {
+		return false, fmt.Errorf("%s is too large to be a service account file", path)
+	}
+	var probe struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal(data, &probe) == nil && probe.Type == "service_account", nil
+}
+
+// checkServiceAccountRestore preflights a snapshot restore
+// without mutating anything: every snapshot name must be valid
+// (validate() already checked; repeated here so restore is safe
+// standalone) and must not collide — exactly or folded — with an
+// existing non-service-account file or directory, which restore
+// would otherwise overwrite.
+func checkServiceAccountRestore(dir string, files map[string][]byte) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	byFolded := map[string]os.DirEntry{}
+	for _, entry := range entries {
+		byFolded[foldJournalFilename(entry.Name())] = entry
+	}
+	for name := range files {
+		entry, ok := byFolded[foldJournalFilename(name)]
+		if !ok {
+			continue
+		}
+		if entry.IsDir() {
+			return fmt.Errorf("service account %q collides with an existing directory", entry.Name())
+		}
+		// Stat (follow): a symlinked service-account file is a
+		// legitimate pre-existing shape; restore replaces the
+		// link itself via rename, never its target.
+		info, err := os.Stat(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("service account %q collides with an existing non-regular file (%s)", entry.Name(), info.Mode().Type())
+		}
+		isSA, err := probeServiceAccountFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			return err
+		}
+		if !isSA {
+			return fmt.Errorf("service account %q collides with an existing file that is not a service account; refusing to overwrite it", entry.Name())
+		}
+	}
+	return nil
+}
+
 // restoreServiceAccounts replaces the credentials dir's
 // service-account set with files: existing service-account JSON
 // files not in the set are removed, the snapshot files are
 // written atomically. Non-service-account files are never
-// touched (the import preflight already refused name collisions
-// with them, so no snapshot name can be one). Identification is
-// the pool's criterion — .json suffix (any case) and
+// touched (checkServiceAccountRestore refused snapshot-name
+// collisions with them before any mutation). Identification is
+// the pool's criterion — folded .json suffix and
 // "type":"service_account" — reimplemented here because config
-// cannot import drive (drive imports config).
-func restoreServiceAccounts(dir string, files map[string][]byte) error {
+// cannot import drive (drive imports config). All snapshot
+// names are validated before the first deletion.
+func restoreServiceAccounts(dir string, files map[string][]byte, configPath string) error {
+	for name := range files {
+		if err := validateServiceAccountSnapshotName(name, configPath); err != nil {
+			return err
+		}
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := checkServiceAccountRestore(dir, files); err != nil {
 		return err
 	}
 	entries, err := os.ReadDir(dir)
@@ -226,21 +849,27 @@ func restoreServiceAccounts(dir string, files map[string][]byte) error {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(name), ".json") ||
-			strings.EqualFold(name, "oauth_tokens.json") {
+		if entry.IsDir() || !isServiceAccountCandidateName(name) {
 			continue
 		}
 		if _, keep := files[name]; keep {
 			continue
 		}
-		data, rerr := os.ReadFile(filepath.Join(dir, name))
-		if rerr != nil {
-			return rerr
+		info, ierr := os.Stat(filepath.Join(dir, name))
+		if ierr != nil {
+			if os.IsNotExist(ierr) {
+				continue
+			}
+			return ierr
 		}
-		var probe struct {
-			Type string `json:"type"`
+		if !info.Mode().IsRegular() {
+			continue
 		}
-		if json.Unmarshal(data, &probe) == nil && probe.Type == "service_account" {
+		isSA, perr := probeServiceAccountFile(filepath.Join(dir, name))
+		if perr != nil {
+			return perr
+		}
+		if isSA {
 			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
 				return fmt.Errorf("removing service account %s: %w", name, err)
 			}
@@ -252,9 +881,6 @@ func restoreServiceAccounts(dir string, files map[string][]byte) error {
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		if name != filepath.Base(name) {
-			return fmt.Errorf("journal service account filename %q is invalid", name)
-		}
 		if err := writeFileAtomicSync(filepath.Join(dir, name), files[name]); err != nil {
 			return fmt.Errorf("writing service account %s: %w", name, err)
 		}

@@ -46,6 +46,21 @@ func GetSettings(cfg *config.Config) http.Handler {
 		// keys: the form and the version it must echo back always
 		// describe the same moment.
 		s, version, totpEnabled, envLocked := cfg.SettingsSnapshotWithVersion()
+		mustChange := mustChangeEffective(cfg)
+		if mustChange {
+			// A session authenticated with the public default
+			// password gets only what the forced-change form
+			// needs: routing/pool identifiers and URLs stay
+			// hidden until a real password is set. The save
+			// pins these fields to their stored values, so the
+			// blanked form cannot wipe them.
+			s.RootFolderID = ""
+			s.PrimaryDownloadAccount = ""
+			s.ClientID = ""
+			s.RedirectURI = ""
+			s.BackendURL = ""
+			s.AuthURL = ""
+		}
 		w.Header().Set("ETag", `"`+version+`"`)
 		writeJSON(w, http.StatusOK, settingsResponse{
 			RootFolderID:           s.RootFolderID,
@@ -59,7 +74,7 @@ func GetSettings(cfg *config.Config) http.Handler {
 			BackendURL:             s.BackendURL,
 			AuthURL:                s.AuthURL,
 			TOTPEnabled:            totpEnabled,
-			MustChangePassword:     cfg.MustChangePassword(),
+			MustChangePassword:     mustChange,
 			SettingsVersion:        version,
 			EnvLocked:              envLocked,
 		})
@@ -111,15 +126,21 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		for _, k := range envLockedKeys {
 			locked[k] = true
 		}
+		// Forced default-password change: every field except the
+		// password is pinned to its stored value below, so their
+		// validation must not block the save — the GET payload
+		// redacts them to empty, and a fresh install may not have
+		// valid values stored yet either.
+		mustChange := mustChangeEffective(cfg)
 
 		root := config.TrimIdentifier(body["root_folder_id"])
-		if !cfg.MustChangePassword() && (root == "" || root == rootPlaceholder || !isValidDriveID(root)) {
+		if !mustChange && (root == "" || root == rootPlaceholder || !isValidDriveID(root)) {
 			writeErr(w, http.StatusBadRequest, "A valid root folder ID is required.")
 			return
 		}
 
 		primary := strings.ToLower(config.TrimIdentifier(body["primary_download_account"]))
-		if primary != "" && !drive.ValidAccountEmail(primary) {
+		if !mustChange && primary != "" && !drive.ValidAccountEmail(primary) {
 			writeErr(w, http.StatusBadRequest, "Primary download account must be a valid email address.")
 			return
 		}
@@ -129,7 +150,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		gib, capErr := strconv.ParseFloat(capRaw, 64)
 		capValid := capPresent && capRaw != "" && capErr == nil &&
 			!math.IsNaN(gib) && gib >= 0 && gib <= 1024*1024
-		if !capValid && !locked["account_storage_cap_bytes"] && !cfg.MustChangePassword() {
+		if !capValid && !locked["account_storage_cap_bytes"] && !mustChange {
 			if capRaw == "" {
 				writeErr(w, http.StatusBadRequest, "Account storage cap (GiB) is required.")
 			} else {
@@ -156,6 +177,14 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			writeErr(w, http.StatusBadRequest, "Admin password must be at most 72 characters.")
 			return
 		}
+		// The public default is never an acceptable new password,
+		// gated or not: setting it outside the forced-change flow
+		// would silently re-arm the known credential (and the
+		// must-change flag only re-engages at the next login).
+		if password == config.DefaultAdminPassword {
+			writeErr(w, http.StatusBadRequest, "Admin password must not be the public default password.")
+			return
+		}
 
 		// Same shape check as the wizard and backup import
 		// (config.ValidGoogleClientID): a non-Google client_id
@@ -164,13 +193,13 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// still clears the stored ID; change detection and
 		// step-up below compare the normalized value as before.
 		clientID := config.TrimIdentifier(body["client_id"])
-		if clientID != "" && !config.ValidGoogleClientID(clientID) {
+		if !mustChange && clientID != "" && !config.ValidGoogleClientID(clientID) {
 			writeErr(w, http.StatusBadRequest, "Google OAuth client ID must end with .apps.googleusercontent.com (max 512 characters).")
 			return
 		}
 
 		clientSecret := body["client_secret"]
-		if len(clientSecret) > 256 {
+		if !mustChange && len(clientSecret) > 256 {
 			writeErr(w, http.StatusBadRequest, "Google OAuth client secret is too long.")
 			return
 		}
@@ -181,23 +210,23 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// canonical form is what gets stored and compared — the
 		// same rules env and config-file values go through.
 		redirectURI, err := config.CanonicalRedirectURL(body["redirect_uri"])
-		if err != nil {
+		if err != nil && !mustChange {
 			writeErr(w, http.StatusBadRequest, "Redirect URI must be a valid HTTPS URL.")
 			return
 		}
-		if cfg.AppDomainSet() && !config.RedirectURIHostMatchesAppDomain(redirectURI, cfg.AppDomain()) {
+		if !mustChange && cfg.AppDomainSet() && !config.RedirectURIHostMatchesAppDomain(redirectURI, cfg.AppDomain()) {
 			writeErr(w, http.StatusBadRequest, "Redirect URI host must match APP_DOMAIN or a subdomain of it.")
 			return
 		}
 		_, backendPresent := body["backend_url"]
 		backendURL, backendErr := config.CanonicalOriginURL(body["backend_url"])
-		if backendErr != nil && !locked["backend_url"] {
+		if backendErr != nil && !locked["backend_url"] && !mustChange {
 			writeErr(w, http.StatusBadRequest, "Backend URL must be a valid http(s) URL.")
 			return
 		}
 		_, authPresent := body["auth_url"]
 		authURL, authErr := config.CanonicalOriginURL(body["auth_url"])
-		if authErr != nil && !locked["auth_url"] {
+		if authErr != nil && !locked["auth_url"] && !mustChange {
 			writeErr(w, http.StatusBadRequest, "Auth URL must be a valid http(s) URL.")
 			return
 		}
@@ -243,6 +272,9 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 				parsed, valid = false, true
 			}
 			switch {
+			case mustChange:
+				// Pinned below; an invalid submitted value must
+				// not block the forced password change.
 			case locked["admin_domain_only"]:
 				domainOnlyDiscarded = !valid || parsed != prev.AdminDomainOnly
 			case !valid:
@@ -261,7 +293,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			next.AuthURL = authURL
 		}
 
-		if cfg.MustChangePassword() {
+		if mustChange {
 			// Forced default-password change: only the password may
 			// change; every other submitted field is pinned to its
 			// stored value (a fresh install may not have a root
@@ -312,7 +344,11 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			(authErr != nil || authURL != prev.AuthURL) {
 			discarded = append(discarded, "auth_url")
 		}
-		if clientSecret != "" {
+		if clientSecret != "" && !mustChange {
+			// Under must-change the secret is pinned like every
+			// other non-password field; applying it here (after
+			// the pin above) would let a default-password session
+			// rotate the OAuth client secret.
 			next.ClientSecret = clientSecret
 		}
 
@@ -329,7 +365,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			{"admin_password", password != ""},
 			{"admin_domain_only", prev.AdminDomainOnly != next.AdminDomainOnly},
 			{"client_id", prev.ClientID != next.ClientID},
-			{"client_secret", clientSecret != "" && clientSecret != prev.ClientSecret},
+			{"client_secret", !mustChange && clientSecret != "" && clientSecret != prev.ClientSecret},
 			{"redirect_uri", prev.RedirectURI != next.RedirectURI},
 			{"backend_url", prev.BackendURL != next.BackendURL},
 			{"auth_url", prev.AuthURL != next.AuthURL},
@@ -343,8 +379,8 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		// Forced default-password change: the save must set a new
 		// password (not the public default) and change nothing else.
-		if cfg.MustChangePassword() {
-			if password == "" || password == "ChangeMe" {
+		if mustChange {
+			if password == "" || password == config.DefaultAdminPassword {
 				writeJSON(w, http.StatusForbidden, map[string]interface{}{
 					"detail":               "Set a new admin password (not the default) to continue.",
 					"code":                 "must_change_password",
@@ -450,6 +486,27 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 		unlockWrites()
+		if credentialChange {
+			// The new password is persisted (and is never the
+			// public default — rejected above), so any
+			// unpersisted must-change override is discharged.
+			mustChangeOverride.Store(false)
+		}
+		// Client ID/secret rotation must reach the live pool (see
+		// UpdateOAuthCredentials): pooled clients captured the old
+		// secret at Load time.
+		poolReloadFailed := false
+		if pool != nil {
+			for _, name := range changed {
+				if name == "client_id" || name == "client_secret" {
+					if err := pool.Load(r.Context()); err != nil {
+						log.Printf("pool reload after settings credential change failed: %v", err)
+						poolReloadFailed = true
+					}
+					break
+				}
+			}
+		}
 		if sessionsRevoked {
 			auditLog(cfg, "sessions_revoked", cfg.AdminUsername()+" (credential change)")
 		}
@@ -471,6 +528,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// Edits to env-locked fields that were discarded
 			// rather than applied (never in changed_fields).
 			"discarded_env_locked_fields": discarded,
+			"pool_reload_failed":          poolReloadFailed,
 		})
 	})
 }

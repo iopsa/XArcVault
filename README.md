@@ -90,7 +90,7 @@ cd XArcVault
 go build -o xarcvault .
 
 cp oauth_config.example.json oauth_config.json
-APP_DOMAIN=example.com ./xarcvault
+APP_DOMAIN=panel.example.org ./xarcvault
 ```
 
 Then open `http://localhost:3098` and log in with the
@@ -216,7 +216,7 @@ build context so secrets are never baked into an image):
 ```bash
 docker build -t xarcvault .
 docker run -d --name xarcvault -p 127.0.0.1:3098:3098 \
-  -e APP_DOMAIN=example.com -v xarcvault-data:/data xarcvault
+  -e APP_DOMAIN=panel.example.org -v xarcvault-data:/data xarcvault
 ```
 
 ## Upgrading

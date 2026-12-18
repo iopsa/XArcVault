@@ -76,6 +76,54 @@ func (p *Pool) CheckAccountQuota(ctx context.Context, stamp HealthStamp, svc *gd
 // the full success TTL and starve uploads.
 const quotaErrorTTL = 5 * time.Second
 
+// pendingQuotaDeduction is one completed upload's bytes that a
+// fresh Google quota probe may not reflect yet. ReleaseAndAdjustQuota
+// deducts from the cached entry, but invalidating that cache (the
+// chunked-upload fresh-quota retry) used to drop the deduction
+// entirely: the next probe could advertise pre-upload free space
+// and the same bytes got reserved twice, overcommitting the
+// account/cap until Google rejected a later upload. Pending
+// deductions survive invalidation and are subtracted from every
+// fresh probe until they expire (by then Google's quota reflects
+// the upload; if a probe already reflected it, the subtraction is
+// merely conservative for the TTL).
+type pendingQuotaDeduction struct {
+	bytes   int64
+	expires time.Time
+}
+
+const pendingQuotaDeductionTTL = 3 * time.Minute
+
+// applyPendingDeductionsLocked subtracts unexpired pending
+// deductions from a freshly probed quota. Caller holds quotaMu.
+func (p *Pool) applyPendingDeductionsLocked(email string, val AccountQuota) AccountQuota {
+	if val.Free < 0 || len(p.pendingDeductions[email]) == 0 {
+		return val
+	}
+	now := time.Now()
+	kept := p.pendingDeductions[email][:0]
+	var pending int64
+	for _, d := range p.pendingDeductions[email] {
+		if now.Before(d.expires) {
+			kept = append(kept, d)
+			pending += d.bytes
+		}
+	}
+	if len(kept) == 0 {
+		delete(p.pendingDeductions, email)
+	} else {
+		p.pendingDeductions[email] = kept
+	}
+	if pending > 0 {
+		val.Free -= pending
+		if val.Free < 0 {
+			val.Free = 0
+		}
+		val.Usage += pending
+	}
+	return val
+}
+
 func quotaCacheTTL(q AccountQuota) time.Duration {
 	if q.Health != HealthOK || q.Free < 0 {
 		return quotaErrorTTL
@@ -92,16 +140,21 @@ func (p *Pool) quotaGeneration() uint64 {
 // storeQuotaGen caches a probed quota only if the quota generation is
 // unchanged since the probe started: an invalidate/adjust/clear racing
 // the probe must not be overwritten by its stale result.
-func (p *Pool) storeQuotaGen(email string, val AccountQuota, gen uint64) {
+func (p *Pool) storeQuotaGen(email string, val AccountQuota, gen uint64) AccountQuota {
 	p.quotaMu.Lock()
 	defer p.quotaMu.Unlock()
+	// Pending completed-upload deductions apply whether or not the
+	// probe result is cacheable: the caller must not act on
+	// pre-upload free space either.
+	val = p.applyPendingDeductionsLocked(email, val)
 	if gen != p.quotaGen {
-		return
+		return val
 	}
 	if p.quota == nil {
 		p.quota = map[string]quotaEntry{}
 	}
 	p.quota[email] = quotaEntry{val: val, expires: time.Now().Add(quotaCacheTTL(val))}
+	return val
 }
 
 // Per-account probe sequencing: quotaGen only changes on
@@ -137,7 +190,7 @@ func (p *Pool) beginQuotaProbe(email string) uint64 {
 // storeQuotaProbe is storeQuotaGen plus the probe-sequence check: a
 // probe superseded by a newer probe of the same account must not
 // overwrite the newer result.
-func (p *Pool) storeQuotaProbe(email string, val AccountQuota, gen, seq uint64) {
+func (p *Pool) storeQuotaProbe(email string, val AccountQuota, gen, seq uint64) AccountQuota {
 	// Hold quotaProbeMu across the store (lock order probeMu ->
 	// quotaMu): releasing it between the sequence check and the
 	// store would let a newer probe begin AND store in between,
@@ -145,9 +198,14 @@ func (p *Pool) storeQuotaProbe(email string, val AccountQuota, gen, seq uint64) 
 	quotaProbeMu.Lock()
 	defer quotaProbeMu.Unlock()
 	if seq != quotaProbeSeq[quotaProbeKey{p, email}] {
-		return // a newer probe started after this one; its result wins
+		// A newer probe started after this one; its result wins for
+		// the cache, but this caller still gets pending deductions
+		// applied to the value it acts on.
+		p.quotaMu.Lock()
+		defer p.quotaMu.Unlock()
+		return p.applyPendingDeductionsLocked(email, val)
 	}
-	p.storeQuotaGen(email, val, gen)
+	return p.storeQuotaGen(email, val, gen)
 }
 
 // quotaFor returns the cached quota when fresh, otherwise refreshes it.
@@ -162,8 +220,7 @@ func (p *Pool) quotaFor(ctx context.Context, stamp HealthStamp, svc *gdrive.Serv
 	}
 	seq := p.beginQuotaProbe(email)
 	val := p.CheckAccountQuota(ctx, stamp, svc)
-	p.storeQuotaProbe(email, val, gen, seq)
-	return val
+	return p.storeQuotaProbe(email, val, gen, seq)
 }
 
 // storageStatusCall is one in-flight StorageStatus probe round shared
@@ -220,7 +277,11 @@ var storageStatusRoundTimeout = 60 * time.Second
 // against the current pool. The loop only repeats when a pool
 // change actually landed during the wait.
 func (p *Pool) StorageStatus(ctx context.Context) []AccountQuota {
-	for {
+	// Bounded re-joins: a pool-change storm must not loop a caller
+	// (and amplify Google probes) forever. After the cap the
+	// latest round's results are returned even if the generation
+	// moved again — slightly stale beats never answering.
+	for attempt := 0; ; attempt++ {
 		p.statusMu.Lock()
 		if p.statusCall == nil {
 			call := &storageStatusCall{done: make(chan struct{}), gen: p.statusGen}
@@ -246,7 +307,7 @@ func (p *Pool) StorageStatus(ctx context.Context) []AccountQuota {
 			p.statusMu.Lock()
 			current := call.gen == p.statusGen
 			p.statusMu.Unlock()
-			if current {
+			if current || attempt >= 4 {
 				return call.results
 			}
 			// Pool changed mid-round: discard and re-join.
@@ -294,7 +355,7 @@ func (p *Pool) storageStatusProbe(ctx context.Context) []AccountQuota {
 			// not immediately re-probe what the panel just learned —
 			// unless an invalidate/adjust raced this probe, or a
 			// newer probe of this account superseded it.
-			p.storeQuotaProbe(email, q, gen, seq)
+			q = p.storeQuotaProbe(email, q, gen, seq)
 			q.Removable = removable[email]
 			results[i] = q
 		}(i, email)
@@ -409,15 +470,20 @@ func (p *Pool) ReleaseUpload(email string, bytes int64) {
 // result over the invalidation.
 func (p *Pool) InvalidateQuota(emails ...string) {
 	p.quotaMu.Lock()
-	defer p.quotaMu.Unlock()
 	p.quotaGen++
 	if len(emails) == 0 {
 		p.quota = make(map[string]quotaEntry)
-		return
+	} else {
+		for _, e := range emails {
+			delete(p.quota, e)
+		}
 	}
-	for _, e := range emails {
-		delete(p.quota, e)
-	}
+	p.quotaMu.Unlock()
+	// An in-flight StorageStatus round probed against the
+	// pre-invalidation quota/cap: detach it so waiters re-join a
+	// fresh round instead of returning stale effective limits
+	// (cap changes rely on this).
+	p.invalidateStorageStatus()
 }
 
 // AdjustQuotaAfterUpload accounts a successful upload against the cached
@@ -441,6 +507,11 @@ func (p *Pool) AdjustQuotaAfterUpload(email string, bytes int64) {
 // adjustQuotaAfterUploadLocked is AdjustQuotaAfterUpload under quotaMu.
 func (p *Pool) adjustQuotaAfterUploadLocked(email string, bytes int64) {
 	p.quotaGen++
+	if p.pendingDeductions == nil {
+		p.pendingDeductions = map[string][]pendingQuotaDeduction{}
+	}
+	p.pendingDeductions[email] = append(p.pendingDeductions[email],
+		pendingQuotaDeduction{bytes: bytes, expires: time.Now().Add(pendingQuotaDeductionTTL)})
 	hit, ok := p.quota[email]
 	if !ok || hit.val.Free < 0 || !time.Now().Before(hit.expires) || hit.val.Free < bytes {
 		delete(p.quota, email)

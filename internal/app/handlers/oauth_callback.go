@@ -31,6 +31,16 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 				"Sign in to the admin panel first, then connect the Drive account again.")
 			return
 		}
+		// This route bypasses MustChangePasswordGate (Google
+		// redirects here, no RequireAuth wrapper), so check
+		// explicitly: a default-password session must not connect
+		// a Drive account. Re-checked under the write lock before
+		// the grant is stored.
+		if mustChangeEffective(cfg) {
+			htmlError(w, http.StatusForbidden,
+				"The default password must be changed before connecting a Drive account. Change it in Settings, then connect again.")
+			return
+		}
 		if errParam := r.URL.Query().Get("error"); errParam != "" {
 			renderOauthPage(w, false, escapeHTML("Google authorization was not completed ("+errParam+")."))
 			return
@@ -136,6 +146,12 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// must be the very one that started the callback, still at
 		// the current session version and not denylisted.
 		unlockWrites := cfg.LockWrites()
+		if mustChangeEffective(cfg) {
+			unlockWrites()
+			htmlError(w, http.StatusForbidden,
+				"The default password must be changed before connecting a Drive account. Nothing was saved.")
+			return
+		}
 		currentToken, sessionOK := adminSessionToken(cfg, r)
 		if !sessionOK || currentToken != sessionToken {
 			unlockWrites()

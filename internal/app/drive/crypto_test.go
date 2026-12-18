@@ -124,7 +124,7 @@ func TestReadTokensSkipsUndecryptableRecord(t *testing.T) {
 	// A record whose ciphertext cannot be opened must not break the pool load.
 	stored := map[string]TokenRecord{
 		"good@example.com": {RefreshToken: "good-token"},
-		"bad@example.com":  {RefreshToken: encPrefix + "garbage"},
+		"bad@example.com":  {RefreshToken: crypto.EncPrefix + "garbage"},
 	}
 	data, _ := json.Marshal(stored)
 	if err := os.WriteFile(tokensPath, data, 0o600); err != nil {

@@ -35,7 +35,7 @@ func TestNormalizeAppDomain(t *testing.T) {
 // TestAPITrustOnlyWhenConfigured), and neither are sibling
 // subdomains or other loopback ports.
 func TestExactOriginCORS(t *testing.T) {
-	t.Setenv("APP_DOMAIN", "https://Example.com/")
+	t.Setenv("APP_DOMAIN", "https://Vault.test/")
 	t.Setenv("PORT", "3098")
 	cfg := testConfig(t)
 	handler := New(cfg).Wrap(okHandler())
@@ -51,12 +51,12 @@ func TestExactOriginCORS(t *testing.T) {
 	}
 
 	allowed := []struct{ origin, host string }{
-		{"https://example.com", "api.example.com"},
+		{"https://vault.test", "api.vault.test"},
 		{"http://localhost:3098", "localhost:3098"},
 		{"http://127.0.0.1:3098", "127.0.0.1:3098"},
 		{"http://[::1]:3098", "[::1]:3098"},
 		// Exact same origin on a subdomain panel host.
-		{"https://panel.example.com", "panel.example.com"},
+		{"https://panel.vault.test", "panel.vault.test"},
 	}
 	for _, c := range allowed {
 		// Same-origin subdomain case needs the proxy proto to be https.
@@ -73,14 +73,14 @@ func TestExactOriginCORS(t *testing.T) {
 	}
 
 	denied := []struct{ origin, host string }{
-		{"https://api.example.com", "example.com"},      // api not configured
-		{"https://api.example.com:8065", "example.com"}, // api:8065 not configured
-		{"https://evil.example.com", "api.example.com"}, // sibling subdomain
-		{"https://example.com.evil.com", "example.com"}, // lookalike
-		{"http://localhost:9999", "localhost:3098"},     // other local port
-		{"http://127.0.0.1:8080", "127.0.0.1:3098"},     // other local port
-		{"https://example.com:8443", "api.example.com"}, // non-enumerated port
-		{"http://example.com", "api.example.com"},       // plain http apex
+		{"https://api.vault.test", "vault.test"},      // api not configured
+		{"https://api.vault.test:8065", "vault.test"}, // api:8065 not configured
+		{"https://evil.vault.test", "api.vault.test"}, // sibling subdomain
+		{"https://vault.test.evil.com", "vault.test"}, // lookalike
+		{"http://localhost:9999", "localhost:3098"},   // other local port
+		{"http://127.0.0.1:8080", "127.0.0.1:3098"},   // other local port
+		{"https://vault.test:8443", "api.vault.test"}, // non-enumerated port
+		{"http://vault.test", "api.vault.test"},       // plain http apex
 	}
 	for _, c := range denied {
 		if got := serve(c.origin, c.host); got != "" {
@@ -134,7 +134,7 @@ func TestSecurityHeadersHSTSAndNoStore(t *testing.T) {
 	handler := New(cfg).Wrap(okHandler())
 
 	req := httptest.NewRequest("GET", "/api/files", nil)
-	req.Host = "example.com"
+	req.Host = "vault.test"
 	req.RemoteAddr = "127.0.0.1:1234"
 	req.Header.Set("X-Forwarded-Proto", "https")
 	rec := httptest.NewRecorder()
@@ -162,12 +162,15 @@ func TestSecurityHeadersHSTSAndNoStore(t *testing.T) {
 }
 
 func TestHostCheckIPv6Loopback(t *testing.T) {
+	// Explicitly configured: the unset placeholder vault.test is
+	// not trusted (see M.appDomain).
+	t.Setenv("APP_DOMAIN", "vault.test")
 	cfg := testConfig(t)
 	handler := New(cfg).Wrap(okHandler())
 	for host, want := range map[string]int{
 		"[::1]:3098":       http.StatusOK,
 		"localhost:3098":   http.StatusOK,
-		"example.com.":     http.StatusOK,
+		"vault.test.":      http.StatusOK,
 		"foreign.example":  http.StatusForbidden,
 		"203.0.113.9:3098": http.StatusForbidden,
 	} {

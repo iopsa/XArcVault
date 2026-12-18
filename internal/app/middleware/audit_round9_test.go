@@ -5,9 +5,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
-
-	"xarcvault/internal/app/crypto"
 )
 
 // frameAncestorsDirective extracts the frame-ancestors directive from
@@ -32,12 +29,12 @@ func frameAncestorsDirective(csp string) string {
 // response; attachment downloads, the panel, and failed inline
 // requests keep DENY / 'none'.
 func TestInlinePreviewFramingHeaders(t *testing.T) {
-	t.Setenv("APP_DOMAIN", "example.com")
+	t.Setenv("APP_DOMAIN", "vault.test")
 	t.Setenv("PORT", "3098")
 	// Split deployment: downloads from the api host, panel/auth on
 	// its own host. Both (and the apex) must be frame ancestors.
-	t.Setenv("BACKEND_URL", "https://api.example.com")
-	t.Setenv("AUTH_URL", "https://panel.example.com")
+	t.Setenv("BACKEND_URL", "https://api.vault.test")
+	t.Setenv("AUTH_URL", "https://panel.vault.test")
 	cfg := testConfig(t)
 
 	serve := func(method, target string, status int, disposition string) *httptest.ResponseRecorder {
@@ -50,7 +47,7 @@ func TestInlinePreviewFramingHeaders(t *testing.T) {
 			_, _ = w.Write([]byte("%PDF-fake"))
 		}))
 		req := httptest.NewRequest(method, target, nil)
-		req.Host = "api.example.com"
+		req.Host = "api.vault.test"
 		req.RemoteAddr = "127.0.0.1:1234"
 		req.Header.Set("X-Forwarded-Proto", "https")
 		rec := httptest.NewRecorder()
@@ -69,9 +66,9 @@ func TestInlinePreviewFramingHeaders(t *testing.T) {
 		ancestors := frameAncestorsDirective(rec.Header().Get("Content-Security-Policy"))
 		for _, want := range []string{
 			"'self'",
-			"https://example.com",       // apex panel
-			"https://api.example.com",   // backend origin
-			"https://panel.example.com", // split AUTH_URL panel origin
+			"https://vault.test",       // apex panel
+			"https://api.vault.test",   // backend origin
+			"https://panel.vault.test", // split AUTH_URL panel origin
 		} {
 			if !strings.Contains(ancestors, want) {
 				t.Errorf("inline %d: frame-ancestors = %q, want it to include %s", status, ancestors, want)
@@ -79,6 +76,13 @@ func TestInlinePreviewFramingHeaders(t *testing.T) {
 		}
 		if strings.Contains(ancestors, "'none'") || strings.Contains(ancestors, "*") {
 			t.Errorf("inline %d: frame-ancestors = %q, must not contain 'none' or a wildcard", status, ancestors)
+		}
+		// Round-2: the framing relaxation must preserve the
+		// download sandbox (opaque origin; allow-scripts only so
+		// the browser PDF viewer renders).
+		if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "; sandbox allow-scripts") ||
+			strings.Contains(csp, "allow-same-origin") {
+			t.Errorf("inline %d: CSP = %q, want sandbox allow-scripts without allow-same-origin", status, csp)
 		}
 	}
 
@@ -117,7 +121,7 @@ func TestInlinePreviewFramingHeaders(t *testing.T) {
 // fetch another file inline, and that rejection keeps DENY; the
 // same ticket on its own file gets the preview framing.
 func TestInlinePreviewTicketScopeStillEnforced(t *testing.T) {
-	t.Setenv("APP_DOMAIN", "example.com")
+	t.Setenv("APP_DOMAIN", "vault.test")
 	t.Setenv("PORT", "3098")
 	cfg := testConfig(t)
 
@@ -129,13 +133,10 @@ func TestInlinePreviewTicketScopeStillEnforced(t *testing.T) {
 	})
 	handler := New(cfg).Wrap(RequireDownloadAuth(cfg)(download))
 
-	ticket, err := crypto.SignDownloadTicket(cfg.SecretKey(), "file123", time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ticket := boundTicket(t, cfg, "file123")
 	serve := func(fileID, query string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("GET", "/api/download/"+fileID+"?inline=1"+query, nil)
-		req.Host = "example.com"
+		req.Host = "vault.test"
 		req.RemoteAddr = "127.0.0.1:1234"
 		req.SetPathValue("file_id", fileID)
 		rec := httptest.NewRecorder()

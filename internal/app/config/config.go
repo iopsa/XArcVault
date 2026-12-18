@@ -47,6 +47,60 @@ const MaxSessionVersion = 1<<31 - 1
 // silently drop the body cap.
 const MaxUploadBytesLimit = math.MaxInt64 - (1 << 20)
 
+// DefaultAdminPassword is the public bootstrap password applied
+// to a fresh install with no admin_password_hash. It is public
+// knowledge (README), so: a stored hash verifying against it
+// forces must-change at load, and setting the password TO it is
+// refused (ErrDefaultAdminPassword) on every config path.
+const DefaultAdminPassword = "ChangeMe"
+
+// ErrDefaultAdminPassword reports an attempt to set the admin
+// password to the public default (DefaultAdminPassword).
+var ErrDefaultAdminPassword = errors.New("the admin password must not be the public default \"ChangeMe\"; choose a different password")
+
+// IsDefaultAdminPasswordHash reports whether hash is a usable
+// bcrypt hash of the public default password. A malformed or
+// out-of-cost-range hash never matches (login with it can never
+// succeed either), and is not fed to bcrypt unbounded. Results
+// are cached (bounded) by exact hash: load, trial-load, reload
+// and apply paths re-check the same hash, and each uncached
+// check is a full bcrypt compare.
+func IsDefaultAdminPasswordHash(hash string) bool {
+	cost, ok := crypto.BcryptCost(hash)
+	if !ok || cost < 4 || cost > 16 {
+		return false
+	}
+	defaultHashCacheMu.Lock()
+	if result, hit := defaultHashCache[hash]; hit {
+		defaultHashCacheMu.Unlock()
+		return result
+	}
+	defaultHashCacheMu.Unlock()
+	result := crypto.CompareHashPassword(hash, DefaultAdminPassword)
+	defaultHashCacheMu.Lock()
+	if len(defaultHashCache) >= 64 {
+		defaultHashCache = map[string]bool{}
+	}
+	defaultHashCache[hash] = result
+	defaultHashCacheMu.Unlock()
+	return result
+}
+
+var (
+	defaultHashCacheMu sync.Mutex
+	defaultHashCache   = map[string]bool{}
+)
+
+// AAD bindings for the config secrets sealed at rest. Other
+// readers of the raw config file (backup export/import validation)
+// must open these fields with crypto.DecryptSecretBound and the
+// matching binding; the plain unbound DecryptSecret rejects
+// bound values by design.
+const (
+	ConfigClientSecretBinding = "config:client_secret"
+	ConfigTOTPSecretBinding   = "config:totp_secret"
+)
+
 // clampMaxUploadBytes bounds a configured upload limit to
 // MaxUploadBytesLimit (see above).
 func clampMaxUploadBytes(n int64) int64 {
@@ -129,35 +183,50 @@ type Config struct {
 	// the TOTP replay-counter persist — until a restart.
 	fileCanonical string
 
-	secretKey              string
-	tokenKey               string
-	rootFolderID           string
-	clientID               string
-	clientSecret           string
-	redirectURI            string
-	adminPasswordHash      string
-	mustChangePassword     bool
-	adminUsername          string
-	sessionVersion         int64
-	totpSecret             string
-	totpLastCounter        int64
-	primaryDownloadAccount string
-	accountStorageCapBytes int64
-	capConfigured          bool
-	maxUploadBytes         int64
-	uploadTmpDir           string
-	credentialsDir         string
-	staticDir              string
-	baseDir                string
-	path                   string
-	backendURL             string
-	authURL                string
-	port                   string
-	bindAddr               string
-	appDomain              string
-	// appDomainSet: APP_DOMAIN was explicitly set (vs the
-	// example.com default); redirect-host enforcement applies
-	// only then, so installs that never set it keep working.
+	secretKey          string
+	tokenKey           string
+	rootFolderID       string
+	clientID           string
+	clientSecret       string
+	redirectURI        string
+	adminPasswordHash  string
+	mustChangePassword bool
+	// mustChangePasswordOverride is the in-memory forced-change
+	// gate: set when the stored hash is detected to verify against
+	// the public default password (at load, at login via
+	// ForceMustChangePasswordInMemory, or when persisting the flag
+	// failed), even if the persisted must_change_password flag is
+	// absent/false or could not be written. MustChangePassword
+	// reports persisted||override. It is cleared only when the
+	// password actually changes to a non-default hash (settings
+	// apply / SetAdminPassword / reload of a config whose hash is
+	// not the default); a successful persist while it is set also
+	// writes must_change_password=true, so the gate survives
+	// restart even if the original flag write failed.
+	mustChangePasswordOverride bool
+	adminUsername              string
+	sessionVersion             int64
+	totpSecret                 string
+	totpLastCounter            int64
+	primaryDownloadAccount     string
+	accountStorageCapBytes     int64
+	capConfigured              bool
+	maxUploadBytes             int64
+	uploadTmpDir               string
+	credentialsDir             string
+	staticDir                  string
+	baseDir                    string
+	path                       string
+	backendURL                 string
+	authURL                    string
+	port                       string
+	bindAddr                   string
+	appDomain                  string
+	// appDomainSet: APP_DOMAIN was explicitly set to a real
+	// (non-example.com) domain; redirect-host enforcement and
+	// other domain trust apply only then, so installs that never
+	// set it — or left the example.com placeholder — keep working
+	// without trusting a domain they do not own.
 	appDomainSet    bool
 	apiHost         string
 	adminDomainOnly bool
@@ -498,6 +567,13 @@ func canonicalHTTPURL(raw string, origin bool) (string, error) {
 	return out, nil
 }
 
+// isExampleAppDomain reports whether a canonical APP_DOMAIN is
+// the reserved example.com placeholder or a subdomain of it.
+func isExampleAppDomain(domain string) bool {
+	domain = strings.TrimSuffix(strings.ToLower(domain), ".")
+	return domain == "example.com" || strings.HasSuffix(domain, ".example.com")
+}
+
 // canonicalAppDomain validates and canonicalizes APP_DOMAIN (pasted
 // scheme/port/path stripped, lowercased). Empty means the default.
 func canonicalAppDomain(raw string) (string, error) {
@@ -623,7 +699,15 @@ func loadCommon(cfgPath string, strictTrial, recovery bool) (*Config, error) {
 		port, bindAddr, appDomain = "3098", "127.0.0.1", "example.com"
 	}
 	cfg.port, cfg.bindAddr, cfg.appDomain = port, bindAddr, appDomain
-	cfg.appDomainSet = TrimIdentifier(os.Getenv("APP_DOMAIN")) != "" && netErr == nil
+	// example.com (and its subdomains) is the reserved placeholder
+	// default, never a real deployment domain: even when APP_DOMAIN
+	// is explicitly set to it, it must not be trusted for
+	// redirect-host enforcement, admin-domain-only or origin/host
+	// checks — trusting it would bless hosts under a domain nobody
+	// here owns. AppDomain still reports it (display/API-host
+	// default); trust decisions use AppDomainSet/TrustedAppDomain.
+	cfg.appDomainSet = TrimIdentifier(os.Getenv("APP_DOMAIN")) != "" && netErr == nil &&
+		!isExampleAppDomain(appDomain)
 	if !strictTrial {
 		if err := validateEnv(); err != nil {
 			return nil, err
@@ -672,7 +756,14 @@ func loadCommon(cfgPath string, strictTrial, recovery bool) (*Config, error) {
 	// cleanup. Strict trial loads (backup validation on a temp
 	// file) never recover — they must not touch live state.
 	if !strictTrial {
-		if err := RecoverPendingImport(cfg.path); err != nil {
+		// Recovery mutates the credentials directory (token store,
+		// service accounts), so it runs under the credentials lock
+		// — acquired here, before the server's own credentials
+		// lock, and released after recovery; a second process
+		// sharing the credentials directory (different config)
+		// holding that lock makes recovery refuse instead of
+		// clobbering its live token/SA state.
+		if err := recoverPendingImportUnderCredentialsLock(cfg.path, cfg.credentialsDir); err != nil {
 			return nil, err
 		}
 	}
@@ -1322,11 +1413,12 @@ func (c *Config) loadConfigFile() error {
 	// the credential.
 	for _, field := range []struct {
 		name          string
+		binding       string
 		dst           *string
 		undecryptable *bool
 	}{
-		{"client_secret", &c.clientSecret, &c.clientSecretUndecryptable},
-		{"totp_secret", &c.totpSecret, &c.totpSecretUndecryptable},
+		{"client_secret", ConfigClientSecretBinding, &c.clientSecret, &c.clientSecretUndecryptable},
+		{"totp_secret", ConfigTOTPSecretBinding, &c.totpSecret, &c.totpSecretUndecryptable},
 	} {
 		*field.undecryptable = false
 		if !crypto.IsEncryptedSecret(*field.dst) {
@@ -1335,7 +1427,12 @@ func (c *Config) loadConfigFile() error {
 		aead, aerr := crypto.NewSecretAEAD(c.secretKeyForEncryption())
 		if aerr == nil {
 			var dec string
-			dec, aerr = crypto.DecryptSecret(aead, *field.dst)
+			// Bound open with legacy fallback: a ciphertext
+			// transplanted from the other field fails both
+			// attempts, while v1/v2-unbound values from older
+			// installs still open and are re-sealed bound by
+			// ensureSecrets/persist.
+			dec, aerr = crypto.DecryptSecretBound(aead, *field.dst, field.binding)
 			if aerr == nil {
 				*field.dst = dec
 				continue
@@ -1420,6 +1517,23 @@ func (c *Config) loadConfigFile() error {
 		c.mustChangePassword = v
 	default:
 		return fmt.Errorf("must_change_password must be a boolean")
+	}
+	// Startup detection (pre-upgrade installs): a stored hash that
+	// verifies against the public default password forces the
+	// must-change gate immediately — including for sessions issued
+	// before the upgrade — whether or not the persisted flag was
+	// ever written. The override gates in memory unconditionally;
+	// ensureSecrets persists the flag best-effort on Load, and any
+	// later successful persist writes it too. Detection runs on
+	// every load path (Load, LoadRecovery, ReloadFromDisk after a
+	// backup import, LoadStrict trial) so no path can install a
+	// default-password config ungated.
+	c.mustChangePasswordOverride = false
+	if IsDefaultAdminPasswordHash(c.adminPasswordHash) {
+		// Override only: mustChangePassword stays as the file
+		// had it until a persist actually writes the flag.
+		c.mustChangePasswordOverride = true
+		c.warnf("SECURITY: the admin password is still the PUBLIC default \"ChangeMe\"; API access is gated until it is changed in Settings or with set-password")
 	}
 	c.envAdminDomainOnly = false
 	c.envAdminDomainOnlyValue = false
@@ -1787,7 +1901,9 @@ func syncDir(dir string) error {
 // against secret_key before anything is minted. A missing/empty store
 // yields no fields; a corrupt store is an error (minting a fresh key
 // over a store we cannot even read could brick every account).
-func (c *Config) legacyTokenStoreSealedFields() ([]string, int, error) {
+type sealedField struct{ binding, value string }
+
+func (c *Config) legacyTokenStoreSealedFields() ([]sealedField, int, error) {
 	path := filepath.Join(c.credentialsDir, "oauth_tokens.json")
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -1800,13 +1916,16 @@ func (c *Config) legacyTokenStoreSealedFields() ([]string, int, error) {
 	if err := json.Unmarshal(data, &records); err != nil {
 		return nil, 0, fmt.Errorf("the token store %s is corrupt (%v); fix or remove it before starting, refusing to mint a token key over it", path, err)
 	}
-	var sealed []string
-	for _, rec := range records {
+	var sealed []sealedField
+	for email, rec := range records {
 		for _, key := range []string{"token", "refresh_token", "client_secret"} {
 			var v string
 			if raw, ok := rec[key]; ok && json.Unmarshal(raw, &v) == nil &&
 				crypto.IsEncryptedSecret(v) {
-				sealed = append(sealed, v)
+				sealed = append(sealed, sealedField{
+					binding: "drive:" + strings.ToLower(strings.TrimSpace(email)) + ":" + key,
+					value:   v,
+				})
 			}
 		}
 	}
@@ -1840,8 +1959,8 @@ func (c *Config) ensureSecrets() error {
 			if c.secretKey != "" {
 				if aead, aerr := crypto.NewSecretAEAD(c.secretKey); aerr == nil {
 					decryptable = true
-					for _, v := range sealed {
-						if _, derr := crypto.DecryptSecret(aead, v); derr != nil {
+					for _, f := range sealed {
+						if _, derr := crypto.DecryptSecretBound(aead, f.value, f.binding); derr != nil {
 							decryptable = false
 							break
 						}
@@ -1891,64 +2010,91 @@ func (c *Config) ensureSecrets() error {
 		return err
 	}
 
-	changed := false
+	// essentialChanged: minted keys / a freshly applied default
+	// password — Load must fail if these cannot be persisted, or
+	// the next restart would mint different keys / lose the
+	// password. bestEffortChanged: persisting the detected
+	// must-change flag and proactively re-sealing legacy
+	// (plaintext / v1 / v2-unbound) config secrets in bound v2
+	// form — the in-memory state is already correct and gated, so
+	// a write failure (read-only config dir) warns and continues
+	// instead of refusing to start; the next successful persist
+	// or restart retries it.
+	essentialChanged, bestEffortChanged := false, false
 	if c.adminPasswordHash == "" {
 		// Fresh install: default admin password so the panel is
 		// reachable immediately; the operator must change it.
-		hash, herr := crypto.HashPassword("ChangeMe")
+		hash, herr := crypto.HashPassword(DefaultAdminPassword)
 		if herr != nil {
 			return herr
 		}
 		c.adminPasswordHash = hash
-		c.mustChangePassword = true
+		c.mustChangePasswordOverride = true
 		if rawKeyErr == nil {
 			raw["admin_password_hash"] = hash
 			raw["must_change_password"] = true
-			changed = true
+			essentialChanged = true
 		}
 		c.warnf("SECURITY: no admin password was set, so the PUBLIC default password \"ChangeMe\" was applied — anyone who can reach this panel can sign in as admin with it until you change it in Settings or with set-password; do not expose the panel before changing it")
+	} else if c.mustChangePasswordOverride {
+		// Detected default password (loadConfigFile): persist the
+		// flag best-effort so other tools/restarts see it even
+		// before any other write. The in-memory override gates
+		// regardless of whether this write lands.
+		if raw["must_change_password"] != true {
+			raw["must_change_password"] = true
+			bestEffortChanged = true
+		}
 	}
 	if mintedSecret {
 		raw["secret_key"] = c.secretKey
-		changed = true
+		essentialChanged = true
 	}
 	if (mintedToken || migratedToken) && !c.envTokenKey {
 		raw["token_encryption_key"] = c.tokenKey
 		c.fileTokenKey = c.tokenKey
-		changed = true
+		essentialChanged = true
 	}
-	// Migrate legacy plaintext secrets to encrypted at rest. The
-	// in-memory values are plaintext (loadConfigFile decrypted any
-	// enc:v1: form), so re-seal whenever the stored form is plaintext —
-	// or whenever a key was just minted, because a value sealed under
-	// the old fallback key (secret_key, when no token key existed)
-	// would be undecryptable under the new token key.
+	// Proactively migrate config secrets to bound v2 at load: the
+	// in-memory values are plaintext (loadConfigFile opened any
+	// legacy form), so re-seal whenever the stored form is not
+	// already bound v2 for its field (plaintext, enc:v1:, or
+	// v2-unbound) — or whenever a key was just minted, because a
+	// value sealed under the old fallback key (secret_key, when no
+	// token key existed) would be undecryptable under the new
+	// token key. Already-bound values are left untouched so a
+	// normal startup does not rewrite the config.
 	for _, field := range []struct {
-		key   string
-		plain string
+		key     string
+		binding string
+		plain   string
 	}{
-		{"client_secret", c.clientSecret},
-		{"totp_secret", c.totpSecret},
+		{"client_secret", ConfigClientSecretBinding, c.clientSecret},
+		{"totp_secret", ConfigTOTPSecretBinding, c.totpSecret},
 	} {
 		if field.plain == "" {
 			continue
 		}
 		stored, _ := raw[field.key].(string)
-		if crypto.IsEncryptedSecret(stored) && !mintedToken && !mintedSecret {
-			continue
-		}
 		aead, aerr := crypto.NewSecretAEAD(c.secretKeyForEncryption())
 		if aerr != nil {
 			return aerr
 		}
-		enc, eerr := crypto.EncryptSecret(aead, field.plain)
+		if !mintedToken && !mintedSecret && !crypto.SecretNeedsReseal(aead, stored, field.binding) {
+			continue
+		}
+		enc, eerr := crypto.EncryptSecretBound(aead, field.plain, field.binding)
 		if eerr != nil {
 			return eerr
 		}
 		raw[field.key] = enc
-		changed = true
+		if mintedToken || mintedSecret {
+			essentialChanged = true
+		} else {
+			bestEffortChanged = true
+		}
 	}
-	if !changed {
+	if !essentialChanged && !bestEffortChanged {
 		// Tighten permissions on an existing config that may predate
 		// 0600 handling; it holds the keys to every stored secret.
 		if info, serr := os.Stat(c.path); serr == nil && info.Mode().Perm()&0o077 != 0 {
@@ -1958,6 +2104,10 @@ func (c *Config) ensureSecrets() error {
 	}
 
 	if rawKeyErr != nil {
+		if !essentialChanged {
+			c.warnf("could not persist must_change_password / re-sealed config secrets (%v); the must-change gate still applies in memory and migration retries on the next write or restart", rawKeyErr)
+			return nil
+		}
 		// Writing would collapse/rename the offending keys.
 		return rawKeyErr
 	}
@@ -1967,11 +2117,29 @@ func (c *Config) ensureSecrets() error {
 	}
 	out = append(out, '\n')
 	if err := writeFileAtomicSync(c.path, out); err != nil {
+		if !essentialChanged {
+			// Best-effort only: if the rename actually landed
+			// (directory fsync failed after it), adopt the new
+			// fingerprint so the next persist does not refuse
+			// our own write as an external change.
+			if back, rerr := os.ReadFile(c.path); rerr == nil && configFileHash(back) == configFileHash(out) {
+				c.fileHash, c.fileExists = configFileHash(out), true
+				if parsed, perr := decodeRawObject(out); perr == nil {
+					c.fileCanonical = canonicalJSONValue(parsed)
+				}
+			}
+			c.warnf("could not persist must_change_password / re-sealed config secrets (%v); the must-change gate still applies in memory and migration retries on the next write or restart", err)
+			return nil
+		}
 		return err
 	}
 	c.fileHash, c.fileExists = configFileHash(out), true
 	if parsed, perr := decodeRawObject(out); perr == nil {
 		c.fileCanonical = canonicalJSONValue(parsed)
+	}
+	if c.mustChangePasswordOverride {
+		// The flag write above landed; it is durable now.
+		c.mustChangePassword = true
 	}
 	if mintedSecret || mintedToken {
 		fmt.Println("A new SECRET_KEY was generated automatically for JWT security.")
@@ -2056,25 +2224,51 @@ func (c *Config) AdminPasswordHash() string {
 }
 
 // MustChangePassword reports whether the public default password is
-// still in use and API access is gated until it is changed.
+// still in use and API access is gated until it is changed: the
+// persisted flag OR the in-memory override (detected at load, or
+// forced via ForceMustChangePasswordInMemory / a failed flag
+// persist). The gate clears only when the password actually
+// changes to a non-default hash.
 func (c *Config) MustChangePassword() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.mustChangePassword
+	return c.mustChangePassword || c.mustChangePasswordOverride
+}
+
+// ForceMustChangePasswordInMemory sets the in-memory must-change
+// override without attempting to persist it: the gate applies
+// immediately (including to sessions issued before detection),
+// and the next successful config persist also writes
+// must_change_password=true. Callers that detect the default
+// password at login should call this when MarkMustChangePassword
+// fails (or instead of it when a write must not be attempted);
+// it never fails and never clears an existing gate.
+func (c *Config) ForceMustChangePasswordInMemory() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.mustChangePasswordOverride = true
 }
 
 // MarkMustChangePassword persists the forced-change flag (legacy
-// installs still on the public default password, detected at login).
+// installs still on the public default password, detected at
+// login). The in-memory override is set first and kept even if
+// persisting fails, so a failed flag write never leaves the
+// default password ungated; the returned error then only means
+// the flag is not yet durable (the next successful persist
+// writes it, and load-time detection re-derives it on restart).
 func (c *Config) MarkMustChangePassword() error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.mustChangePasswordOverride = true
 	if c.mustChangePassword {
 		return nil
 	}
 	c.mustChangePassword = true
 	if err := c.persistLocked(); err != nil {
+		// Not durable yet; keep the override gate (above) and
+		// let a later persist/restart make it durable.
 		c.mustChangePassword = false
 		return err
 	}
@@ -2112,9 +2306,23 @@ func (c *Config) BindAddr() string       { return c.bindAddr }
 func (c *Config) AppDomain() string      { return c.appDomain }
 
 // AppDomainSet reports whether APP_DOMAIN was explicitly set in
-// the environment (vs the example.com default).
+// the environment to a real domain (vs unset, or the reserved
+// example.com placeholder, which is never trusted).
 func (c *Config) AppDomainSet() bool { return c.appDomainSet }
-func (c *Config) APIHost() string    { return c.apiHost }
+
+// TrustedAppDomain returns the APP_DOMAIN value trust decisions
+// (host/origin checks, admin-domain-only, redirect enforcement)
+// may rely on: the configured domain when AppDomainSet, else ""
+// (unset or the example.com placeholder). Callers must use this —
+// not AppDomain — for trust, or the placeholder default would be
+// treated as a domain this install owns.
+func (c *Config) TrustedAppDomain() string {
+	if !c.appDomainSet {
+		return ""
+	}
+	return c.appDomain
+}
+func (c *Config) APIHost() string { return c.apiHost }
 
 // AdminDomainOnly reports whether the admin panel may only be opened from a
 // host under APP_DOMAIN (localhost/IP are blocked).
@@ -2234,7 +2442,7 @@ func (c *Config) AuthSnapshot() AuthSnapshot {
 		SecretKey:          c.secretKey,
 		SessionVersion:     c.sessionVersion,
 		AdminDomainOnly:    c.adminDomainOnly,
-		MustChangePassword: c.mustChangePassword,
+		MustChangePassword: c.mustChangePassword || c.mustChangePasswordOverride,
 	}
 }
 
@@ -2391,11 +2599,27 @@ func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool, e
 		// against the new one.
 		return c.sessionVersion, ErrTOTPReplay
 	}
+	// Refuse setting the password to the public default. Only a
+	// CHANGED hash is judged: a settings save that keeps the
+	// current hash (password field left blank) is not setting it,
+	// and must not brick unrelated saves while the must-change
+	// gate is up — the gate itself stays until a real change.
+	if next.AdminPasswordHash != cur.AdminPasswordHash &&
+		IsDefaultAdminPasswordHash(next.AdminPasswordHash) {
+		return c.sessionVersion, ErrDefaultAdminPassword
+	}
 	prevSV, prevSecret, prevCounter := c.sessionVersion, c.secretKey, c.totpLastCounter
-	prevMustChange := c.mustChangePassword
+	prevMustChange, prevMustChangeOverride := c.mustChangePassword, c.mustChangePasswordOverride
 	c.setSettingsLocked(next)
-	if next.AdminPasswordHash != "" && next.AdminPasswordHash != cur.AdminPasswordHash {
-		c.mustChangePassword = false
+	switch {
+	case next.AdminPasswordHash != "" && next.AdminPasswordHash != cur.AdminPasswordHash:
+		// Password actually changed to a non-default hash
+		// (checked above): the gate clears.
+		c.mustChangePassword, c.mustChangePasswordOverride = false, false
+	case next.AdminPasswordHash == "" && cur.AdminPasswordHash != "":
+		// Hash cleared: the next startup would apply the public
+		// default, so gate now instead of leaving a window.
+		c.mustChangePassword, c.mustChangePasswordOverride = true, true
 	}
 	if consumeTOTP {
 		c.totpLastCounter = totpCounter
@@ -2404,7 +2628,7 @@ func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool, e
 		if err := c.bumpSVLocked(); err != nil {
 			c.setSettingsLocked(cur)
 			c.sessionVersion, c.secretKey, c.totpLastCounter = prevSV, prevSecret, prevCounter
-			c.mustChangePassword = prevMustChange
+			c.mustChangePassword, c.mustChangePasswordOverride = prevMustChange, prevMustChangeOverride
 			return prevSV, err
 		}
 	}
@@ -2413,7 +2637,7 @@ func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool, e
 		// setSettingsLocked re-applies env overrides; cur already held
 		// the effective values, so this restores them exactly.
 		c.sessionVersion, c.secretKey, c.totpLastCounter = prevSV, prevSecret, prevCounter
-		c.mustChangePassword = prevMustChange
+		c.mustChangePassword, c.mustChangePasswordOverride = prevMustChange, prevMustChangeOverride
 		return prevSV, err
 	}
 	return c.sessionVersion, nil
@@ -2500,7 +2724,7 @@ func (c *Config) persistLockedMode(requireBak bool) error {
 	}
 	// data == nil: fresh file; secret_key/token key are written below.
 
-	encSecret, err := c.encryptedSecretLocked(c.clientSecret)
+	encSecret, err := c.encryptedSecretLocked(c.clientSecret, ConfigClientSecretBinding)
 	if err != nil {
 		return fmt.Errorf("encrypting client_secret: %w", err)
 	}
@@ -2517,7 +2741,9 @@ func (c *Config) persistLockedMode(requireBak bool) error {
 	}
 	raw["admin_username"] = c.adminUsername
 	raw["admin_password_hash"] = c.adminPasswordHash
-	if c.mustChangePassword {
+	if c.mustChangePassword || c.mustChangePasswordOverride {
+		// An in-memory-only gate becomes durable on the first
+		// successful persist, whatever triggered it.
 		raw["must_change_password"] = true
 	} else {
 		delete(raw, "must_change_password")
@@ -2540,7 +2766,7 @@ func (c *Config) persistLockedMode(requireBak bool) error {
 		raw["auth_url"] = c.authURL
 	}
 	raw["session_version"] = c.sessionVersion
-	encTOTP, err := c.encryptedSecretLocked(c.totpSecret)
+	encTOTP, err := c.encryptedSecretLocked(c.totpSecret, ConfigTOTPSecretBinding)
 	if err != nil {
 		return fmt.Errorf("encrypting totp_secret: %w", err)
 	}
@@ -2576,6 +2802,9 @@ func (c *Config) persistLockedMode(requireBak bool) error {
 	}
 	c.fileHash, c.fileExists = configFileHash(out), true
 	c.fileCanonical = canonicalJSONValue(raw)
+	if c.mustChangePasswordOverride {
+		c.mustChangePassword = true
+	}
 	// .bak retention: the copy holds every secret the config
 	// holds, so it must not linger indefinitely. Once the new
 	// file is written and read back byte-identical, remove the
@@ -2595,12 +2824,17 @@ func (c *Config) persistLockedMode(requireBak bool) error {
 	return nil
 }
 
-// encryptedSecretLocked seals a secret for storage. The in-memory value
-// is always plaintext, so it is always encrypted — even when the
-// plaintext itself happens to start with the enc:v1: prefix, which must
-// not be mistaken for already-sealed ciphertext. Must be called with
+// encryptedSecretLocked seals a secret for storage, bound to its
+// config field (ConfigClientSecretBinding /
+// ConfigTOTPSecretBinding) so the ciphertext cannot be
+// transplanted into the other field. The in-memory value is
+// always plaintext, so it is always encrypted — even when the
+// plaintext itself happens to start with the enc:v1: prefix,
+// which must not be mistaken for already-sealed ciphertext.
+// Every persist therefore also migrates a legacy plaintext /
+// v1 / v2-unbound stored value to bound v2. Must be called with
 // c.mu held.
-func (c *Config) encryptedSecretLocked(plain string) (string, error) {
+func (c *Config) encryptedSecretLocked(plain, binding string) (string, error) {
 	if plain == "" {
 		return "", nil
 	}
@@ -2608,7 +2842,7 @@ func (c *Config) encryptedSecretLocked(plain string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return crypto.EncryptSecret(aead, plain)
+	return crypto.EncryptSecretBound(aead, plain, binding)
 }
 
 // ApplyOAuthCredentials updates only the Google OAuth client settings and
@@ -2753,6 +2987,17 @@ func (c *Config) RevokeJTI(jti string, exp int64) error {
 // tokens; normal startup migration handles that with its
 // decrypt-check. Returns the new session version.
 func (c *Config) SetAdminPassword(hash string, clearTOTP, clearClientSecret bool) (int64, error) {
+	// Refuse the public default on this path too (the
+	// set-password CLI hashes then calls here): checked before
+	// taking the locks so the bcrypt compare does not block
+	// readers. An empty hash is refused as well — it would make
+	// the next startup apply the default.
+	if hash == "" {
+		return 0, errors.New("admin password hash must not be empty")
+	}
+	if IsDefaultAdminPasswordHash(hash) {
+		return 0, ErrDefaultAdminPassword
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	c.mu.Lock()
@@ -2769,8 +3014,8 @@ func (c *Config) SetAdminPassword(hash string, clearTOTP, clearClientSecret bool
 		c.secretKey = fmt.Sprintf("%x", b)
 	}
 	c.adminPasswordHash = hash
-	prevMustChange := c.mustChangePassword
-	c.mustChangePassword = false
+	prevMustChange, prevMustChangeOverride := c.mustChangePassword, c.mustChangePasswordOverride
+	c.mustChangePassword, c.mustChangePasswordOverride = false, false
 	if clearTOTP {
 		c.totpSecret, c.totpLastCounter, c.totpSecretUndecryptable = "", 0, false
 	}
@@ -2779,7 +3024,7 @@ func (c *Config) SetAdminPassword(hash string, clearTOTP, clearClientSecret bool
 	}
 	if err := c.bumpSVLocked(); err != nil {
 		c.adminPasswordHash, c.sessionVersion, c.secretKey = prevHash, prevSV, prevSecret
-		c.mustChangePassword = prevMustChange
+		c.mustChangePassword, c.mustChangePasswordOverride = prevMustChange, prevMustChangeOverride
 		c.totpSecret, c.totpLastCounter, c.totpSecretUndecryptable = prevTOTP, prevCounter, prevUndecryptable
 		c.clientSecret, c.clientSecretUndecryptable = prevClient, prevClientUndecryptable
 		return 0, err
@@ -2791,7 +3036,7 @@ func (c *Config) SetAdminPassword(hash string, clearTOTP, clearClientSecret bool
 	}
 	if err := persist(); err != nil {
 		c.adminPasswordHash, c.sessionVersion, c.secretKey = prevHash, prevSV, prevSecret
-		c.mustChangePassword = prevMustChange
+		c.mustChangePassword, c.mustChangePasswordOverride = prevMustChange, prevMustChangeOverride
 		c.totpSecret, c.totpLastCounter, c.totpSecretUndecryptable = prevTOTP, prevCounter, prevUndecryptable
 		c.clientSecret, c.clientSecretUndecryptable = prevClient, prevClientUndecryptable
 		return 0, err
@@ -3035,6 +3280,7 @@ func (c *Config) ReloadFromDiskLocked() error {
 	c.redirectURI = fresh.redirectURI
 	c.adminPasswordHash = fresh.adminPasswordHash
 	c.mustChangePassword = fresh.mustChangePassword
+	c.mustChangePasswordOverride = fresh.mustChangePasswordOverride
 	c.adminUsername = fresh.adminUsername
 	c.sessionVersion = fresh.sessionVersion
 	c.totpSecret = fresh.totpSecret

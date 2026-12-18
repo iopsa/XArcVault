@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"time"
@@ -65,6 +66,10 @@ func DownloadTicket(cfg *config.Config) http.Handler {
 // file binding, session version and (when known) the issuing
 // session's jti.
 func signDownloadTicket(secret, fileID string, sessionVersion int64, sessionJTI string, ttl time.Duration) (string, error) {
+	if sessionJTI == "" {
+		// An unbound ticket survives logout; never mint one.
+		return "", errors.New("download ticket requires a session jti")
+	}
 	now := time.Now()
 	header, err := json.Marshal(map[string]string{"alg": "HS256", "typ": "JWT"})
 	if err != nil {
@@ -78,9 +83,7 @@ func signDownloadTicket(secret, fileID string, sessionVersion int64, sessionJTI 
 		"iat":    now.Unix(),
 		"exp":    now.Add(ttl).Unix(),
 	}
-	if sessionJTI != "" {
-		claims["jti"] = sessionJTI
-	}
+	claims["jti"] = sessionJTI
 	payload, err := json.Marshal(claims)
 	if err != nil {
 		return "", err

@@ -182,6 +182,11 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// shortcut loops.
 		downloadID := fileID
 		file := found.File
+		// One deadline for the whole shortcut resolution (all hops
+		// + fresh ancestry checks), separate from the streaming
+		// ctx so a slow chain cannot stack per-call timeouts.
+		resolveCtx, resolveCancel := context.WithTimeout(ctx, 30*time.Second)
+		defer resolveCancel()
 		for hops := 0; file.MimeType == shortcutMimeType; hops++ {
 			if hops >= 5 {
 				writeErr(w, http.StatusBadGateway, "Failed to download the file.")
@@ -193,7 +198,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 			if targetID == "" {
 				// FindFile does not fetch shortcutDetails; ask for it.
-				metaCtx, metaCancel := context.WithTimeout(ctx, driveCallTimeout)
+				metaCtx, metaCancel := context.WithTimeout(resolveCtx, driveCallTimeout)
 				meta, err := found.Service.Files.Get(downloadID).
 					Fields("shortcutDetails(targetId,targetMimeType)").
 					Context(metaCtx).Do()
@@ -216,7 +221,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 				writeErr(w, http.StatusForbidden, "The archive root folder cannot be downloaded.")
 				return
 			}
-			metaCtx, metaCancel := context.WithTimeout(ctx, driveCallTimeout)
+			metaCtx, metaCancel := context.WithTimeout(resolveCtx, driveCallTimeout)
 			target, err := found.Service.Files.Get(targetID).
 				Fields("name, mimeType, size, parents, trashed, shortcutDetails(targetId,targetMimeType)").
 				Context(metaCtx).Do()
@@ -240,7 +245,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 				writeErr(w, http.StatusBadRequest, "Folders cannot be downloaded.")
 				return
 			}
-			targetVerdict := pool.CheckWithinArchiveRootFresh(ctx, found.Service, targetID, found.Stamp)
+			targetVerdict := pool.CheckWithinArchiveRootFresh(resolveCtx, found.Service, targetID, found.Stamp)
 			if targetVerdict.Trashed {
 				writeErr(w, http.StatusGone, "File is in the trash.")
 				return

@@ -234,10 +234,22 @@ func Run() {
 	// transfers instead of draining them.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// A second signal during the drain force-exits: NotifyContext
+	// keeps capturing signals until stop() runs, so without this a
+	// impatient operator's second Ctrl+C / SIGTERM is swallowed for
+	// the whole grace window.
+	go func() {
+		<-ctx.Done()
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		<-sigCh
+		log.Printf("Second shutdown signal received, exiting immediately.")
+		os.Exit(1)
+	}()
 
 	listener, err := net.Listen("tcp", server.Addr)
 	if err != nil {
-		log.Fatalf("Server stopped: %v", err)
+		log.Fatalf("Failed to listen on %s: %v", server.Addr, err)
 	}
 	log.Printf("XArcVault (Go) %s running on %s (admin-only)", Version, net.JoinHostPort(cfg.BindAddr(), cfg.Port()))
 	if err := serveGracefully(server, listener, ctx, 30*time.Second); err != nil {
@@ -267,8 +279,12 @@ func serveGracefully(server *http.Server, listener net.Listener, ctx context.Con
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), grace)
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
-		log.Printf("Graceful shutdown timed out: %v", err)
+		// Drain did not finish: force-close and report failure so
+		// the process exits nonzero instead of claiming a clean
+		// stop after cutting in-flight requests.
 		_ = server.Close()
+		<-serveErr
+		return fmt.Errorf("graceful shutdown timed out after %s, connections force-closed: %w", grace, err)
 	}
 	if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
@@ -518,6 +534,9 @@ func runSetPassword(cfgPath string, args []string) {
 	if len(password) < 8 || len(password) > 72 {
 		log.Fatalf("Password must be 8-72 characters.")
 	}
+	if password == config.DefaultAdminPassword {
+		log.Fatalf("Password must not be the public default %q; choose a different password.", config.DefaultAdminPassword)
+	}
 
 	cfg, err := config.LoadRecovery(cfgPath)
 	if err != nil {
@@ -644,7 +663,7 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 	// Guided Google OAuth setup (wizard validation + credential storage).
 	mux.Handle("POST /api/admin/oauth/validate", auth(oauthLimiter.Wrap(smallBody(handlers.ValidateOAuth(cfg)))))
-	mux.Handle("POST /api/admin/oauth/credentials", auth(oauthLimiter.Wrap(smallBody(handlers.UpdateOAuthCredentials(cfg)))))
+	mux.Handle("POST /api/admin/oauth/credentials", auth(oauthLimiter.Wrap(smallBody(handlers.UpdateOAuthCredentials(cfg, pool)))))
 
 	// Two-factor authentication (TOTP) and backup export/import.
 	mux.Handle("POST /api/admin/totp/setup", auth(totpLimiter.Wrap(smallBody(handlers.TOTPSetup(cfg)))))
@@ -681,7 +700,31 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	mux.Handle("/", handlers.NotFoundExpress())
 
 	// Flood limiter outermost inside the middleware chain: 404/401
-	// floods count, successful static/API traffic is free.
+	// floods count, successful static/API traffic is free. The
+	// panel shell, its assets, health and login bypass the flood
+	// bucket: they carry their own limiters (login/health) or are
+	// cheap static files, and behind a shared NAT/CGNAT egress one
+	// noisy neighbour's error flood must not 429 the admin out of
+	// the login page itself.
 	flood := middleware.NewFloodLimiter()
-	return m.Wrap(flood.Wrap(mux))
+	flooded := flood.Wrap(mux)
+	return m.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if floodExempt(r) {
+			mux.ServeHTTP(w, r)
+			return
+		}
+		flooded.ServeHTTP(w, r)
+	}))
+}
+
+// floodExempt reports whether r skips the flood limiter (see
+// NewRouter): panel shell + static assets, health, and login.
+func floodExempt(r *http.Request) bool {
+	switch r.URL.Path {
+	case "/", "/app.js", "/style.css", "/favicon.svg", "/theme-init.js",
+		"/config.js", "/fonts/ubuntu-400.woff2", "/fonts/ubuntu-500.woff2",
+		"/api/health", "/api/auth/login":
+		return true
+	}
+	return false
 }

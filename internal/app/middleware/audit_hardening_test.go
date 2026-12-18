@@ -104,7 +104,7 @@ func TestStripUntrustedForwardedHeaders(t *testing.T) {
 func TestAPITrustOnlyWhenConfigured(t *testing.T) {
 	serve := func(handler http.Handler, origin string) string {
 		req := httptest.NewRequest("GET", "/api/files", nil)
-		req.Host = "example.com"
+		req.Host = "vault.test"
 		req.RemoteAddr = "127.0.0.1:1234"
 		req.Header.Set("Origin", origin)
 		rec := httptest.NewRecorder()
@@ -112,21 +112,21 @@ func TestAPITrustOnlyWhenConfigured(t *testing.T) {
 		return rec.Header().Get("Access-Control-Allow-Origin")
 	}
 
-	t.Setenv("APP_DOMAIN", "example.com")
+	t.Setenv("APP_DOMAIN", "vault.test")
 	t.Setenv("PORT", "3098")
 	unconfigured := New(testConfig(t)).Wrap(okHandler())
-	for _, origin := range []string{"https://api.example.com", "https://api.example.com:8065"} {
+	for _, origin := range []string{"https://api.vault.test", "https://api.vault.test:8065"} {
 		if got := serve(unconfigured, origin); got != "" {
 			t.Errorf("unconfigured %s: ACAO=%q, want denied", origin, got)
 		}
 	}
 
-	t.Setenv("BACKEND_URL", "https://api.example.com:8065")
+	t.Setenv("BACKEND_URL", "https://api.vault.test:8065")
 	configured := New(testConfig(t)).Wrap(okHandler())
-	if got := serve(configured, "https://api.example.com:8065"); got != "https://api.example.com:8065" {
+	if got := serve(configured, "https://api.vault.test:8065"); got != "https://api.vault.test:8065" {
 		t.Errorf("configured api:8065: ACAO=%q, want allowed", got)
 	}
-	if got := serve(configured, "https://api.example.com"); got != "" {
+	if got := serve(configured, "https://api.vault.test"); got != "" {
 		t.Errorf("api without configured port: ACAO=%q, want denied", got)
 	}
 }
@@ -135,7 +135,7 @@ func TestAPITrustOnlyWhenConfigured(t *testing.T) {
 // Host (attacker-controlled tautology), while same-origin on an
 // app-domain host still passes for CSRF.
 func TestOriginAllowedNoHostTautology(t *testing.T) {
-	t.Setenv("APP_DOMAIN", "example.com")
+	t.Setenv("APP_DOMAIN", "vault.test")
 	t.Setenv("PORT", "3098")
 	m := New(testConfig(t))
 	cases := []struct {
@@ -143,15 +143,15 @@ func TestOriginAllowedNoHostTautology(t *testing.T) {
 		want         bool
 	}{
 		{"https://evil.com", "evil.com", false},
-		{"https://evil.example.com.evil.com", "evil.example.com.evil.com", false},
-		{"http://example.com", "example.com", false},             // app host must be https
-		{"https://panel.example.com", "panel.example.com", true}, // same-origin subdomain panel
-		{"https://panel.example.com", "panel.example.com:443", true},
-		{"https://panel.example.com:8443", "panel.example.com:8443", true},
-		{"https://panel.example.com", "example.com", false}, // sibling, not same host
-		{"https://example.com", "example.com", true},        // apex allowlisted
-		{"http://localhost:9999", "localhost:9999", false},  // other local port
-		{"null", "example.com", false},
+		{"https://evil.vault.test.evil.com", "evil.vault.test.evil.com", false},
+		{"http://vault.test", "vault.test", false},             // app host must be https
+		{"https://panel.vault.test", "panel.vault.test", true}, // same-origin subdomain panel
+		{"https://panel.vault.test", "panel.vault.test:443", true},
+		{"https://panel.vault.test:8443", "panel.vault.test:8443", true},
+		{"https://panel.vault.test", "vault.test", false},  // sibling, not same host
+		{"https://vault.test", "vault.test", true},         // apex allowlisted
+		{"http://localhost:9999", "localhost:9999", false}, // other local port
+		{"null", "vault.test", false},
 	}
 	for _, c := range cases {
 		req := httptest.NewRequest("POST", "/api/folder", nil)
@@ -166,12 +166,12 @@ func TestOriginAllowedNoHostTautology(t *testing.T) {
 // Secure is forced on a non-loopback app-domain Host regardless of
 // X-Forwarded-Proto; loopback stays plain-HTTP capable.
 func TestSecureForcedOnAppDomainHost(t *testing.T) {
-	t.Setenv("APP_DOMAIN", "example.com")
+	t.Setenv("APP_DOMAIN", "vault.test")
 	t.Setenv("PORT", "3098")
 	cfg := testConfig(t)
 	handler := New(cfg).Wrap(okHandler())
 
-	for _, host := range []string{"example.com", "panel.example.com", "api.example.com"} {
+	for _, host := range []string{"vault.test", "panel.vault.test", "api.vault.test"} {
 		req := httptest.NewRequest("GET", "/", nil)
 		req.Host = host
 		req.RemoteAddr = "127.0.0.1:1234"
@@ -204,15 +204,15 @@ func TestSecureForcedOnAppDomainHost(t *testing.T) {
 // CORS preflight answers carry the security headers (chain order),
 // and the tightened CSP / CORP / COEP / Permissions-Policy are set.
 func TestPreflightCarriesSecurityHeadersAndCSP(t *testing.T) {
-	t.Setenv("APP_DOMAIN", "example.com")
+	t.Setenv("APP_DOMAIN", "vault.test")
 	t.Setenv("PORT", "3098")
-	t.Setenv("BACKEND_URL", "https://api.example.com")
+	t.Setenv("BACKEND_URL", "https://api.vault.test")
 	handler := New(testConfig(t)).Wrap(okHandler())
 
 	req := httptest.NewRequest("OPTIONS", "/api/files", nil)
-	req.Host = "api.example.com"
+	req.Host = "api.vault.test"
 	req.RemoteAddr = "127.0.0.1:1234"
-	req.Header.Set("Origin", "https://example.com")
+	req.Header.Set("Origin", "https://vault.test")
 	req.Header.Set("Access-Control-Request-Method", "GET")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -226,7 +226,7 @@ func TestPreflightCarriesSecurityHeadersAndCSP(t *testing.T) {
 		"Cross-Origin-Resource-Policy": "same-origin",
 		"Cross-Origin-Embedder-Policy": "credentialless",
 		"Cross-Origin-Opener-Policy":   "same-origin",
-		"Access-Control-Allow-Origin":  "https://example.com",
+		"Access-Control-Allow-Origin":  "https://vault.test",
 	} {
 		if got := h.Get(name); got != want {
 			t.Errorf("preflight %s = %q, want %q", name, got, want)
@@ -234,8 +234,8 @@ func TestPreflightCarriesSecurityHeadersAndCSP(t *testing.T) {
 	}
 	csp := h.Get("Content-Security-Policy")
 	for _, want := range []string{
-		"img-src 'self' data: blob: https://api.example.com",
-		"media-src 'self' blob: https://api.example.com",
+		"img-src 'self' data: blob: https://api.vault.test",
+		"media-src 'self' blob: https://api.vault.test",
 		"style-src 'self'",
 		"frame-ancestors 'none'",
 		"object-src 'none'",
