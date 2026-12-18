@@ -1469,6 +1469,19 @@ function initThemeToggle() {
   requestAnimationFrame(() => {
     document.documentElement.classList.add("theme-ready");
   });
+  // rAF never fires in a hidden tab; make sure transitions still
+  // enable so the toggle animates when the user clicks it.
+  setTimeout(() => document.documentElement.classList.add("theme-ready"), 300);
+  // Follow OS scheme changes until the user picks a theme manually.
+  const mq = window.matchMedia("(prefers-color-scheme: dark)");
+  if (mq.addEventListener) {
+    mq.addEventListener("change", () => {
+      if (!document.documentElement.dataset.theme) {
+        toggle.checked = mq.matches;
+        document.documentElement.classList.toggle("boot-dark", mq.matches);
+      }
+    });
+  }
   toggle.addEventListener("change", () => {
     const theme = toggle.checked ? "dark" : "light";
     document.documentElement.dataset.theme = theme;

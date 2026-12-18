@@ -300,3 +300,10 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
 @media (prefers-reduced-motion:reduce){
   *{transition:none!important;scroll-behavior:auto!important}
 }
+/* Once ready, checkbox state alone drives the thumb/icons. */
+html.theme-ready .theme-switch input:not(:checked) + .track .thumb{left:2px}
+html.theme-ready .theme-switch input:not(:checked) + .track .ico-sun{color:#fff}
+html.theme-ready .theme-switch input:not(:checked) + .track .ico-moon{color:var(--muted)}
+html.theme-ready .theme-switch .thumb{transition:left .25s ease}
+html.theme-ready .theme-switch .track{transition:background .25s ease}
+html.theme-ready .theme-switch .track svg{transition:color .25s ease}
