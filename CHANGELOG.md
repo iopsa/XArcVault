@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Fixed
+- Refresh no longer flashes the login page when the session is
+  still valid (last-known-authenticated paint hint, always
+  re-verified), and the dark-mode toggle thumb starts in the
+  correct position instead of sliding there after load.
 - Audit round 9: ancestry proof stored per entry and tombstones
   outlive cache TTLs; quota waiters re-probe after cancellation;
   rejected multipart parts no longer drain unbounded; banner

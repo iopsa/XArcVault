@@ -721,6 +721,7 @@ function resetAuthedUi() {
   wizardSeq++;
   isAuthenticated = false;
   mustChangePassword = false;
+  setAuthedHint(false);
   closeAllModals();
   clearSecretFields();
   clearAuditDom();
@@ -1403,6 +1404,19 @@ function applyThemeColor(theme) {
   });
 }
 
+// Paint hint for the next load (theme-init.js): whether the panel was
+// last known authenticated, so a refresh shows the dashboard shell
+// instead of flashing the login page while /api/auth/me resolves.
+// Non-sensitive; the session itself stays in the HttpOnly cookie and
+// is always re-verified.
+function setAuthedHint(authed) {
+  try {
+    if (authed) localStorage.setItem("xarcvault-authed", "1");
+    else localStorage.removeItem("xarcvault-authed");
+  } catch (e) {}
+  if (!authed) document.documentElement.classList.remove("boot-authed");
+}
+
 function initThemeToggle() {
   const toggle = document.getElementById("themeToggle");
   if (!toggle) return;
@@ -1410,9 +1424,16 @@ function initThemeToggle() {
   toggle.checked = saved === "dark" ||
     (!saved && window.matchMedia("(prefers-color-scheme: dark)").matches);
   if (saved === "dark" || saved === "light") applyThemeColor(saved);
+  // Thumb already sits in the boot-dark position with transitions
+  // suppressed; enable transitions from the next frame so the sync
+  // above never animates, but user toggles still slide.
+  requestAnimationFrame(() => {
+    document.documentElement.classList.add("theme-ready");
+  });
   toggle.addEventListener("change", () => {
     const theme = toggle.checked ? "dark" : "light";
     document.documentElement.dataset.theme = theme;
+    document.documentElement.classList.toggle("boot-dark", theme === "dark");
     applyThemeColor(theme);
     try { localStorage.setItem("xarcvault-theme", theme); } catch (e) {}
   });
@@ -1805,6 +1826,10 @@ function promptMustChangePassword() {
 }
 
 function checkAuthStatus() {
+  // Auth state is known now: persist the paint hint for the next
+  // load and drop the boot shell overrides.
+  setAuthedHint(isAuthenticated);
+  document.documentElement.classList.remove("boot-authed");
   const settingsBtn = document.getElementById("settings-btn");
   const authBtn = document.getElementById("auth-btn");
   const adminPanel = document.getElementById("admin-panel");

@@ -47,6 +47,21 @@ a{color:var(--accent)}
 .theme-switch .thumb{position:absolute;top:2px;left:2px;width:20px;height:20px;border-radius:50%;background:var(--accent);transition:left .2s}
 .theme-switch input:checked + .track .thumb{left:28px}
 .theme-switch input:focus-visible + .track{outline:2px solid var(--accent);outline-offset:2px}
+/* Boot state (theme-init.js, before first paint): thumb starts in the
+   effective-dark position instead of sliding there at DOMContentLoaded,
+   and no toggle transition runs until app.js marks theme-ready. */
+html.boot-dark .theme-switch .thumb{left:28px}
+html.boot-dark .theme-switch .ico-sun{color:var(--muted)}
+html.boot-dark .theme-switch .ico-moon{color:#fff}
+html:not(.theme-ready) .theme-switch .track,html:not(.theme-ready) .theme-switch .track svg,html:not(.theme-ready) .theme-switch .thumb{transition:none}
+/* Last-known-authenticated paint hint: dashboard shell instead of a
+   login-page flash while /api/auth/me resolves. app.js removes the
+   class once auth state is known. */
+html.boot-authed #login-page{display:none!important}
+html.boot-authed #dashboard{display:block!important}
+html.boot-authed #settings-btn,html.boot-authed #auth-btn{display:inline-flex!important}
+html.boot-authed #admin-tabs{display:flex!important}
+html.boot-authed #admin-panel,html.boot-authed #file-manager-pane{display:block!important}
 
 h1{font-size:44px;font-weight:400;line-height:1.12;margin:14px 0 6px}
 h1 em{color:var(--accent)}
