@@ -432,12 +432,27 @@ func acquireBackupArgon2KDF(cfg *config.Config, r *http.Request, kdfTime, memory
 // work) claim one slot while t=1/p=16/m=8MiB (a fraction of
 // it) claimed both.
 func argon2SlotWeight(kdfTime, memoryKiB uint32, parallelism uint8) int {
+	// Parallelism counts too (round 9): t=3/m=64MiB/p=16 runs
+	// 16 lanes — two such derivations are 32 lanes on a 2-vCPU
+	// host — even though t*memory equals a fresh export. A
+	// small-memory envelope (t=1/m=8MiB/p=16) stays weight 1:
+	// its lanes finish before they can starve the host.
 	if memoryKiB > 64<<10 ||
-		uint64(kdfTime)*uint64(memoryKiB) > uint64(backupKDFTime)*uint64(backupKDFMemoryKiB) {
+		uint64(kdfTime)*uint64(memoryKiB) > uint64(backupKDFTime)*uint64(backupKDFMemoryKiB) ||
+		(parallelism >= 8 && memoryKiB >= 32<<10) {
 		return 2
 	}
 	return 1
 }
+
+// backupArgon2HeavyWaiters counts weight-2 acquirers waiting
+// for their second slot (round 9 fairness): weight-1 callers
+// yield while one waits, instead of repeatedly stealing the
+// last slot and starving the heavy derivation into timeout.
+var backupArgon2HeavyWaiters = struct {
+	sync.Mutex
+	n int
+}{}
 
 // acquireBackupArgon2Wait claims derivation slots. A derivation
 // over 64 MiB (import envelopes may demand up to 256 MiB)
@@ -487,8 +502,38 @@ func acquireBackupArgon2WaitWeight(cfg *config.Config, r *http.Request, slots in
 			})
 		}, true
 	}
+	if slots == 2 {
+		backupArgon2HeavyWaiters.Lock()
+		backupArgon2HeavyWaiters.n++
+		backupArgon2HeavyWaiters.Unlock()
+		defer func() {
+			backupArgon2HeavyWaiters.Lock()
+			backupArgon2HeavyWaiters.n--
+			backupArgon2HeavyWaiters.Unlock()
+		}()
+	}
 	deadline := time.Now().Add(wait)
 	for held < slots {
+		if slots == 1 {
+			backupArgon2HeavyWaiters.Lock()
+			heavyWaiting := backupArgon2HeavyWaiters.n > 0
+			backupArgon2HeavyWaiters.Unlock()
+			if heavyWaiting && len(backupArgon2Sem) >= 1 {
+				// Yield the last slot to the heavy waiter;
+				// poll briefly within our own deadline.
+				if time.Until(deadline) <= 0 && wait > 0 {
+					releaseHeld()
+					return nil, false
+				}
+				select {
+				case <-time.After(5 * time.Millisecond):
+					continue
+				case <-r.Context().Done():
+					releaseHeld()
+					return nil, false
+				}
+			}
+		}
 		remaining := time.Until(deadline)
 		if wait <= 0 {
 			remaining = 0
@@ -654,8 +699,10 @@ var commonPassphraseWordsReversed = func() []string {
 //     for a genuinely long passphrase (>= 28 runes) where the
 //     common word is a small part of a non-repeating whole, and
 //     never waived in aggregate: a passphrase CONSTRUCTED from
-//     dictionary words / sequence words / word+year shapes
-//     (their union covering most of it) is weak however long;
+//     dictionary words (exact or mutated), sequence words
+//     (including month/weekday abbreviations and Indonesian
+//     colors) or word+year shapes, their union covering most
+//     of it, is weak however long;
 //   - exact repetition of a shorter unit ("Password123!" twice,
 //     "abcabcabcabc"), near-repetition with a few characters
 //     changed, or a core followed by its own reverse
@@ -665,15 +712,22 @@ var commonPassphraseWordsReversed = func() []string {
 //     whose sample entropy ceiling is ~43 bits even when every
 //     rune is distinct, so 40 false-rejects ordinary random
 //     12-rune passwords with a repeated pair or two);
-//   - too few character classes for its length (<16 runes: 3+
-//     classes; 16-23: 2+; >=24: 2+ or 4+ words);
+//   - too few character classes for its effective length
+//     (<16: 3+ classes; 16-23: 2+; >=24: 2+ or 4+ words),
+//     where combining marks and other padding runes count
+//     toward neither length, distinct, entropy nor classes;
+//   - an all-words phrase with too few/short tokens however
+//     separated ("correct.horse.battery",
+//     "correct1horse1battery", "cat dog bird fish frog",
+//     titlecase "Correct Giraffe Penguin");
 //   - a sequence run (constant codepoint step of magnitude
 //     1-4, either direction: "abcd", "acegikmo", "aeimquy"),
-//     a keyboard row/column run, or a longer keyboard walk
-//     (adjacent keys on the main or numpad layout, including
-//     column-to-column jumps: "1qaz2wsx3edc...", numpad
-//     "147258369", "789456123") whose length is large for the
-//     passphrase length;
+//     a caseless-script sequence (Chinese numerals, Hangul
+//     order, gojuon), a keyboard row/column run, or a longer
+//     keyboard walk (adjacent keys on the main or numpad
+//     layout, including column-to-column jumps:
+//     "1qaz2wsx3edc...", numpad "147258369", "789456123")
+//     whose length is large for the passphrase length;
 //   - invisible padding (format characters, variation
 //     selectors including U+E0100-U+E01EF, Hangul fillers,
 //     soft hyphens, leading/trailing whitespace) inflating the
@@ -682,12 +736,15 @@ var commonPassphraseWordsReversed = func() []string {
 //     stacked combining marks, joiners between Latin letters
 //     at high density). ZWNJ/ZWJ between letters
 //     (Persian/Arabic/Indic orthography) and ZWJ/VS16 in
-//     emoji sequences are legitimate text, not padding.
+//     emoji sequences are legitimate text, not padding, and
+//     legitimate combining marks (pointed Hebrew/Arabic,
+//     Thai, Indic) are judged on their base letters.
 //
 // Frontend mirror spec (the panel's backupPassphraseWeak must
 // apply exactly these checks in exactly this order; n is the
 // rune count after NFC, "folded" is the lowercased passphrase,
-// "normalized" is defined in step 4):
+// "normalized" is defined in step 4, "effective length" /
+// counted is defined in step 7):
 //
 //  1. NFC-normalize. Weak if n == 0, n > 1024
 //     (maxBackupPassphraseRunes, before the O(n^2) scans in
@@ -707,9 +764,10 @@ var commonPassphraseWordsReversed = func() []string {
 //     U+1F000-U+1FAFF); U+FE0F (VS16) allowed iff prev is an
 //     emoji base. Density: private-use (Co) runes > 2 is
 //     weak; joiners (U+200C/U+200D not emoji-flanked) with
-//     3*joiners > letter count is weak. Joiners, VS16 and
-//     Co runes are excluded from distinct/entropy (step 9)
-//     and Co from the symbol class (step 7).
+//     3*joiners > letter count is weak. Marks, joiners, VS16
+//     and Co runes are padding-excluded: they mint no class
+//     (step 7) and are excluded from distinct/entropy and
+//     the effective length (steps 7-9).
 //  3. Repetition on folded: weak if folded is an exact repeat
 //     of a shorter unit (any unit with 2*unit <= n dividing n),
 //     or a near-repeat: some unit >= 4 with 2*unit <= n where
@@ -719,73 +777,116 @@ var commonPassphraseWordsReversed = func() []string {
 //     homoglyphFold (copy that table exactly, small-capital
 //     entries included), then leet-fold @/4->a, 0->o, 1/!/|->i,
 //     3->e, 5/$->s, 7->t, 8->b, keeping only letters and digits
-//     and dropping everything else.
+//     (category Nd) and dropping everything else.
 //  5. Common patterns: for each word in commonPassphraseWords
-//     (copy it exactly), weak if normalized contains the word,
-//     its reverse, either as a subsequence with at most 2 extra
-//     runes inserted inside the span, or — only for all-letter
-//     words of length >= 6 — a same-length window differing
-//     from the word or its reverse in exactly 1 position
-//     (substitution), or the word/reverse with one letter
-//     deleted as a substring (deletion). Waiver per word: not
-//     weak for that word if n >= 28 AND len(word) <= 30% of
-//     the normalized rune count AND at least 20 normalized
-//     runes lie outside the word (normalized count minus
-//     len(word) >= 20), whichever variant matched.
+//     (copy it exactly, duplicate "jordan" included), weak if
+//     normalized contains the word, its reverse, either as a
+//     subsequence with at most 2 extra runes inserted inside
+//     the span, or — only for all-letter words of length
+//     >= 6 — a same-length window differing from the word or
+//     its reverse in exactly 1 position (substitution), or
+//     the word/reverse with one letter deleted as a substring
+//     (deletion). Waiver per word: not weak for that word if
+//     n >= 28 AND len(word) <= 30% of the normalized rune
+//     count AND at least 20 normalized runes lie outside the
+//     word (normalized count minus len(word) >= 20),
+//     whichever variant matched.
 //     Aggregate (no waiver): collect every exact/reverse
-//     occurrence interval of every listed word in normalized;
-//     weak if their union covers >= 60% of normalized runes,
-//     or >= 3 distinct listed words cover >= 40%.
-//     5b. Word+year shape (isWordYearShape, original runes, any
-//     n; digits are category Nd, any script): [2-5 digits,
-//     optional single separator] OR [letter core 3+, optional
-//     single separator, 2-5 digits], then a tail of at most
-//     3 runes (at most 8 if core <= 5 letters and digit run
-//     >= 4; prefix-digit form tail at most 4). Separator is
-//     one rune that is neither letter nor digit. Aggregate:
-//     2+ word+year occurrences (core 3+ letters, optional
-//     separator, 2-5 digits) whose spans cover >= 60% of n
-//     is weak. Word sequences (wordSequences, copy exactly;
-//     forward AND reverse order): weak if normalized contains
-//     a run of 3+ consecutive sequence words and (n < 28 or
-//     the longest such run covers >= 50% of normalized).
-//     All-words phrases: tokens are maximal letter runs; if
-//     every non-letter is space/-/_ (plus at most 2 trailing
-//     punctuation runes) and n < 28: 2-3 tokens with total
-//     letters < 20 is weak unless every token is 6+ runes
-//     and (mixed case or vowel ratio <= 20%, vowels
-//     aeiouAEIOU); 4 tokens is weak if total letters < 20.
+//     occurrence interval, plus every mutated (insertion /
+//     substitution / deletion, either direction) interval
+//     that is adjacency-supported — another listed word's
+//     interval (exact or mutated, different word string)
+//     starts within 2 runes after it ends or ends within 2
+//     runes before it starts. Distinct counting is
+//     deduplicated by word string (the duplicate "jordan"
+//     entry counts once). Word sequences (wordSequences,
+//     copy exactly, abbreviations and Indonesian colors
+//     included; forward AND reverse order): a run is 3+
+//     consecutive sequence words in normalized with a gap of
+//     0 runes, 1 rune (any), or 2-3 identical runes between
+//     consecutive words, span including gaps; pick
+//     non-overlapping runs longest-first (most words, then
+//     longest span, then earliest start). Weak if any run
+//     exists and n < 28; or the sequence union covers
+//     >= 50% of normalized; or 2+ picked runs cover >= 40%;
+//     or the combined dictionary+sequence union covers
+//     >= 60%, or >= 50% with distinctCovered + picked runs
+//     >= 2, or >= 40% with distinctCovered + picked runs
+//     >= 3.
+//     5b. Word+year shape (original runes, any n; digits are
+//     Nd or No, any script; a core is a letter chunk with
+//     marks attached, optionally split by 1-2 separators into
+//     two chunks, letters counted without marks; a digit run
+//     is digits with marks attached, optionally split by
+//     1-2 separators into up to three chunks; a separator
+//     is one rune that is neither letter, digit nor mark):
+//     optional prefix of up to 6 separators, then either
+//     [core 2+ letters, up to 3 separators, 2-8 digits, tail
+//     <= 3 runes (<= 8 if core <= 5 letters and digits >= 4)]
+//     or [2-8 digits, up to 3 separators, core 2+ letters,
+//     tail <= 4 (<= 8 if core <= 5 and digits >= 4)] is weak.
+//     Aggregate: occurrences of [core, up to 3 separators,
+//     2-8 digits] scanned left to right non-overlapping (a
+//     2-letter core needs 4+ digits) whose spans cover
+//     >= 50% of n with 2+ occurrences, or >= 40% with 3+,
+//     is weak.
+//     5c. Caseless-script sequences (loSequences, copy
+//     exactly; forward AND reverse): a run is 4+ consecutive
+//     list items in the original runes with 0-3 non-letter
+//     runes between items; pick non-overlapping runs
+//     longest-first as in step 5. Weak if the longest run
+//     >= L (L = 4 if effective length < 20, 6 if < 32, else
+//     8), or the picked runs' effective-rune union covers
+//     >= 50% of the effective length, or 2+ picked runs
+//     cover >= 40%.
+//     5d. All-words phrases: tokens are letter chunks (marks
+//     attached, not counted as letters); leading/trailing
+//     separator runs of up to 6 non-letter runes are allowed,
+//     and each internal separator run must be 1 non-letter
+//     rune, or 2-4 runes that are all space/punctuation, all
+//     digits (Nd/No), or one repeated rune — otherwise not
+//     all-words. With 2-3 tokens: total letters < 23 is weak
+//     unless every token has 6+ letters and looks random.
+//     With 4+ tokens: total letters < 20 is weak unless
+//     every token has 3+ letters and looks random. A token
+//     looks random iff it has lowercase plus an uppercase
+//     letter after the first letter (titlecase does not
+//     count), or vowel ratio <= 20% (vowels aeiouAEIOU).
 //  6. Core+reverse: weak if normalized, after trimming a
 //     total of at most 4 runes from its two ends combined, is
 //     a palindrome of length >= 12 (a core of 6+ runes followed
 //     by its reverse, optionally with one middle rune).
 //  7. Classes (lower/upper/digit/caseless-Lo/other by Unicode
-//     category of the NFC runes; Lo is its own class only
-//     when Lo runes >= 2 or >= 10% of letters — one token Lo
-//     rune does not mint a class) and word count: weak if
-//     (n < 16 and classes < 3) or (n < 24 and classes < 2) or
-//     (n >= 24 and classes < 2 and words < 4) — all waived
-//     for Lo-dominant text (Lo >= 60% of letters, n >= 12,
-//     distinct >= 10), the last two also waived when n >= 24
-//     and distinct runes >= 12 (longVaried).
-//  8. Sequences/walks on folded, limit L = 4 if n < 20, 6 if
-//     20 <= n < 32, 8 if n >= 32: weak if the longest constant-
-//     step run (step magnitude 1-4, either direction) >= L, or
-//     the longest straight run along any row/column string in
-//     longestKeyboardRun (either direction) >= L, or the
-//     longest keyboard walk (longestKeyboardWalk: adjacent-key
-//     steps on the main/numpad layouts after shift-folding,
-//     plus the column/row jump transitions listed there, same
-//     key twice breaks the walk) >= 6 if n < 20 else >= 8.
+//     category of the NFC runes; digit is Nd or No; marks and
+//     Co mint no class; Lo is its own class only when Lo
+//     runes >= 2 AND >= 10% of letters) and word count.
+//     Effective length (counted) is n excluding marks,
+//     joiners, VS16 and Co runes. Weak if (counted < 16 and
+//     classes < 3) or (counted < 24 and classes < 2) or
+//     (counted >= 24 and classes < 2 and words < 4) — all
+//     waived for Lo-dominant text (Lo >= 60% of letters,
+//     counted >= 12, distinct >= 10), the last two also
+//     waived when counted >= 24 and distinct runes >= 12
+//     (longVaried). Distinct here is step 9's count.
+//  8. Sequences/walks on folded, limit L = 4 if counted < 20,
+//     6 if 20 <= counted < 32, 8 if counted >= 32: weak if
+//     the longest constant-step run (step magnitude 1-4,
+//     either direction) >= L, or the longest straight run
+//     along any row/column string in longestKeyboardRun
+//     (either direction) >= L, or the longest keyboard walk
+//     (longestKeyboardWalk: adjacent-key steps on the
+//     main/numpad layouts after shift-folding, plus the
+//     column/row jump transitions listed there, same key
+//     twice breaks the walk) >= 6 if counted < 20 else >= 8.
 //     The walk limit deliberately does NOT scale like L: a
 //     keyboard column is at most 4 keys, so scaling L to 6/8
 //     made long column/numpad patterns ("1qaz2wsx..." at
-//     n >= 20) invisible to the straight-run check.
-//  9. Distinct runes (NFC, case-sensitive, excluding
-//     joiners/VS16/Co) < 6 is weak; total per-rune Shannon
-//     entropy over those same runes (-sum(c*log2(c/m)),
-//     m = their count) < 40 is weak, except the floor is 36
-//     when n == 12 and classes == 4.
+//     counted >= 20) invisible to the straight-run check.
+//  9. Distinct runes (NFC, case-sensitive, excluding marks,
+//     joiners, VS16 and Co) < 6 is weak; total per-rune
+//     Shannon entropy over those same counted runes
+//     (-sum(c*log2(c/counted))) < 40 is weak, except the
+//     floor is 36 when counted == 12 and classes == 4.
 //
 // Import never weak-checks.
 func backupPassphraseWeak(passphrase string) bool {
@@ -915,42 +1016,64 @@ func backupPassphraseWeak(passphrase string) bool {
 	normalized := foldPassphraseForCommonCheck(passphrase)
 	normalizedRunes := []rune(normalized)
 	m := len(normalizedRunes)
-	// Aggregate dictionary coverage (round 8): the per-word
+	// Aggregate dictionary coverage (rounds 8-9): the per-word
 	// waiver below judges each listed word alone, so a
 	// passphrase CONSTRUCTED from listed words
 	// ("passwordqwertyiloveyoumichaeljordan", the pangram)
-	// waived every word individually. Exact/reverse
-	// occurrence intervals are collected and judged in
-	// aggregate after the loop, with no waiver.
-	covered := make([]bool, m)
-	coveredRunes, distinctCovered := 0, 0
+	// waived every word individually. Exact/reverse AND
+	// mutated (insertion / edit-1) occurrence intervals are
+	// collected and judged in aggregate after the loop, with
+	// no waiver: mutating every word by one character
+	// ("passwprdqwertxiloveyoxmichaex") is the same
+	// construction, not four coincidences. A mutated interval
+	// counts only when adjacency-supported — another listed
+	// word's interval (exact or mutated, different word)
+	// starts within 2 runes after it ends or ends within 2
+	// runes before it starts, as tiling a construction does.
+	// Unsupported mutated intervals are phantoms inside
+	// ordinary words ("karen"/"lauren" reversed-mutated
+	// inside "general kenobi") and must not false-reject a
+	// sentence. Distinct counting is deduplicated by word
+	// string: the list contains "jordan" twice (kept, so the
+	// frontend mirror list is unchanged), and counting it
+	// twice would inflate distinctCovered toward a false
+	// reject.
+	type wordInterval struct {
+		word       string
+		start, end int
+	}
+	var exactIntervals, mutatedIntervals []wordInterval
 	for wi, common := range commonPassphraseWords {
 		reversed := commonPassphraseWordsReversed[wi]
 		commonRunes := []rune(common)
 		reversedRunes := []rune(reversed)
-		intervals := append(
+		exact := append(
 			runeOccurrences(normalizedRunes, commonRunes),
 			runeOccurrences(normalizedRunes, reversedRunes)...)
 		// The word itself, its reverse ("drowssap"), and either
 		// with up to two inserted characters ("passxword",
 		// "drowxssap", "pa55word" after leet fold) are the same
 		// dictionary guess.
-		matched := len(intervals) > 0 ||
-			containsWithInsertions(normalizedRunes, commonRunes, 2) ||
-			containsWithInsertions(normalizedRunes, reversedRunes, 2)
-		if !matched && len(common) >= 6 && isAllLetters(common) {
+		mutated := append(
+			insertionIntervals(normalizedRunes, commonRunes, 2),
+			insertionIntervals(normalizedRunes, reversedRunes, 2)...)
+		if len(common) >= 6 && isAllLetters(common) {
 			// One substitution ("passwprd") or one deletion
 			// ("pasword"), either direction, is edit distance
 			// 1 from the dictionary word. Restricted to
 			// alphabetic words of 6+ letters: edit-1 windows
 			// of short or numeric entries ("admin", "123456")
 			// match ordinary text/dates too readily.
-			matched = containsSubstitution(normalizedRunes, commonRunes) ||
-				containsSubstitution(normalizedRunes, reversedRunes) ||
-				containsDeletion(normalizedRunes, commonRunes) ||
-				containsDeletion(normalizedRunes, reversedRunes)
+			mutated = append(mutated,
+				substitutionIntervals(normalizedRunes, commonRunes)...)
+			mutated = append(mutated,
+				substitutionIntervals(normalizedRunes, reversedRunes)...)
+			mutated = append(mutated,
+				deletionIntervals(normalizedRunes, commonRunes)...)
+			mutated = append(mutated,
+				deletionIntervals(normalizedRunes, reversedRunes)...)
 		}
-		if !matched {
+		if len(exact)+len(mutated) == 0 {
 			continue
 		}
 		// Waiver: a long passphrase merely containing a common
@@ -964,61 +1087,146 @@ func backupPassphraseWeak(passphrase string) bool {
 			m-len(commonRunes) < 20 {
 			return true
 		}
-		if len(intervals) > 0 {
+		for _, iv := range exact {
+			exactIntervals = append(exactIntervals,
+				wordInterval{common, iv[0], iv[1]})
+		}
+		for _, iv := range mutated {
+			mutatedIntervals = append(mutatedIntervals,
+				wordInterval{common, iv[0], iv[1]})
+		}
+	}
+	covered := make([]bool, m)
+	coveredRunes, distinctCovered := 0, 0
+	distinctCoveredWords := map[string]bool{}
+	coverInterval := func(iv wordInterval) {
+		if !distinctCoveredWords[iv.word] {
+			distinctCoveredWords[iv.word] = true
 			distinctCovered++
-			for _, iv := range intervals {
-				for i := iv[0]; i < iv[1]; i++ {
-					if !covered[i] {
-						covered[i] = true
-						coveredRunes++
-					}
-				}
+		}
+		for i := iv.start; i < iv.end; i++ {
+			if !covered[i] {
+				covered[i] = true
+				coveredRunes++
 			}
 		}
 	}
-	if m > 0 && (coveredRunes*5 >= m*3 ||
-		(distinctCovered >= 3 && coveredRunes*5 >= m*2)) {
-		// >= 60% dictionary-built, or 3+ listed words covering
-		// >= 40%: construction, not coincidence.
+	for _, iv := range exactIntervals {
+		coverInterval(iv)
+	}
+	// Adjacency support for mutated intervals, via the words
+	// of intervals starting/ending at each position.
+	startWords := map[int]map[string]bool{}
+	endWords := map[int]map[string]bool{}
+	for _, iv := range append(exactIntervals, mutatedIntervals...) {
+		if startWords[iv.start] == nil {
+			startWords[iv.start] = map[string]bool{}
+		}
+		startWords[iv.start][iv.word] = true
+		if endWords[iv.end] == nil {
+			endWords[iv.end] = map[string]bool{}
+		}
+		endWords[iv.end][iv.word] = true
+	}
+	for _, iv := range mutatedIntervals {
+		supported := false
+		for d := 0; d <= 2 && !supported; d++ {
+			for word := range startWords[iv.end+d] {
+				if word != iv.word {
+					supported = true
+				}
+			}
+			for word := range endWords[iv.start-d] {
+				if word != iv.word {
+					supported = true
+				}
+			}
+		}
+		if supported {
+			coverInterval(iv)
+		}
+	}
+	// Word sequences: counting words, NATO alphabet, months,
+	// weekdays, ordinals, colors (English and Indonesian),
+	// and month/weekday abbreviations in order — forward or
+	// reverse, separator-tolerant ("one1two1three",
+	// "onexx twoxx threexx") — are sequences, not
+	// passphrases. Judged in aggregate (round 9): two
+	// sequences summed, or a sequence used as predictable
+	// filler diluting dictionary coverage, is the same
+	// construction as one long run. Short passphrases are
+	// condemned by any 3-word run; longer ones by coverage,
+	// so a sentence merely mentioning "one two three"
+	// survives but "onetwothreefourfivesixseveneight" and
+	// dictionary words padded with "janfebmarapr" do not.
+	seqIntervals, seqUnion, seqMaxWords := wordSequenceRuns(normalizedRunes)
+	if seqMaxWords >= 3 && n < 28 {
 		return true
+	}
+	if m > 0 {
+		combined := make([]bool, m)
+		copy(combined, covered)
+		combinedRunes := coveredRunes
+		for _, iv := range seqIntervals {
+			for i := iv[0]; i < iv[1]; i++ {
+				if !combined[i] {
+					combined[i] = true
+					combinedRunes++
+				}
+			}
+		}
+		// >= 60% dictionary/sequence-built; >= 50% with at
+		// least two contributing words/runs; 3+ distinct
+		// listed words / sequence runs covering >= 40%; a
+		// sequence union alone covering >= 50%, or 2+
+		// sequence runs covering >= 40%: construction, not
+		// coincidence.
+		if combinedRunes*5 >= m*3 ||
+			(distinctCovered+len(seqIntervals) >= 2 &&
+				combinedRunes*2 >= m) ||
+			(distinctCovered+len(seqIntervals) >= 3 &&
+				combinedRunes*5 >= m*2) ||
+			seqUnion*2 >= m ||
+			(len(seqIntervals) >= 2 && seqUnion*5 >= m*2) {
+			return true
+		}
 	}
 	// Dictionary word + year/digit tail, generically: a
 	// single alphabetic core (any word, listed or not) with
 	// a digit run and a small tail is the classic guessable
-	// shape ("January2025!", "Elephant-2025!Kx",
-	// "2025Elephant!Kx9", "May2025!Kx9#mQ2"), however the
-	// core is spelled and in whatever script the digits are
-	// written. Judged on the original runes at ANY length:
-	// the shape is anchored to the whole passphrase, so a
-	// long sentence merely containing a year has too much
-	// tail to match. Two or more word+year occurrences
-	// covering most of the passphrase ("January2025!
-	// February2025!Kx9") are the same construction.
+	// shape ("January2025!", "Elephant--2025!Kx",
+	// "2025Elephant!Kx9", "May2025!Kx9#mQ2",
+	// "!Elephant20250101!Kx", superscript/circled digits, a
+	// core split by separators or by combining marks, a
+	// year split by separators, a 2-letter core), however
+	// the core is spelled and in whatever script the digits
+	// are written. Judged on the original runes at ANY
+	// length: the shape is anchored to the whole passphrase,
+	// so a long sentence merely containing a year has too
+	// much tail to match. Two or more word+year occurrences
+	// covering half the passphrase (3+ covering 40%), even
+	// diluted with filler, are the same construction.
 	if isWordYearShape(runes) || wordYearAggregateWeak(runes) {
 		return true
 	}
-	// Word sequences: counting words, NATO alphabet, months,
-	// weekdays, ordinals or colors in order — forward or
-	// reverse, separators dropped in the normalized form —
-	// are sequences, not passphrases. Short passphrases are
-	// condemned by any 3-word run; longer ones only when a
-	// run covers at least half the normalized form, so a
-	// sentence merely mentioning "one two three" survives
-	// but "onetwothreefourfivesixseveneight" does not.
-	if seqWords, seqRunes := longestWordSequenceRun(normalizedRunes); seqWords >= 3 &&
-		(n < 28 || seqRunes*2 >= m) {
+	// Caseless-script sequences (Chinese numerals, Hangul
+	// jamo/syllable order, hiragana/katakana gojuon) are
+	// sequences too: Lo-dominance below must not waive a
+	// passphrase that is just the alphabet in order.
+	if loSequenceWeak(runes) {
 		return true
 	}
 	// All-words phrases need enough words, however they are
-	// separated ("correct-horse-battery", "correct horse
-	// battery!", four short words "cat dog bird fish"):
-	// 2-3 tokens under 28 runes are too few unless the
-	// tokens themselves look random (long, mixed-case or
-	// vowel-poor: "Xkqzvpr mQwztbn"), and 4 tokens need
-	// enough total letters. Four substantial words (the
-	// classic diceware shape) pass and are judged by the
-	// rest.
-	if allWordsWeak(runes, n) {
+	// separated ("correct.horse.battery",
+	// "correct1horse1battery", "!correct horse battery...",
+	// five short words "cat dog bird fish frog", titlecase
+	// "Correct Giraffe Penguin"): 2-3 tokens need 23+
+	// letters unless the tokens themselves look random
+	// (long, non-titlecase mixed-case or vowel-poor:
+	// "Xkqzvpr mQwztbn"), and 4+ tokens need 20+ total
+	// letters. Four substantial words (the classic diceware
+	// shape) pass and are judged by the rest.
+	if allWordsWeak(runes) {
 		return true
 	}
 	// Core+reverse: a random-looking core followed by its own
@@ -1035,21 +1243,35 @@ func backupPassphraseWeak(passphrase string) bool {
 	// (category Lo: CJK, Arabic, Hebrew, Thai, Hangul, ...)
 	// are their own letter class, not "symbol": a Mandarin
 	// or Arabic passphrase is text. Proportion matters both
-	// ways (round 8): one token Lo rune among Latin/digits
-	// does not mint a class, while Lo-dominant text (a
+	// ways (rounds 8-9): token Lo runes among Latin/digits
+	// do not mint a class (at least 2 Lo runes AND at least
+	// 10% of letters — exactly 2 Lo runes in a long Latin
+	// string minted one before), while Lo-dominant text (a
 	// spaceless CJK phrase of 12-23 runes) is judged on
-	// length+distinct+entropy, not on Latin class counts —
-	// the old caseless waiver was a dead branch for exactly
-	// that shape. Private-use runes mint no symbol class.
+	// length+distinct+entropy, not on Latin class counts.
+	// Combining marks mint no class at all (round 9): a mark
+	// after every base rune ("xkqzvprm" + 8 marks, keycap
+	// U+20E3 after digits) inflated length, distinct count,
+	// entropy and the symbol class without guesswork. Marks
+	// are therefore padding-excluded universally — from
+	// classes, distinct, entropy, and the effective length
+	// below — while legitimate pointed Hebrew/Arabic, Thai
+	// and Indic text is judged on its base letters, which
+	// the Lo-dominant waiver still covers. Private-use
+	// runes likewise mint no symbol class. Digits are Nd
+	// or No (superscript/circled digits are digits, not a
+	// second symbol class beside Nd digits).
 	var lower, upper, digit, symbol bool
 	loRunes := 0
 	for _, r := range runes {
 		switch {
+		case unicode.IsMark(r):
+			// Padding class: no class credit.
 		case unicode.IsLower(r):
 			lower = true
 		case unicode.IsUpper(r):
 			upper = true
-		case unicode.IsDigit(r):
+		case isPassphraseDigit(r):
 			digit = true
 		case unicode.In(r, unicode.Lo):
 			loRunes++
@@ -1059,7 +1281,7 @@ func backupPassphraseWeak(passphrase string) bool {
 			symbol = true
 		}
 	}
-	caseless := loRunes >= 2 || (loRunes > 0 && letters > 0 && loRunes*10 >= letters)
+	caseless := loRunes >= 2 && letters > 0 && loRunes*10 >= letters
 	classes := 0
 	for _, present := range []bool{lower, upper, digit, symbol, caseless} {
 		if present {
@@ -1067,13 +1289,15 @@ func backupPassphraseWeak(passphrase string) bool {
 		}
 	}
 	words := len(strings.Fields(passphrase))
-	// Distinct/entropy exclude padding runes (joiners, VS16,
-	// private-use): they must not inflate either metric.
+	// Distinct/entropy and the effective length exclude
+	// padding runes (marks, joiners, VS16, private-use):
+	// they must not inflate any of those metrics, nor push
+	// the passphrase over a length threshold.
 	counts := map[rune]int{}
 	counted := 0
 	for _, r := range runes {
 		if r == 0x200C || r == 0x200D || r == 0xFE0F ||
-			unicode.In(r, unicode.Co) {
+			unicode.IsMark(r) || unicode.In(r, unicode.Co) {
 			continue
 		}
 		counts[r]++
@@ -1084,25 +1308,26 @@ func backupPassphraseWeak(passphrase string) bool {
 	// no spaces (a 37-rune Mandarin sentence, a long
 	// spaceless phrase): distinct count is judged here,
 	// entropy below still applies.
-	longVaried := n >= 24 && len(counts) >= 12
+	longVaried := counted >= 24 && len(counts) >= 12
 	loDominant := letters > 0 && loRunes*5 >= letters*3 &&
-		n >= 12 && len(counts) >= 10
+		counted >= 12 && len(counts) >= 10
 	switch {
-	case n < 16 && classes < 3 && !loDominant:
+	case counted < 16 && classes < 3 && !loDominant:
 		return true
-	case n < 24 && classes < 2 && !longVaried && !loDominant:
+	case counted < 24 && classes < 2 && !longVaried && !loDominant:
 		return true
-	case n >= 24 && classes < 2 && words < 4 && !longVaried && !loDominant:
+	case counted >= 24 && classes < 2 && words < 4 && !longVaried && !loDominant:
 		return true
 	}
-	// Sequence runs, length-scaled: a 4-run condemns a short
-	// passphrase; a long one is judged on proportionally longer
-	// runs so an incidental "abcd" inside a sentence survives.
+	// Sequence runs, length-scaled by effective length: a
+	// 4-run condemns a short passphrase; a long one is
+	// judged on proportionally longer runs so an incidental
+	// "abcd" inside a sentence survives.
 	seqLimit := 4
-	if n >= 20 {
+	if counted >= 20 {
 		seqLimit = 6
 	}
-	if n >= 32 {
+	if counted >= 32 {
 		seqLimit = 8
 	}
 	if longestSequenceRun(folded) >= seqLimit {
@@ -1112,14 +1337,14 @@ func backupPassphraseWeak(passphrase string) bool {
 		return true
 	}
 	// Keyboard walk (adjacent keys, column/numpad patterns):
-	// the limit does not scale with n the way seqLimit does —
-	// a column is at most 4 keys, so at n >= 20 the scaled
-	// limit of 6/8 could never see "1qaz2wsx3edc..." or a
-	// numpad pattern, however long. A walk of 6 (short
-	// passphrase) or 8 (longer) adjacent-key steps is a
-	// keyboard pattern, not text.
+	// the limit does not scale with length the way seqLimit
+	// does — a column is at most 4 keys, so at counted >= 20
+	// the scaled limit of 6/8 could never see
+	// "1qaz2wsx3edc..." or a numpad pattern, however long. A
+	// walk of 6 (short passphrase) or 8 (longer) adjacent-key
+	// steps is a keyboard pattern, not text.
 	walkLimit := 6
-	if n >= 20 {
+	if counted >= 20 {
 		walkLimit = 8
 	}
 	if longestKeyboardWalk(folded) >= walkLimit {
@@ -1142,7 +1367,7 @@ func backupPassphraseWeak(passphrase string) bool {
 	// Its true entropy over a four-class alphabet is far
 	// higher; relax the floor to 36 for exactly that shape.
 	entropyFloor := 40.0
-	if n == 12 && classes == 4 {
+	if counted == 12 && classes == 4 {
 		entropyFloor = 36
 	}
 	return entropyPerRune*float64(counted) < entropyFloor
@@ -1181,64 +1406,161 @@ func runeOccurrences(haystack, needle []rune) [][2]int {
 	return out
 }
 
+// isPassphraseDigit reports whether r is a digit for
+// word+year shapes and the digit class: category Nd in any
+// script, or No (superscript, circled and similar digits,
+// which NFKC folds to ASCII digits in the normalized form
+// but the original-rune shape check must not exempt).
+// Frontend mirror: \p{Nd} or \p{No}.
+func isPassphraseDigit(r rune) bool {
+	return unicode.In(r, unicode.Nd, unicode.No)
+}
+
+// scanLetterChunk scans a letter chunk starting at start:
+// letters with combining marks attached (Indic/Thai/Hebrew/
+// Arabic cores are split by marks, not ended by them).
+// Returns the end index and the letter count (marks do not
+// count as letters).
+func scanLetterChunk(runes []rune, start int) (end, letters int) {
+	i := start
+	for i < len(runes) &&
+		(unicode.IsLetter(runes[i]) || (letters > 0 && unicode.IsMark(runes[i]))) {
+		if unicode.IsLetter(runes[i]) {
+			letters++
+		}
+		i++
+	}
+	return i, letters
+}
+
+// isCoreSeparator: a rune that can separate core, digits and
+// split chunks — neither letter, digit nor mark.
+func isCoreSeparator(r rune) bool {
+	return !unicode.IsLetter(r) && !isPassphraseDigit(r) &&
+		!unicode.IsMark(r)
+}
+
+type coreCandidate struct {
+	end     int
+	letters int
+}
+
+// letterCoreCandidates returns the letter core starting at
+// start, plain and split by 1-2 separators into two chunks
+// ("Ele phant", "Ele-phant"): splitting the core is the
+// same word. The split candidate comes first; callers try
+// both and judge what follows each.
+func letterCoreCandidates(runes []rune, start int) []coreCandidate {
+	end, letters := scanLetterChunk(runes, start)
+	if letters == 0 {
+		return nil
+	}
+	out := []coreCandidate{{end, letters}}
+	if sepEnd := skipCoreSeparators(runes, end, 2); sepEnd > end &&
+		sepEnd < len(runes) && unicode.IsLetter(runes[sepEnd]) {
+		end2, letters2 := scanLetterChunk(runes, sepEnd)
+		out = append([]coreCandidate{{end2, letters + letters2}}, out...)
+	}
+	return out
+}
+
+// parseDigitRun scans a digit run starting at start: digits
+// (Nd/No, marks attached as in keycap sequences) optionally
+// split by 1-2 separators into up to three chunks
+// ("20-25", "2025-01-01" — splitting the year is the same
+// date). Returns the end index and the digit count.
+func parseDigitRun(runes []rune, start int) (end, digits int) {
+	i := start
+	for splits := 0; ; splits++ {
+		chunk := 0
+		for i < len(runes) &&
+			(isPassphraseDigit(runes[i]) || (chunk > 0 && unicode.IsMark(runes[i]))) {
+			if isPassphraseDigit(runes[i]) {
+				digits++
+				chunk++
+			}
+			i++
+		}
+		if chunk == 0 {
+			break
+		}
+		if sepEnd := skipCoreSeparators(runes, i, 2); splits < 2 &&
+			sepEnd > i && sepEnd < len(runes) &&
+			isPassphraseDigit(runes[sepEnd]) {
+			i = sepEnd // the split separators
+			continue
+		}
+		break
+	}
+	return i, digits
+}
+
+// skipCoreSeparators skips up to max separator runes.
+func skipCoreSeparators(runes []rune, start, max int) int {
+	i := start
+	for i < len(runes) && i-start < max && isCoreSeparator(runes[i]) {
+		i++
+	}
+	return i
+}
+
 // isWordYearShape reports the word+year/digits shape anchored
 // to the whole passphrase, in either order, with an optional
-// single separator between core and digits and a small tail:
-// "Elephant2025!Kx", "Elephant-2025!Kx", "2025Elephant!Kx9",
-// "Elephant20255!Kx" (5 digits), "Elephant1899!Kx9" (any
-// 4-digit run, not only 1900-2099), short cores with a
-// year-like run and a longer tail ("May2025!Kx9#mQ2",
-// "Budi2025!Kx9#mQ"). Digits are category Nd in any script
-// (Arabic-Indic, fullwidth, Devanagari, ...): the old
-// r-'0' year computation silently exempted them. Frontend
-// mirror: same judgement.
+// symbol prefix (up to 6 runes), up to three separators
+// between core and digits, and a small tail:
+// "Elephant2025!Kx", "Elephant--2025!Kx", "!Elephant2025!Kx",
+// "2025Elephant!Kx9", "Elephant20250101!Kx" (8-digit date),
+// "Elephant1899!Kx9" (any digit run, not only 1900-2099),
+// short cores with a year-like run and a longer tail
+// ("May2025!Kx9#mQ2", "Al2025!Kx9#mQ2" — 2-letter cores
+// count), split cores/years ("Ele phant2025!Kx",
+// "Elephant20-25!Kx"), and cores split by combining marks
+// (Indic/Thai). Digits are Nd/No in any script
+// (Arabic-Indic, fullwidth, Devanagari, superscript,
+// circled): the old r-'0' year computation silently
+// exempted them. Frontend mirror: same judgement.
 func isWordYearShape(runes []rune) bool {
 	n := len(runes)
-	letterRun := func(from int) int {
-		i := from
-		for i < n && unicode.IsLetter(runes[i]) {
-			i++
+	start := skipCoreSeparators(runes, 0, 6)
+	// Core-first: core, up to three separators, digits, tail.
+	for _, core := range letterCoreCandidates(runes, start) {
+		if core.letters < 2 {
+			continue
 		}
-		return i - from
-	}
-	digitRun := func(from int) int {
-		i := from
-		for i < n && unicode.IsDigit(runes[i]) {
-			i++
-		}
-		return i - from
-	}
-	// Core-first: letters, optional separator, digits, tail.
-	if core := letterRun(0); core >= 3 {
-		i := core
-		if i < n && !unicode.IsDigit(runes[i]) {
-			i++ // single separator
-		}
-		if digits := digitRun(i); digits >= 2 && digits <= 5 {
-			tail := n - (i + digits)
-			if tail <= 3 || (core <= 5 && digits >= 4 && tail <= 8) {
+		j := skipCoreSeparators(runes, core.end, 3)
+		end, digits := parseDigitRun(runes, j)
+		if digits >= 2 && digits <= 8 {
+			tail := n - end
+			if tail <= 3 || (core.letters <= 5 && digits >= 4 && tail <= 8) {
 				return true
 			}
 		}
 	}
-	// Digits-first: digits, optional separator, core, tail.
-	if digits := digitRun(0); digits >= 2 && digits <= 5 {
-		i := digits
-		if i < n && !unicode.IsLetter(runes[i]) {
-			i++ // single separator
-		}
-		if core := letterRun(i); core >= 3 && n-(i+core) <= 4 {
-			return true
+	// Digits-first: digits, up to three separators, core, tail.
+	if end, digits := parseDigitRun(runes, start); digits >= 2 && digits <= 8 {
+		j := skipCoreSeparators(runes, end, 3)
+		for _, core := range letterCoreCandidates(runes, j) {
+			if core.letters < 2 {
+				continue
+			}
+			tail := n - core.end
+			if tail <= 4 || (core.letters <= 5 && digits >= 4 && tail <= 8) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
 // wordYearAggregateWeak reports the constructed-from-
-// word+year shape: 2+ occurrences of (3+ letters, optional
-// single separator, 2-5 digits) whose spans cover at least
-// 60% of the passphrase ("January2025!February2025!Kx9").
-// Occurrences are scanned left to right, non-overlapping.
+// word+year shape: 2+ occurrences of (core, up to two
+// separators, 2-8 digits) covering at least half the
+// passphrase, or 3+ covering at least 40% — filler dilution
+// does not save it ("January2025!February2025!Kx9#mQ2#zP7").
+// A 2-letter core needs a 4+ digit run in aggregate, so
+// ordinary short words before numbers in a sentence do not
+// count. Occurrences are scanned left to right,
+// non-overlapping.
 func wordYearAggregateWeak(runes []rune) bool {
 	n := len(runes)
 	occurrences, covered := 0, 0
@@ -1247,31 +1569,38 @@ func wordYearAggregateWeak(runes []rune) bool {
 			i++
 			continue
 		}
-		start := i
-		for i < n && unicode.IsLetter(runes[i]) {
-			i++
+		matched := false
+		for _, core := range letterCoreCandidates(runes, i) {
+			if core.letters < 2 {
+				continue
+			}
+			j := skipCoreSeparators(runes, core.end, 3)
+			end, digits := parseDigitRun(runes, j)
+			if digits >= 2 && digits <= 8 &&
+				(core.letters >= 3 || digits >= 4) {
+				occurrences++
+				covered += end - i
+				i = end
+				matched = true
+				break
+			}
 		}
-		core := i - start
-		j := i
-		if j < n && !unicode.IsDigit(runes[j]) && !unicode.IsLetter(runes[j]) {
-			j++ // single separator
-		}
-		digitStart := j
-		for j < n && unicode.IsDigit(runes[j]) {
-			j++
-		}
-		if core >= 3 && j-digitStart >= 2 && j-digitStart <= 5 {
-			occurrences++
-			covered += j - start
-			i = j
+		if !matched {
+			end, _ := scanLetterChunk(runes, i)
+			i = end
 		}
 	}
-	return occurrences >= 2 && covered*5 >= n*3
+	return (occurrences >= 2 && covered*2 >= n) ||
+		(occurrences >= 3 && covered*5 >= n*2)
 }
 
 // wordSequences are ordered word lists whose consecutive runs
-// (3+ words, separators dropped, forward or reverse) are
-// weak. Frontend mirror: copy exactly.
+// (3+ words, forward or reverse, separator-tolerant) are
+// weak. Month/weekday abbreviations live here, NOT in
+// commonPassphraseWords: as dictionary entries their short
+// substrings ("jan", "mar", "sun") would match ordinary
+// text, but three of them in order are a sequence.
+// Frontend mirror: copy exactly.
 var wordSequences = [][]string{
 	{"zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"},
 	{"first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "eleventh", "twelfth"},
@@ -1282,125 +1611,363 @@ var wordSequences = [][]string{
 	{"satu", "dua", "tiga", "empat", "lima", "enam", "tujuh", "delapan", "sembilan", "sepuluh"},
 	{"januari", "februari", "maret", "april", "mei", "juni", "juli", "agustus", "september", "oktober", "november", "desember"},
 	{"senin", "selasa", "rabu", "kamis", "jumat", "sabtu", "minggu"},
+	// Month/weekday abbreviations (English + Indonesian).
+	{"jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"},
+	{"jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sept", "oct", "nov", "dec"},
+	{"mon", "tue", "wed", "thu", "fri", "sat", "sun"},
+	{"mon", "tues", "wed", "thurs", "fri", "sat", "sun"},
+	{"jan", "feb", "mar", "apr", "mei", "jun", "jul", "agu", "sep", "okt", "nov", "des"},
+	{"jan", "feb", "mar", "apr", "mei", "jun", "jul", "ags", "sep", "okt", "nov", "des"},
+	{"sen", "sel", "rab", "kam", "jum", "sab", "min"},
+	// Indonesian rainbow colors.
+	{"merah", "jingga", "kuning", "hijau", "biru", "nila", "ungu"},
+	{"merah", "oranye", "kuning", "hijau", "biru", "nila", "ungu"},
 }
 
-// longestWordSequenceRun returns the longest run of 3+
-// consecutive sequence words (either direction) occurring
-// concatenated in normalized, as (word count, rune length of
-// the run). Runs are extended word by word so coverage, not
-// mere presence, can be judged at longer lengths.
-func longestWordSequenceRun(normalized []rune) (words, runes int) {
+type sequenceRun struct {
+	start, end, words int
+}
+
+// pickSequenceRuns selects non-overlapping runs, longest
+// (most items, then longest span) first, and returns their
+// intervals, union length and largest item count. Shared by
+// word sequences and Lo sequences so two separate sequences
+// sum in aggregate while overlapping alternatives for the
+// same span count once.
+func pickSequenceRuns(runs []sequenceRun, total int) (intervals [][2]int, union, maxItems int) {
+	sort.Slice(runs, func(a, b int) bool {
+		if runs[a].words != runs[b].words {
+			return runs[a].words > runs[b].words
+		}
+		if runs[a].end-runs[a].start != runs[b].end-runs[b].start {
+			return runs[a].end-runs[a].start > runs[b].end-runs[b].start
+		}
+		return runs[a].start < runs[b].start
+	})
+	covered := make([]bool, total)
+	for _, run := range runs {
+		overlap := false
+		for i := run.start; i < run.end; i++ {
+			if covered[i] {
+				overlap = true
+				break
+			}
+		}
+		if overlap {
+			continue
+		}
+		intervals = append(intervals, [2]int{run.start, run.end})
+		if run.words > maxItems {
+			maxItems = run.words
+		}
+		for i := run.start; i < run.end; i++ {
+			covered[i] = true
+			union++
+		}
+	}
+	return intervals, union, maxItems
+}
+
+// wordSequenceRuns returns the picked non-overlapping runs
+// of 3+ consecutive sequence words (either direction) in
+// normalized, their union coverage and the longest run's
+// word count. Between consecutive words a gap of one rune
+// (any: the "1" in "one1two", folded to i) or 2-3 identical
+// runes ("onexx twoxx", "one11two11") is tolerated —
+// inserting filler between sequence words is the same
+// sequence. The span includes the gaps.
+func wordSequenceRuns(normalized []rune) (intervals [][2]int, union, maxWords int) {
+	var runs []sequenceRun
 	for _, seq := range wordSequences {
 		for _, dir := range []int{1, -1} {
 			for start := 0; start < len(seq); start++ {
-				if len(runeOccurrences(normalized, []rune(seq[start]))) == 0 {
-					continue
-				}
-				joined := seq[start]
-				for count := 1; ; count++ {
-					next := start + dir*count
-					if next < 0 || next >= len(seq) {
-						break
+				for _, occ := range runeOccurrences(normalized, []rune(seq[start])) {
+					bestWords, bestEnd := 1, occ[1]
+					var extend func(idx, pos, words int)
+					extend = func(idx, pos, words int) {
+						if words > bestWords ||
+							(words == bestWords && pos > bestEnd) {
+							bestWords, bestEnd = words, pos
+						}
+						next := idx + dir
+						if next < 0 || next >= len(seq) {
+							return
+						}
+						nextWord := []rune(seq[next])
+						for gap := 0; gap <= 3; gap++ {
+							s := pos + gap
+							e := s + len(nextWord)
+							if e > len(normalized) {
+								continue
+							}
+							if gap >= 2 {
+								same := true
+								for k := pos + 1; k < pos+gap; k++ {
+									if normalized[k] != normalized[pos] {
+										same = false
+									}
+								}
+								if !same {
+									continue
+								}
+							}
+							match := true
+							for k := range nextWord {
+								if normalized[s+k] != nextWord[k] {
+									match = false
+									break
+								}
+							}
+							if match {
+								extend(next, e, words+1)
+							}
+						}
 					}
-					joined += seq[next]
-					// Each longer join has the previous as a
-					// prefix: once absent, no extension of
-					// this run can occur either.
-					if len(runeOccurrences(normalized, []rune(joined))) == 0 {
-						break
-					}
-					if count+1 >= 3 && (count+1 > words ||
-						(count+1 == words && len(joined) > runes)) {
-						words, runes = count+1, len(joined)
+					extend(start, occ[1], 1)
+					if bestWords >= 3 {
+						runs = append(runs,
+							sequenceRun{occ[0], bestEnd, bestWords})
 					}
 				}
 			}
 		}
 	}
-	return words, runes
+	return pickSequenceRuns(runs, len(normalized))
+}
+
+// loSequences are ordered caseless-script alphabets/numerals
+// whose consecutive runs are sequences, not text: Chinese
+// numerals, Hangul jamo and syllable order, hiragana and
+// katakana gojuon. Frontend mirror: copy exactly.
+var loSequences = [][]rune{
+	[]rune("零一二三四五六七八九十百千万"),
+	[]rune("ㄱㄴㄷㄹㅁㅂㅅㅇㅈㅊㅋㅌㅍㅎ"),
+	[]rune("가나다라마바사아자차카타파하"),
+	[]rune("あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん"),
+	[]rune("アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲン"),
+}
+
+// loSequenceWeak reports a caseless-script sequence run:
+// 4+ consecutive list items (either direction, up to two
+// non-letter runes between items, so spaced lists count)
+// whose length is large for the effective (non-padding)
+// length — the same 4/6/8 limits as codepoint sequences —
+// or picked runs covering half the effective length, or 2+
+// picked runs covering 40%. Lo-dominance must not waive the
+// alphabet in order.
+func loSequenceWeak(runes []rune) bool {
+	effective := 0
+	for _, r := range runes {
+		if r == 0x200C || r == 0x200D || r == 0xFE0F ||
+			unicode.IsMark(r) || unicode.In(r, unicode.Co) {
+			continue
+		}
+		effective++
+	}
+	if effective == 0 {
+		return false
+	}
+	limit := 4
+	if effective >= 20 {
+		limit = 6
+	}
+	if effective >= 32 {
+		limit = 8
+	}
+	var runs []sequenceRun
+	for _, seq := range loSequences {
+		for _, dir := range []int{1, -1} {
+			for start := 0; start < len(seq); start++ {
+				for pos, r := range runes {
+					if r != seq[start] {
+						continue
+					}
+					bestItems, bestEnd := 1, pos+1
+					var extend func(idx, end, items int)
+					extend = func(idx, end, items int) {
+						if items > bestItems ||
+							(items == bestItems && end > bestEnd) {
+							bestItems, bestEnd = items, end
+						}
+						next := idx + dir
+						if next < 0 || next >= len(seq) {
+							return
+						}
+						for gap := 0; gap <= 3; gap++ {
+							s := end + gap
+							if s >= len(runes) || runes[s] != seq[next] {
+								continue
+							}
+							gapOK := true
+							for k := end; k < s; k++ {
+								if unicode.IsLetter(runes[k]) {
+									gapOK = false
+									break
+								}
+							}
+							if gapOK {
+								extend(next, s+1, items+1)
+							}
+						}
+					}
+					extend(start, pos+1, 1)
+					if bestItems >= 4 {
+						runs = append(runs,
+							sequenceRun{pos, bestEnd, bestItems})
+					}
+				}
+			}
+		}
+	}
+	intervals, _, maxItems := pickSequenceRuns(runs, len(runes))
+	if maxItems >= limit {
+		return true
+	}
+	// Coverage over effective runes only: padding between
+	// items must not dilute it.
+	union := 0
+	for _, iv := range intervals {
+		for i := iv[0]; i < iv[1]; i++ {
+			r := runes[i]
+			if r == 0x200C || r == 0x200D || r == 0xFE0F ||
+				unicode.IsMark(r) || unicode.In(r, unicode.Co) {
+				continue
+			}
+			union++
+		}
+	}
+	return union*2 >= effective ||
+		(len(intervals) >= 2 && union*5 >= effective*2)
 }
 
 // allWordsWeak judges the all-letter-tokens shape, however
-// separated: tokens are maximal letter runs and every
-// non-letter must be a space/-/_ separator (plus at most 2
-// trailing punctuation runes). 2-3 tokens under 28 runes are
-// weak unless every token looks random (6+ runes and mixed
-// case or vowel-poor); 4 tokens need 20+ total letters.
-// Digits/symbols inside make it not all-words at all.
-func allWordsWeak(runes []rune, n int) bool {
-	if n >= 28 {
-		return false
-	}
+// separated: tokens are letter chunks (marks attached, not
+// counted as letters) and every separator run must look
+// like a word separator — a single non-letter rune (space,
+// punctuation, symbol or digit: "correct.horse.battery",
+// "correct1horse1battery"), or 2-4 runes of space/
+// punctuation, all digits, or one repeated rune
+// ("correct, horse", "correct--horse", "correct123horse").
+// Leading/trailing separator runs of up to 6 runes count
+// ("!correct horse battery..."). Mixed digit+symbol
+// separator runs ("Tr7!kQ9#mZ2$xW") are a random mixed
+// password, not all-words. 2-3 tokens need 23+ total
+// letters ("Correct Giraffe Penguin" is 21) unless every
+// token looks random; 4+ tokens need 20+ total letters
+// ("cat dog bird fish frog" is 15) unless every token
+// looks random.
+func allWordsWeak(runes []rune) bool {
 	var tokens [][]rune
+	var tokenLetters []int
 	i := 0
-	for i < len(runes) {
-		if unicode.IsLetter(runes[i]) {
-			start := i
-			for i < len(runes) && unicode.IsLetter(runes[i]) {
-				i++
-			}
-			tokens = append(tokens, runes[start:i])
-			continue
-		}
-		r := runes[i]
-		if r == ' ' || r == '-' || r == '_' {
-			i++
-			continue
-		}
-		// Trailing punctuation only, at most 2 runes, and
-		// nothing after it.
-		if len(runes)-i <= 2 {
-			return allWordsTokensWeak(tokens)
-		}
+	leading := 0
+	for i < len(runes) && !unicode.IsLetter(runes[i]) {
+		i++
+		leading++
+	}
+	if leading > 6 {
 		return false
 	}
-	return allWordsTokensWeak(tokens)
-}
-
-func allWordsTokensWeak(tokens [][]rune) bool {
-	switch {
-	case len(tokens) >= 2 && len(tokens) <= 3:
-		total := 0
-		for _, tok := range tokens {
-			total += len(tok)
+	for i < len(runes) {
+		start := i
+		end, letters := scanLetterChunk(runes, i)
+		tokens = append(tokens, runes[start:end])
+		tokenLetters = append(tokenLetters, letters)
+		i = end
+		if i >= len(runes) {
+			break
 		}
-		if total >= 20 {
+		sepStart := i
+		for i < len(runes) && !unicode.IsLetter(runes[i]) {
+			i++
+		}
+		sep := runes[sepStart:i]
+		if i >= len(runes) {
+			if len(sep) > 6 {
+				return false
+			}
+			break
+		}
+		if !allWordsSeparatorOK(sep) {
 			return false
 		}
-		for _, tok := range tokens {
-			if len(tok) < 6 || !tokenLooksRandom(tok) {
+	}
+	if len(tokens) < 2 {
+		return false
+	}
+	total := 0
+	for _, letters := range tokenLetters {
+		total += letters
+	}
+	if len(tokens) <= 3 {
+		if total >= 23 {
+			return false
+		}
+		for idx, tok := range tokens {
+			if tokenLetters[idx] < 6 || !tokenLooksRandom(tok) {
 				return true
 			}
 		}
 		return false
-	case len(tokens) == 4:
-		total := 0
-		for _, tok := range tokens {
-			total += len(tok)
+	}
+	if total >= 20 {
+		return false
+	}
+	for idx, tok := range tokens {
+		if tokenLetters[idx] < 3 || !tokenLooksRandom(tok) {
+			return true
 		}
-		return total < 20
 	}
 	return false
 }
 
-// tokenLooksRandom: mixed case, or a vowel ratio at most
-// 20% (vowels aeiou, either case) — "Xkqzvpr" yes,
-// "correct" no.
-func tokenLooksRandom(tok []rune) bool {
-	lower, upper, vowels := false, false, 0
-	for _, r := range tok {
-		switch {
-		case unicode.IsLower(r):
-			lower = true
-		case unicode.IsUpper(r):
-			upper = true
+// allWordsSeparatorOK: see allWordsWeak.
+func allWordsSeparatorOK(sep []rune) bool {
+	if len(sep) == 1 {
+		return true
+	}
+	if len(sep) > 4 {
+		return false
+	}
+	spacePunct, digits, same := true, true, true
+	for _, r := range sep {
+		if !unicode.IsSpace(r) && !unicode.In(r, unicode.P) {
+			spacePunct = false
 		}
+		if !isPassphraseDigit(r) {
+			digits = false
+		}
+		if r != sep[0] {
+			same = false
+		}
+	}
+	return spacePunct || digits || same
+}
+
+// tokenLooksRandom: non-titlecase mixed case (an uppercase
+// letter after the first, with lowercase present), or a
+// vowel ratio at most 20% (vowels aeiou, either case) —
+// "Xkqzvpr" and "mQwztbn" yes, "Correct" (titlecase is
+// just a capitalized word) and "correct" no.
+func tokenLooksRandom(tok []rune) bool {
+	lower, upperAfterFirst, vowels, letters := false, false, 0, 0
+	for _, r := range tok {
+		if !unicode.IsLetter(r) {
+			continue
+		}
+		if unicode.IsLower(r) {
+			lower = true
+		}
+		if unicode.IsUpper(r) && letters > 0 {
+			upperAfterFirst = true
+		}
+		letters++
 		switch r {
 		case 'a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U':
 			vowels++
 		}
 	}
-	return (lower && upper) || vowels*5 <= len(tok)
+	return (lower && upperAfterFirst) || vowels*5 <= letters
 }
 
 // foldPassphraseForCommonCheck lowercases, maps common leet
@@ -1461,18 +2028,22 @@ var homoglyphFold = map[rune]rune{
 	'ᴢ': 'z',
 }
 
-// containsWithInsertions reports whether needle appears in
-// haystack as a subsequence spanning at most len(needle)+maxExtra
-// runes — a dictionary word with a few characters inserted.
-func containsWithInsertions(h, n []rune, maxExtra int) bool {
+// insertionIntervals returns every span where needle appears
+// in haystack as a subsequence with at most maxExtra extra
+// runes inserted inside the span — a dictionary word with a
+// few characters inserted ("passxword"). Greedy matching
+// from each start, as the span must stay local
+// (<= len(needle)+maxExtra) to count as the same word.
+func insertionIntervals(h, n []rune, maxExtra int) [][2]int {
 	if len(n) == 0 || len(h) < len(n) {
-		return false
+		return nil
 	}
+	var out [][2]int
 	for start := 0; start < len(h); start++ {
 		if h[start] != n[0] {
 			continue
 		}
-		matched, extra := 1, 0
+		matched, extra, end := 1, 0, start+1
 		for i := start + 1; i < len(h) && matched < len(n); i++ {
 			if h[i] == n[matched] {
 				matched++
@@ -1482,12 +2053,13 @@ func containsWithInsertions(h, n []rune, maxExtra int) bool {
 					break
 				}
 			}
+			end = i + 1
 		}
 		if matched == len(n) {
-			return true
+			out = append(out, [2]int{start, end})
 		}
 	}
-	return false
+	return out
 }
 
 func isAllLetters(s string) bool {
@@ -1499,14 +2071,15 @@ func isAllLetters(s string) bool {
 	return len(s) > 0
 }
 
-// containsSubstitution reports whether haystack has a window
-// the same length as needle differing in exactly one position
-// ("passwprd" for "password"). Exact matches are the caller's
-// plain Contains check.
-func containsSubstitution(h, n []rune) bool {
-	if len(n) == 0 || len(h) < len(n) {
-		return false
+// substitutionIntervals returns every same-length window of
+// haystack differing from needle in exactly one position
+// ("passwprd" for "password"). Exact matches are the
+// caller's plain occurrence check.
+func substitutionIntervals(h, n []rune) [][2]int {
+	if len(n) < 2 || len(h) < len(n) {
+		return nil
 	}
+	var out [][2]int
 	for start := 0; start+len(n) <= len(h); start++ {
 		// A one-substitution window must match at the first or
 		// the second position; skip the rest cheaply.
@@ -1523,24 +2096,29 @@ func containsSubstitution(h, n []rune) bool {
 			}
 		}
 		if mismatches == 1 {
-			return true
+			out = append(out, [2]int{start, start + len(n)})
 		}
 	}
-	return false
+	return out
 }
 
-// containsDeletion reports whether haystack contains needle
-// with exactly one rune deleted ("pasword" for "password").
-func containsDeletion(haystack, n []rune) bool {
+// deletionIntervals returns every occurrence of needle with
+// exactly one rune deleted ("pasword" for "password").
+// Identical deletion variants (repeated letters) count once.
+func deletionIntervals(haystack, n []rune) [][2]int {
+	var out [][2]int
+	seen := map[string]bool{}
 	variant := make([]rune, 0, len(n)-1)
 	for i := range n {
 		variant = append(variant[:0], n[:i]...)
 		variant = append(variant, n[i+1:]...)
-		if len(runeOccurrences(haystack, variant)) > 0 {
-			return true
+		if seen[string(variant)] {
+			continue
 		}
+		seen[string(variant)] = true
+		out = append(out, runeOccurrences(haystack, variant)...)
 	}
-	return false
+	return out
 }
 
 // isCorePlusReverse reports whether the normalized passphrase
@@ -4003,8 +4581,19 @@ func validateBackup(backup *backupFile) (int64, error) {
 			return 0, fmt.Errorf("backup token record for %s has no encrypted refresh token", lower)
 		}
 		refresh, err := decryptBackupSecret(aead, rec.RefreshToken, "drive:"+lower+":refresh_token")
-		if err != nil || strings.TrimSpace(refresh) == "" {
+		if err != nil || trimGrantToken(refresh) == "" {
 			return 0, fmt.Errorf("backup token record for %s has no usable refresh token", lower)
+		}
+		// Padded grant tokens install trimmed (round 9): the
+		// pool seeds trimmed, so a whitespace/FEFF-padded
+		// restored token would evade the revoked-token
+		// denylist (hashed trimmed) and Google revoke.
+		// Reseal the trimmed form into the raw record, like
+		// the client_id normalization below. client_secret
+		// is never trimmed.
+		trimmedFields := map[string]string{}
+		if t := trimGrantToken(refresh); t != refresh {
+			trimmedFields["refresh_token"] = t
 		}
 		for _, named := range []struct{ name, value string }{
 			{"token", rec.Token}, {"client_secret", rec.ClientSecret},
@@ -4015,9 +4604,30 @@ func validateBackup(backup *backupFile) (int64, error) {
 			if !crypto.IsEncryptedSecret(named.value) {
 				return 0, fmt.Errorf("backup token record for %s stores a secret in plaintext", lower)
 			}
-			if _, err := decryptBackupSecret(aead, named.value, "drive:"+lower+":"+named.name); err != nil {
+			plain, err := decryptBackupSecret(aead, named.value, "drive:"+lower+":"+named.name)
+			if err != nil {
 				return 0, fmt.Errorf("backup token record for %s cannot be decrypted with the backup keys", lower)
 			}
+			if named.name == "token" {
+				if t := trimGrantToken(plain); t != plain {
+					trimmedFields["token"] = t
+				}
+			}
+		}
+		if len(trimmedFields) > 0 {
+			for name, plain := range trimmedFields {
+				sealed, serr := crypto.EncryptSecretBound(aead, plain, "drive:"+lower+":"+name)
+				if serr != nil {
+					return 0, fmt.Errorf("backup token record for %s cannot be normalized", lower)
+				}
+				rawSealed, _ := json.Marshal(sealed)
+				fields[name] = rawSealed
+			}
+			rewritten, rerr := json.Marshal(fields)
+			if rerr != nil {
+				return 0, fmt.Errorf("backup token record for %s is invalid", lower)
+			}
+			backup.Tokens[email] = rewritten
 		}
 		// Record client_id is normalized and installed like the
 		// config one: a leading-whitespace/FEFF value previously

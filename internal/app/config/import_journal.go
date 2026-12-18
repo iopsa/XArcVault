@@ -906,17 +906,22 @@ func (j *ImportJournal) removeBakCopies() (failed bool) {
 			paths = append(paths, filepath.Join(j.CredentialsDir, name+".bak"))
 		}
 	}
+	dirs := map[string]bool{}
 	for _, p := range paths {
+		dirs[filepath.Dir(p)] = true
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 			log.Printf("WARNING: could not remove %s (%v); it contains secrets — remove it manually", p, err)
 			failed = true
 		}
 	}
-	if err := syncDir(filepath.Dir(j.ConfigPath)); err != nil {
-		failed = true
-	}
-	if err := syncDir(j.CredentialsDir); err != nil {
-		failed = true
+	// Fsync every directory a removal happened in (config,
+	// token store and credentials dirs may all differ), so a
+	// crash cannot resurrect a secret-bearing .bak copy.
+	dirs[j.CredentialsDir] = true
+	for dir := range dirs {
+		if err := syncDir(dir); err != nil {
+			failed = true
+		}
 	}
 	return failed
 }

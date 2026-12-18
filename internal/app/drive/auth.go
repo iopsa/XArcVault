@@ -51,8 +51,8 @@ func isTokenRevoked(err error) bool {
 // selection) call it at claim time and refresh it when the client is
 // actually acquired for the Drive leg.
 func (p *Pool) CaptureHealthStamp(email string) HealthStamp {
-	p.healthMu.Lock()
-	defer p.healthMu.Unlock()
+	p.healthMu.RLock()
+	defer p.healthMu.RUnlock()
 	return p.captureHealthStampLocked(email)
 }
 
@@ -69,18 +69,33 @@ func (p *Pool) stampCurrentLocked(stamp HealthStamp) bool {
 		(stamp.epoch == p.healthEpoch && stamp.gen == p.healthGen[stamp.Email])
 }
 
+// stampCurrent reports whether stamp still identifies the
+// account's current grant generation (returned-verdict
+// validation: a verdict computed under a since-replaced grant
+// must not be served as current).
+func (p *Pool) stampCurrent(stamp HealthStamp) bool {
+	p.healthMu.RLock()
+	defer p.healthMu.RUnlock()
+	return p.stampCurrentLocked(stamp)
+}
+
 // withCurrentStamp runs fn only if stamp is still current,
-// holding healthMu across the check and fn: a reconnect/import
-// (ClearHealth/ClearAllHealth, Load grant change — all bump the
-// generation under healthMu) cannot land between the check and
-// a cache store, so a caller holding a pre-swap client that
-// registers its fetch AFTER ClearCaches cannot refill the
-// cleared caches with old-grant entries. Lock order:
-// healthMu -> cache mutexes (ancestryMu/metaMu/nodeMetaMu/
-// quotaMu); no cache path takes healthMu while holding those.
+// holding healthMu (read lock) across the check and fn: a
+// reconnect/import (ClearHealth/ClearAllHealth, Load grant
+// change — all bump the generation under the healthMu WRITE
+// lock) cannot land between the check and a cache store, so a
+// caller holding a pre-swap client that registers its fetch
+// AFTER ClearCaches cannot refill the cleared caches with
+// old-grant entries. Concurrent stores proceed in parallel
+// under the read lock; fn must not take the healthMu write
+// lock (markHealthStamp/ClearHealth) or it deadlocks. Lock
+// order: healthMu -> cache mutexes (ancestryMu/metaMu/
+// nodeMetaMu/quotaMu); no cache path takes healthMu while
+// holding those. O(cache) trims run BEFORE withCurrentStamp,
+// not inside fn.
 func (p *Pool) withCurrentStamp(stamp HealthStamp, fn func()) bool {
-	p.healthMu.Lock()
-	defer p.healthMu.Unlock()
+	p.healthMu.RLock()
+	defer p.healthMu.RUnlock()
 	if !p.stampCurrentLocked(stamp) {
 		return false
 	}
@@ -102,10 +117,26 @@ func (p *Pool) HandleAuthError(stamp HealthStamp, err error) {
 	if stamp.Email == "" || !isTokenRevoked(err) {
 		return
 	}
+	// Check + mark + quota invalidation are ONE healthMu
+	// critical section: a stale stamp (account reconnected
+	// since the failing call started) must not invalidate the
+	// FRESH grant's quota/backoff or cancel its in-flight
+	// probe — checking currency and invalidating separately
+	// let a reconnect land between them and the stale error
+	// still wiped the new grant's cache. Lock order
+	// healthMu -> quotaMu -> statusMu (see withCurrentStamp).
+	p.healthMu.Lock()
+	defer p.healthMu.Unlock()
+	if !p.stampCurrentLocked(stamp) {
+		return
+	}
 	logErr("OAuth token for account "+stamp.Email+" is invalid/revoked; reconnect required.", err)
-	p.markHealthStamp(stamp, HealthReconnectRequired,
+	p.markHealthStampLocked(stamp, HealthReconnectRequired,
 		"Google rejected the stored grant (revoked or expired). Reconnect this account.")
-	p.InvalidateQuota(stamp.Email)
+	// Self-invalidation: does not bump the backoff-clear
+	// generation, so the revoked probe that reported this
+	// error may still record its probe backoff afterwards.
+	p.invalidateQuota(false, stamp.Email)
 }
 
 // markHealth records the last known health of one account as of now
@@ -133,6 +164,12 @@ func (p *Pool) markHealthStamp(stamp HealthStamp, status, message string) {
 	}
 	p.healthMu.Lock()
 	defer p.healthMu.Unlock()
+	p.markHealthStampLocked(stamp, status, message)
+}
+
+// markHealthStampLocked is markHealthStamp under healthMu
+// (write lock).
+func (p *Pool) markHealthStampLocked(stamp HealthStamp, status, message string) {
 	if p.health == nil {
 		p.health = map[string]accountHealth{}
 	}
@@ -152,8 +189,8 @@ func (p *Pool) markHealthStamp(stamp HealthStamp, status, message string) {
 // AccountHealth returns the last known health of one account ("ok" when no
 // failure has been recorded).
 func (p *Pool) AccountHealth(email string) (status, message string) {
-	p.healthMu.Lock()
-	defer p.healthMu.Unlock()
+	p.healthMu.RLock()
+	defer p.healthMu.RUnlock()
 	if h, ok := p.health[email]; ok {
 		return h.status, h.message
 	}
@@ -227,7 +264,10 @@ func (p *Pool) ClearHealth(email string) {
 	p.mu.Unlock()
 	// The account's grant just changed (connect/reconnect): a
 	// StorageStatus round or cached quota from before the clear
-	// describes the old grant and must not be served.
+	// describes the old grant and must not be served — and
+	// neither may its ancestry/meta/node/find verdicts, which
+	// were computed under the old grant's visibility.
+	p.clearAccountCaches(email)
 	p.InvalidateQuota(email)
 	p.invalidateStorageStatus()
 }
@@ -286,9 +326,10 @@ func (p *Pool) ClearAllHealth() {
 	p.health = map[string]accountHealth{}
 	p.healthMu.Unlock()
 	p.mu.Unlock()
-	// Restored grants: no pre-import status round or cached quota
-	// may be served for them.
-	p.InvalidateQuotaAll()
+	// Restored grants: no pre-import cache of any kind
+	// (quota, ancestry, meta, node, find, status round) may
+	// be served for them.
+	p.ClearCaches()
 }
 
 // persistingTokenSource wraps an oauth2 token source and persists any

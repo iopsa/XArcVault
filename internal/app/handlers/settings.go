@@ -539,6 +539,11 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// the config layer need not bcrypt-compare the fresh
 		// hash against the default a third time.
 		sv, err := cfg.ApplySettingsCASVersionedLockedTrustedPassword(prev, next, credentialChange, version, totpCounter, consumeTOTP, totpSecretHash)
+		if config.IsConfigWriteLanded(err) {
+			// Live in memory+disk; durability unconfirmed.
+			log.Printf("writing config file: %v", err)
+			err = nil
+		}
 		if errors.Is(err, config.ErrSettingsConflict) {
 			unlockWrites()
 			writeJSON(w, http.StatusConflict, map[string]interface{}{

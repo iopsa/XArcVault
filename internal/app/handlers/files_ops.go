@@ -159,6 +159,15 @@ func CreateFolder(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
+		if pool.Size() == 0 && pool.ReloadDirty() {
+			// Like ListFiles/Download/Upload (round 9 M8): a
+			// failed reload can leave the pool empty while
+			// accounts exist on disk — retry it (throttled,
+			// dirty-aware) before declaring none connected,
+			// instead of 503ing every folder creation until
+			// some other route happens to reload.
+			pool.ReloadThrottled(r.Context())
+		}
 		client, stamp, err := pool.PrimaryClientStamped()
 		if err != nil {
 			log.Printf("CreateFolder: no primary client: %v", err)

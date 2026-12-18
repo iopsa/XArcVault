@@ -37,14 +37,23 @@ type filesListResponse struct {
 	IsRoot        bool       `json:"is_root"`
 	Files         []fileItem `json:"files"`
 	Truncated     bool       `json:"truncated,omitempty"`
+	// Degraded-pool surfacing (round 9 M8): present only when
+	// the installed pool snapshot is degraded / a reload retry
+	// is pending, so the panel can warn that accounts (and
+	// their files) may be missing from this listing instead of
+	// presenting it as complete.
+	PoolReloadDegraded bool `json:"pool_reload_degraded,omitempty"`
+	ReloadDirty        bool `json:"reload_dirty,omitempty"`
 }
 
 // rootUnconfiguredResponse mirrors the unconfigured/no-account early return.
 type rootUnconfiguredResponse struct {
-	CurrentFolder string     `json:"current_folder"`
-	IsRoot        bool       `json:"is_root"`
-	Files         []fileItem `json:"files"`
-	Message       string     `json:"message"`
+	CurrentFolder      string     `json:"current_folder"`
+	IsRoot             bool       `json:"is_root"`
+	Files              []fileItem `json:"files"`
+	Message            string     `json:"message"`
+	PoolReloadDegraded bool       `json:"pool_reload_degraded,omitempty"`
+	ReloadDirty        bool       `json:"reload_dirty,omitempty"`
 }
 
 // ListFiles mirrors GET /api/files. Route attaches the
@@ -56,11 +65,14 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			target = cfg.RootFolderID()
 		}
 		if target == rootPlaceholder || target == "" {
+			loadStatus := pool.LoadStatus()
 			writeFilesJSON(w, r, rootUnconfiguredResponse{
-				CurrentFolder: target,
-				IsRoot:        true,
-				Files:         []fileItem{},
-				Message:       "The archive root is not configured yet. Add a Google Drive folder ID in oauth_config.json.",
+				CurrentFolder:      target,
+				IsRoot:             true,
+				Files:              []fileItem{},
+				Message:            "The archive root is not configured yet. Add a Google Drive folder ID in oauth_config.json.",
+				PoolReloadDegraded: loadStatus.Degraded,
+				ReloadDirty:        loadStatus.ReloadDirty,
 			})
 			return
 		}
@@ -69,6 +81,19 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			writeErr(w, http.StatusBadRequest, "Invalid folder_id.")
 			return
 		}
+
+		// One total budget for the pre-reload, ancestry check
+		// and the whole pagination loop (M9): per-page 30s
+		// timeouts alone let a 10-page listing pin the handler
+		// for ~5 minutes of stacked Drive calls, and a budget
+		// started only after the reload gave the reload a free
+		// extra window on top. 90s covers a slow 10k-entry
+		// folder while bounding the worst case; the per-page
+		// timeout below still caps any single call. The write
+		// deadline is derived from what remains (see
+		// writeFilesJSONBudget).
+		listCtx, listCancel := context.WithTimeout(r.Context(), listFilesBudget)
+		defer listCancel()
 
 		if pool.Size() == 0 && pool.ReloadDirty() {
 			// A failed reload can leave the pool empty while
@@ -82,7 +107,7 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// snapshot serves reads, and listing must not
 			// trigger a Load on every request while one
 			// unrelated account stays broken.
-			pool.ReloadThrottled(r.Context())
+			pool.ReloadThrottled(listCtx)
 		}
 		client, stamp, err := pool.PrimaryClientStamped()
 		if err != nil {
@@ -94,23 +119,17 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// subfolder with only the no-account message. The
 			// placeholder branch above stays IsRoot:true — the
 			// placeholder is not a real folder with a parent.
-			writeFilesJSON(w, r, rootUnconfiguredResponse{
-				CurrentFolder: target,
-				IsRoot:        target == cfg.RootFolderID(),
-				Files:         []fileItem{},
-				Message:       "No Google Drive account is connected yet. Sign in to the admin panel and connect a storage account.",
-			})
+			loadStatus := pool.LoadStatus()
+			writeFilesJSONBudget(w, r, rootUnconfiguredResponse{
+				CurrentFolder:      target,
+				IsRoot:             target == cfg.RootFolderID(),
+				Files:              []fileItem{},
+				Message:            "No Google Drive account is connected yet. Sign in to the admin panel and connect a storage account.",
+				PoolReloadDegraded: loadStatus.Degraded,
+				ReloadDirty:        loadStatus.ReloadDirty,
+			}, listCtx)
 			return
 		}
-
-		// One total budget for the ancestry check + the whole
-		// pagination loop (M9): per-page 30s timeouts alone let
-		// a 10-page listing pin the handler for ~5 minutes of
-		// stacked Drive calls. 90s covers a slow 10k-entry
-		// folder while bounding the worst case; the per-page
-		// timeout below still caps any single call.
-		listCtx, listCancel := context.WithTimeout(r.Context(), listFilesBudget)
-		defer listCancel()
 
 		// The folder must be inside the archive subtree, not trashed, and
 		// actually a folder.
@@ -137,7 +156,21 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 		items := bufs.items[:0]
 		pageToken := ""
 		truncated := false
+		pagesFetched := 0
+		// budgetExhausted reports total-budget expiry with the
+		// client still present: after >=1 page that yields a
+		// partial listing (truncated:true) instead of
+		// discarding everything fetched (round 9 M9). A client
+		// disconnect is not budget exhaustion — nobody is left
+		// to read a partial response.
+		budgetExhausted := func() bool {
+			return pagesFetched > 0 && listCtx.Err() != nil && r.Context().Err() == nil
+		}
 		for page := 0; page < maxPages; page++ {
+			if budgetExhausted() {
+				truncated = true
+				break
+			}
 			call := client.Files.List().
 				Q(query).
 				PageSize(1000).
@@ -150,12 +183,18 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			res, err := call.Context(pageCtx).Do()
 			pageCancel()
 			if err != nil {
+				if budgetExhausted() {
+					log.Printf("Listing folder %s: budget exhausted after %d page(s), returning %d entries truncated", target, pagesFetched, len(items))
+					truncated = true
+					break
+				}
 				bufs.items = items
 				pool.HandleAuthError(stamp, err)
 				log.Printf("Failed to list folder %s: %v", target, err)
 				writeErr(w, http.StatusInternalServerError, "Failed to load files.")
 				return
 			}
+			pagesFetched++
 			for _, f := range res.Files {
 				items = append(items, bufs.toFileItem(f))
 			}
@@ -169,12 +208,15 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		bufs.items = items
 		current := target
-		writeFilesJSON(w, r, filesListResponse{
-			CurrentFolder: current,
-			IsRoot:        current == cfg.RootFolderID(),
-			Files:         items,
-			Truncated:     truncated,
-		})
+		loadStatus := pool.LoadStatus()
+		writeFilesJSONBudget(w, r, filesListResponse{
+			CurrentFolder:      current,
+			IsRoot:             current == cfg.RootFolderID(),
+			Files:              items,
+			Truncated:          truncated,
+			PoolReloadDegraded: loadStatus.Degraded,
+			ReloadDirty:        loadStatus.ReloadDirty,
+		}, listCtx)
 	})
 }
 
@@ -269,11 +311,37 @@ func putFilesBuf(buf *bytes.Buffer) {
 // variants so a cache never serves one encoding to a client that
 // asked for the other.
 func writeFilesJSON(w http.ResponseWriter, r *http.Request, payload interface{}) {
+	writeFilesJSONDeadline(w, r, payload, 60*time.Second)
+}
+
+// writeFilesJSONBudget is writeFilesJSON with the write deadline
+// derived from the listing budget that remains (round 9 M9): the
+// budget covers pre-reload + ancestry + pages + write sensibly —
+// a listing that already spent most of its budget upstream does
+// not get a fresh full 60s to dribble out, but a partial listing
+// returned BECAUSE the budget expired still gets a bounded grace
+// window to actually reach the client.
+func writeFilesJSONBudget(w http.ResponseWriter, r *http.Request, payload interface{}, listCtx context.Context) {
+	timeout := 60 * time.Second
+	if deadline, ok := listCtx.Deadline(); ok {
+		timeout = time.Until(deadline) + 15*time.Second
+		if timeout < 15*time.Second {
+			timeout = 15 * time.Second
+		}
+		if timeout > 60*time.Second {
+			timeout = 60 * time.Second
+		}
+	}
+	writeFilesJSONDeadline(w, r, payload, timeout)
+}
+
+func writeFilesJSONDeadline(w http.ResponseWriter, r *http.Request, payload interface{}, timeout time.Duration) {
 	// Per-write deadline (M9): a 10k-entry listing is the
 	// largest JSON body the panel serves, and a client that
 	// stops reading must not pin the handler. 60s (vs
-	// writeJSON's 30s) for the bigger body on a slow link.
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(60 * time.Second))
+	// writeJSON's shorter timeout) for the bigger body on a
+	// slow link.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout))
 	buf := getFilesBuf()
 	defer putFilesBuf(buf)
 	if resp, ok := payload.(filesListResponse); ok {

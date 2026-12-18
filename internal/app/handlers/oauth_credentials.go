@@ -80,16 +80,26 @@ func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		// Counter consumption folds into the apply's single
 		// persist instead of a separate consume rewrite.
-		if err := cfg.ApplyOAuthCredentialsWithTOTPLocked(clientID, clientSecret, redirectURI, proof.counter, proof.consume, proof.secretHash); err != nil {
-			if writeCombinedTOTPError(cfg, w, r, err) {
+		applyErr := cfg.ApplyOAuthCredentialsWithTOTPLocked(clientID, clientSecret, redirectURI, proof.counter, proof.consume, proof.secretHash)
+		if config.IsConfigWriteLanded(applyErr) {
+			log.Printf("writing OAuth credentials: %v", applyErr)
+			applyErr = nil
+		}
+		if applyErr != nil {
+			// Error response after releasing the write lock
+			// (round 9 M8): a slow client must not pin it.
+			unlockWrites()
+			locked = false
+			if writeCombinedTOTPError(cfg, w, r, applyErr) {
 				return
 			}
-			log.Printf("writing OAuth credentials: %v", err)
+			log.Printf("writing OAuth credentials: %v", applyErr)
 			writeErr(w, http.StatusInternalServerError, "Failed to write the config file.")
 			return
 		}
+		changedAudit := ""
 		if len(changed) > 0 {
-			auditLog(cfg, "oauth_credentials_updated", cfg.AdminUsername()+" changed "+strings.Join(changed, ","))
+			changedAudit = cfg.AdminUsername() + " changed " + strings.Join(changed, ",")
 		}
 		// Reload the live pool after a client_id/client_secret
 		// rotation: pooled OAuth clients captured the old secret in
@@ -115,6 +125,9 @@ func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		unlockWrites()
 		locked = false
+		if changedAudit != "" {
+			auditLog(cfg, "oauth_credentials_updated", changedAudit)
+		}
 		if needsReload && pool != nil {
 			// Degraded (snapshot swapped, another account
 			// broken) is labelled distinctly from failed

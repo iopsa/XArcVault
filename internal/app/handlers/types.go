@@ -229,15 +229,26 @@ func randomHex(n int) (string, error) {
 // so without a per-write deadline a client that stops reading
 // pins the handler goroutine and connection forever on even a
 // tiny error body (M9). Every writeJSON payload is small (the
-// largest is the 100-entry audit trail); 30s is ample.
-const jsonWriteTimeout = 30 * time.Second
+// largest is the 100-entry audit trail); 5s is ample and bounds
+// how long a non-reading client can pin a caller that writes an
+// error while holding LockWrites/accountGrantMu (round 9 M8:
+// success paths already release locks before writing).
+const jsonWriteTimeout = 5 * time.Second
 
 // writeJSON mirrors res.json (Content-Type set by Express).
+// Encoded to one buffer first: a single Write, no partial-body
+// interleaving, and encode errors never truncate a live body.
 func writeJSON(w http.ResponseWriter, status int, payload interface{}) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		body = []byte(`{"detail":"Internal server error."}`)
+		status = http.StatusInternalServerError
+	}
+	body = append(body, '\n')
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(jsonWriteTimeout))
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
+	_, _ = w.Write(body)
 }
 
 // writeJSONNoEscape matches res.json but keeps field order stable via structs.

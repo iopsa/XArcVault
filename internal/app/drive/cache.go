@@ -56,6 +56,16 @@ func trimCacheMap[K comparable, V any](m map[K]V, max int, expired func(V) bool)
 type deleteTombstones[K comparable] struct {
 	counter uint64
 	byID    map[K]tombstoneMark
+	// queue holds marks in mark order (oldest first) for
+	// amortized pruning: each queue entry is popped once, so
+	// mark() never scans the whole map under the cache lock
+	// (the old prune was O(map) on every delete past the cap).
+	// Entries superseded by a re-mark of the same id, or whose
+	// map entry a clear removed, are stale and skipped by
+	// sequence check when popped. head is the pop cursor;
+	// the consumed prefix is compacted away periodically.
+	queue []tombstoneQueueEntry[K]
+	head  int
 }
 
 type tombstoneMark struct {
@@ -63,19 +73,30 @@ type tombstoneMark struct {
 	at  time.Time
 }
 
+type tombstoneQueueEntry[K comparable] struct {
+	id  K
+	seq uint64
+	at  time.Time
+}
+
 // tombstoneMinLifetime is how long a delete tombstone must live
-// before pruning may drop it, however many deletes followed:
-// in-flight walks/scans/fetches run at most ancestryWalkTimeout
-// (30s) / scanTimeout (30s) / lookupTimeout (15s) detached, and
-// their stores land within that window, so a tombstone younger
-// than this can still be the only thing stopping a pre-delete
-// verdict from being stored. Pruning by count alone (the old
-// cap/2 rule) resurrected deleted verdicts after ~2500 further
-// deletes inside one walk. The map may exceed ancestryMaxSize
-// while marks are young; growth is bounded by the delete rate
-// over one lifetime window (each mark is one authenticated
-// delete), and aged marks prune back to the cap.
-const tombstoneMinLifetime = 2 * time.Minute
+// before pruning may drop it, however many deletes followed.
+// It must cover BOTH windows a tombstone guards:
+//   - in-flight walks/scans/fetches (at most ancestryWalkTimeout
+//     30s / scanTimeout 30s / lookupTimeout 15s detached), whose
+//     stores/verdicts land within that window; and
+//   - already-cached entries the tombstone lazily invalidates
+//     on read, which live up to their cache TTL. The longest
+//     is ancestryTTL (10m; meta 2m, nodeMeta/find 30s), and an
+//     ancestry entry's proof chain may name the deleted folder,
+//     so dropping the folder's tombstone at the old 2m let a
+//     derived negative answer stale for the remaining ~8m.
+//
+// Hence ancestryTTL plus a margin. The map may exceed
+// ancestryMaxSize while marks are young; growth is bounded by
+// the delete rate over one lifetime window (each mark is one
+// authenticated delete), and aged marks prune oldest-first.
+const tombstoneMinLifetime = ancestryTTL + time.Minute
 
 // mark records a delete of id.
 func (t *deleteTombstones[K]) mark(id K) {
@@ -85,23 +106,48 @@ func (t *deleteTombstones[K]) mark(id K) {
 	t.counter++
 	now := time.Now()
 	t.byID[id] = tombstoneMark{seq: t.counter, at: now}
-	// Prune past the cap only marks older than
-	// tombstoneMinLifetime (see its comment): a young mark is
-	// never dropped, so an in-flight walk/scan/fetch that
-	// straddled the delete always sees it at store/verdict
-	// time. Aged marks beyond the cap go oldest-first by
-	// sequence.
-	if len(t.byID) > ancestryMaxSize {
-		cutoff := now.Add(-tombstoneMinLifetime)
-		for k, mark := range t.byID {
-			if len(t.byID) <= ancestryMaxSize {
-				break
-			}
-			if mark.at.Before(cutoff) {
-				delete(t.byID, k)
-			}
+	t.queue = append(t.queue, tombstoneQueueEntry[K]{id: id, seq: t.counter, at: now})
+	t.pruneLocked(now)
+}
+
+// pruneLocked drops aged marks oldest-first from the queue
+// front. A young live mark at the front stops the prune (every
+// later mark is younger), so a young mark is never dropped
+// however many deletes followed. Stale queue entries (re-marked
+// id, cleared map entry) are popped whenever they reach the
+// front. Each entry pops once: amortized O(1) per mark.
+// Caller holds the owning cache's mutex.
+func (t *deleteTombstones[K]) pruneLocked(now time.Time) {
+	cutoff := now.Add(-tombstoneMinLifetime)
+	for t.head < len(t.queue) {
+		front := t.queue[t.head]
+		live := t.byID[front.id].seq == front.seq
+		if live && !front.at.Before(cutoff) {
+			break // oldest live mark is young; all later are younger
 		}
+		if live {
+			delete(t.byID, front.id)
+		}
+		t.head++
 	}
+	// Compact the consumed prefix so the queue slice itself
+	// stays proportional to live marks.
+	if t.head > 1024 && t.head*2 >= len(t.queue) {
+		t.queue = append(t.queue[:0], t.queue[t.head:]...)
+		t.head = 0
+	}
+	if t.head == len(t.queue) {
+		t.queue = t.queue[:0]
+		t.head = 0
+	}
+}
+
+// reset drops every mark (cache clear): the clear generation
+// bump already invalidates outstanding snapshots/entries.
+func (t *deleteTombstones[K]) reset() {
+	t.byID = nil
+	t.queue = nil
+	t.head = 0
 }
 
 // deletedAfter reports whether id was deleted after the
@@ -110,20 +156,72 @@ func (t *deleteTombstones[K]) deletedAfter(id K, snapshot uint64) bool {
 	return t.byID[id].seq > snapshot
 }
 
-// anyDeletedAfter reports whether any id in visited was deleted
-// after the snapshot.
-func (t *deleteTombstones[K]) anyDeletedAfter(visited map[K]bool, snapshot uint64) bool {
+// anyDeletedAfter reports whether any id in proof was deleted
+// after the snapshot. An overflowed proof (see proofSet)
+// conservatively matches ANY delete after the snapshot.
+// (String-keyed only: proof sets hold file ids.)
+func anyProofDeletedAfter(t *deleteTombstones[string], proof proofSet, snapshot uint64) bool {
 	// Fast path: no delete at all since the snapshot (the
-	// common case) is O(1), not O(visited) under the cache lock.
+	// common case) is O(1), not O(proof) under the cache lock.
 	if t.counter == snapshot {
 		return false
 	}
-	for id := range visited {
+	if proof.overflow {
+		return true
+	}
+	for id := range proof.ids {
 		if t.byID[id].seq > snapshot {
 			return true
 		}
 	}
 	return false
+}
+
+// proofSet is the set of nodes a verdict depends on, capped:
+// unioning proof maps at every node of a wide multi-parent DAG
+// was O(nodes^2) map copying. Past proofMaxNodes the set
+// overflows to a conservative "depends on everything" marker:
+// any later delete invalidates it (a refetch/Uncertain, never
+// a stale answer), and unioning an overflowed set is O(1).
+// Sets are immutable once built (proofWith copies), so memoized
+// results and cache entries may share them.
+type proofSet struct {
+	ids      map[string]bool
+	overflow bool
+}
+
+// proofMaxNodes caps a stored proof set. Real chains are at
+// most ancestryMaxDepth (25) long; only wide certain-negative
+// DAGs approach the cap.
+const proofMaxNodes = 128
+
+// proofWith returns {id} unioned with the given proof sets.
+func proofWith(id string, sets ...proofSet) proofSet {
+	total := 1
+	for _, set := range sets {
+		if set.overflow {
+			return proofSet{overflow: true}
+		}
+		total += len(set.ids)
+	}
+	if total > proofMaxNodes {
+		// The union might still fit after dedupe, but counting
+		// exactly is the O(n^2) work the cap exists to avoid;
+		// overflow conservatively.
+		return proofSet{overflow: true}
+	}
+	// Fast path: id already in the single set — share it.
+	if len(sets) == 1 && sets[0].ids[id] {
+		return sets[0]
+	}
+	out := make(map[string]bool, total)
+	out[id] = true
+	for _, set := range sets {
+		for node := range set.ids {
+			out[node] = true
+		}
+	}
+	return proofSet{ids: out}
 }
 
 // --- ancestry cache (implements lines 469-487) ---
@@ -132,19 +230,32 @@ func (t *deleteTombstones[K]) anyDeletedAfter(visited map[K]bool, snapshot uint6
 // if it was computed against root: a verdict from a previous
 // archive root must never answer under a new one.
 func (p *Pool) ancestryGet(email, id, root string) (bool, bool) {
+	allowed, _, ok := p.ancestryGetProof(email, id, root)
+	return allowed, ok
+}
+
+// ancestryGetProof is ancestryGet plus the entry's proof set,
+// for the caller's post-read staleness recheck. The entry is
+// dropped when ANY node in its proof chain was tombstoned
+// after it was stored — not just the file itself: a folder
+// moved into the archive tombstones only the folder, and a
+// derived negative for a file under it must not answer stale
+// for the rest of ancestryTTL.
+func (p *Pool) ancestryGetProof(email, id, root string) (bool, proofSet, bool) {
 	p.ancestryMu.Lock()
 	defer p.ancestryMu.Unlock()
 	key := accountNodeKey{email, id}
 	hit, ok := p.ancestry[key]
 	if !ok {
-		return false, false
+		return false, proofSet{}, false
 	}
 	if time.Now().After(hit.expires) || hit.root != root ||
-		p.ancestryDeletes.deletedAfter(id, hit.deleteSeq) {
+		p.ancestryDeletes.deletedAfter(id, hit.deleteSeq) ||
+		anyProofDeletedAfter(&p.ancestryDeletes, hit.proof, hit.deleteSeq) {
 		delete(p.ancestry, key)
-		return false, false
+		return false, proofSet{}, false
 	}
-	return hit.allowed, true
+	return hit.allowed, hit.proof, true
 }
 
 func (p *Pool) ancestrySet(email, id string, allowed bool) {
@@ -234,14 +345,15 @@ func (p *Pool) ancestrySetGen(email, id string, allowed bool, gen ancestryGenSna
 	}
 	key := accountNodeKey{email, id}
 	p.nextAncestrySeqLocked(key)
-	p.storeAncestryLocked(key, allowed, root)
+	p.trimAncestryLocked(key)
+	p.storeAncestryLocked(key, allowed, root, proofWith(id))
 }
 
 // ancestrySetSeq is ancestrySetGen plus the per-key sequence
 // check: a walk superseded by a newer walk of the same key must
 // not store.
 func (p *Pool) ancestrySetSeq(email, id string, allowed bool, gen ancestryGenSnapshot, seq uint64, root string) {
-	p.ancestrySetSeqVisited(p.CaptureHealthStamp(email), id, allowed, gen, seq, root, nil)
+	p.ancestrySetSeqVisited(p.CaptureHealthStamp(email), id, allowed, gen, seq, root, proofWith(id))
 }
 
 // ancestrySetSeqVisited additionally drops the store when any
@@ -249,10 +361,19 @@ func (p *Pool) ancestrySetSeq(email, id string, allowed bool, gen ancestryGenSna
 // actually depends on — not every node the walk visited, so a
 // failed sibling branch cannot invalidate a verdict proven via
 // another parent) was deleted after the walk started.
-func (p *Pool) ancestrySetSeqVisited(stamp HealthStamp, id string, allowed bool, gen ancestryGenSnapshot, seq uint64, root string, proof map[string]bool) {
+func (p *Pool) ancestrySetSeqVisited(stamp HealthStamp, id string, allowed bool, gen ancestryGenSnapshot, seq uint64, root string, proof proofSet) {
 	if !p.ancestryRootCurrent(root) {
 		return
 	}
+	// Trim BEFORE taking healthMu (withCurrentStamp): the
+	// O(cache) eviction scan must not run inside the stamp
+	// critical section. Trimming for a store that then drops
+	// is harmless (eviction only costs a refetch); the map may
+	// exceed the cap by the number of concurrent stores, and
+	// the next store trims again.
+	p.ancestryMu.Lock()
+	p.trimAncestryLocked(accountNodeKey{stamp.Email, id})
+	p.ancestryMu.Unlock()
 	// Grant-stamp validation at store time (see withCurrentStamp).
 	p.withCurrentStamp(stamp, func() {
 		p.ancestryMu.Lock()
@@ -260,29 +381,34 @@ func (p *Pool) ancestrySetSeqVisited(stamp HealthStamp, id string, allowed bool,
 		key := accountNodeKey{stamp.Email, id}
 		if !p.ancestryClearCurrentLocked(gen) || seq != p.ancestrySeq[key] ||
 			p.ancestryDeletes.deletedAfter(id, gen.deletes) ||
-			p.ancestryDeletes.anyDeletedAfter(proof, gen.deletes) {
+			anyProofDeletedAfter(&p.ancestryDeletes, proof, gen.deletes) {
 			return
 		}
-		p.storeAncestryLocked(key, allowed, root)
+		p.storeAncestryLocked(key, allowed, root, proof)
 	})
 }
 
-// storeAncestryLocked writes the entry. Caller holds ancestryMu
-// and has already validated gen/seq/root.
-func (p *Pool) storeAncestryLocked(key accountNodeKey, allowed bool, root string) {
-	if p.ancestry == nil {
-		p.ancestry = make(map[accountNodeKey]ancestryEntry)
-	}
-	// Random outside IDs must not balloon the cache: evict
-	// expired entries, then a sample — never a wholesale reset
-	// that also drops every hot verdict.
+// trimAncestryLocked bounds the verdict cache when a new key
+// is about to land: expired entries first, then a sample —
+// never a wholesale reset that also drops every hot verdict.
+// Caller holds ancestryMu.
+func (p *Pool) trimAncestryLocked(key accountNodeKey) {
 	if _, exists := p.ancestry[key]; !exists {
 		trimCacheMap(p.ancestry, ancestryMaxSize, func(e ancestryEntry) bool {
 			return time.Now().After(e.expires)
 		})
 	}
+}
+
+// storeAncestryLocked writes the entry, proof chain included
+// (see ancestryGetProof). Caller holds ancestryMu, has already
+// validated gen/seq/root, and trimmed via trimAncestryLocked.
+func (p *Pool) storeAncestryLocked(key accountNodeKey, allowed bool, root string, proof proofSet) {
+	if p.ancestry == nil {
+		p.ancestry = make(map[accountNodeKey]ancestryEntry)
+	}
 	p.ancestry[key] = ancestryEntry{allowed: allowed, root: root, expires: time.Now().Add(ancestryTTL),
-		deleteSeq: p.ancestryDeletes.counter}
+		deleteSeq: p.ancestryDeletes.counter, proof: proof}
 }
 
 // AncestryDelete removes every account's cached verdict for id
@@ -392,6 +518,7 @@ func (p *Pool) metaSetGen(email, id string, parents []string, gen metaGenSnapsho
 	}
 	key := accountNodeKey{email, id}
 	p.nextMetaSeqLocked(key)
+	p.trimMetaLocked(key)
 	p.storeMetaLocked(key, parents)
 }
 
@@ -403,6 +530,10 @@ func (p *Pool) metaSetSeq(email, id string, parents []string, gen metaGenSnapsho
 // metaSetSeqStamp is metaSetSeq with grant-stamp validation at
 // store time (see withCurrentStamp).
 func (p *Pool) metaSetSeqStamp(stamp HealthStamp, id string, parents []string, gen metaGenSnapshot, seq uint64) {
+	// Trim outside healthMu (see ancestrySetSeqVisited).
+	p.metaMu.Lock()
+	p.trimMetaLocked(accountNodeKey{stamp.Email, id})
+	p.metaMu.Unlock()
 	p.withCurrentStamp(stamp, func() {
 		p.metaMu.Lock()
 		defer p.metaMu.Unlock()
@@ -414,17 +545,22 @@ func (p *Pool) metaSetSeqStamp(stamp HealthStamp, id string, parents []string, g
 	})
 }
 
-// storeMetaLocked writes the entry (copying parents: the
-// caller's slice is Drive-response state it may reuse/mutate).
-// Caller holds metaMu and has already validated gen/seq.
-func (p *Pool) storeMetaLocked(key accountNodeKey, parents []string) {
-	if p.meta == nil {
-		p.meta = make(map[accountNodeKey]metaEntry)
-	}
+// trimMetaLocked bounds the parents cache for a new key.
+// Caller holds metaMu.
+func (p *Pool) trimMetaLocked(key accountNodeKey) {
 	if _, exists := p.meta[key]; !exists {
 		trimCacheMap(p.meta, metaMaxSize, func(e metaEntry) bool {
 			return time.Now().After(e.expires)
 		})
+	}
+}
+
+// storeMetaLocked writes the entry (copying parents: the
+// caller's slice is Drive-response state it may reuse/mutate).
+// Caller holds metaMu, has validated gen/seq, and trimmed.
+func (p *Pool) storeMetaLocked(key accountNodeKey, parents []string) {
+	if p.meta == nil {
+		p.meta = make(map[accountNodeKey]metaEntry)
 	}
 	p.meta[key] = metaEntry{parents: append([]string(nil), parents...), expires: time.Now().Add(metaTTL),
 		deleteSeq: p.metaDeletes.counter}
@@ -461,14 +597,14 @@ func (p *Pool) ClearCaches() {
 	// pruned; the clear-generation bump already invalidates
 	// every outstanding snapshot.
 	p.ancestryCalls = map[ancestryCallKey]*ancestryCall{}
-	p.ancestryDeletes.byID = nil
+	p.ancestryDeletes.reset()
 	p.ancestryGen++
 	p.ancestryMu.Unlock()
 
 	p.metaMu.Lock()
 	p.meta = make(map[accountNodeKey]metaEntry)
 	p.metaSeq = map[accountNodeKey]uint64{}
-	p.metaDeletes.byID = nil
+	p.metaDeletes.reset()
 	p.metaGen++
 	p.metaMu.Unlock()
 
@@ -476,6 +612,7 @@ func (p *Pool) ClearCaches() {
 	p.quota = make(map[string]quotaEntry)
 	p.quotaGen++
 	for _, call := range p.quotaCalls {
+		call.superseded = true // waiters re-probe (see quotaFor)
 		if call.cancel != nil {
 			call.cancel()
 		}
@@ -526,7 +663,7 @@ func ClearFindCache() {
 	// Detach in-flight scans: new callers must not join a scan
 	// started against the old pool/root.
 	findCalls = map[findCallKey]*findCall{}
-	findDeletes.byID = nil
+	findDeletes.reset()
 	findCacheGen++
 	findCacheMu.Unlock()
 }
@@ -632,6 +769,7 @@ func nodeMetaSetGen(p *Pool, email, id string, m nodeMeta, gen nodeMetaGenSnapsh
 		return
 	}
 	nextNodeMetaSeqLocked(p, email, id)
+	trimNodeMetaLocked(p, email, id)
 	storeNodeMetaLocked(p, email, id, m)
 }
 
@@ -643,6 +781,10 @@ func nodeMetaSetSeq(p *Pool, email, id string, m nodeMeta, gen nodeMetaGenSnapsh
 // nodeMetaSetSeqStamp is nodeMetaSetSeq with grant-stamp
 // validation at store time (see withCurrentStamp).
 func nodeMetaSetSeqStamp(p *Pool, stamp HealthStamp, id string, m nodeMeta, gen nodeMetaGenSnapshot, seq uint64) {
+	// Trim outside healthMu (see ancestrySetSeqVisited).
+	nodeMetaMu.Lock()
+	trimNodeMetaLocked(p, stamp.Email, id)
+	nodeMetaMu.Unlock()
 	p.withCurrentStamp(stamp, func() {
 		nodeMetaMu.Lock()
 		defer nodeMetaMu.Unlock()
@@ -654,14 +796,19 @@ func nodeMetaSetSeqStamp(p *Pool, stamp HealthStamp, id string, m nodeMeta, gen 
 	})
 }
 
-// storeNodeMetaLocked writes the entry. Caller holds nodeMetaMu and
-// has already validated gen/seq.
-func storeNodeMetaLocked(p *Pool, email, id string, m nodeMeta) {
+// trimNodeMetaLocked bounds the node cache for a new key.
+// Caller holds nodeMetaMu.
+func trimNodeMetaLocked(p *Pool, email, id string) {
 	if _, exists := nodeMetaCache[nodeMetaKey{p, email, id}]; !exists {
 		trimCacheMap(nodeMetaCache, metaMaxSize, func(m nodeMeta) bool {
 			return time.Now().After(m.expires)
 		})
 	}
+}
+
+// storeNodeMetaLocked writes the entry. Caller holds nodeMetaMu,
+// has validated gen/seq, and trimmed.
+func storeNodeMetaLocked(p *Pool, email, id string, m nodeMeta) {
 	m.parents = append([]string(nil), m.parents...)
 	m.expires = time.Now().Add(nodeMetaTTL)
 	m.deleteSeq = nodeMetaDeletes.counter
@@ -696,6 +843,95 @@ func nodeMetaClearPool(p *Pool) {
 	}
 	nodeMetaGen[p]++
 	nodeMetaMu.Unlock()
+}
+
+// clearAccountCaches drops every non-quota cache entry computed
+// under email's grant (ancestry verdicts, parents, node meta,
+// find results found via — or definitively missed by — that
+// account) and detaches its in-flight walks/fetches/scans.
+// Called by ClearHealth after the health generation bump:
+// stores are stamp-validated, so an old-grant store landing
+// after the bump is dropped, and entries stored before it are
+// removed here — a reconnected grant never reads verdicts its
+// predecessor's visibility produced. No clear-generation bump:
+// a new-grant walk already in flight must keep its verdict
+// (its stores are stamp-current); deleting its just-stored
+// entries here only costs a refetch.
+func (p *Pool) clearAccountCaches(email string) {
+	p.ancestryMu.Lock()
+	for key := range p.ancestry {
+		if key.email == email {
+			delete(p.ancestry, key)
+		}
+	}
+	for key := range p.ancestrySeq {
+		if key.email == email {
+			delete(p.ancestrySeq, key)
+		}
+	}
+	for key := range p.ancestryCalls {
+		if key.email == email {
+			delete(p.ancestryCalls, key)
+		}
+	}
+	p.ancestryMu.Unlock()
+
+	p.metaMu.Lock()
+	for key := range p.meta {
+		if key.email == email {
+			delete(p.meta, key)
+		}
+	}
+	for key := range p.metaSeq {
+		if key.email == email {
+			delete(p.metaSeq, key)
+		}
+	}
+	p.metaMu.Unlock()
+
+	nodeMetaMu.Lock()
+	for key := range nodeMetaCache {
+		if key.pool == p && key.email == email {
+			delete(nodeMetaCache, key)
+		}
+	}
+	for key := range nodeMetaSeq {
+		if key.pool == p && key.email == email {
+			delete(nodeMetaSeq, key)
+		}
+	}
+	nodeMetaMu.Unlock()
+
+	p.nodeCallMu.Lock()
+	for key := range p.nodeCalls {
+		if key.email == email {
+			delete(p.nodeCalls, key)
+		}
+	}
+	p.nodeCallMu.Unlock()
+
+	// Find cache is package-wide: drop entries this account
+	// found and cached-missing verdicts (a definitive miss
+	// under the old grant's visibility may be a hit under the
+	// new one), detach in-flight scans of this pool (a joiner
+	// after the reconnect must not receive a scan probed with
+	// the old grant), and bump the clear generation so an
+	// in-flight scan cannot store its old-grant verdict.
+	// Existing waiters still get their scan's result, which
+	// FindFile stamp-validates before returning.
+	findCacheMu.Lock()
+	for id, entry := range findCache {
+		if entry.missing || (entry.found != nil && entry.found.Email == email) {
+			delete(findCache, id)
+		}
+	}
+	for key := range findCalls {
+		if key.pool == p {
+			delete(findCalls, key)
+		}
+	}
+	findCacheGen++
+	findCacheMu.Unlock()
 }
 
 // cachedNode fetches & caches parents/trashed/mimeType of a file via one
@@ -750,6 +986,52 @@ func (p *Pool) detachAllNodeCalls() {
 	p.nodeCallMu.Unlock()
 }
 
+// Fresh concurrency bounds: fresh walks/fetches never
+// singleflight-join, so a burst of fresh checks used to spawn
+// unbounded detached goroutines (each walk up to
+// ancestryWalkTimeout, each node fetch lookupTimeout), all
+// hammering Drive and lingering past caller cancellation.
+// Pool semaphores bound how many run at once; queueing is
+// ctx-aware and happens in the CALLER before any goroutine is
+// spawned, so a caller cancelled while queued leaves nothing
+// behind, and a caller cancelled after spawning leaves at
+// most its semaphore-bounded, timeout-bounded walk. Vars so
+// tests can shrink them (read at lazy init, per pool).
+var (
+	freshWalkLimit = parallelScanLimit
+	freshNodeLimit = 2 * parallelScanLimit
+)
+
+// errStaleHealthStamp: a verdict/node fetched under a grant
+// that has since been reconnected/imported must not be
+// returned as current (its visibility may differ from the new
+// grant's). Callers treat it like any fetch error: uncertain,
+// fail closed, retry with a fresh client/stamp.
+var errStaleHealthStamp = errors.New("account grant changed during check")
+
+func (p *Pool) freshSemaphores() (walk, node chan struct{}) {
+	p.freshSemMu.Lock()
+	defer p.freshSemMu.Unlock()
+	if p.freshWalkSem == nil {
+		p.freshWalkSem = make(chan struct{}, freshWalkLimit)
+	}
+	if p.freshNodeSem == nil {
+		p.freshNodeSem = make(chan struct{}, freshNodeLimit)
+	}
+	return p.freshWalkSem, p.freshNodeSem
+}
+
+// acquireFreshSlot takes a semaphore slot or gives up when ctx
+// ends. The returned release must be called exactly once.
+func acquireFreshSlot(ctx context.Context, sem chan struct{}) (func(), bool) {
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, true
+	case <-ctx.Done():
+		return nil, false
+	}
+}
+
 func (p *Pool) cachedNodeMode(ctx context.Context, svc *gdrive.Service, id string, stamp HealthStamp, fresh bool) (nodeMeta, error) {
 	if err := ctx.Err(); err != nil {
 		return nodeMeta{}, err
@@ -757,6 +1039,9 @@ func (p *Pool) cachedNodeMode(ctx context.Context, svc *gdrive.Service, id strin
 	if !fresh {
 		epoch := p.cacheEpoch.Load()
 		if hit, ok := nodeMetaGet(p, stamp.Email, id); ok && p.cacheEpoch.Load() == epoch {
+			if !p.stampCurrent(stamp) {
+				return nodeMeta{}, errStaleHealthStamp
+			}
 			return hit, nil
 		}
 		// Epoch moved (changed-snapshot swap cleared caches
@@ -771,10 +1056,24 @@ func (p *Pool) cachedNodeMode(ctx context.Context, svc *gdrive.Service, id strin
 		// fresh re-verification to a cached-mode verdict
 		// (TOCTOU). Run an unregistered fetch of our own; the
 		// generation snapshots are taken now, at registration.
+		// Concurrency is semaphore-bounded with a ctx-aware
+		// queue in the caller (see freshWalkLimit).
+		_, nodeSem := p.freshSemaphores()
+		release, ok := acquireFreshSlot(ctx, nodeSem)
+		if !ok {
+			return nodeMeta{}, ctx.Err()
+		}
 		call := &nodeCall{done: make(chan struct{})}
-		go p.runNodeFetch(ctx, nodeCallKey{}, call, svc, id, stamp, p.metaGeneration(), nodeMetaGeneration(p), lookupTimeout)
+		metaGen, nodeGen := p.metaGeneration(), nodeMetaGeneration(p)
+		go func() {
+			defer release()
+			p.runNodeFetch(ctx, nodeCallKey{}, call, svc, id, stamp, metaGen, nodeGen, lookupTimeout)
+		}()
 		select {
 		case <-call.done:
+			if call.err == nil && !p.stampCurrent(stamp) {
+				return nodeMeta{}, errStaleHealthStamp
+			}
 			m := call.m
 			m.parents = append([]string(nil), m.parents...)
 			return m, call.err
@@ -804,6 +1103,9 @@ func (p *Pool) cachedNodeMode(ctx context.Context, svc *gdrive.Service, id strin
 	p.nodeCallMu.Unlock()
 	select {
 	case <-call.done:
+		if call.err == nil && !p.stampCurrent(stamp) {
+			return nodeMeta{}, errStaleHealthStamp
+		}
 		m := call.m
 		m.parents = append([]string(nil), m.parents...)
 		return m, call.err
@@ -859,6 +1161,9 @@ func (p *Pool) cachedParentsMode(ctx context.Context, svc *gdrive.Service, id st
 	if !fresh {
 		epoch := p.cacheEpoch.Load()
 		if parents, ok := p.metaGet(stamp.Email, id); ok && p.cacheEpoch.Load() == epoch {
+			if !p.stampCurrent(stamp) {
+				return nil, errStaleHealthStamp
+			}
 			return parents, nil
 		}
 	}
@@ -1009,11 +1314,13 @@ func (p *Pool) checkWithin(ctx context.Context, svc *gdrive.Service, id string, 
 	// must not let a stale negative answer under the new state.
 	gen := p.ancestryGeneration()
 	if !fresh && !allowTrashed && id != root {
-		if allowed, ok := p.ancestryGet(stamp.Email, id, root); ok && !allowed {
-			// Scoped recheck: a clear/root change, or THIS file
-			// deleted during the read, invalidates the negative;
-			// an unrelated file's delete does not.
-			if p.ancestrySnapshotStale(gen, map[string]bool{id: true}) || p.cfg.RootFolderID() != root {
+		if allowed, proof, ok := p.ancestryGetProof(stamp.Email, id, root); ok && !allowed {
+			// Scoped recheck: a clear/root change, a delete of
+			// any proof-chain node during the read, or a grant
+			// change (stamp no longer current) invalidates the
+			// negative; an unrelated file's delete does not.
+			if p.ancestrySnapshotStale(gen, proof) || p.cfg.RootFolderID() != root ||
+				!p.stampCurrent(stamp) {
 				return ArchiveVerdict{Uncertain: true}
 			}
 			return ArchiveVerdict{}
@@ -1027,9 +1334,21 @@ func (p *Pool) checkWithin(ctx context.Context, svc *gdrive.Service, id string, 
 		// fresh re-verification (the final authorization check
 		// before a mutation) to a pre-wait verdict (TOCTOU).
 		// Run an unregistered walk of our own, generation
-		// snapshot taken now.
+		// snapshot taken now. Concurrency is semaphore-bounded
+		// with a ctx-aware queue in the caller: a caller
+		// cancelled while queued spawns nothing (see
+		// freshWalkLimit).
+		walkSem, _ := p.freshSemaphores()
+		release, ok := acquireFreshSlot(ctx, walkSem)
+		if !ok {
+			return ArchiveVerdict{Uncertain: true}
+		}
 		call := &ancestryCall{done: make(chan struct{})}
-		go p.runAncestryWalk(ctx, ancestryCallKey{}, call, svc, id, stamp, root, allowTrashed, fresh, p.ancestryGeneration(), ancestryWalkTimeout, ancestryMaxNodes)
+		walkGen := p.ancestryGeneration()
+		go func() {
+			defer release()
+			p.runAncestryWalk(ctx, ancestryCallKey{}, call, svc, id, stamp, root, allowTrashed, fresh, walkGen, ancestryWalkTimeout, ancestryMaxNodes)
+		}()
 		select {
 		case <-call.done:
 			return call.verdict
@@ -1088,10 +1407,10 @@ type ancestryCall struct {
 
 // ancestrySnapshotStale reports whether a clear landed since
 // gen, or any file in the proof set was deleted since gen.
-func (p *Pool) ancestrySnapshotStale(gen ancestryGenSnapshot, proof map[string]bool) bool {
+func (p *Pool) ancestrySnapshotStale(gen ancestryGenSnapshot, proof proofSet) bool {
 	p.ancestryMu.Lock()
 	defer p.ancestryMu.Unlock()
-	return gen.clear != p.ancestryGen || p.ancestryDeletes.anyDeletedAfter(proof, gen.deletes)
+	return gen.clear != p.ancestryGen || anyProofDeletedAfter(&p.ancestryDeletes, proof, gen.deletes)
 }
 
 // runAncestryWalk executes the shared walk for one singleflight
@@ -1128,7 +1447,13 @@ func (p *Pool) ancestryWalk(ctx context.Context, svc *gdrive.Service, id string,
 	// state. Scoped to the proof chain, not every visited node:
 	// deleting a failed sibling branch the verdict does not
 	// depend on no longer turns it Uncertain.
-	if p.ancestrySnapshotStale(gen, res.proof) || p.cfg.RootFolderID() != root {
+	// A grant change during the walk (reconnect/import) also
+	// voids the returned verdict: it was computed under the
+	// old grant's visibility, which the new grant may not
+	// share. Uncertain fails closed; the caller retries with
+	// a fresh client/stamp.
+	if p.ancestrySnapshotStale(gen, res.proof) || p.cfg.RootFolderID() != root ||
+		!p.stampCurrent(stamp) {
 		return ArchiveVerdict{Uncertain: true}
 	}
 	return verdict
@@ -1149,19 +1474,7 @@ type withinResult struct {
 	// negative / proven-trashed verdict every explored chain,
 	// for a trashed/root/parentless node just itself. Delete
 	// invalidation scopes to it (see ancestryWalk).
-	proof map[string]bool
-}
-
-// proofWith returns {id} unioned with the given proof sets
-// (copied: memoized results share their proof maps).
-func proofWith(id string, sets ...map[string]bool) map[string]bool {
-	out := map[string]bool{id: true}
-	for _, set := range sets {
-		for node := range set {
-			out[node] = true
-		}
-	}
-	return out
+	proof proofSet
 }
 
 // withinRootInner walks parents up to the root. Trashed nodes short-circuit
@@ -1239,7 +1552,7 @@ func (p *Pool) withinRootInner(ctx context.Context, svc *gdrive.Service, id stri
 	// (certain, or proven-trashed). Trash is only proven when
 	// no chain is left uncertain.
 	proofCertain := true
-	var parentProofs []map[string]bool
+	var parentProofs []proofSet
 	for _, parent := range node.parents {
 		res := p.withinRootInner(ctx, svc, parent, stamp, root, depth+1, visiting, memo, allowTrashed, gen, fresh, budget)
 		if res.allowed {
@@ -1306,9 +1619,16 @@ func (p *Pool) IsDescendantOrSelfFresh(ctx context.Context, svc *gdrive.Service,
 	return p.isDescendantOrSelf(ctx, svc, ancestorID, id, stamp, true)
 }
 
-func (p *Pool) isDescendantOrSelf(ctx context.Context, svc *gdrive.Service, ancestorID, id string, stamp HealthStamp, fresh bool) (bool, error) {
+func (p *Pool) isDescendantOrSelf(ctx context.Context, svc *gdrive.Service, ancestorID, id string, stamp HealthStamp, fresh bool) (result bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, ancestryWalkTimeout)
 	defer cancel()
+	// Grant change during the walk voids the answer (old
+	// grant's visibility); fail closed like any walk error.
+	defer func() {
+		if err == nil && !p.stampCurrent(stamp) {
+			result, err = false, errStaleHealthStamp
+		}
+	}()
 	visited := map[string]bool{}
 	type frame struct {
 		id    string

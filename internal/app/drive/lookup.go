@@ -42,13 +42,21 @@ func (p *Pool) FindFile(ctx context.Context, fileID string) *Found {
 	if !isValidDriveIDLocal(fileID) || ctx.Err() != nil {
 		return nil
 	}
-	for attempt := 0; ; attempt++ {
+	for attempt := 0; attempt < 3; attempt++ {
 		gen := findCacheGeneration()
 		if hit, cached := findCacheGet(fileID); cached {
 			// A clear, or this file's delete, landing while the
 			// hit was read invalidates it; re-read once. An
 			// unrelated file's delete does not.
 			if attempt == 0 && findSnapshotStale(gen, fileID) {
+				continue
+			}
+			if hit != nil && !p.stampCurrent(hit.Stamp) {
+				// Found via a grant that has since been
+				// reconnected/imported: evict and rescan
+				// against the current pool instead of
+				// handing out the old grant's client.
+				findCacheEvictFound(fileID, hit)
 				continue
 			}
 			return hit // may be nil: cached-missing
@@ -76,11 +84,31 @@ func (p *Pool) FindFile(ctx context.Context, fileID string) *Found {
 		findCacheMu.Unlock()
 		select {
 		case <-call.done:
+			if call.found != nil && !p.stampCurrent(call.found.Stamp) {
+				// Grant changed mid-scan: rescan once
+				// against the current pool (bounded by
+				// the attempt loop).
+				findCacheEvictFound(fileID, call.found)
+				continue
+			}
 			return call.found
 		case <-ctx.Done():
 			return nil
 		}
 	}
+	return nil
+}
+
+// findCacheEvictFound drops the cached entry for fileID if it
+// still holds found (no tombstone: the file was not deleted,
+// its finder grant changed, and the rescan must be able to
+// store its fresh verdict).
+func findCacheEvictFound(fileID string, found *Found) {
+	findCacheMu.Lock()
+	if entry, ok := findCache[fileID]; ok && entry.found == found {
+		delete(findCache, fileID)
+	}
+	findCacheMu.Unlock()
 }
 
 // findCallKey identifies one in-flight FindFile scan.
@@ -127,6 +155,18 @@ func (p *Pool) runFindScan(ctx context.Context, key findCallKey, call *findCall,
 // instead of waiting for every account (one dead account must not stall
 // delete/restore/rename).
 func (p *Pool) FindFileOwner(ctx context.Context, fileID string) *Found {
+	// Grant change mid-scan voids the result (old grant's
+	// client/visibility): rescan once against the current pool.
+	for attempt := 0; attempt < 2; attempt++ {
+		found := p.findFileOwnerOnce(ctx, fileID)
+		if found == nil || p.stampCurrent(found.Stamp) {
+			return found
+		}
+	}
+	return nil
+}
+
+func (p *Pool) findFileOwnerOnce(ctx context.Context, fileID string) *Found {
 	if !isValidDriveIDLocal(fileID) {
 		return nil
 	}
@@ -298,27 +338,38 @@ func (p *Pool) snapshot() poolSnapshot {
 	return snap
 }
 
-// scanPool runs files.get against every account in parallel and returns the
-// first successful hit in snapshot order (primary first). definitiveMissing
-// is true only when every account answered a definitive 404 (and at least
-// one account was asked): any transient failure makes the miss unproven.
+// findPrimaryHedgeDelay is how long scanPool waits for the
+// primary account alone before hedging: starting the parallel
+// scan of the remaining accounts while the primary probe keeps
+// running. A healthy-but-blackholing primary used to serialize
+// every non-primary lookup behind its full lookupTimeout
+// (15s); with the hedge, a rest-account hit returns after
+// ~hedge+probe time. Tradeoff: once the hedge fires, primary
+// preference expires — a rest hit that resolves first wins
+// even if the primary would have hit later (any account that
+// sees the file can serve it; preference is parity, not
+// correctness). A var so tests can shrink it.
+var findPrimaryHedgeDelay = 2 * time.Second
+
+// scanPool runs files.get against every account and returns
+// the first successful hit in snapshot order (primary first,
+// subject to the hedge above). definitiveMissing is true only
+// when every account answered a definitive 404 (and at least
+// one account was asked): any transient failure — including
+// an excluded reconnect-required primary — makes the miss
+// unproven, so nothing is negative-cached.
 //
-// Early exit: once a hit exists and every earlier account has resolved
-// (missed), the winner cannot change, so remaining probes are cancelled
-// instead of waited on — a dead/slow account no longer stalls downloads
-// of files the primary already found. The whole scan is bounded by
-// scanTimeout.
+// The primary is probed first alone (it owns most files: one
+// Drive call instead of one per account); if it has not
+// resolved within findPrimaryHedgeDelay, the remaining
+// accounts are probed in parallel while it keeps running.
+// Early exit: once the winner is determined, remaining probes
+// are cancelled via the scan context (their outcomes land in
+// the buffered channel, so no goroutine blocks or outlives
+// its probe timeout). The whole scan is bounded by timeout.
 func (p *Pool) scanPool(ctx context.Context, snap poolSnapshot, fields googleapi.Field, fileID string, timeout time.Duration) (*Found, bool) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	// Primary-first: the primary account owns most files, so
-	// probe it alone before fanning out. A primary hit costs
-	// one Drive call instead of one per pooled account (the
-	// parallel scan started every probe before the winner was
-	// determined). A primary miss/error falls through to the
-	// parallel scan of the rest; definitiveMissing still
-	// requires a definitive 404 from every account, primary
-	// included.
 	primaryDefinitive := true
 	rest := snap.emails
 	// Unhealthy primary: probing it alone first serializes the
@@ -340,99 +391,134 @@ func (p *Pool) scanPool(ctx context.Context, snap poolSnapshot, fields googleapi
 			snap.primary = ""
 		}
 	}
+	primaryEmail := ""
 	if snap.primary != "" && len(snap.emails) > 1 {
-		email := snap.emails[0]
+		primaryEmail = snap.emails[0]
+		rest = snap.emails[1:]
+	}
+
+	type outcome struct {
+		idx        int // rest index; -1 for the primary
+		found      *Found
+		definitive bool
+	}
+	outcomes := make(chan outcome, len(rest)+1)
+	probe := func(idx int, email string) {
+		o := outcome{idx: idx}
+		defer func() { outcomes <- o }()
 		svc, stamp := snap.clients[email], snap.stamps[email]
 		if svc == nil {
-			primaryDefinitive = false
-			rest = snap.emails[1:]
-		} else {
-			cctx, ccancel := context.WithTimeout(ctx, lookupTimeout)
-			f, err := svc.Files.Get(fileID).Fields(fields).Context(cctx).Do()
-			ccancel()
-			if err == nil && f != nil {
-				return &Found{Service: svc, Email: email, File: f, Stamp: stamp}, false
-			}
+			return
+		}
+		cctx, ccancel := context.WithTimeout(ctx, lookupTimeout)
+		defer ccancel()
+		f, err := svc.Files.Get(fileID).Fields(fields).Context(cctx).Do()
+		if err != nil || f == nil {
 			if err != nil {
 				if ctx.Err() == nil {
 					p.HandleAuthError(stamp, err)
 				}
-				primaryDefinitive = isDefinitiveNotFound(err)
-			} else {
-				primaryDefinitive = false
+				o.definitive = isDefinitiveNotFound(err)
 			}
-			rest = snap.emails[1:]
+			return
+		}
+		o.found = &Found{Service: svc, Email: email, File: f, Stamp: stamp}
+	}
+	sem := make(chan struct{}, parallelScanLimit)
+	launchRest := func() {
+		for idx, email := range rest {
+			go func(idx int, email string) {
+				if !acquireScanSlot(ctx, sem) {
+					outcomes <- outcome{idx: idx}
+					return
+				}
+				defer func() { <-sem }()
+				probe(idx, email)
+			}(idx, email)
 		}
 	}
-	type outcome struct {
-		idx        int
-		found      *Found
-		definitive bool
-	}
-	outcomes := make(chan outcome, len(rest))
-	sem := make(chan struct{}, parallelScanLimit)
-	for idx, email := range rest {
-		svc := snap.clients[email]
-		stamp := snap.stamps[email]
-		go func(idx int, email string, svc *gdrive.Service, stamp HealthStamp) {
-			o := outcome{idx: idx}
-			defer func() { outcomes <- o }()
-			if !acquireScanSlot(ctx, sem) {
-				return
-			}
-			defer func() { <-sem }()
-			if svc == nil {
-				return
-			}
-			cctx, ccancel := context.WithTimeout(ctx, lookupTimeout)
-			defer ccancel()
-			f, err := svc.Files.Get(fileID).Fields(fields).Context(cctx).Do()
-			if err != nil || f == nil {
-				if err != nil {
-					if ctx.Err() == nil {
-						p.HandleAuthError(stamp, err)
-					}
-					o.definitive = isDefinitiveNotFound(err)
-				}
-				return
-			}
-			o.found = &Found{Service: svc, Email: email, File: f, Stamp: stamp}
-		}(idx, email, svc, stamp)
+
+	primaryResolved := primaryEmail == ""
+	primaryFound := (*Found)(nil)
+	restLaunched := false
+	hedgeFired := false
+	var hedgeTimer *time.Timer
+	var hedgeC <-chan time.Time
+	if primaryEmail != "" && snap.clients[primaryEmail] != nil {
+		go probe(-1, primaryEmail)
+		hedgeTimer = time.NewTimer(findPrimaryHedgeDelay)
+		hedgeC = hedgeTimer.C
+		defer hedgeTimer.Stop()
+	} else {
+		if primaryEmail != "" {
+			// No client for the primary: miss is not definitive.
+			primaryDefinitive = false
+			primaryResolved = true
+		}
+		launchRest()
+		restLaunched = true
 	}
 
 	hits := make([]*Found, len(rest))
 	definitive := make([]bool, len(rest))
 	resolved := make([]bool, len(rest))
-	remaining := len(rest)
-	for remaining > 0 {
-		o := <-outcomes
-		remaining--
-		resolved[o.idx] = true
-		hits[o.idx] = o.found
-		definitive[o.idx] = o.definitive
-		// Winner determined? First hit with all earlier accounts resolved.
-		for i, h := range hits {
-			if !resolved[i] {
-				break
-			}
-			if h != nil {
-				cancel()
-				for ; remaining > 0; remaining-- {
-					<-outcomes
+	restRemaining := len(rest)
+	for {
+		// Winner determined? Primary hit wins outright; a rest
+		// hit wins once every earlier rest account resolved
+		// and the primary resolved or the hedge expired its
+		// preference.
+		if primaryFound != nil {
+			return primaryFound, false
+		}
+		if primaryResolved || hedgeFired {
+			for i, h := range hits {
+				if !resolved[i] {
+					break
 				}
-				return h, false
+				if h != nil {
+					return h, false
+				}
+			}
+		}
+		if restLaunched && restRemaining == 0 && primaryResolved {
+			if len(snap.emails) == 0 || !primaryDefinitive {
+				return nil, false
+			}
+			for _, d := range definitive {
+				if !d {
+					return nil, false
+				}
+			}
+			return nil, true
+		}
+		select {
+		case <-hedgeC:
+			hedgeFired = true
+			hedgeC = nil
+			if !restLaunched {
+				launchRest()
+				restLaunched = true
+			}
+		case o := <-outcomes:
+			if o.idx < 0 {
+				primaryResolved = true
+				primaryFound = o.found
+				primaryDefinitive = o.definitive
+				if primaryFound == nil && !restLaunched {
+					// Primary missed fast: fan out now, no
+					// need to wait for the hedge.
+					launchRest()
+					restLaunched = true
+				}
+			} else {
+				restRemaining--
+				resolved[o.idx] = true
+				hits[o.idx] = o.found
+				definitive[o.idx] = o.definitive
 			}
 		}
 	}
-	if len(snap.emails) == 0 || !primaryDefinitive {
-		return nil, false
-	}
-	for _, d := range definitive {
-		if !d {
-			return nil, false
-		}
-	}
-	return nil, true
 }
 
 // isDefinitiveNotFound reports whether err is Drive's definitive "no such

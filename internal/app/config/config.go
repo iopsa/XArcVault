@@ -70,6 +70,54 @@ var ErrDefaultAdminPassword = errors.New("the admin password must not be the pub
 // restarts and startup journal recovery resolves it.
 var ErrJournalPending = errors.New("a backup import journal is still pending recovery; restart the server to run journal recovery before making changes")
 
+// ErrConfigWriteLanded reports a config mutation whose rename
+// LANDED on disk (and whose in-memory state was therefore kept,
+// not rolled back) but whose directory fsync failed, so the
+// change is live in memory and in oauth_config.json yet may not
+// survive a crash. It is distinguishable with errors.Is /
+// IsConfigWriteLanded precisely so callers do NOT treat it like
+// an ordinary failed write: rolling back handler state that
+// mirrors the config (sessions, TOTP enrollment, password) or
+// blindly retrying a non-idempotent change (session bump, TOTP
+// disable) would split memory from disk, and a restart would
+// revive the reported-failed mutation. The correct follow-up is
+// ConfirmDurability (retry the directory fsync and .bak
+// cleanup); an idempotent/no-op retry of the same mutation also
+// discharges first and only then reports success. Until
+// durability is confirmed, config refuses any persist that
+// would revert the landed change (ErrLandedStateDiverged) and
+// any other persist whose pre-discharge fsync still fails
+// (ErrConfigDurabilityUnconfirmed), so an unrelated write can
+// never silently revert the landed file.
+var ErrConfigWriteLanded = errors.New("config change landed on disk and is live in memory, but its crash durability could not be confirmed (directory fsync failed); do not roll it back or blindly retry a non-idempotent change — confirm durability or restart")
+
+// ErrConfigDurabilityUnconfirmed reports a success path refused
+// because a previous landed write (or its secret-bearing .bak
+// cleanup) still could not be confirmed durable. The attempted
+// mutation did not write anything; retrying it after the
+// filesystem recovers (or calling ConfirmDurability first) is
+// safe.
+var ErrConfigDurabilityUnconfirmed = errors.New("a previous config write landed but its crash durability is still unconfirmed; refusing to report success or write over it until a directory fsync succeeds")
+
+// ErrLandedStateDiverged reports an attempted persist (or
+// durability confirmation) from in-memory state that would
+// revert a landed-but-unconfirmed change back to its pre-change
+// values — the split-brain a caller rollback after
+// ErrConfigWriteLanded would otherwise cause. Nothing was
+// written. AdoptLandedState restores the landed state into
+// memory (then discharges); after a successful
+// ConfirmDurability from the landed state, deliberately
+// reverting the change is an ordinary new write again.
+var ErrLandedStateDiverged = errors.New("in-memory config state would revert a landed but durability-unconfirmed change; refusing to write — adopt the landed state (AdoptLandedState) or confirm durability from it first")
+
+// IsConfigWriteLanded reports whether err is (or wraps)
+// ErrConfigWriteLanded: the mutation is live in memory and on
+// disk, only crash-durability is unconfirmed. See
+// ErrConfigWriteLanded for the caller contract.
+func IsConfigWriteLanded(err error) bool {
+	return errors.Is(err, ErrConfigWriteLanded)
+}
+
 // IsReservedExampleHost reports whether host is one of the
 // RFC 2606 reserved example domains (example.com/.org/.net, the
 // .example TLD, or a subdomain of any of them): placeholder
@@ -242,6 +290,21 @@ type Config struct {
 	// removed this way. Guarded by mu.
 	durabilityPending bool
 	pendingBakRemoval bool
+	// landedBaseState / landedState track a landed-but-unsynced
+	// persist (ErrConfigWriteLanded): the in-memory state before
+	// the mutation (lastDurableState at the time) and the landed
+	// state the file now holds. Mutators keep the landed state
+	// in memory instead of rolling back; the pair lets persist
+	// refuse a later write that would revert a landed-delta
+	// field to its base value (a caller rollback, or an
+	// unrelated write from diverged memory) while still allowing
+	// a superseding third value once discharge succeeds.
+	// lastDurableState is the snapshot matching the file after
+	// the last load / successful persist / reload. All guarded
+	// by mu; snapshots are deep copies (denylist map included).
+	landedBaseState  *configStateSnapshot
+	landedState      *configStateSnapshot
+	lastDurableState *configStateSnapshot
 
 	secretKey          string
 	tokenKey           string
@@ -317,6 +380,227 @@ type Config struct {
 type configWarning struct {
 	key string
 	msg string
+}
+
+// configStateSnapshot is every persist-relevant mutable field,
+// captured for landed-write tracking (see landedState). Env
+// override flags/values and paths are load-immutable and not
+// captured; memoryRevokedJTIs is a process overlay that is
+// never persisted and likewise excluded.
+type configStateSnapshot struct {
+	secretKey                  string
+	tokenKey                   string
+	fileTokenKey               string
+	rootFolderID               string
+	clientID                   string
+	clientSecret               string
+	clientSecretUndecryptable  bool
+	redirectURI                string
+	adminPasswordHash          string
+	mustChangePassword         bool
+	mustChangePasswordOverride bool
+	adminUsername              string
+	sessionVersion             int64
+	totpSecret                 string
+	totpSecretUndecryptable    bool
+	totpLastCounter            int64
+	primaryDownloadAccount     string
+	accountStorageCapBytes     int64
+	backendURL                 string
+	authURL                    string
+	adminDomainOnly            bool
+	revokedJTIs                map[string]int64
+}
+
+// snapshotLocked deep-copies the persist-relevant state. Must
+// hold c.mu (load/ensureSecrets run before sharing).
+func (c *Config) snapshotLocked() *configStateSnapshot {
+	s := &configStateSnapshot{
+		secretKey:                  c.secretKey,
+		tokenKey:                   c.tokenKey,
+		fileTokenKey:               c.fileTokenKey,
+		rootFolderID:               c.rootFolderID,
+		clientID:                   c.clientID,
+		clientSecret:               c.clientSecret,
+		clientSecretUndecryptable:  c.clientSecretUndecryptable,
+		redirectURI:                c.redirectURI,
+		adminPasswordHash:          c.adminPasswordHash,
+		mustChangePassword:         c.mustChangePassword,
+		mustChangePasswordOverride: c.mustChangePasswordOverride,
+		adminUsername:              c.adminUsername,
+		sessionVersion:             c.sessionVersion,
+		totpSecret:                 c.totpSecret,
+		totpSecretUndecryptable:    c.totpSecretUndecryptable,
+		totpLastCounter:            c.totpLastCounter,
+		primaryDownloadAccount:     c.primaryDownloadAccount,
+		accountStorageCapBytes:     c.accountStorageCapBytes,
+		backendURL:                 c.backendURL,
+		authURL:                    c.authURL,
+		adminDomainOnly:            c.adminDomainOnly,
+		revokedJTIs:                make(map[string]int64, len(c.revokedJTIs)),
+	}
+	for jti, exp := range c.revokedJTIs {
+		s.revokedJTIs[jti] = exp
+	}
+	return s
+}
+
+// restoreSnapshotLocked installs a snapshot as the live state
+// (AdoptLandedState). Must hold c.mu and writeMu.
+func (c *Config) restoreSnapshotLocked(s *configStateSnapshot) {
+	c.secretKey = s.secretKey
+	c.tokenKey = s.tokenKey
+	c.fileTokenKey = s.fileTokenKey
+	c.rootFolderID = s.rootFolderID
+	c.clientID = s.clientID
+	c.clientSecret = s.clientSecret
+	c.clientSecretUndecryptable = s.clientSecretUndecryptable
+	c.redirectURI = s.redirectURI
+	c.adminPasswordHash = s.adminPasswordHash
+	c.mustChangePassword = s.mustChangePassword
+	c.mustChangePasswordOverride = s.mustChangePasswordOverride
+	c.adminUsername = s.adminUsername
+	c.sessionVersion = s.sessionVersion
+	c.totpSecret = s.totpSecret
+	c.totpSecretUndecryptable = s.totpSecretUndecryptable
+	c.totpLastCounter = s.totpLastCounter
+	c.primaryDownloadAccount = s.primaryDownloadAccount
+	c.accountStorageCapBytes = s.accountStorageCapBytes
+	c.backendURL = s.backendURL
+	c.authURL = s.authURL
+	c.adminDomainOnly = s.adminDomainOnly
+	c.revokedJTIs = make(map[string]int64, len(s.revokedJTIs))
+	for jti, exp := range s.revokedJTIs {
+		c.revokedJTIs[jti] = exp
+	}
+}
+
+// landedDivergedLocked reports whether the current in-memory
+// state would revert any field the landed write changed back
+// to its pre-change (base) value. A field holding the landed
+// value is preserved; a third value is a superseding change
+// made on top of the landed state and is allowed (once
+// discharge succeeds); only an exact return to base — a caller
+// rollback, or an unrelated mutation built on rolled-back
+// memory — is divergence. The denylist is judged per entry: a
+// landed-added revocation missing (or back at its base expiry)
+// or a landed-removed entry restored at its base expiry is a
+// revert. Must hold c.mu.
+func (c *Config) landedDivergedLocked() bool {
+	if c.landedState == nil || c.landedBaseState == nil {
+		return false
+	}
+	base, landed, cur := c.landedBaseState, c.landedState, c.snapshotLocked()
+	reverted := func(b, l, v interface{}) bool {
+		return b != l && v == b
+	}
+	if reverted(base.secretKey, landed.secretKey, cur.secretKey) ||
+		reverted(base.tokenKey, landed.tokenKey, cur.tokenKey) ||
+		reverted(base.fileTokenKey, landed.fileTokenKey, cur.fileTokenKey) ||
+		reverted(base.rootFolderID, landed.rootFolderID, cur.rootFolderID) ||
+		reverted(base.clientID, landed.clientID, cur.clientID) ||
+		reverted(base.clientSecret, landed.clientSecret, cur.clientSecret) ||
+		reverted(base.clientSecretUndecryptable, landed.clientSecretUndecryptable, cur.clientSecretUndecryptable) ||
+		reverted(base.redirectURI, landed.redirectURI, cur.redirectURI) ||
+		reverted(base.adminPasswordHash, landed.adminPasswordHash, cur.adminPasswordHash) ||
+		reverted(base.mustChangePassword, landed.mustChangePassword, cur.mustChangePassword) ||
+		reverted(base.mustChangePasswordOverride, landed.mustChangePasswordOverride, cur.mustChangePasswordOverride) ||
+		reverted(base.adminUsername, landed.adminUsername, cur.adminUsername) ||
+		reverted(base.sessionVersion, landed.sessionVersion, cur.sessionVersion) ||
+		reverted(base.totpSecret, landed.totpSecret, cur.totpSecret) ||
+		reverted(base.totpSecretUndecryptable, landed.totpSecretUndecryptable, cur.totpSecretUndecryptable) ||
+		reverted(base.totpLastCounter, landed.totpLastCounter, cur.totpLastCounter) ||
+		reverted(base.primaryDownloadAccount, landed.primaryDownloadAccount, cur.primaryDownloadAccount) ||
+		reverted(base.accountStorageCapBytes, landed.accountStorageCapBytes, cur.accountStorageCapBytes) ||
+		reverted(base.backendURL, landed.backendURL, cur.backendURL) ||
+		reverted(base.authURL, landed.authURL, cur.authURL) ||
+		reverted(base.adminDomainOnly, landed.adminDomainOnly, cur.adminDomainOnly) {
+		return true
+	}
+	for jti, landedExp := range landed.revokedJTIs {
+		baseExp, inBase := base.revokedJTIs[jti]
+		if inBase && baseExp == landedExp {
+			continue // unchanged by the landed write
+		}
+		curExp, inCur := cur.revokedJTIs[jti]
+		if !inCur || (inBase && curExp == baseExp) {
+			return true
+		}
+	}
+	for jti, baseExp := range base.revokedJTIs {
+		if _, inLanded := landed.revokedJTIs[jti]; inLanded {
+			continue
+		}
+		if curExp, inCur := cur.revokedJTIs[jti]; inCur && curExp == baseExp {
+			return true
+		}
+	}
+	return false
+}
+
+// noteLandedLocked records a landed-but-unsynced write of the
+// current in-memory state. base is the state before the
+// mutation (lastDurableState, or the previous landed state
+// when this write superseded one). Must hold c.mu.
+func (c *Config) noteLandedLocked(base *configStateSnapshot) {
+	landed := c.snapshotLocked()
+	if base == nil {
+		base = landed
+	}
+	c.landedBaseState, c.landedState = base, landed
+	c.durabilityPending = true
+}
+
+// DurabilityPending reports whether a landed config write (or
+// its .bak cleanup) still awaits durability confirmation. While
+// true, success paths discharge first and writes that would
+// revert the landed change are refused; see
+// ErrConfigWriteLanded.
+func (c *Config) DurabilityPending() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.durabilityPending || c.pendingBakRemoval || c.landedState != nil
+}
+
+// ConfirmDurability retries the directory fsync (and .bak
+// cleanup) for a landed-but-unconfirmed write — the correct
+// follow-up to ErrConfigWriteLanded. It reports
+// ErrLandedStateDiverged, without clearing the tracking, when
+// in-memory state no longer holds the landed change (adopt it
+// first with AdoptLandedState).
+func (c *Config) ConfirmDurability() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.ConfirmDurabilityLocked()
+}
+
+// ConfirmDurabilityLocked is ConfirmDurability for a caller
+// already holding LockWrites.
+func (c *Config) ConfirmDurabilityLocked() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.dischargeDurabilityLocked()
+}
+
+// AdoptLandedState restores the landed-but-unconfirmed state
+// into memory (undoing any caller rollback that diverged from
+// the file) and then confirms durability. With no landed write
+// tracked it is just ConfirmDurability.
+func (c *Config) AdoptLandedState() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.AdoptLandedStateLocked()
+}
+
+// AdoptLandedStateLocked is AdoptLandedState for a caller
+// already holding LockWrites.
+func (c *Config) AdoptLandedStateLocked() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.landedState != nil {
+		c.restoreSnapshotLocked(c.landedState)
+	}
+	return c.dischargeDurabilityLocked()
 }
 
 // defaultString returns s if non-empty, else def.
@@ -871,7 +1155,83 @@ func loadCommon(cfgPath string, strictTrial, recovery bool) (*Config, error) {
 	if err := cfg.loadConfigFile(); err != nil {
 		return nil, err
 	}
+	// Stale .bak cleanup: a crash between a persist's .bak write
+	// and its verified removal (or a landed rename whose
+	// discharge never ran) leaves oauth_config.json.bak holding
+	// every secret the config holds, and the pending-removal
+	// flag is process-local, so without this the copy would
+	// linger across restarts indefinitely. Only when the main
+	// config loaded validly is the .bak provably stale — it is
+	// this app's own copy name, overwritten and removed by
+	// ordinary persists, never an operator archive (keep manual
+	// backups under a different name). A missing main config
+	// with a .bak present is refused instead of minting fresh
+	// keys over it (see cleanStaleBakAtLoad); a corrupt main
+	// config already failed above with the .bak preserved for
+	// manual recovery. Strict trial loads never touch the
+	// filesystem, and a pending/cleanup-pending import journal
+	// owns the .bak copies until its recovery resolves.
+	if !strictTrial && !cfg.journalPending && !cfg.journalCleanupPending {
+		if err := cfg.cleanStaleBakAtLoad(); err != nil {
+			return nil, err
+		}
+	}
 	return cfg, nil
+}
+
+// cleanStaleBakAtLoad removes a stale oauth_config.json.bak
+// after a valid main config load, or refuses startup when the
+// main config is missing but a .bak exists. Removal failure is
+// not fatal (the main config is valid): the copy is tightened
+// to 0600 and pendingBakRemoval is set so the next persist —
+// including a no-op save, via needsRepairLocked — retries the
+// verified removal. Runs before the Config is shared.
+func (c *Config) cleanStaleBakAtLoad() error {
+	bakPath := c.path + ".bak"
+	info, err := os.Lstat(bakPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		c.warnf("could not check for a stale oauth_config.json.bak (%v); it may contain secrets — remove it manually if present", err)
+		c.pendingBakRemoval = true
+		return nil
+	}
+	if !c.fileExists {
+		if info.Mode().IsRegular() {
+			// The main config is gone but its secret-bearing
+			// copy remains: minting fresh keys here would
+			// brick every token sealed under the .bak keys
+			// and orphan the copy. There is no automatic
+			// restore — the operator decides whether the
+			// deletion was intentional.
+			return fmt.Errorf("%s is missing but %s exists; refusing to mint fresh keys over it — restore the .bak copy to %s if the deletion was accidental, or remove %s deliberately and restart for a fresh install", c.path, bakPath, c.path, bakPath)
+		}
+		c.warnf("oauth_config.json.bak exists and is not a regular file; leaving it in place — inspect and remove it manually")
+		c.pendingBakRemoval = true
+		return nil
+	}
+	if !info.Mode().IsRegular() {
+		c.warnf("oauth_config.json.bak exists and is not a regular file; leaving it in place — inspect and remove it manually")
+		c.pendingBakRemoval = true
+		return nil
+	}
+	_ = os.Chmod(bakPath, 0o600)
+	if err := os.Remove(bakPath); err != nil {
+		c.warnf("could not remove stale oauth_config.json.bak (%v); it contains secrets and removal retries on the next config write", err)
+		c.pendingBakRemoval = true
+		return nil
+	}
+	log.Printf("WARNING: config: removed stale oauth_config.json.bak left by an interrupted config write (the main config loaded validly)")
+	if err := configSyncDirFn(filepath.Dir(c.path)); err != nil {
+		// The removal may not survive a crash; the next
+		// persist must re-confirm (discharge treats an absent
+		// .bak as removed) before reporting success.
+		c.warnf("removed stale oauth_config.json.bak but could not fsync the config directory (%v); durability confirmation retries on the next config write", err)
+		c.durabilityPending = true
+		c.pendingBakRemoval = true
+	}
+	return nil
 }
 
 // LoadStrict trial-loads a config file for backup import validation. It
@@ -1792,6 +2152,9 @@ func (c *Config) loadConfigFile() error {
 		}
 	}
 
+	// The loaded state is the durable baseline a later landed
+	// write's delta is judged against.
+	c.lastDurableState = c.snapshotLocked()
 	fmt.Printf("Konfigurasi dimuat. Root Folder ID: %s\n", c.rootFolderID)
 	if c.accountStorageCapBytes > 0 {
 		fmt.Printf("Per-account storage cap active: %s (accounts stop being picked for uploads at this cap).\n", formatBytes(c.accountStorageCapBytes))
@@ -2018,8 +2381,14 @@ func (c *Config) externalChangeLocked() ([]byte, error) {
 func (c *Config) VerifyConfigFileUnchanged() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_, err := c.externalChangeLocked()
-	return err
+	if _, err := c.externalChangeLocked(); err != nil {
+		return err
+	}
+	// A backup must not be exported from — or imported over — a
+	// landed-but-unconfirmed state as if it were durable, and
+	// the secret-bearing .bak must not ride along unnoticed:
+	// discharge first (which also refuses diverged memory).
+	return c.dischargeDurabilityLocked()
 }
 
 // CompleteForReadOnly reports whether the loaded configuration is
@@ -2370,14 +2739,34 @@ func (c *Config) ensureSecrets() error {
 		if info, serr := os.Stat(c.path); serr == nil && info.Mode().Perm()&0o077 != 0 {
 			_ = os.Chmod(c.path, 0o600)
 		}
-		// A previous landed-but-unsynced rename still needs
-		// its directory fsync (and .bak clear) confirmed;
-		// failure keeps the flag for the next persist, which
-		// must not report success until it discharges.
-		if err := c.dischargeDurabilityLocked(); err != nil {
-			c.warnfKey("config_secrets_reseal", "a previous config write landed but its directory fsync has not yet succeeded; durability confirmation retries on the next write (details in server log)")
+		// A stale-.bak removal at load may still owe its
+		// directory fsync / verified removal; retry it here.
+		// Failure keeps the flags for the next persist, which
+		// must not report success until it discharges. A
+		// pending import journal owns the .bak copies, so
+		// discharge must not touch them then.
+		if !c.journalPending {
+			if err := c.dischargeDurabilityLocked(); err != nil {
+				c.warnfKey("config_secrets_reseal", "a previous config write landed but its directory fsync has not yet succeeded; durability confirmation retries on the next write (details in server log)")
+			}
 		}
 		return nil
+	}
+	if c.journalPending {
+		// A prepared import journal may still roll this file
+		// back at restart: writing minted keys / a default
+		// password / resealed secrets now would be silently
+		// undone (or seal new state under keys the rollback
+		// discards). Best-effort migration simply waits for
+		// the restart that resolves the journal; an essential
+		// change means the config is incomplete AND the
+		// journal state ambiguous, so startup fails closed
+		// instead of serving on either guess.
+		if !essentialChanged {
+			c.warnfKey("config_secrets_reseal", "could not persist must_change_password / re-sealed config secrets while a backup import journal is pending recovery; the must-change gate still applies in memory and migration retries after restart")
+			return nil
+		}
+		return fmt.Errorf("%w; refusing to mint or persist essential config secrets until restart resolves the journal", ErrJournalPending)
 	}
 
 	if rawKeyErr != nil {
@@ -2397,17 +2786,19 @@ func (c *Config) ensureSecrets() error {
 		if errors.Is(err, errRenameLandedSyncFailed) {
 			// The rename landed; only crash-durability is
 			// unconfirmed. Adopt the fingerprint (essential
-			// and best-effort alike) and flag durability
-			// pending so the next persist — even a canonical
-			// no-op — fsyncs the directory before reporting
-			// success instead of succeeding on a write a
-			// crash can undo.
+			// and best-effort alike), keep the landed state
+			// in memory, and track it so the next persist —
+			// even a canonical no-op — fsyncs the directory
+			// before reporting success instead of succeeding
+			// on a write a crash can undo, and no later write
+			// can silently revert the minted/resealed state.
 			c.fileHash, c.fileExists = configFileHash(out), true
 			c.fileCanonical = canonicalJSONValue(raw)
-			c.durabilityPending = true
 			if c.mustChangePasswordOverride {
 				c.mustChangePassword = true
 			}
+			c.noteLandedLocked(c.lastDurableState)
+			err = fmt.Errorf("%w: %w", ErrConfigWriteLanded, err)
 		}
 		if !essentialChanged {
 			c.warnfKey("config_secrets_reseal", "could not persist must_change_password / re-sealed config secrets; the must-change gate still applies in memory and migration retries on the next write or restart (details in server log)")
@@ -2423,6 +2814,17 @@ func (c *Config) ensureSecrets() error {
 	if c.mustChangePasswordOverride {
 		// The flag write above landed; it is durable now.
 		c.mustChangePassword = true
+	}
+	c.landedBaseState, c.landedState = nil, nil
+	c.lastDurableState = c.snapshotLocked()
+	if c.pendingBakRemoval {
+		// A stale .bak the load cleanup could not remove:
+		// this write confirmed the main file, so retry the
+		// verified removal now instead of leaving the
+		// secret-bearing copy for an unrelated persist.
+		if err := c.dischargeDurabilityLocked(); err != nil {
+			c.warnfKey("config_secrets_reseal", "could not remove a stale oauth_config.json.bak after persisting secrets; it contains secrets and removal retries on the next config write (details in server log)")
+		}
 	}
 	// The reseal/rotation just persisted: warnings describing the
 	// old stored form (numeric migration, legacy sealing, a prior
@@ -2557,10 +2959,24 @@ func (c *Config) MarkMustChangePassword() error {
 	defer c.mu.Unlock()
 	c.mustChangePasswordOverride = true
 	if c.mustChangePassword {
-		return nil
+		// Already persisted as far as memory knows — but a
+		// landed-but-unconfirmed write (this flag's own, or an
+		// earlier mutation's) must discharge before success is
+		// reported, or a crash could undo a flag this call just
+		// vouched for. A pending journal likewise means the
+		// flag may be rolled back at restart.
+		if c.journalPending {
+			return ErrJournalPending
+		}
+		return c.dischargeDurabilityLocked()
 	}
 	c.mustChangePassword = true
 	if err := c.persistLocked(); err != nil {
+		if IsConfigWriteLanded(err) {
+			// The flag landed on disk and stays in memory;
+			// only durability confirmation is owed.
+			return err
+		}
 		// Not durable yet; keep the override gate (above) and
 		// let a later persist/restart make it durable.
 		c.mustChangePassword = false
@@ -3060,6 +3476,12 @@ func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool, e
 			if err := c.persistLocked(); err != nil {
 				return c.sessionVersion, err
 			}
+		} else if err := c.dischargeDurabilityLocked(); err != nil {
+			// Defence in depth: needsRepairLocked already
+			// routes pending durability/.bak state through
+			// persist, but a no-op must never report success
+			// over an unconfirmed landed write.
+			return c.sessionVersion, err
 		}
 		return c.sessionVersion, nil
 	}
@@ -3088,6 +3510,13 @@ func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool, e
 		}
 	}
 	if err := c.persistLocked(); err != nil {
+		if IsConfigWriteLanded(err) {
+			// The change landed on disk: keep it in memory
+			// (rolling back would split memory from disk and
+			// a restart would revive the reported-failed
+			// change). Only durability confirmation is owed.
+			return c.sessionVersion, err
+		}
 		c.setSettingsLocked(cur)
 		// setSettingsLocked re-applies env overrides; cur already held
 		// the effective values, so this restores them exactly.
@@ -3187,28 +3616,51 @@ const (
 
 // dischargeDurabilityLocked confirms a landed-but-unsynced
 // rename (durabilityPending) with a directory fsync and then
-// removes the .bak that persist wrote (pendingBakRemoval),
+// removes the .bak a persist wrote (pendingBakRemoval),
 // verifying the live file still matches the adopted
-// fingerprint first. It is the only path that clears either
-// flag, and every persist that would otherwise report success
-// without writing (the canonical no-op skip) or after writing
-// runs it first: success must never be reported for a rename
-// whose crash-durability was never confirmed, and the
-// secret-bearing .bak must not linger once it is. A failure
-// leaves the flags set for the next persist to retry. Must
-// hold c.mu.
+// fingerprint first. Every success path that would otherwise
+// report success without writing (no-op shortcuts, the
+// canonical no-op persist, MarkMustChangePassword's shortcut,
+// export/import preflight) runs it first, and persist runs it
+// before writing over a landed file: success must never be
+// reported for a rename whose crash-durability was never
+// confirmed, the secret-bearing .bak must not linger once it
+// is, and diverged in-memory state (a caller rollback of the
+// landed change) is refused with ErrLandedStateDiverged
+// instead of being blessed. A pending import journal owns the
+// .bak copies, so discharge refuses then too. Must hold c.mu.
+//
+// State machine: a failed directory fsync keeps every flag and
+// the landed tracking. Once the fsync succeeds the landed
+// rename is durable, so durabilityPending and the landed
+// tracking clear even if .bak verification/removal then fails
+// (pendingBakRemoval alone remains for the next persist to
+// retry; a differing persist may supersede the .bak, a no-op
+// success may not be reported over it). Verification failure
+// keeps pendingBakRemoval and names the actual cause.
 func (c *Config) dischargeDurabilityLocked() error {
-	if !c.durabilityPending && !c.pendingBakRemoval {
+	if !c.durabilityPending && !c.pendingBakRemoval && c.landedState == nil {
 		return nil
 	}
-	if err := configSyncDirFn(filepath.Dir(c.path)); err != nil {
-		return fmt.Errorf("fsyncing config directory to confirm a previous landed write: %w", err)
+	if c.journalPending {
+		return ErrJournalPending
 	}
+	if c.landedDivergedLocked() {
+		return ErrLandedStateDiverged
+	}
+	if err := configSyncDirFn(filepath.Dir(c.path)); err != nil {
+		return fmt.Errorf("%w: fsyncing config directory to confirm a previous landed write: %w", ErrConfigDurabilityUnconfirmed, err)
+	}
+	// The landed rename is crash-durable now.
 	c.durabilityPending = false
+	c.landedBaseState, c.landedState = nil, nil
 	if c.pendingBakRemoval {
 		back, rerr := os.ReadFile(c.path)
-		if rerr != nil || configFileHash(back) != c.fileHash {
-			return fmt.Errorf("verifying persisted oauth_config.json before removing oauth_config.json.bak: %v", rerr)
+		if rerr != nil {
+			return fmt.Errorf("reading persisted oauth_config.json before removing oauth_config.json.bak: %w", rerr)
+		}
+		if !c.fileExists || configFileHash(back) != c.fileHash {
+			return fmt.Errorf("oauth_config.json on disk does not match the state this process persisted; refusing to remove oauth_config.json.bak until the external change is resolved by a restart")
 		}
 		if rerr := os.Remove(c.path + ".bak"); rerr != nil && !os.IsNotExist(rerr) {
 			return fmt.Errorf("removing oauth_config.json.bak after confirming durability: %w", rerr)
@@ -3218,7 +3670,7 @@ func (c *Config) dischargeDurabilityLocked() error {
 			// crash-durable; keep pendingBakRemoval set so
 			// the next persist re-syncs (removal then
 			// reports NotExist, which is fine).
-			return fmt.Errorf("fsyncing config directory after .bak removal: %w", serr)
+			return fmt.Errorf("%w: fsyncing config directory after .bak removal: %w", ErrConfigDurabilityUnconfirmed, serr)
 		}
 		c.pendingBakRemoval = false
 	}
@@ -3238,7 +3690,29 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 		// likewise be rolled back into a replay window.)
 		return ErrJournalPending
 	}
-	raw := map[string]interface{}{}
+	// A previous landed-but-unconfirmed write must discharge
+	// before this persist writes anything: writing over it from
+	// memory that rolled the landed change back would silently
+	// revert it, and writing a newer state while the directory
+	// fsync still fails would overwrite the .bak recovery copy
+	// with the landed state and stack a second unconfirmed
+	// rename on the first. Discharge refuses diverged memory
+	// (ErrLandedStateDiverged) and a still-failing fsync
+	// (ErrConfigDurabilityUnconfirmed, durabilityPending still
+	// set); a .bak-only cleanup failure after durability was
+	// confirmed does not block this write, which supersedes or
+	// retries the .bak below. baseForLanded is captured first:
+	// if this write itself lands unsynced, its delta is judged
+	// against the state it superseded.
+	baseForLanded := c.lastDurableState
+	if c.landedState != nil {
+		baseForLanded = c.landedState
+	}
+	if c.durabilityPending || c.landedState != nil {
+		if err := c.dischargeDurabilityLocked(); err != nil && c.durabilityPending {
+			return err
+		}
+	}
 	bakWritten := false
 	// External-change detection: if the file on disk is not the one
 	// this process last loaded/persisted, someone changed it behind
@@ -3256,94 +3730,22 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 	if err != nil {
 		return err
 	}
+	parsed := map[string]interface{}{}
 	if data != nil {
 		if kerr := checkConfigRawKeys(data); kerr != nil {
 			return kerr
 		}
-		parsed, perr := decodeRawObject(data)
+		var perr error
+		parsed, perr = decodeRawObject(data)
 		if perr != nil {
 			return fmt.Errorf("reading the existing oauth_config.json: %w", perr)
 		}
-		raw = parsed
 	}
-	// data == nil: fresh file; secret_key/token key are written below.
-
-	// One AEAD for both config secrets (key derivation + AES key
-	// schedule), shared by the reuse checks and any re-seal.
-	var aead cipher.AEAD
-	if c.clientSecret != "" || c.totpSecret != "" {
-		var aerr error
-		aead, aerr = c.secretAEADLocked()
-		if aerr != nil {
-			return fmt.Errorf("encrypting config secrets: %w", aerr)
-		}
-	}
-	encSecret, err := c.encryptedSecretReuseLocked(aead, c.clientSecret, ConfigClientSecretBinding, raw["client_secret"])
+	// data == nil: fresh file; secret_key/token key are written
+	// by the builder below.
+	raw, err := c.buildPersistRawLocked(parsed)
 	if err != nil {
-		return fmt.Errorf("encrypting client_secret: %w", err)
-	}
-	raw["secret_key"] = c.secretKey
-	if c.envTokenKey {
-		// Never persist the env secret; keep whatever the file held.
-	} else if c.tokenKey != "" {
-		raw["token_encryption_key"] = c.tokenKey
-	}
-	raw["root_folder_id"] = c.rootFolderID
-	raw["primary_download_account"] = c.primaryDownloadAccount
-	if !c.envCap {
-		raw["account_storage_cap_bytes"] = c.accountStorageCapBytes
-	}
-	raw["admin_username"] = c.adminUsername
-	raw["admin_password_hash"] = c.adminPasswordHash
-	if c.mustChangePassword || c.mustChangePasswordOverride {
-		// An in-memory-only gate becomes durable on the first
-		// successful persist, whatever triggered it.
-		raw["must_change_password"] = true
-	} else {
-		delete(raw, "must_change_password")
-	}
-	if !c.envAdminDomainOnly {
-		raw["admin_domain_only"] = c.adminDomainOnly
-	}
-	raw["client_id"] = c.clientID
-	if c.clientSecretUndecryptable && c.clientSecret == "" {
-		// Recovery: preserve the undecryptable ciphertext verbatim
-		// instead of destroying it with an empty value.
-	} else {
-		raw["client_secret"] = encSecret
-	}
-	raw["redirect_uri"] = c.redirectURI
-	if !c.envBackendURL {
-		raw["backend_url"] = c.backendURL
-	}
-	if !c.envAuthURL {
-		raw["auth_url"] = c.authURL
-	}
-	raw["session_version"] = c.sessionVersion
-	encTOTP, err := c.encryptedSecretReuseLocked(aead, c.totpSecret, ConfigTOTPSecretBinding, raw["totp_secret"])
-	if err != nil {
-		return fmt.Errorf("encrypting totp_secret: %w", err)
-	}
-	if c.totpSecretUndecryptable && c.totpSecret == "" {
-		// Recovery without --clear-totp: preserve the ciphertext.
-	} else if encTOTP != "" {
-		raw["totp_secret"] = encTOTP
-		raw["totp_last_counter"] = c.totpLastCounter
-	} else {
-		delete(raw, "totp_secret")
-		delete(raw, "totp_last_counter")
-	}
-	// Logout denylist, pruned of expired entries.
-	now := time.Now().Unix()
-	for jti, exp := range c.revokedJTIs {
-		if exp <= now {
-			delete(c.revokedJTIs, jti)
-		}
-	}
-	if len(c.revokedJTIs) > 0 {
-		raw["revoked_jtis"] = c.revokedJTIs
-	} else {
-		delete(raw, "revoked_jtis")
+		return err
 	}
 
 	// No-op persist: the rebuilt file is canonically identical
@@ -3387,8 +3789,17 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 		// The file already holds the bound secrets / flag the
 		// load-time reseal warning said could not be persisted.
 		c.clearWarningsLocked("config_secrets_reseal")
+		c.lastDurableState = c.snapshotLocked()
 		return nil
 	}
+	// Marshal before writing the .bak, so no failure path sits
+	// between the .bak landing and the main write that could
+	// strand the copy without pendingBakRemoval set.
+	out, err := json.MarshalIndent(raw, "", "  ")
+	if err != nil {
+		return err
+	}
+	out = append(out, '\n')
 	// Backup of the pre-change file, written only once the new
 	// content is known to differ. Settings writes require it
 	// (failure is reported rather than silently proceeding
@@ -3397,6 +3808,21 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 	// persistLockedNoBak).
 	if data != nil && bakMode != persistBakNone {
 		if berr := writeFileAtomicSync(c.path+".bak", data); berr != nil {
+			if errors.Is(berr, errRenameLandedSyncFailed) {
+				// The .bak rename landed; only its directory
+				// fsync failed. The secret-bearing copy is
+				// on disk either way, so it is owed a verified
+				// removal once durability confirms — in
+				// required mode this persist stops here (the
+				// main file is untouched and the caller rolls
+				// back; this is NOT ErrConfigWriteLanded,
+				// which is reserved for the main rename), in
+				// best-effort mode the main write proceeds
+				// and its post-write discharge clears it.
+				bakWritten = true
+				c.pendingBakRemoval = true
+				c.durabilityPending = true
+			}
 			if bakMode == persistBakRequired {
 				return fmt.Errorf("writing oauth_config.json.bak: %w", berr)
 			}
@@ -3405,37 +3831,35 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 			bakWritten = true
 		}
 	}
-	out, err := json.MarshalIndent(raw, "", "  ")
-	if err != nil {
-		return err
-	}
-	out = append(out, '\n')
 	if err := writeFileAtomicSync(c.path, out); err != nil {
+		if bakWritten {
+			// Whatever happens to the main write, the .bak
+			// copy this persist wrote is owed a verified
+			// removal; flag it on every failure path, not
+			// only the landed one, or a non-landed main
+			// rename failure strands it until an unrelated
+			// persist happens to overwrite it.
+			c.pendingBakRemoval = true
+		}
 		if errors.Is(err, errRenameLandedSyncFailed) {
 			// The rename landed: adopt the fingerprint (and
 			// the must-change promotion / warning discharge
 			// below) before reporting the durability
 			// failure, or the next persist sees its own
 			// landed write as an external change and refuses
-			// every write from then on. The caller still
-			// gets the error and rolls back in-memory state;
-			// its rollback persist then rewrites the old
-			// state over the landed file deliberately.
+			// every write from then on. The in-memory state
+			// is kept and tracked as landed (mutators do not
+			// roll back on ErrConfigWriteLanded): memory and
+			// disk agree, only crash-durability is owed, and
+			// no later write may silently revert this one.
 			c.fileHash, c.fileExists = configFileHash(out), true
 			c.fileCanonical = rawCanonical
-			// Durability is NOT confirmed: the next persist
-			// (even a canonical no-op retry of this same
-			// mutation) must fsync the directory and clear
-			// the .bak written above before it may report
-			// success (dischargeDurabilityLocked).
-			c.durabilityPending = true
-			if bakWritten {
-				c.pendingBakRemoval = true
-			}
 			if c.mustChangePasswordOverride {
 				c.mustChangePassword = true
 			}
+			c.noteLandedLocked(baseForLanded)
 			c.clearWarningsLocked("config_secrets_reseal")
+			return fmt.Errorf("%w: %w", ErrConfigWriteLanded, err)
 		}
 		return err
 	}
@@ -3448,6 +3872,8 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 	if c.mustChangePasswordOverride {
 		c.mustChangePassword = true
 	}
+	c.landedBaseState, c.landedState = nil, nil
+	c.lastDurableState = c.snapshotLocked()
 	// This persist landed the bound secrets / must-change flag
 	// a failed load-time reseal warned about; the warning's
 	// "retries on the next write" is now discharged.
@@ -3474,6 +3900,102 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 		}
 	}
 	return nil
+}
+
+// buildPersistRawLocked builds the raw config map a persist
+// would write from the parsed on-disk map: unknown keys are
+// preserved, env-overridden keys keep the file's value, known
+// fields are normalized to the in-memory values (legacy secret
+// forms re-sealed bound, must-change override made durable,
+// expired denylist entries pruned in memory and file). Shared
+// by persistLockedMode and needsRepairLocked so the no-op
+// repair judgement can never drift narrower than the persist
+// normalization it stands in for. The input map is not mutated
+// (shallow copy; nested unknown values are shared read-only).
+// Must hold c.mu.
+func (c *Config) buildPersistRawLocked(parsed map[string]interface{}) (map[string]interface{}, error) {
+	raw := make(map[string]interface{}, len(parsed))
+	for k, v := range parsed {
+		raw[k] = v
+	}
+	// One AEAD for both config secrets (key derivation + AES key
+	// schedule), shared by the reuse checks and any re-seal.
+	var aead cipher.AEAD
+	if c.clientSecret != "" || c.totpSecret != "" {
+		var aerr error
+		aead, aerr = c.secretAEADLocked()
+		if aerr != nil {
+			return nil, fmt.Errorf("encrypting config secrets: %w", aerr)
+		}
+	}
+	encSecret, err := c.encryptedSecretReuseLocked(aead, c.clientSecret, ConfigClientSecretBinding, raw["client_secret"])
+	if err != nil {
+		return nil, fmt.Errorf("encrypting client_secret: %w", err)
+	}
+	raw["secret_key"] = c.secretKey
+	if c.envTokenKey {
+		// Never persist the env secret; keep whatever the file held.
+	} else if c.tokenKey != "" {
+		raw["token_encryption_key"] = c.tokenKey
+	}
+	raw["root_folder_id"] = c.rootFolderID
+	raw["primary_download_account"] = c.primaryDownloadAccount
+	if !c.envCap {
+		raw["account_storage_cap_bytes"] = c.accountStorageCapBytes
+	}
+	raw["admin_username"] = c.adminUsername
+	raw["admin_password_hash"] = c.adminPasswordHash
+	if c.mustChangePassword || c.mustChangePasswordOverride {
+		// An in-memory-only gate becomes durable on the first
+		// successful persist, whatever triggered it.
+		raw["must_change_password"] = true
+	} else {
+		delete(raw, "must_change_password")
+	}
+	if !c.envAdminDomainOnly {
+		raw["admin_domain_only"] = c.adminDomainOnly
+	}
+	raw["client_id"] = c.clientID
+	if c.clientSecretUndecryptable && c.clientSecret == "" {
+		// Recovery: preserve the undecryptable ciphertext verbatim
+		// instead of destroying it with an empty value.
+	} else {
+		raw["client_secret"] = encSecret
+	}
+	raw["redirect_uri"] = c.redirectURI
+	if !c.envBackendURL {
+		raw["backend_url"] = c.backendURL
+	}
+	if !c.envAuthURL {
+		raw["auth_url"] = c.authURL
+	}
+	raw["session_version"] = c.sessionVersion
+	encTOTP, err := c.encryptedSecretReuseLocked(aead, c.totpSecret, ConfigTOTPSecretBinding, raw["totp_secret"])
+	if err != nil {
+		return nil, fmt.Errorf("encrypting totp_secret: %w", err)
+	}
+	if c.totpSecretUndecryptable && c.totpSecret == "" {
+		// Recovery without --clear-totp: preserve the ciphertext.
+	} else if encTOTP != "" {
+		raw["totp_secret"] = encTOTP
+		raw["totp_last_counter"] = c.totpLastCounter
+	} else {
+		delete(raw, "totp_secret")
+		delete(raw, "totp_last_counter")
+	}
+	// Logout denylist, pruned of expired entries.
+	now := time.Now().Unix()
+	for jti, exp := range c.revokedJTIs {
+		if exp <= now {
+			delete(c.revokedJTIs, jti)
+		}
+	}
+	if len(c.revokedJTIs) > 0 {
+		raw["revoked_jtis"] = c.revokedJTIs
+	} else {
+		delete(raw, "revoked_jtis")
+	}
+	return raw, nil
 }
 
 // secretAEADLocked builds the AEAD for the config secrets from
@@ -3551,28 +4073,40 @@ func (c *Config) configPermsLooseLocked() bool {
 // only a persist performs, so the caller runs persistLocked
 // instead of skipping it:
 //
-//   - a stored config secret is not bound-v2 for its field
-//     (plaintext / v1 / v2-unbound / non-string / missing /
-//     opening to a different value) — the reseal retry for a
-//     load-time reseal that could not be written;
+//   - durability state is pending (a landed-but-unconfirmed
+//     write, its secret-bearing .bak, or landed tracking): the
+//     persist discharges before any success is reported, and
+//     refuses diverged memory;
 //   - the must-change gate is not durable as the in-memory
 //     state says it should be (in-memory override not yet the
-//     persisted flag, or the file flag disagreeing);
-//   - the logout denylist holds expired entries, in memory
-//     (time passed since load) or only in the file (pruned in
-//     memory at load, never rewritten since), or the file
-//     denylist otherwise disagrees with the live set a persist
-//     would write;
-//   - the config file permissions are looser than 0600.
+//     persisted flag);
+//   - the logout denylist holds expired entries in memory
+//     (time passed since load);
+//   - the config file permissions are looser than 0600;
+//   - any key PRESENT in the file differs from what a persist
+//     would write for it — judged by building the persist raw
+//     map with the very builder persist uses
+//     (buildPersistRawLocked) and comparing per present key,
+//     so legacy secret forms awaiting reseal, padded/cleared
+//     identifiers and URLs, string/number/boolean legacy
+//     spellings of counters, cap, keys and flags, a file-only
+//     expired/malformed denylist, and a stale totp counter
+//     without a secret are all repairs, exactly as wide as
+//     persist normalization. Keys absent from the file are
+//     not repairs: defaults apply and merely materializing
+//     them would rewrite every minimal config on a no-op save.
 //
 // data is the current file bytes from externalChangeLocked (nil
 // when absent: creating the file is itself the repair). Cheap
 // in-memory checks run before the file is parsed, so a clean
 // no-op costs one read (already owed for the external-change
-// check) plus one parse and two AES opens — never a rewrite.
-// Must be called with c.mu held.
+// check) plus one parse, the builder's two AES opens and a
+// per-key canonical compare — never a rewrite. Must hold c.mu.
 func (c *Config) needsRepairLocked(data []byte) bool {
 	if data == nil {
+		return true
+	}
+	if c.durabilityPending || c.pendingBakRemoval || c.landedState != nil {
 		return true
 	}
 	if c.mustChangePasswordOverride && !c.mustChangePassword {
@@ -3593,85 +4127,71 @@ func (c *Config) needsRepairLocked(data []byte) bool {
 		// let the persist surface the real error.
 		return true
 	}
-	if (c.mustChangePassword || c.mustChangePasswordOverride) != (raw["must_change_password"] == true) {
+	// Security state present in memory but absent from the file
+	// is a repair even though absent default keys are not: a
+	// restart would lose the gate, the session version, the
+	// denylist or the secret itself.
+	if _, ok := raw["must_change_password"]; !ok && c.mustChangePassword {
 		return true
 	}
-	if c.denylistNeedsRepairLocked(raw, now) {
+	if _, ok := raw["session_version"]; !ok && c.sessionVersion != 0 {
 		return true
 	}
-	var aead cipher.AEAD
-	if c.clientSecret != "" || c.totpSecret != "" {
-		// A key error is the persist's to surface, not a reason
-		// to call the file clean.
-		aead, _ = c.secretAEADLocked()
-	}
-	return secretStoredNeedsRepair(aead, c.clientSecret, ConfigClientSecretBinding, raw["client_secret"], c.clientSecretUndecryptable) ||
-		secretStoredNeedsRepair(aead, c.totpSecret, ConfigTOTPSecretBinding, raw["totp_secret"], c.totpSecretUndecryptable)
-}
-
-// denylistNeedsRepairLocked reports whether the file's
-// revoked_jtis differs from the live in-memory set a persist
-// would write (expired, malformed or load-pruned entries still
-// in the file, or live entries missing from it). Caller has
-// already checked the in-memory set for expired entries.
-func (c *Config) denylistNeedsRepairLocked(raw map[string]interface{}, now int64) bool {
-	rawDenylist, present := raw["revoked_jtis"]
-	if !present || rawDenylist == nil {
-		return len(c.revokedJTIs) > 0
-	}
-	obj, ok := rawDenylist.(map[string]interface{})
-	if !ok || len(obj) != len(c.revokedJTIs) {
+	if _, ok := raw["revoked_jtis"]; !ok && len(c.revokedJTIs) > 0 {
 		return true
 	}
-	for jti, v := range obj {
-		var exp int64
-		switch n := v.(type) {
-		case json.Number:
-			parsed, err := n.Int64()
-			if err != nil {
-				return true
-			}
-			exp = parsed
-		case string:
-			parsed, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
-			if err != nil {
-				return true
-			}
-			exp = parsed
-		default:
+	for key, value := range map[string]string{
+		"secret_key":          c.secretKey,
+		"admin_password_hash": c.adminPasswordHash,
+		"client_secret":       c.clientSecret,
+		"totp_secret":         c.totpSecret,
+	} {
+		if _, ok := raw[key]; !ok && value != "" {
 			return true
 		}
-		if exp <= now || c.revokedJTIs[jti] != exp {
+	}
+	if _, ok := raw["token_encryption_key"]; !ok && !c.envTokenKey && c.tokenKey != "" {
+		return true
+	}
+	built, err := c.buildPersistRawLocked(raw)
+	if err != nil {
+		// A key/encryption error is the persist's to surface,
+		// not a reason to call the file clean.
+		return true
+	}
+	for key, fileVal := range raw {
+		builtVal, present := built[key]
+		if !present {
+			// A persist deletes this key. Only a meaningful
+			// stored value is a repair (a stale TOTP secret/
+			// counter or denylist a persist would clear);
+			// must_change_password:false and empty values
+			// are already the clean state in another spelling.
+			switch key {
+			case "must_change_password":
+				if fileVal == true {
+					return true
+				}
+			case "totp_secret":
+				if s, ok := fileVal.(string); !ok || s != "" {
+					return true
+				}
+			case "totp_last_counter":
+				if canonicalJSONValue(fileVal) != canonicalJSONValue(int64(0)) {
+					return true
+				}
+			case "revoked_jtis":
+				if obj, ok := fileVal.(map[string]interface{}); !ok || len(obj) > 0 {
+					return true
+				}
+			}
+			continue
+		}
+		if canonicalJSONValue(fileVal) != canonicalJSONValue(builtVal) {
 			return true
 		}
 	}
 	return false
-}
-
-// secretStoredNeedsRepair is the per-field stored-secret half
-// of needsRepairLocked: clean only when a persist would keep
-// the stored value verbatim (bound-v2 opening to the in-memory
-// plaintext), or there is nothing stored and nothing to store,
-// or recovery is preserving an undecryptable ciphertext the
-// persist must not touch.
-func secretStoredNeedsRepair(aead cipher.AEAD, plain, binding string, storedRaw interface{}, undecryptable bool) bool {
-	if undecryptable && plain == "" {
-		return false
-	}
-	stored, isString := storedRaw.(string)
-	if plain == "" {
-		// A persist clears/deletes the field; clean only when
-		// the file already holds nothing (absent or empty).
-		return storedRaw != nil && !(isString && stored == "")
-	}
-	if !isString || stored == "" || aead == nil {
-		return true
-	}
-	if crypto.SecretNeedsReseal(aead, stored, binding) {
-		return true
-	}
-	dec, err := crypto.DecryptSecretAAD(aead, stored, binding)
-	return err != nil || dec != plain
 }
 
 // ApplyOAuthCredentials updates only the Google OAuth client settings and
@@ -3734,13 +4254,22 @@ func (c *Config) ApplyOAuthCredentialsWithTOTPLocked(clientID, clientSecret, red
 		if c.needsRepairLocked(data) {
 			return c.persistLocked()
 		}
-		return nil
+		// Defence in depth (needsRepairLocked already routes
+		// pending durability through persist): a no-op must
+		// never report success over an unconfirmed landed
+		// write or diverged memory.
+		return c.dischargeDurabilityLocked()
 	}
 	c.clientID = clientID
 	c.clientSecret = clientSecret
 	c.redirectURI = redirectURI
 
 	if err := c.persistLocked(); err != nil {
+		if IsConfigWriteLanded(err) {
+			// Landed on disk: keep in memory, counter
+			// included; only durability is owed.
+			return err
+		}
 		c.clientID = prev.ClientID
 		c.clientSecret = prev.ClientSecret
 		c.redirectURI = prev.RedirectURI
@@ -3759,7 +4288,8 @@ func (c *Config) SessionVersion() int64 {
 }
 
 // BumpSessionVersion increments and persists the session version, revoking
-// all admin sessions (cookie and Bearer). Reverts on write failure.
+// all admin sessions (cookie and Bearer). Reverts on write failure,
+// except a landed write (ErrConfigWriteLanded), which stays live.
 func (c *Config) BumpSessionVersion() (int64, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -3797,6 +4327,9 @@ func (c *Config) BumpSessionVersionWithTOTPLocked(totpCounter int64, consumeTOTP
 		return 0, err
 	}
 	if err := c.persistLocked(); err != nil {
+		if IsConfigWriteLanded(err) {
+			return c.sessionVersion, err
+		}
 		c.sessionVersion, c.secretKey, c.totpLastCounter = prevSV, prevSecret, prevCounter
 		return 0, err
 	}
@@ -3903,6 +4436,9 @@ func (c *Config) RevokeJTIs(entries map[string]int64) error {
 		}
 		c.revokedJTIs = map[string]int64{}
 		if err := c.persistLocked(); err != nil {
+			if IsConfigWriteLanded(err) {
+				return err
+			}
 			c.sessionVersion, c.secretKey, c.revokedJTIs = prevSV, prevSecret, prevDenylist
 			return err
 		}
@@ -3919,6 +4455,11 @@ func (c *Config) RevokeJTIs(entries map[string]int64) error {
 		c.revokedJTIs[jti] = exp
 	}
 	if err := c.persistLocked(); err != nil {
+		if IsConfigWriteLanded(err) {
+			// The revocation landed; keep it (the memory
+			// overlay already kills the token in-process).
+			return err
+		}
 		for jti, pe := range prev {
 			if pe.had {
 				c.revokedJTIs[jti] = pe.exp
@@ -3945,10 +4486,19 @@ func (c *Config) RehashAdminPassword(oldHash, newHash string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.adminPasswordHash != oldHash {
-		return nil // rotated since verification; do not clobber
+		// Rotated since verification; do not clobber. Still
+		// discharge: that rotation may be the landed-but-
+		// unconfirmed write, and success must not vouch for it.
+		if c.journalPending {
+			return ErrJournalPending
+		}
+		return c.dischargeDurabilityLocked()
 	}
 	c.adminPasswordHash = newHash
 	if err := c.persistLocked(); err != nil {
+		if IsConfigWriteLanded(err) {
+			return err
+		}
 		c.adminPasswordHash = oldHash
 		return err
 	}
@@ -3966,13 +4516,24 @@ func (c *Config) RaiseTOTPCounterLocked(counter int64, secretHash string) error 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.totpSecret == "" || secretHash == "" ||
-		TOTPSecretHash(c.totpSecret) != secretHash ||
-		counter <= c.totpLastCounter {
+		TOTPSecretHash(c.totpSecret) != secretHash {
 		return nil
+	}
+	if counter <= c.totpLastCounter {
+		// Already covered in memory — but that counter may be
+		// a landed-but-unconfirmed write; discharge before
+		// reporting it durable (import rollback relies on it).
+		if c.journalPending {
+			return ErrJournalPending
+		}
+		return c.dischargeDurabilityLocked()
 	}
 	prev := c.totpLastCounter
 	c.totpLastCounter = counter
 	if err := c.persistLockedNoBak(); err != nil {
+		if IsConfigWriteLanded(err) {
+			return err
+		}
 		c.totpLastCounter = prev
 		return err
 	}
@@ -4036,6 +4597,10 @@ func (c *Config) SetAdminPassword(hash string, clearTOTP, clearClientSecret bool
 		persist = c.persistLockedBestEffortBak
 	}
 	if err := persist(); err != nil {
+		if IsConfigWriteLanded(err) {
+			// The new password landed; keep it live.
+			return c.sessionVersion, err
+		}
 		c.adminPasswordHash, c.sessionVersion, c.secretKey = prevHash, prevSV, prevSecret
 		c.mustChangePassword, c.mustChangePasswordOverride = prevMustChange, prevMustChangeOverride
 		c.totpSecret, c.totpLastCounter, c.totpSecretUndecryptable = prevTOTP, prevCounter, prevUndecryptable
@@ -4065,6 +4630,9 @@ func (c *Config) SetSessionVersionLocked(v int64) error {
 	prev := c.sessionVersion
 	c.sessionVersion = v
 	if err := c.persistLocked(); err != nil {
+		if IsConfigWriteLanded(err) {
+			return err
+		}
 		c.sessionVersion = prev
 		return err
 	}
@@ -4104,6 +4672,9 @@ func (c *Config) SetTOTPSecretWithCounter(secret string, counter int64) error {
 	c.totpSecret = secret
 	c.totpLastCounter = counter
 	if err := c.persistLockedBestEffortBak(); err != nil {
+		if IsConfigWriteLanded(err) {
+			return err
+		}
 		c.totpSecret, c.totpLastCounter = prevSecret, prevCounter
 		return err
 	}
@@ -4137,6 +4708,9 @@ func (c *Config) EnableTOTPLocked(secret string, counter int64) (int64, error) {
 		return prevSV, err
 	}
 	if err := c.persistLockedBestEffortBak(); err != nil {
+		if IsConfigWriteLanded(err) {
+			return c.sessionVersion, err
+		}
 		c.totpSecret, c.totpLastCounter, c.sessionVersion, c.secretKey = "", prevCounter, prevSV, prevKey
 		return prevSV, err
 	}
@@ -4181,6 +4755,12 @@ func (c *Config) DisableTOTPWithTOTPLocked(totpCounter int64, consumeTOTP bool, 
 		return prevSV, err
 	}
 	if err := c.persistLockedBestEffortBak(); err != nil {
+		if IsConfigWriteLanded(err) {
+			// TOTP disable landed on disk and stays disabled
+			// in memory; a restart must not revive it as a
+			// surprise — it is already the live state.
+			return c.sessionVersion, err
+		}
 		c.totpSecret, c.totpLastCounter, c.sessionVersion, c.secretKey = prevSecret, prevCounter, prevSV, prevKey
 		return prevSV, err
 	}
@@ -4258,6 +4838,14 @@ func (c *Config) ConsumeTOTPCounterLockedResult(counter int64, expectedSecretHas
 	prev := c.totpLastCounter
 	c.totpLastCounter = counter
 	if err := c.persistLockedNoBak(); err != nil {
+		if IsConfigWriteLanded(err) {
+			// The counter landed and stays consumed (replay
+			// protection holds in memory and on disk); the
+			// login still fails closed because durability
+			// is unconfirmed, and the next code works once
+			// discharge succeeds.
+			return TOTPPersistFailed
+		}
 		c.totpLastCounter = prev
 		if errors.Is(err, ErrJournalPending) {
 			return TOTPJournalPending
@@ -4356,5 +4944,14 @@ func (c *Config) ReloadFromDiskLocked() error {
 	c.backendURL = fresh.backendURL
 	c.authURL = fresh.authURL
 	c.adminDomainOnly = fresh.adminDomainOnly
+	// Memory now matches the file by construction, so any
+	// landed-write tracking is discharged as a divergence
+	// question and the reloaded state is the durable baseline.
+	// durabilityPending / pendingBakRemoval deliberately
+	// survive: they concern directory-fsync confirmation and a
+	// secret-bearing .bak in the same directory, and discharge
+	// verifies against the new fingerprint before removing it.
+	c.landedBaseState, c.landedState = nil, nil
+	c.lastDurableState = fresh.lastDurableState
 	return nil
 }

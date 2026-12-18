@@ -482,6 +482,12 @@ func RevokeSessions(cfg *config.Config) http.Handler {
 		// persist instead of paying a separate consume rewrite.
 		_, err := cfg.BumpSessionVersionWithTOTPLocked(proof.counter, proof.consume, proof.secretHash)
 		unlockWrites()
+		if config.IsConfigWriteLanded(err) {
+			// Applied in memory+disk; only crash durability
+			// unconfirmed (round 9 M2). Not a failure.
+			log.Printf("revoking sessions: %v", err)
+			err = nil
+		}
 		if writeCombinedTOTPError(cfg, w, r, err) {
 			return
 		}
@@ -915,7 +921,15 @@ func consumeDeferredStepUp(cfg *config.Config, w http.ResponseWriter, r *http.Re
 // proof and confirm therefore fails closed instead of letting
 // a proof against the old password authorize a mutation under
 // the new one.
+// stepUpProofMaxAge bounds deferred-proof freshness (round 9):
+// a proof queued behind a long import/delete must not authorize
+// a mutation minutes later — nor may a cancelled request mutate
+// once it finally reaches the lock. 3 minutes covers argon2 +
+// lock queueing on the import path.
+const stepUpProofMaxAge = 3 * time.Minute
+
 type stepUpProof struct {
+	verifiedAt   time.Time
 	counter      int64
 	consume      bool
 	secretHash   string
@@ -927,6 +941,9 @@ type stepUpProof struct {
 // verifyStepUpDeferred verifies the proof now, consuming nothing.
 func verifyStepUpDeferred(cfg *config.Config, w http.ResponseWriter, r *http.Request, body map[string]string, mode stepUpMode) (stepUpProof, bool) {
 	proof, ok := verifyStepUpModeImpl(cfg, w, r, body, mode, true, false)
+	if ok {
+		proof.verifiedAt = time.Now()
+	}
 	return proof, ok
 }
 
@@ -985,6 +1002,21 @@ func writeCombinedTOTPError(cfg *config.Config, w http.ResponseWriter, r *http.R
 // atomically itself (settings CAS: a conflict must not burn
 // the code). Caller holds LockWrites.
 func (proof stepUpProof) checkGenerationLocked(cfg *config.Config, w http.ResponseWriter, r *http.Request) bool {
+	// Freshness + cancellation (round 9): refuse before TOTP
+	// consumption when the proof aged out queueing for locks or
+	// the client already went away.
+	if r.Context().Err() != nil {
+		middleware.MarkLimiterNeutral(r)
+		writeStepUpErr(w, r, http.StatusRequestTimeout, "step_up_expired",
+			"The request was cancelled before it could be applied. Nothing was changed; try again.")
+		return false
+	}
+	if !proof.verifiedAt.IsZero() && time.Since(proof.verifiedAt) > stepUpProofMaxAge {
+		auditLogReq(cfg, r, "step_up_expired", cfg.AdminUsername())
+		writeStepUpErr(w, r, http.StatusForbidden, "step_up_expired",
+			"Step-up authentication expired while waiting. Enter the password and code again to confirm this action.")
+		return false
+	}
 	if journalPendingBlock(cfg, w) {
 		return false
 	}

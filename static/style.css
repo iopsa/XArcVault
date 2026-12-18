@@ -210,7 +210,7 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
 .audit-more-btn{margin-top:12px}
 
 /* Toast: viewer pill */
-#toast-container {max-height: calc(100dvh - 2rem);overflow-y: auto;padding:4px;position:fixed;left:50%;bottom:26px;transform:translateX(-50%);z-index:60;display:flex;flex-direction:column;gap:8px;align-items:center;width:min(560px,92vw)}
+#toast-container {max-height: calc(100dvh - 2rem);overflow-y: auto;padding:4px;position:fixed;left:50%;bottom:26px;transform:translateX(-50%);z-index:12000;display:flex;flex-direction:column;gap:8px;align-items:center;width:min(560px,92vw)}
 .glass-toast {max-height: calc(100dvh - 2rem);background:var(--ink);color:var(--bg);font-family:'Ubuntu',system-ui,sans-serif;font-size:14px;padding:10px 14px 10px 20px;border-radius:999px;box-shadow:0 6px 24px rgba(0,0,0,.25);display:flex;gap:10px;align-items:center;max-width:100%}
 .glass-toast-icon{width:18px;height:18px;flex:none}
 .glass-toast.error .glass-toast-icon{color:var(--warn)}

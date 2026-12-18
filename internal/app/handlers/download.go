@@ -25,6 +25,39 @@ const downloadIdleTimeout = 60 * time.Second
 // first ~200k characters, so streaming a multi-GB text file is waste.
 const textPreviewCapBytes = 256 << 10
 
+// Download streaming concurrency cap (round 9 M11): each stream
+// pins a handler goroutine, an upstream Drive connection and
+// copy buffers for as long as the client drains; the rate
+// limiter bounds request RATE, not concurrent streams, so a
+// burst of slow clients could pin unbounded streams. HEAD and
+// error paths never take a slot (acquired only once the file is
+// resolved and about to stream).
+const downloadMaxConcurrent = 8
+
+var downloadSem = make(chan struct{}, downloadMaxConcurrent)
+
+// downloadSlotWait bounds waiting for a streaming slot before
+// answering 503: short, so a burst of range seeks that briefly
+// exceeds the cap queues instead of failing, but a saturated
+// pool sheds load promptly. A var so tests can shrink it.
+var downloadSlotWait = 5 * time.Second
+
+// acquireDownloadSlot takes a streaming slot, honouring ctx
+// while waiting. ok=false means no slot (wait expired or ctx
+// done); the caller answers 503 unless the client already left.
+func acquireDownloadSlot(ctx context.Context) (release func(), ok bool) {
+	timer := time.NewTimer(downloadSlotWait)
+	defer timer.Stop()
+	select {
+	case downloadSem <- struct{}{}:
+		return func() { <-downloadSem }, true
+	case <-timer.C:
+		return nil, false
+	case <-ctx.Done():
+		return nil, false
+	}
+}
+
 // shortcutMimeType is a Drive shortcut: no media of its own, it points
 // at a target file via shortcutDetails.
 const shortcutMimeType = "application/vnd.google-apps.shortcut"
@@ -92,6 +125,13 @@ func inlineAllowed(mimeType string) bool {
 // A transient error that leaves no health mark (bare 5xx/network) can
 // still slip through as 404 until drive exposes the verdict.
 func poolScanMayBeTransient(pool *drive.Pool) bool {
+	// A degraded / dirty pool snapshot may be missing the
+	// account that holds the file (round 9 M8): a lookup miss
+	// against it is unproven, so Download/Delete/Rename answer
+	// 503 degraded instead of a definitive 404.
+	if loadStatus := pool.LoadStatus(); loadStatus.Degraded || loadStatus.ReloadDirty {
+		return true
+	}
 	emails := pool.Emails()
 	if len(emails) == 0 {
 		return true
@@ -241,8 +281,12 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 				pool.HandleAuthError(found.Stamp, err)
 				log.Printf("Failed to resolve shortcut target %s: %v", targetID, err)
 				var gerr *googleapi.Error
-				if errors.As(err, &gerr) && gerr.Code == http.StatusNotFound {
+				if errors.As(err, &gerr) && gerr.Code == http.StatusNotFound && !poolScanMayBeTransient(pool) {
 					writeErr(w, http.StatusNotFound, "File not found on any connected Google Drive account.")
+				} else if errors.As(err, &gerr) && gerr.Code == http.StatusNotFound {
+					// Degraded pool: the target may live on
+					// the missing account (M8) — 503, not 404.
+					writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
 				} else {
 					writeErr(w, http.StatusBadGateway, "Failed to download the file.")
 				}
@@ -364,6 +408,37 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			headers["Content-Length"] = "0"
 		}
 
+		if r.Method == http.MethodHead {
+			// HEAD (round 9 M11): headers only, answered
+			// from metadata — never fetch/stream the Drive
+			// body just for the server to discard it. For
+			// exports the converted size is unknowable
+			// without fetching, so no Content-Length is
+			// promised there.
+			for k, v := range headers {
+				w.Header().Set(k, v)
+			}
+			rc := http.NewResponseController(w)
+			_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
+			w.WriteHeader(status)
+			_ = rc.Flush()
+			_ = rc.SetWriteDeadline(time.Time{})
+			return
+		}
+
+		// Streaming concurrency cap (M11): shed load with
+		// 503 + Retry-After when saturated instead of pinning
+		// unbounded upstream streams.
+		releaseSlot, slotOK := acquireDownloadSlot(ctx)
+		if !slotOK {
+			if r.Context().Err() == nil {
+				w.Header().Set("Retry-After", "5")
+				writeErr(w, http.StatusServiceUnavailable, "Too many downloads in progress. Try again shortly.")
+			}
+			return
+		}
+		defer releaseSlot()
+
 		// Bound time-to-first-byte: the idle copy deadline only starts
 		// once headers arrive, so a hung upstream initiation must not
 		// pin the handler (client disconnect also cancels via ctx).
@@ -439,6 +514,10 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			_ = rc.SetWriteDeadline(pastDeadline())
 			return
 		}
+		// Flush the tail, THEN clear the write deadline so
+		// keep-alive is not left with a near-expired deadline
+		// from the last progress refresh.
+		_ = rc.Flush()
 		_ = rc.SetWriteDeadline(time.Time{})
 	})
 }

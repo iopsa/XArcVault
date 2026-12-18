@@ -124,6 +124,10 @@ func TOTPEnable(cfg *config.Config) http.Handler {
 			return
 		}
 		sv, err := cfg.EnableTOTPLocked(secret, counter)
+		if config.IsConfigWriteLanded(err) {
+			log.Printf("TOTP change landed, durability unconfirmed: %v", err)
+			err = nil
+		}
 		if errors.Is(err, config.ErrTOTPAlreadyEnabled) {
 			writeErr(w, http.StatusConflict, "Two-factor authentication is already enabled.")
 			return
@@ -203,6 +207,10 @@ func TOTPDisable(cfg *config.Config) http.Handler {
 		// Counter validated + cleared in the disable's single
 		// persist, not consumed in a separate rewrite first.
 		sv, err := cfg.DisableTOTPWithTOTPLocked(proof.counter, proof.consume, proof.secretHash)
+		if config.IsConfigWriteLanded(err) {
+			log.Printf("TOTP change landed, durability unconfirmed: %v", err)
+			err = nil
+		}
 		if writeCombinedTOTPError(cfg, w, r, err) {
 			return
 		}

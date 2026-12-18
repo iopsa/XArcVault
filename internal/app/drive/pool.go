@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -67,38 +68,81 @@ var maxCredentialsScanEntries = 65536
 // batches and returns the sorted service-account candidate
 // filenames, keeping only the smallest maxCredentialsFiles+1
 // (enough for Load to parse the cap and report the overflow):
-// memory stays bounded however many files the directory holds,
-// and the kept set is the same sorted prefix an unbounded
-// ReadDir+sort would have produced. truncated reports that
-// the entry-scan cap stopped the scan early (candidates past
-// it were not seen).
+// memory stays bounded however many files the directory holds.
+// A COMPLETE scan's kept set is the same sorted prefix an
+// unbounded ReadDir+sort would have produced. truncated
+// reports that the scan stopped early (entry-scan cap, or a
+// mid-scan ReadDir error): the kept set is then only the
+// smallest candidates among the entries actually scanned —
+// unseen entries might sort earlier — and Load must surface
+// the snapshot as degraded, never clean. A mid-scan error is
+// returned WITH the partial names and truncated=true so Load
+// can install a degraded snapshot; an open error returns no
+// names and truncated=false, and Load aborts on it.
 func scanCredentialsDir(dir string) (names []string, truncated bool, err error) {
 	f, err := os.Open(dir)
 	if err != nil {
 		return nil, false, err
 	}
 	defer f.Close()
+	return scanCredentialsEntries(func() ([]credDirEntry, error) {
+		entries, rerr := f.ReadDir(256)
+		out := make([]credDirEntry, len(entries))
+		for i, entry := range entries {
+			out[i] = credDirEntry{name: entry.Name(), isDir: entry.IsDir()}
+		}
+		return out, rerr
+	})
+}
+
+// credDirEntry is one directory entry for scanCredentialsEntries
+// (a seam so tests can inject a mid-scan ReadDir error).
+type credDirEntry struct {
+	name  string
+	isDir bool
+}
+
+// scanCredentialsEntries is scanCredentialsDir's loop over a
+// batch source. Entries returned alongside an error are still
+// processed; a non-EOF error then ends the scan as truncated
+// with the error preserved (it used to be swallowed, so a
+// mid-scan failure installed a clean snapshot silently missing
+// every service account past the failure point).
+func scanCredentialsEntries(next func() ([]credDirEntry, error)) (names []string, truncated bool, err error) {
 	keep := maxCredentialsFiles + 1
 	scanned := 0
 	for {
-		entries, rerr := f.ReadDir(256)
+		entries, rerr := next()
 		for _, entry := range entries {
 			scanned++
 			if scanned > maxCredentialsScanEntries {
 				truncated = true
 				break
 			}
-			if entry.IsDir() || !IsServiceAccountCandidateFilename(entry.Name()) {
+			if entry.isDir || !IsServiceAccountCandidateFilename(entry.name) {
 				continue
 			}
-			names = append(names, entry.Name())
+			names = append(names, entry.name)
 			if len(names) > 2*keep {
 				sort.Strings(names)
 				names = names[:keep]
 			}
 		}
-		if truncated || rerr != nil {
+		if truncated {
 			break
+		}
+		if rerr != nil {
+			if !errors.Is(rerr, io.EOF) {
+				sort.Strings(names)
+				if len(names) > keep {
+					names = names[:keep]
+				}
+				return names, true, rerr
+			}
+			break
+		}
+		if len(entries) == 0 {
+			break // defensive: a batch source must not spin
 		}
 	}
 	sort.Strings(names)
@@ -279,6 +323,12 @@ type AccountQuota struct {
 	// pool change superseded (the re-join budget ran out): the
 	// numbers describe the previous account set/grant.
 	Stale bool `json:"stale,omitempty"`
+	// Degraded marks rows served while the installed pool
+	// snapshot is degraded (LoadStatus().Degraded: some
+	// accounts/files were skipped at load). Not serialized:
+	// handlers surface pool degradation via LoadStatus, and the
+	// storage-status JSON shape is unchanged.
+	Degraded bool `json:"-"`
 }
 
 // Account health states surfaced to the panel.
@@ -348,6 +398,14 @@ type ancestryEntry struct {
 	// deleteSeq: ancestry delete counter at store time; a
 	// later tombstone lazily invalidates on read.
 	deleteSeq uint64
+	// proof is the set of nodes the verdict depends on (see
+	// withinResult.proof): ancestryGet drops the entry when
+	// ANY proof node was tombstoned after deleteSeq, not just
+	// the file itself — a folder moved into the archive (its
+	// delete/move tombstones only the folder) must invalidate
+	// a derived negative cached for a file under it instead
+	// of answering stale for the whole ancestryTTL.
+	proof proofSet
 }
 
 // accountNodeKey keys the per-account node caches: parents and
@@ -502,7 +560,16 @@ type Pool struct {
 	// deadline/revoked probe failures (see quota.go): served
 	// instead of re-probing a blackhole/dead grant every poll.
 	quotaBackoff map[string]quotaBackoffEntry
-	reserved     map[string]int64 // bytes promised to in-flight uploads, per account
+	// quotaBackoffClearGen counts explicit backoff clears per
+	// account (InvalidateQuota/adjust, even when the quota
+	// generation bump coalesces away): a probe snapshots it at
+	// registration and its backoff write is dropped if a clear
+	// landed meanwhile, checked atomically under quotaMu —
+	// an explicit invalidation racing the write can no longer
+	// be undone by it. The revoked grant's self-invalidation
+	// (HandleAuthError) deliberately does not bump it.
+	quotaBackoffClearGen map[string]uint64
+	reserved             map[string]int64 // bytes promised to in-flight uploads, per account
 	// pendingDeductions are completed-upload bytes Google's quota
 	// probe may not reflect yet (see quota.go): fresh probes have
 	// them subtracted until they expire, so invalidating the quota
@@ -540,38 +607,57 @@ type Pool struct {
 	// can neither stick to nor whitewash-block the new one.
 	grantFP map[string]string
 
-	healthMu    sync.Mutex
+	// healthMu guards health/healthGen/healthEpoch. It is an
+	// RWMutex: withCurrentStamp holds a READ lock across its
+	// check+cache-store (stores for different accounts proceed
+	// in parallel), while generation bumps (ClearHealth/
+	// ClearAllHealth/Load grant change) and health marks take
+	// the write lock, so a bump still cannot land between a
+	// stamp check and the store it guards.
+	healthMu    sync.RWMutex
 	health      map[string]accountHealth // last known per-account health
 	healthGen   map[string]uint64        // per-account health generation (see HealthStamp)
 	healthEpoch uint64                   // pool-wide health epoch, bumped by ClearAllHealth
+
+	// Fresh-walk/node concurrency bounds (see cache.go):
+	// fresh checks never singleflight-join, so without a
+	// semaphore every caller spawned its own detached walk
+	// (and every node its own fetch) — unbounded goroutines
+	// and Drive calls under a burst, lingering past caller
+	// cancellation. Lazily initialized (test pools are built
+	// as struct literals) under freshSemMu.
+	freshSemMu   sync.Mutex
+	freshWalkSem chan struct{}
+	freshNodeSem chan struct{}
 }
 
 // NewPool creates an empty pool.
 func NewPool(cfg *config.Config) *Pool {
 	return &Pool{
-		cfg:               cfg,
-		clients:           map[string]*gdrive.Service{},
-		oauthSet:          map[string]bool{},
-		oauthTokenFP:      map[string]string{},
-		grantFP:           map[string]string{},
-		statusRoundSem:    make(chan struct{}, maxStorageStatusRounds),
-		ancestry:          map[accountNodeKey]ancestryEntry{},
-		ancestrySeq:       map[accountNodeKey]uint64{},
-		ancestryCalls:     map[ancestryCallKey]*ancestryCall{},
-		meta:              map[accountNodeKey]metaEntry{},
-		metaSeq:           map[accountNodeKey]uint64{},
-		nodeCalls:         map[nodeCallKey]*nodeCall{},
-		quota:             map[string]quotaEntry{},
-		quotaProbeSeq:     map[string]uint64{},
-		quotaAcctGen:      map[string]uint64{},
-		quotaCalls:        map[quotaCallKey]*quotaCall{},
-		quotaInvalidateAt: map[string]quotaInvalidateMark{},
-		quotaBackoff:      map[string]quotaBackoffEntry{},
-		refreshSem:        make(chan struct{}, 1),
-		reserved:          map[string]int64{},
-		pendingDeductions: map[string][]pendingQuotaDeduction{},
-		health:            map[string]accountHealth{},
-		healthGen:         map[string]uint64{},
+		cfg:                  cfg,
+		clients:              map[string]*gdrive.Service{},
+		oauthSet:             map[string]bool{},
+		oauthTokenFP:         map[string]string{},
+		grantFP:              map[string]string{},
+		statusRoundSem:       make(chan struct{}, maxStorageStatusRounds),
+		ancestry:             map[accountNodeKey]ancestryEntry{},
+		ancestrySeq:          map[accountNodeKey]uint64{},
+		ancestryCalls:        map[ancestryCallKey]*ancestryCall{},
+		meta:                 map[accountNodeKey]metaEntry{},
+		metaSeq:              map[accountNodeKey]uint64{},
+		nodeCalls:            map[nodeCallKey]*nodeCall{},
+		quota:                map[string]quotaEntry{},
+		quotaProbeSeq:        map[string]uint64{},
+		quotaAcctGen:         map[string]uint64{},
+		quotaCalls:           map[quotaCallKey]*quotaCall{},
+		quotaInvalidateAt:    map[string]quotaInvalidateMark{},
+		quotaBackoff:         map[string]quotaBackoffEntry{},
+		quotaBackoffClearGen: map[string]uint64{},
+		refreshSem:           make(chan struct{}, 1),
+		reserved:             map[string]int64{},
+		pendingDeductions:    map[string][]pendingQuotaDeduction{},
+		health:               map[string]accountHealth{},
+		healthGen:            map[string]uint64{},
 	}
 }
 
@@ -828,8 +914,18 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 		tokenFP := map[string]string{}
 		grantFP := map[string]string{}
 
-		if names, truncated, err := scanCredentialsDir(dir); err == nil {
-			if truncated {
+		if names, truncated, scanErr := scanCredentialsDir(dir); scanErr == nil || truncated {
+			if truncated && scanErr != nil {
+				// Mid-scan ReadDir failure: the candidates
+				// below are only those seen before the error
+				// (not a sorted prefix of the whole dir).
+				// Install them as a DEGRADED snapshot — the
+				// old code swallowed the error and installed
+				// a clean snapshot silently missing every
+				// service account past the failure point.
+				log.Printf("Credentials directory scan failed partway (%v); service accounts past the failure point are not pooled until a clean reload", scanErr)
+				partial = append(partial, "credentials directory scan incomplete: "+scanErr.Error())
+			} else if truncated {
 				log.Printf("Credentials directory has more than %d entries; scan stopped early — remove stray files from credentials/", maxCredentialsScanEntries)
 				partial = append(partial, "credentials directory too large; scan stopped early")
 			}
@@ -891,13 +987,15 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 				clients[email] = svc
 				grantFP[email] = cand.fp
 			}
-		} else if !os.IsNotExist(err) {
-			// Unreadable credentials dir: abort without swapping.
-			// Installing the snapshot built here would silently
-			// drop every service account; the previous pool and
-			// the dirty flag are the honest state.
+		} else if !os.IsNotExist(scanErr) {
+			// Credentials dir could not even be opened: abort
+			// without swapping. Installing the snapshot built
+			// here would silently drop every service account;
+			// the previous pool and the dirty flag are the
+			// honest state. (A mid-scan error takes the
+			// truncated/degraded path above instead.)
 			cancel()
-			return fmt.Errorf("reading credentials directory: %w", err)
+			return fmt.Errorf("reading credentials directory: %w", scanErr)
 		}
 
 		// Token keys are normalized (trimmed + lowercased, like

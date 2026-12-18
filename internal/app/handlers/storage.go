@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,9 +30,25 @@ func StorageStatus(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// round continues detached for other callers.
 			return
 		}
-		if stale {
-			// Superseded-round rows (also flagged per-row): never
-			// present them as fresh numbers.
+		// Degraded-pool surfacing (round 9 M8): the body stays
+		// the bare quota array the panel parses strictly (a
+		// wrapper object would read as malformed), so stale /
+		// degraded / dirty ride headers alongside the per-row
+		// stale flag. A degraded snapshot may be MISSING
+		// accounts entirely, so its rows must not verify as a
+		// clean complete pool: it also sets the stale header
+		// the panel already honours.
+		loadStatus := pool.LoadStatus()
+		if loadStatus.Degraded {
+			w.Header().Set("X-Pool-Reload-Degraded", "true")
+		}
+		if loadStatus.ReloadDirty {
+			w.Header().Set("X-Reload-Dirty", "true")
+		}
+		if stale || loadStatus.Degraded || loadStatus.ReloadDirty {
+			// Superseded-round rows (also flagged per-row) or
+			// an incomplete account set: never present them
+			// as fresh numbers.
 			w.Header().Set("X-Storage-Status-Stale", "true")
 		}
 		writeJSON(w, http.StatusOK, status)
@@ -75,8 +92,16 @@ var revokedGrantTokens = struct {
 
 const revokedGrantTokenTTL = 15 * time.Minute
 
+// trimGrantToken strips whitespace/FEFF padding (round 9):
+// the pool seeds trimmed tokens, so capture/hash/revoke must
+// normalize the same way or a padded stored token evades the
+// denylist and Google rejects the padded revoke.
+func trimGrantToken(token string) string {
+	return strings.Trim(strings.TrimSpace(token), "\ufeff")
+}
+
 func grantTokenHash(token string) string {
-	sum := sha256.Sum256([]byte(token))
+	sum := sha256.Sum256([]byte(trimGrantToken(token)))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -90,7 +115,7 @@ func rememberRevokedGrantTokens(tokens ...string) {
 		}
 	}
 	for _, token := range tokens {
-		if token != "" {
+		if trimGrantToken(token) != "" {
 			revokedGrantTokens.byHash[grantTokenHash(token)] = now.Add(revokedGrantTokenTTL)
 		}
 	}
@@ -101,7 +126,7 @@ func grantTokenRecentlyRevoked(tokens ...string) bool {
 	revokedGrantTokens.Lock()
 	defer revokedGrantTokens.Unlock()
 	for _, token := range tokens {
-		if token == "" {
+		if trimGrantToken(token) == "" {
 			continue
 		}
 		if exp, ok := revokedGrantTokens.byHash[grantTokenHash(token)]; ok && now.Before(exp) {
@@ -236,7 +261,7 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 			for key, rec := range data {
 				if drive.NormalizeAccountEmail(key) == email {
 					found = true
-					grants = append(grants, grant{rec.RefreshToken, rec.Token})
+					grants = append(grants, grant{trimGrantToken(rec.RefreshToken), trimGrantToken(rec.Token)})
 					delete(data, key)
 				}
 			}

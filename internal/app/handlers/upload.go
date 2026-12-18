@@ -44,11 +44,7 @@ const (
 	// still to send gets its connection closed instead of pinning
 	// the handler (the upload semaphore slot is released before the
 	// drain either way, see drainRest).
-	drainPartCapBytes = 8 << 20
-	drainPartTimeout  = 10 * time.Second
-	drainRestCapBytes = 8 << 20
 	drainRestMaxParts = 16
-	drainRestTimeout  = 10 * time.Second
 	// drainIdleTimeout bounds a stall between drain chunks: a client that
 	// stopped sending after seeing the response must not hold the handler
 	// for the full drainRestTimeout.
@@ -59,6 +55,20 @@ const (
 	// diskSafetyMargin keeps staging from filling the disk to the last byte.
 	diskSafetyMargin = 1 << 20
 )
+
+// Bounded-drain budgets (vars so tests can shrink them).
+var (
+	drainPartCapBytes = int64(8 << 20)
+	drainPartTimeout  = 10 * time.Second
+	drainRestCapBytes = int64(8 << 20)
+	drainRestTimeout  = 10 * time.Second
+)
+
+// uploadHeartbeatInterval is how often a blocking network phase
+// inside staging (ensure's quota probes / account switches, the
+// destination check) refreshes the connection deadlines and the
+// reservation heartbeat (round 9 M12). A var so tests can shrink it.
+var uploadHeartbeatInterval = 15 * time.Second
 
 // uploadTarget is the account currently claimed for this upload. It can
 // switch mid-staging when growing the reservation on the current account
@@ -183,12 +193,21 @@ func (d *diskStagingReservation) othersUnwrittenLocked() int64 {
 // exactly fits the free space was accepted before and still is
 // (grow() applies the margin only to growth beyond the promise).
 func (d *diskStagingReservation) reserveInitial(declared int64) error {
-	diskStagingMu.Lock()
-	defer diskStagingMu.Unlock()
+	// statfs runs OUTSIDE diskStagingMu (round 9 M12): a hung
+	// filesystem must not block every other upload's staging
+	// accounting behind the global mutex. The check is still
+	// atomic where it matters: others' unwritten promises are
+	// recomputed under the lock after the statfs, so a promise
+	// recorded while statfs ran is counted (conservatively,
+	// against the slightly older avail snapshot), and bytes
+	// another upload staged meanwhile reduce its unwritten
+	// promise by the same amount they reduced avail.
 	avail, err := diskFreeBytesFn(d.dir)
 	if err != nil {
 		return err
 	}
+	diskStagingMu.Lock()
+	defer diskStagingMu.Unlock()
 	need := middleware.SaturatingAdd(declared, d.othersUnwrittenLocked())
 	if avail < need {
 		return errDiskFull
@@ -204,22 +223,36 @@ func (d *diskStagingReservation) reserveInitial(declared int64) error {
 // announced) needs no new check, only bookkeeping.
 func (d *diskStagingReservation) grow(target int64) error {
 	diskStagingMu.Lock()
-	defer diskStagingMu.Unlock()
 	if d.lastTarget > d.staged {
 		d.staged = d.lastTarget // previous chunk is on disk by now
 	}
-	if target > d.promised {
+	promised := d.promised
+	diskStagingMu.Unlock()
+	if target > promised {
+		// statfs outside the mutex (see reserveInitial).
 		avail, err := diskFreeBytesFn(d.dir)
 		if err != nil {
 			return err
 		}
-		need := middleware.SaturatingAdd(target-d.promised, d.othersUnwrittenLocked())
-		need = middleware.SaturatingAdd(need, diskSafetyMargin)
-		if avail < need {
-			return errDiskFull
+		diskStagingMu.Lock()
+		defer diskStagingMu.Unlock()
+		// Re-check against the current promise: only this
+		// upload's goroutine grows its own reservation, so
+		// promised cannot have moved, but others' unwritten
+		// promises are recomputed fresh here.
+		if target > d.promised {
+			need := middleware.SaturatingAdd(target-d.promised, d.othersUnwrittenLocked())
+			need = middleware.SaturatingAdd(need, diskSafetyMargin)
+			if avail < need {
+				return errDiskFull
+			}
+			d.promised = target
 		}
-		d.promised = target
+		d.lastTarget = target
+		return nil
 	}
+	diskStagingMu.Lock()
+	defer diskStagingMu.Unlock()
 	d.lastTarget = target
 	return nil
 }
@@ -307,6 +340,52 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		resetReadIdle := func() {
 			_ = rc.SetReadDeadline(time.Now().Add(uploadIdleTimeout))
+		}
+		// withUploadHeartbeat runs fn (a blocking network phase:
+		// ensure's quota probes/account switches, destination
+		// checks) while refreshing the read/write deadlines and
+		// the reservation heartbeat (round 9 M12). Without it a
+		// slow quota probe inside ensure let the staging read
+		// deadline expire mid-upload, so the next part read
+		// failed as a client stall even though the client was
+		// fine, and the reservation looked idle to the sweep.
+		// The reservation is captured up front: fn may switch
+		// accounts (assigning target), and the heartbeat
+		// goroutine must not race that assignment — touching
+		// the predecessor is harmless, and ensure touches the
+		// successor itself before returning.
+		withUploadHeartbeat := func(fn func()) {
+			var res *drive.UploadReservation
+			if target != nil {
+				res = target.reservation
+			}
+			refresh := func() {
+				resetReadIdle()
+				_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
+				if res != nil {
+					res.Touch()
+				}
+			}
+			refresh()
+			done := make(chan struct{})
+			exited := make(chan struct{})
+			go func() {
+				defer close(exited)
+				ticker := time.NewTicker(uploadHeartbeatInterval)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-done:
+						return
+					case <-ticker.C:
+						refresh()
+					}
+				}
+			}()
+			fn()
+			close(done)
+			<-exited
+			refresh()
 		}
 
 		// Client disconnect => drop the temp file (mirrors req.on('aborted')).
@@ -576,7 +655,9 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 		declaredSwitches := 0
 		// ensure grows the reservation (and re-checks disk) ahead of the
 		// staged bytes. Called by the staging sink before each write.
-		ensure := func(targetBytes int64) error {
+		// The heartbeat wrapper keeps the connection deadlines and
+		// reservation alive across its network ops (round 9 M12).
+		ensureInner := func(targetBytes int64) error {
 			if perFileLimit > 0 && targetBytes > perFileLimit {
 				return errExceeded
 			}
@@ -652,11 +733,28 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			target.reservation.Touch()
 			return nil
 		}
+		ensure := func(targetBytes int64) (err error) {
+			withUploadHeartbeat(func() { err = ensureInner(targetBytes) })
+			return err
+		}
 
 		mr, err := r.MultipartReader()
 		if err != nil {
+			w.Header().Set("Connection", "close")
 			fail(http.StatusBadRequest, "Failed to read upload.")
 			return
+		}
+		// failPart answers promptly for a part that will not be
+		// (fully) read, then bounded-drains it and any trailing
+		// parts. The part is never Close()d / advanced past
+		// unless EOF was observed inside the drain budget
+		// (round 9 H4: Part.Close and NextPart drain unbounded).
+		// Connection: close because the body may be abandoned
+		// mid-part; the server must not try to reuse it.
+		failPart := func(part *multipart.Part, status int, detail string) {
+			w.Header().Set("Connection", "close")
+			fail(status, detail)
+			drainRestFrom(r, rc, mr, part)
 		}
 
 		folderID := cfg.RootFolderID()
@@ -676,37 +774,35 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			if err != nil {
 				if !respondedNow() {
 					log.Printf("[Upload] multipart read failed: %v", err)
+					w.Header().Set("Connection", "close")
 					fail(http.StatusBadRequest, "Failed to read upload.")
 				}
 				return
 			}
 			partsSeen++
 			if partsSeen > maxMultipartParts {
-				part.Close()
-				fail(http.StatusBadRequest, "Failed to read upload: too many parts.")
-				drainRest(r, rc, mr)
+				failPart(part, http.StatusBadRequest, "Failed to read upload: too many parts.")
 				return
 			}
 			if part.FileName() == "" {
 				fieldsSeen++
 				if fieldsSeen > maxMultipartFields {
-					part.Close()
-					fail(http.StatusBadRequest, "Failed to read upload: too many form fields.")
-					drainRest(r, rc, mr)
+					failPart(part, http.StatusBadRequest, "Failed to read upload: too many form fields.")
 					return
 				}
 				resetReadIdle()
 				val, ferr := io.ReadAll(io.LimitReader(part, maxFieldBytes+1))
-				part.Close()
+				// No part.Close(): on error / oversize the
+				// remainder is unread and Close would drain
+				// it unbounded (H4). On success the part is
+				// at EOF and NextPart advances safely.
 				if ferr != nil {
 					log.Printf("[Upload] field read failed: %v", ferr)
-					fail(http.StatusBadRequest, "Failed to read upload.")
-					drainRest(r, rc, mr)
+					failPart(part, http.StatusBadRequest, "Failed to read upload.")
 					return
 				}
 				if len(val) > maxFieldBytes {
-					fail(http.StatusBadRequest, "Failed to read upload: field too large.")
-					drainRest(r, rc, mr)
+					failPart(part, http.StatusBadRequest, "Failed to read upload: field too large.")
 					return
 				}
 				if part.FormName() == "folder_id" {
@@ -729,10 +825,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 
 			if fileSeen {
-				drainPart(rc, part)
-				part.Close()
-				fail(http.StatusBadRequest, "Only one file per upload is allowed.")
-				drainRest(r, rc, mr)
+				failPart(part, http.StatusBadRequest, "Only one file per upload is allowed.")
 				return
 			}
 			fileSeen = true
@@ -747,10 +840,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 
 			reject := func(status int, detail string) {
-				drainPart(rc, part)
-				part.Close()
-				fail(status, detail)
-				drainRest(r, rc, mr)
+				failPart(part, status, detail)
 			}
 
 			if uploadFolder == rootPlaceholder || uploadFolder == "" {
@@ -762,7 +852,9 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				return
 			}
 			if respondedNow() {
-				part.Close()
+				// Abandon the unread part (never Close it:
+				// unbounded drain, H4); returning lets the
+				// server close the connection.
 				return
 			}
 			svc, stamp := pool.ClientByEmailStamped(target.email)
@@ -771,12 +863,20 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				return
 			}
 			target.stamp = stamp
-			if status, detail, ok := checkDestFolder(ctx, cfg, pool, svc, uploadFolder, stamp); !ok {
-				reject(status, detail)
+			var destStatus int
+			var destDetail string
+			var destOK bool
+			withUploadHeartbeat(func() {
+				destStatus, destDetail, destOK = checkDestFolder(ctx, cfg, pool, svc, uploadFolder, stamp)
+			})
+			if !destOK {
+				reject(destStatus, destDetail)
 				return
 			}
 			if respondedNow() {
-				part.Close()
+				// Abandon the unread part (never Close it:
+				// unbounded drain, H4); returning lets the
+				// server close the connection.
 				return
 			}
 
@@ -811,8 +911,11 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				}
 			}
 			written, cerr := copyStaging(tmp, part, perFileLimit, ensure, stagingProgress)
-			part.Close()
+			// No part.Close(): on a staging error the part
+			// remainder is unread and Close would drain it
+			// unbounded (H4); on success it is at EOF.
 			if cerr != nil {
+				w.Header().Set("Connection", "close")
 				tmp.Close()
 				removeTmp()
 				switch {
@@ -847,7 +950,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 					log.Printf("[Upload] receive failed: %v", cerr)
 					fail(http.StatusBadRequest, "Failed to receive the file.")
 				}
-				drainRest(r, rc, mr)
+				drainRestFrom(r, rc, mr, part)
 				return
 			}
 			stagedSize = written
@@ -1077,7 +1180,27 @@ func baseName(name string) string {
 // after which the handler returns and the server closes the connection
 // with the unread remainder. The response is flushed first so the client
 // sees the verdict even while its body is still draining.
+//
+// Round 9 H4: multipart.Part.Close() drains the part remainder
+// UNBOUNDED (io.Copy to discard), and Reader.NextPart() calls
+// Close on the current part — so neither may be called on a part
+// that has not reached EOF within the drain budget. The old code
+// bounded-drained a rejected part and then Close()d it, handing
+// a hostile client an unbounded drain anyway. Now a part is only
+// advanced past (NextPart/Close) once its EOF was observed inside
+// the budget; otherwise draining stops, the handler returns, and
+// the connection is closed by the server (Connection: close was
+// set before the error response, and Go's own post-handler body
+// drain is capped at 256KiB regardless).
 func drainRest(r *http.Request, rc *http.ResponseController, mr *multipart.Reader) {
+	drainRestFrom(r, rc, mr, nil)
+}
+
+// drainRestFrom is drainRest starting with an already-open part
+// (nil when the previous part was fully consumed): the current
+// part is bounded-drained first, and only if it reaches EOF are
+// further parts touched.
+func drainRestFrom(r *http.Request, rc *http.ResponseController, mr *multipart.Reader, current *multipart.Part) {
 	// The response is already written; only the drain remains, so
 	// the upload concurrency slot goes back now — a slow-draining
 	// rejected upload must not starve real uploads.
@@ -1091,12 +1214,10 @@ func drainRest(r *http.Request, rc *http.ResponseController, mr *multipart.Reade
 	deadline := time.Now().Add(drainRestTimeout)
 	var drained int64
 	buf := make([]byte, 64<<10)
-	for parts := 0; parts < drainRestMaxParts && drained < drainRestCapBytes && time.Now().Before(deadline); parts++ {
-		_ = rc.SetReadDeadline(minTime(time.Now().Add(drainIdleTimeout), deadline))
-		part, err := mr.NextPart()
-		if err != nil {
-			break
-		}
+	// drainOne bounded-drains part within the shared budget and
+	// reports whether its EOF was observed (only then may the
+	// reader advance to the next part).
+	drainOne := func(part *multipart.Part) bool {
 		for drained < drainRestCapBytes && time.Now().Before(deadline) {
 			_ = rc.SetReadDeadline(minTime(time.Now().Add(drainIdleTimeout), deadline))
 			want := int64(len(buf))
@@ -1105,22 +1226,61 @@ func drainRest(r *http.Request, rc *http.ResponseController, mr *multipart.Reade
 			}
 			n, rerr := part.Read(buf[:want])
 			drained += int64(n)
+			if rerr == io.EOF {
+				return true
+			}
 			if rerr != nil {
-				break
+				return false
 			}
 		}
-		part.Close()
+		return false
+	}
+	if current != nil && !drainOne(current) {
+		// Remainder unread: do NOT Close/NextPart (unbounded).
+		_ = rc.SetReadDeadline(time.Time{})
+		_ = rc.SetWriteDeadline(time.Time{})
+		return
+	}
+	for parts := 0; parts < drainRestMaxParts && drained < drainRestCapBytes && time.Now().Before(deadline); parts++ {
+		_ = rc.SetReadDeadline(minTime(time.Now().Add(drainIdleTimeout), deadline))
+		part, err := mr.NextPart()
+		if err != nil {
+			break
+		}
+		if !drainOne(part) {
+			break // unread remainder: abandon, never Close
+		}
 	}
 	_ = rc.SetReadDeadline(time.Time{})
 	_ = rc.SetWriteDeadline(time.Time{})
 }
 
-// drainPart discards one rejected part, bounded in bytes and wall time
-// (a slow-trickle part must not pin the handler before the response).
-func drainPart(rc *http.ResponseController, part *multipart.Part) {
-	_ = rc.SetReadDeadline(time.Now().Add(drainPartTimeout))
-	drainBounded(part, drainPartCapBytes)
+// drainPart discards one rejected part, bounded in bytes and wall
+// time, reporting whether the part reached EOF within the budget.
+// Callers must not Close/NextPart a part for which it reports
+// false (round 9 H4: Close drains unbounded).
+func drainPart(rc *http.ResponseController, part *multipart.Part) bool {
+	deadline := time.Now().Add(drainPartTimeout)
+	_ = rc.SetReadDeadline(deadline)
+	var drained int64
+	buf := make([]byte, 64<<10)
+	for drained < drainPartCapBytes && time.Now().Before(deadline) {
+		want := int64(len(buf))
+		if rem := drainPartCapBytes - drained; rem < want {
+			want = rem
+		}
+		n, err := part.Read(buf[:want])
+		drained += int64(n)
+		if err == io.EOF {
+			_ = rc.SetReadDeadline(time.Time{})
+			return true
+		}
+		if err != nil {
+			break
+		}
+	}
 	_ = rc.SetReadDeadline(time.Time{})
+	return false
 }
 
 func minTime(a, b time.Time) time.Time {

@@ -190,6 +190,10 @@ var errShortBody = errors.New("upstream body shorter than promised content lengt
 // quarter of the buffer shrinks it back.
 var downloadBufSizes = []int{32 << 10, 64 << 10, 128 << 10, 256 << 10}
 
+// downloadWriteSliceBytes caps one dst.Write in copyIdleProgress
+// (round 9 M7, see the write loop).
+const downloadWriteSliceBytes = 32 << 10
+
 var downloadBufPools = func() []sync.Pool {
 	pools := make([]sync.Pool, len(downloadBufSizes))
 	for i, size := range downloadBufSizes {
@@ -312,17 +316,31 @@ func copyIdleProgress(dst io.Writer, src io.Reader, idle time.Duration, onProgre
 				if c.err != nil {
 					streamErr = c.err
 				}
-				if c.n > 0 {
+				// Sub-slice writes at <=32KiB (round 9 M7): a
+				// single Write of a full 256KiB chunk to a
+				// slow-but-progressing client got no
+				// progress/deadline refresh until the whole
+				// chunk drained, so the absolute write
+				// deadline could kill a transfer that was
+				// making steady progress. Refresh between
+				// sub-slices (still throttled by
+				// progressInterval, which is <=1s against a
+				// full idle-window deadline).
+				for off := 0; off < c.n; {
+					end := off + downloadWriteSliceBytes
+					if end > c.n {
+						end = c.n
+					}
 					if now := time.Now(); lastProgress.IsZero() || now.Sub(lastProgress) >= progressInterval {
 						lastProgress = now
 						if onProgress != nil {
 							onProgress()
 						}
 					}
-					n, err := dst.Write((*c.buf)[:c.n])
+					n, err := dst.Write((*c.buf)[off:end])
 					written += int64(n)
 					lastActivity = time.Now()
-					if err != nil || n != c.n {
+					if err != nil || n != end-off {
 						for j := i; j < count; j++ {
 							downloadBufPools[batch[j].class].Put(batch[j].buf)
 						}
@@ -331,6 +349,7 @@ func copyIdleProgress(dst io.Writer, src io.Reader, idle time.Duration, onProgre
 						}
 						return written, io.ErrShortWrite
 					}
+					off = end
 				}
 				downloadBufPools[c.class].Put(c.buf)
 			}

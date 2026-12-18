@@ -543,7 +543,9 @@ func TestRound7CacheEvictionNotWholesale(t *testing.T) {
 		key := accountNodeKey{email: "a@example.com", id: strings.Repeat("x", 4) + string(rune(i))}
 		p.ancestry[key] = ancestryEntry{allowed: true, root: "abc", expires: time.Now().Add(time.Hour)}
 	}
-	p.storeAncestryLocked(accountNodeKey{email: "a@example.com", id: "newfile"}, true, "abc")
+	newKey := accountNodeKey{email: "a@example.com", id: "newfile"}
+	p.trimAncestryLocked(newKey)
+	p.storeAncestryLocked(newKey, true, "abc", proofWith("newfile"))
 	size := len(p.ancestry)
 	_, hasNew := p.ancestry[accountNodeKey{email: "a@example.com", id: "newfile"}]
 	p.ancestryMu.Unlock()

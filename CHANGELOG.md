@@ -3,6 +3,12 @@
 ## Unreleased
 
 ### Fixed
+- Audit round 9: ancestry proof stored per entry and tombstones
+  outlive cache TTLs; quota waiters re-probe after cancellation;
+  rejected multipart parts no longer drain unbounded; banner
+  snapshot gate and unknown-state handling; passphrase mutated
+  dictionary aggregate, combining-mark padding, all-words
+  separators; config landed-write adoption and .bak lifecycle.
 - Audit round 8: health no-op polls no longer invalidate quota
   probes or dismiss newer warnings; move picker history/focus/
   reopen/submit-lock correctness; fresh ancestry checks never

@@ -3,8 +3,10 @@ package handlers
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -39,6 +41,7 @@ func ConfigJS(cfg *config.Config) http.Handler {
 			OAuthOrigin: trustedOAuthOrigin(cfg.RedirectURI()),
 		}
 		data, _ := json.Marshal(payload)
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(jsonWriteTimeout))
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write([]byte("window.ARCHIVE_CONFIG = " + string(data) + ";\n"))
@@ -102,6 +105,17 @@ func panelGate(cfg *config.Config, w http.ResponseWriter, r *http.Request) bool 
 const (
 	gzipCacheMaxEntries = 16
 	gzipCacheMaxBytes   = 2 << 20
+	// gzipMaxRawBytes caps the asset size worth reading into
+	// memory to compress: panel assets are ~229KB; anything
+	// far larger serves plain via ServeContent streaming.
+	gzipMaxRawBytes = 8 << 20
+	// gzipNegativeTTL is the short negative-cache lifetime for
+	// incompressible/unreadable/mismatched assets, so every
+	// request does not re-read + re-compress them (round 9
+	// M10). Short because a deploy changes size/mtime (a new
+	// key) anyway; this only covers same-key repeats.
+	gzipNegativeTTL = 10 * time.Second
+	gzipNegativeMax = 64
 )
 
 type gzipCall struct {
@@ -116,6 +130,10 @@ type gzipCacheT struct {
 	order    []string // FIFO insertion order of entries keys
 	bytes    int
 	inflight map[string]*gzipCall
+	// negative caches failed compressions by key until the
+	// expiry time (see gzipNegativeTTL). Lazily initialized:
+	// tests construct gzipCacheT without it.
+	negative map[string]time.Time
 }
 
 var gzipCache = &gzipCacheT{
@@ -134,6 +152,15 @@ func compressibleStaticExt(path string) bool {
 }
 
 func gzippedStatic(path string, info os.FileInfo) ([]byte, bool) {
+	return gzippedStaticCtx(context.Background(), path, info)
+}
+
+// gzippedStaticCtx is gzippedStatic with a cancellable
+// singleflight wait (round 9 M10): a waiter whose client left
+// stops waiting instead of pinning the handler until the
+// leader's compression finishes. The leader itself is bounded
+// (validated, size-capped read) and completes for other waiters.
+func gzippedStaticCtx(ctx context.Context, path string, info os.FileInfo) ([]byte, bool) {
 	if !compressibleStaticExt(path) {
 		return nil, false
 	}
@@ -143,28 +170,63 @@ func gzippedStatic(path string, info os.FileInfo) ([]byte, bool) {
 		gzipCache.mu.Unlock()
 		return hit, true
 	}
+	if exp, ok := gzipCache.negative[key]; ok && time.Now().Before(exp) {
+		gzipCache.mu.Unlock()
+		return nil, false
+	}
 	if call, ok := gzipCache.inflight[key]; ok {
 		// Another goroutine is compressing this exact asset;
 		// wait for its result instead of duplicating the work.
 		gzipCache.mu.Unlock()
-		<-call.done
-		return call.data, call.ok
+		select {
+		case <-call.done:
+			return call.data, call.ok
+		case <-ctx.Done():
+			return nil, false
+		}
 	}
 	call := &gzipCall{done: make(chan struct{})}
 	gzipCache.inflight[key] = call
 	gzipCache.mu.Unlock()
 
-	data, ok := compressStaticFile(path)
+	data, ok := compressStaticFile(path, info)
 
 	gzipCache.mu.Lock()
 	delete(gzipCache.inflight, key)
 	if ok {
 		gzipCache.storeLocked(key, data)
+		delete(gzipCache.negative, key)
+	} else {
+		gzipCache.storeNegativeLocked(key)
 	}
 	call.data, call.ok = data, ok
 	close(call.done)
 	gzipCache.mu.Unlock()
 	return data, ok
+}
+
+// storeNegativeLocked records a failed compression for
+// gzipNegativeTTL, pruning expired entries and bounding the map.
+// Caller holds mu.
+func (c *gzipCacheT) storeNegativeLocked(key string) {
+	if c.negative == nil {
+		c.negative = make(map[string]time.Time)
+	}
+	now := time.Now()
+	if len(c.negative) >= gzipNegativeMax {
+		for k, exp := range c.negative {
+			if now.After(exp) {
+				delete(c.negative, k)
+			}
+		}
+		if len(c.negative) >= gzipNegativeMax {
+			// Still full of live entries: drop them all
+			// rather than grow unbounded — worst case a
+			// few assets re-compress once.
+			clear(c.negative)
+		}
+	}
+	c.negative[key] = now.Add(gzipNegativeTTL)
 }
 
 // storeLocked inserts data under key, evicting oldest entries
@@ -192,9 +254,52 @@ func (c *gzipCacheT) storeLocked(key string, data []byte) {
 	}
 }
 
-func compressStaticFile(path string) ([]byte, bool) {
-	data, err := os.ReadFile(path)
-	if err != nil {
+// compressStaticFile reads and gzips path, validating that the
+// bytes read are exactly the file version want describes (size +
+// mtime, i.e. the cache key / ETag the caller will serve them
+// under) — round 9 M10. Stat before and after a bounded read;
+// a truncated, grown, or replaced-mid-read file is never cached
+// or served under the old ETag (the caller falls back to plain
+// ServeContent on its already-open file). One bounded re-read
+// covers a transient mid-deploy flip; a persistent mismatch
+// fails (and is negative-cached briefly by the caller).
+func compressStaticFile(path string, want os.FileInfo) ([]byte, bool) {
+	if want.Size() < 0 || want.Size() > gzipMaxRawBytes {
+		return nil, false
+	}
+	var data []byte
+	for attempt := 0; attempt < 2; attempt++ {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, false
+		}
+		before, err := f.Stat()
+		if err != nil || before.IsDir() ||
+			before.Size() != want.Size() ||
+			!before.ModTime().Equal(want.ModTime()) {
+			_ = f.Close()
+			return nil, false
+		}
+		// Bounded: exactly want.Size()+1 at most, so a file
+		// growing under us cannot balloon memory; the +1
+		// detects growth past the promised size.
+		data, err = io.ReadAll(io.LimitReader(f, want.Size()+1))
+		after, serr := f.Stat()
+		_ = f.Close()
+		if err != nil || serr != nil {
+			return nil, false
+		}
+		if int64(len(data)) == want.Size() &&
+			after.Size() == before.Size() &&
+			after.ModTime().Equal(before.ModTime()) {
+			break
+		}
+		if attempt == 1 {
+			return nil, false // truncated/mismatch: never cache
+		}
+		data = nil
+	}
+	if int64(len(data)) != want.Size() {
 		return nil, false
 	}
 	var buf bytes.Buffer
@@ -347,6 +452,49 @@ func assetCacheControl(r *http.Request) string {
 	return "public, max-age=3600, must-revalidate"
 }
 
+// ifNoneMatch reports whether If-None-Match matches etag (or
+// "*"), scanning a bounded prefix without splitting/allocating:
+// the static routes are unauthenticated and headers may be
+// 64KiB, so an unbounded Split per request was free churn. A
+// match hiding past the budget simply answers 200 — always
+// correct, just uncached.
+func ifNoneMatch(r *http.Request, etag string) bool {
+	const scanBudget = 4096
+	const maxCandidates = 64
+	budget := scanBudget
+	candidates := 0
+	for _, header := range r.Header.Values("If-None-Match") {
+		for len(header) > 0 && budget > 0 && candidates < maxCandidates {
+			part := header
+			terminated := false
+			if i := strings.IndexByte(header, ','); i >= 0 {
+				part, header = header[:i], header[i+1:]
+				terminated = true
+			} else {
+				header = ""
+			}
+			if len(part) > budget {
+				// Candidate straddles the cutoff: its tail
+				// is unexamined, never decide from it.
+				return false
+			}
+			budget -= len(part) + 1
+			candidates++
+			candidate := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(part), "W/"))
+			if candidate == etag || candidate == "*" {
+				return true
+			}
+			if !terminated {
+				break
+			}
+		}
+		if budget <= 0 || candidates >= maxCandidates {
+			return false
+		}
+	}
+	return false
+}
+
 // serveStaticFile serves one file from the static directory with an ETag
 // and the given Cache-Control, honouring If-None-Match / If-Modified-Since
 // (via http.ServeContent) so repeat panel loads revalidate cheaply instead
@@ -356,12 +504,14 @@ func assetCacheControl(r *http.Request) string {
 func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl string) {
 	f, err := os.Open(path)
 	if err != nil {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(jsonWriteTimeout))
 		http.NotFound(w, r)
 		return
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil || info.IsDir() {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(jsonWriteTimeout))
 		http.NotFound(w, r)
 		return
 	}
@@ -383,19 +533,14 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 	h.Set("ETag", etag)
 	h.Set("Cache-Control", cacheControl)
 	h.Add("Vary", "Accept-Encoding")
-	if match := r.Header.Get("If-None-Match"); match != "" {
-		for _, candidate := range strings.Split(match, ",") {
-			candidate = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(candidate), "W/"))
-			if candidate == etag || candidate == "*" {
-				w.WriteHeader(http.StatusNotModified)
-				return
-			}
-		}
+	if ifNoneMatch(r, etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
 	}
 	gzipped := false
 	var gzData []byte
 	if wantGzip {
-		gzData, gzipped = gzippedStatic(path, info)
+		gzData, gzipped = gzippedStaticCtx(r.Context(), path, info)
 		if !gzipped {
 			// Incompressible/unreadable: the plain variant
 			// is what ServeContent sends, so its ETag is
@@ -538,6 +683,7 @@ func NotFoundAPI() http.Handler {
 // ("Cannot GET /foo", text/html).
 func NotFoundExpress() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(jsonWriteTimeout))
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte("Cannot " + escapeHTML(r.Method) + " " + escapeHTML(safePath(r)) + ""))

@@ -288,6 +288,12 @@ func (p *Pool) bumpQuotaAcctGenLocked(email string) {
 	for key, call := range p.quotaCalls {
 		if key.email == email {
 			delete(p.quotaCalls, key)
+			// Mark superseded BEFORE cancelling: waiters on
+			// this call must re-join/re-probe instead of
+			// returning the cancelled row (an upload
+			// adjustment cancelling a selection probe used
+			// to surface as a false ErrStorageFull).
+			call.superseded = true
 			// Cancel the detached probe: its result is already
 			// generation-stale, and letting it run to its
 			// timeout only to discard it wastes a Google call
@@ -419,6 +425,31 @@ type quotaCall struct {
 	// cancel stops the detached probe on invalidation (see
 	// bumpQuotaAcctGenLocked); set at registration under quotaMu.
 	cancel context.CancelFunc
+	// superseded is set under quotaMu when invalidation/
+	// adjustment/clear cancels this probe: waiters re-join a
+	// fresh probe (bounded) instead of returning the
+	// cancelled row. A genuine probe timeout does NOT set it.
+	superseded bool
+	// backoffClearGen snapshots quotaBackoffClearGen at
+	// registration for the atomic backoff-write check.
+	backoffClearGen uint64
+}
+
+// maxQuotaSupersededRetries bounds quotaFor re-joins after
+// invalidation cancels the probe it waited on: an invalidation
+// storm must not loop a caller (and amplify probes) forever.
+const maxQuotaSupersededRetries = 3
+
+// quotaReturn is quotaFor's return-side sequencing: current
+// cap + health overlay, and grant-stamp validation — a row
+// probed/cached under a since-replaced grant is not served as
+// current (the caller retries with a fresh client/stamp).
+func (p *Pool) quotaReturn(stamp HealthStamp, val AccountQuota) AccountQuota {
+	if !p.stampCurrent(stamp) {
+		return AccountQuota{Email: stamp.Email, Free: -1, Health: HealthError,
+			HealthMessage: "Account grant changed during quota check; retry."}
+	}
+	return p.transformQuota(val)
 }
 
 // quotaFor returns the cached quota when fresh, otherwise
@@ -436,34 +467,42 @@ func (p *Pool) quotaFor(ctx context.Context, stamp HealthStamp, svc *gdrive.Serv
 			HealthMessage: "Quota check cancelled: " + err.Error()}
 	}
 	key := quotaCallKey{email: email, epoch: stamp.epoch, gen: stamp.gen}
-	for attempt := 0; ; attempt++ {
+	epochRetried := false
+	supersededRetries := 0
+	for {
 		epoch := p.cacheEpoch.Load()
 		p.quotaMu.Lock()
 		hit, ok := p.quota[email]
 		gen := p.quotaGenSnapshotLocked(email)
 		if ok && time.Now().Before(hit.expires) {
 			p.quotaMu.Unlock()
-			val := p.transformQuota(hit.val)
 			// A ClearCaches (changed-snapshot swap) landed while
 			// the hit was being read: it describes the old grant.
 			// Re-read once against the cleared cache instead of
 			// serving it after the swap.
-			if p.cacheEpoch.Load() != epoch && attempt == 0 {
+			if p.cacheEpoch.Load() != epoch && !epochRetried {
+				epochRetried = true
 				continue
 			}
-			return val
+			return p.quotaReturn(stamp, hit.val)
 		}
 		// Probe backoff: a recent deadline/revoked failure for
 		// this exact grant generation is served instead of
-		// re-probing (see quotaProbeBackoff).
+		// re-probing (see quotaProbeBackoff). An unexpired
+		// backoff for a DIFFERENT grant generation is left
+		// alone: a stale-stamp caller must not delete the
+		// fresh grant's backoff (it probes instead, and its
+		// store/backoff writes are stamp-gated).
 		if backoff, ok := p.quotaBackoff[email]; ok {
-			if time.Now().Before(backoff.until) &&
-				backoff.epoch == stamp.epoch && backoff.gen == stamp.gen {
-				val := backoff.val
-				p.quotaMu.Unlock()
-				return p.transformQuota(val)
+			if time.Now().Before(backoff.until) {
+				if backoff.epoch == stamp.epoch && backoff.gen == stamp.gen {
+					val := backoff.val
+					p.quotaMu.Unlock()
+					return p.quotaReturn(stamp, val)
+				}
+			} else {
+				delete(p.quotaBackoff, email) // expired: useless to every grant
 			}
-			delete(p.quotaBackoff, email)
 		}
 		if p.quotaCalls == nil {
 			p.quotaCalls = map[quotaCallKey]*quotaCall{}
@@ -475,7 +514,8 @@ func (p *Pool) quotaFor(ctx context.Context, stamp HealthStamp, svc *gdrive.Serv
 			// detached from the leader's cancellation (values
 			// kept) with its own quotaProbeTimeout budget.
 			probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), quotaProbeTimeout)
-			call = &quotaCall{done: make(chan struct{}), cancel: cancel}
+			call = &quotaCall{done: make(chan struct{}), cancel: cancel,
+				backoffClearGen: p.quotaBackoffClearGen[email]}
 			p.quotaCalls[key] = call
 			// Register the probe sequence in the same critical
 			// section that publishes the call, so an
@@ -490,7 +530,25 @@ func (p *Pool) quotaFor(ctx context.Context, stamp HealthStamp, svc *gdrive.Serv
 		// runQuotaProbe) for the remaining waiters and the cache.
 		select {
 		case <-call.done:
-			return p.transformQuota(call.val)
+			if err := ctx.Err(); err != nil {
+				return AccountQuota{Email: email, Free: -1, Health: HealthError,
+					HealthMessage: "Quota check cancelled: " + err.Error()}
+			}
+			if call.superseded && supersededRetries < maxQuotaSupersededRetries {
+				// Invalidation/adjustment cancelled the probe
+				// we waited on (not our own ctx): its cancelled
+				// row says nothing about the account. Re-join
+				// a fresh probe instead of surfacing a false
+				// ErrStorageFull — unless the grant itself
+				// changed, in which case re-probing with the
+				// old client/stamp is pointless.
+				if !p.stampCurrent(stamp) {
+					return p.quotaReturn(stamp, call.val)
+				}
+				supersededRetries++
+				continue
+			}
+			return p.quotaReturn(stamp, call.val)
 		case <-ctx.Done():
 			return AccountQuota{Email: email, Free: -1, Health: HealthError,
 				HealthMessage: "Quota check cancelled: " + ctx.Err().Error()}
@@ -514,30 +572,53 @@ func (p *Pool) runQuotaProbe(probeCtx context.Context, key quotaCallKey, call *q
 	}
 	stored := p.storeQuotaProbeStamp(stamp, val, gen, seq, !isContextErr(err))
 	// Record probe backoff for deadline/revoked failures (see
-	// quotaProbeBackoff). A deadline caused by invalidation
-	// cancelling this probe must NOT back off — the next caller
-	// is supposed to re-probe — so deadline backoff requires
-	// the generation to still be current. A revoked grant
-	// invalidated itself inside HandleAuthError, so its
-	// generation is stale by construction; stamp currency is
-	// the guard there (a reconnect bumps the health generation
-	// and its InvalidateQuota also clears any backoff).
-	if isTokenRevoked(err) || (isContextErr(err) && p.quotaGenerationFor(stamp.Email) == gen) {
+	// quotaProbeBackoff). The check and the write are atomic
+	// under quotaMu (inside withCurrentStamp's stamp check):
+	//   - an explicit backoff clear (InvalidateQuota/adjust)
+	//     since registration bumps quotaBackoffClearGen and
+	//     drops the write — it can no longer land after the
+	//     clear and resurrect a backoff the operator cleared;
+	//   - a pool-wide clear bumps quotaGen and drops it;
+	//   - a deadline caused by invalidation cancelling this
+	//     probe must NOT back off (the next caller re-probes),
+	//     so deadline backoff additionally requires the full
+	//     generation to still be current;
+	//   - a revoked grant invalidated itself inside
+	//     HandleAuthError (account generation stale by
+	//     construction, backoff-clear generation deliberately
+	//     not bumped), so stamp + clear-generation currency
+	//     are its guards; a reconnect fails the stamp check.
+	if isTokenRevoked(err) || isContextErr(err) {
+		// Trim outside healthMu (see ancestrySetSeqVisited).
+		p.quotaMu.Lock()
+		trimMapSample(p.quotaBackoff, quotaProbeSeqMax)
+		p.quotaMu.Unlock()
+		revoked := isTokenRevoked(err)
 		p.withCurrentStamp(stamp, func() {
 			p.quotaMu.Lock()
 			defer p.quotaMu.Unlock()
+			if p.quotaBackoffClearGen[stamp.Email] != call.backoffClearGen ||
+				gen.global != p.quotaGen ||
+				(!revoked && !p.quotaGenCurrentLocked(stamp.Email, gen)) {
+				return
+			}
 			if p.quotaBackoff == nil {
 				p.quotaBackoff = map[string]quotaBackoffEntry{}
 			}
-			trimMapSample(p.quotaBackoff, quotaProbeSeqMax)
 			p.quotaBackoff[stamp.Email] = quotaBackoffEntry{
 				val: stored, until: time.Now().Add(quotaProbeBackoff),
 				epoch: stamp.epoch, gen: stamp.gen,
 			}
 		})
 	} else if err == nil {
+		// Success clears only THIS grant's backoff: a
+		// stale-stamp success must not delete the fresh
+		// grant's backoff row.
 		p.quotaMu.Lock()
-		delete(p.quotaBackoff, stamp.Email)
+		if backoff, ok := p.quotaBackoff[stamp.Email]; ok &&
+			backoff.epoch == stamp.epoch && backoff.gen == stamp.gen {
+			delete(p.quotaBackoff, stamp.Email)
+		}
 		p.quotaMu.Unlock()
 	}
 	p.quotaMu.Lock()
@@ -765,6 +846,9 @@ func staleRows(rows []AccountQuota) []AccountQuota {
 func (p *Pool) storageStatusProbe(ctx context.Context) []AccountQuota {
 	emails := p.Emails()
 	removable := p.ObservableRemovable()
+	// Rows carry the pool's degraded state (json:"-": handlers
+	// surface it via LoadStatus; see AccountQuota.Degraded).
+	degraded := p.LoadStatus().Degraded
 	results := make([]AccountQuota, len(emails))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, parallelScanLimit)
@@ -774,7 +858,7 @@ func (p *Pool) storageStatusProbe(ctx context.Context) []AccountQuota {
 			defer wg.Done()
 			if !acquireScanSlot(ctx, sem) {
 				results[i] = p.overlayQuotaHealth(AccountQuota{Email: email, Free: -1, Health: HealthError,
-					Removable:     removable[email],
+					Removable: removable[email], Degraded: degraded,
 					HealthMessage: "Quota check timed out."})
 				return
 			}
@@ -782,7 +866,7 @@ func (p *Pool) storageStatusProbe(ctx context.Context) []AccountQuota {
 			svc, stamp := p.ClientByEmailStamped(email)
 			if svc == nil {
 				results[i] = p.overlayQuotaHealth(AccountQuota{Email: email, Free: -1, Health: HealthError,
-					Removable:     removable[email],
+					Removable: removable[email], Degraded: degraded,
 					HealthMessage: "Account client unavailable."})
 				return
 			}
@@ -800,6 +884,7 @@ func (p *Pool) storageStatusProbe(ctx context.Context) []AccountQuota {
 			q := p.quotaFor(pctx, stamp, svc)
 			cancel()
 			q.Removable = removable[email]
+			q.Degraded = degraded
 			results[i] = q
 		}(i, email)
 	}
@@ -945,6 +1030,23 @@ const quotaInvalidateCoalesceWindow = 2 * time.Second
 // detached rounds. Account-set changes detach via ClearCaches /
 // SetClient / ClearHealth; cap changes via InvalidateQuotaAll.
 func (p *Pool) InvalidateQuota(emails ...string) {
+	p.invalidateQuota(true, emails...)
+}
+
+// bumpBackoffClearGenLocked records an explicit backoff clear
+// for email (see quotaBackoffClearGen). Caller holds quotaMu.
+func (p *Pool) bumpBackoffClearGenLocked(email string) {
+	if p.quotaBackoffClearGen == nil {
+		p.quotaBackoffClearGen = map[string]uint64{}
+	}
+	trimMapSample(p.quotaBackoffClearGen, quotaProbeSeqMax)
+	p.quotaBackoffClearGen[email]++
+}
+
+// invalidateQuota is InvalidateQuota; clearBackoffEpoch=false
+// is HandleAuthError's self-invalidation, which must not stop
+// the revoked probe from recording its backoff afterwards.
+func (p *Pool) invalidateQuota(clearBackoffEpoch bool, emails ...string) {
 	if len(emails) == 0 {
 		return
 	}
@@ -969,8 +1071,13 @@ func (p *Pool) InvalidateQuota(emails ...string) {
 		// Explicit invalidation always clears probe backoff,
 		// even when the generation bump below coalesces away:
 		// a reconnect (ClearHealth -> InvalidateQuota) must not
-		// keep serving the dead grant's backoff row.
+		// keep serving the dead grant's backoff row. The
+		// clear-generation bump also drops a backoff write
+		// from a probe registered before this clear.
 		delete(p.quotaBackoff, e)
+		if clearBackoffEpoch {
+			p.bumpBackoffClearGenLocked(e)
+		}
 		// Probe sequence snapshot under quotaMu, in the same
 		// critical section as the coalescing decision: a probe
 		// starting concurrently either registered before this
@@ -1021,6 +1128,7 @@ func (p *Pool) InvalidateQuotaAll() {
 	p.quotaGen++
 	p.quota = make(map[string]quotaEntry)
 	for _, call := range p.quotaCalls {
+		call.superseded = true // waiters re-probe (see quotaFor)
 		if call.cancel != nil {
 			call.cancel()
 		}
@@ -1059,8 +1167,11 @@ func (p *Pool) AdjustQuotaAfterUpload(email string, bytes int64) {
 
 // adjustQuotaAfterUploadLocked is AdjustQuotaAfterUpload under quotaMu.
 func (p *Pool) adjustQuotaAfterUploadLocked(email string, bytes int64) {
-	// A completed upload proves the grant works: no backoff.
+	// A completed upload proves the grant works: no backoff,
+	// and no backoff write from a probe registered before the
+	// adjustment may land after it.
 	delete(p.quotaBackoff, email)
+	p.bumpBackoffClearGenLocked(email)
 	// Per-account generation: an upload adjustment for one
 	// account must not discard every other account's in-flight
 	// probe store.

@@ -50,7 +50,9 @@ func TestRound8TombstoneMinLifetime(t *testing.T) {
 	now := time.Now()
 	for i := 0; i < ancestryMaxSize; i++ {
 		ts.counter++
-		ts.byID[fmt.Sprintf("f%d", i)] = tombstoneMark{seq: ts.counter, at: now}
+		id := fmt.Sprintf("f%d", i)
+		ts.byID[id] = tombstoneMark{seq: ts.counter, at: now}
+		ts.queue = append(ts.queue, tombstoneQueueEntry[string]{id: id, seq: ts.counter, at: now})
 	}
 	ts.mark("new")
 	if !ts.deletedAfter("f0", 0) {
@@ -60,6 +62,7 @@ func TestRound8TombstoneMinLifetime(t *testing.T) {
 	mark := ts.byID["f0"]
 	mark.at = now.Add(-tombstoneMinLifetime - time.Second)
 	ts.byID["f0"] = mark
+	ts.queue[0].at = mark.at
 	ts.mark("newer")
 	if ts.deletedAfter("f0", 0) {
 		t.Fatal("aged tombstone not pruned past cap")
@@ -84,7 +87,7 @@ func TestRound8StampValidatedStores(t *testing.T) {
 		t.Fatal("stale-stamp node store landed")
 	}
 	ancSeq := p.beginAncestryFetch("a@example.com", "file1")
-	p.ancestrySetSeqVisited(stamp, "file1", false, p.ancestryGeneration(), ancSeq, "abc", map[string]bool{"file1": true})
+	p.ancestrySetSeqVisited(stamp, "file1", false, p.ancestryGeneration(), ancSeq, "abc", proofWith("file1"))
 	if _, ok := p.ancestryGet("a@example.com", "file1", "abc"); ok {
 		t.Fatal("stale-stamp ancestry store landed")
 	}
@@ -187,28 +190,45 @@ func TestRound8QuotaRevokedBackoff(t *testing.T) {
 }
 
 // Probe cancel on invalidate: the detached probe stops instead
-// of running to timeout in parallel with its replacement, and
-// the cancellation does not create a backoff.
+// of running to timeout in parallel with its replacement, the
+// cancellation does not create a backoff, and (round 9) the
+// waiter re-probes instead of returning the cancelled row.
 func TestRound8InvalidateCancelsProbe(t *testing.T) {
 	var calls atomic.Int64
-	slow := round7AboutSvc(t, 5*time.Second, &calls)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			select {
+			case <-time.After(5 * time.Second):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"storageQuota": map[string]interface{}{"limit": "1000", "usage": "100"},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	svc, err := gdrive.NewService(context.Background(),
+		option.WithEndpoint(srv.URL+"/drive/v3/"), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
 	p := guardTestPool(t)
 	stamp := p.CaptureHealthStamp("a@example.com")
 	done := make(chan AccountQuota, 1)
-	go func() { done <- p.quotaFor(context.Background(), stamp, slow) }()
+	go func() { done <- p.quotaFor(context.Background(), stamp, svc) }()
 	time.Sleep(100 * time.Millisecond)
 	p.InvalidateQuota("a@example.com")
 	select {
 	case q := <-done:
-		if q.Free >= 0 {
-			t.Fatalf("cancelled probe row = %+v, want error row", q)
+		if q.Free != 900 {
+			t.Fatalf("waiter row after invalidate = %+v, want re-probed success", q)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("invalidated probe not cancelled")
+		t.Fatal("invalidated probe not cancelled / waiter did not re-probe")
 	}
-	fast := round7AboutSvc(t, 0, &calls)
-	if q := p.quotaFor(context.Background(), stamp, fast); q.Free != 900 {
-		t.Fatalf("re-probe after cancel = %+v, want success (no backoff from invalidation)", q)
+	if calls.Load() != 2 {
+		t.Fatalf("probes = %d, want 2 (cancelled + re-probe, no backoff)", calls.Load())
 	}
 }
 
