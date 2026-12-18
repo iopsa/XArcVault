@@ -686,7 +686,7 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 	// Storage pool (quota status, account removal).
 	mux.Handle("GET /api/storage/status", auth(readLimiter.Wrap(handlers.StorageStatus(cfg, pool))))
-	mux.Handle("DELETE /api/storage/accounts/{email}", auth(writeLimiter.Wrap(handlers.DeleteAccount(cfg, pool))))
+	mux.Handle("DELETE /api/storage/accounts/{email}", auth(writeLimiter.Wrap(smallBody(handlers.DeleteAccount(cfg, pool)))))
 
 	// Admin settings panel (runtime configuration).
 	mux.Handle("GET /api/admin/settings", auth(readLimiter.Wrap(handlers.GetSettings(cfg))))
@@ -707,10 +707,10 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	mux.Handle("GET /api/files", auth(readLimiter.Wrap(handlers.ListFiles(cfg, pool))))
 	mux.Handle("POST /api/folder", auth(writeLimiter.Wrap(smallBody(handlers.CreateFolder(cfg, pool)))))
 	mux.Handle("PATCH /api/files/{file_id}", auth(writeLimiter.Wrap(smallBody(handlers.RenameMoveFile(cfg, pool)))))
-	mux.Handle("DELETE /api/files/{file_id}", auth(writeLimiter.Wrap(handlers.DeleteFile(cfg, pool))))
+	mux.Handle("DELETE /api/files/{file_id}", auth(writeLimiter.Wrap(smallBody(handlers.DeleteFile(cfg, pool)))))
 	mux.Handle("POST /api/files/{file_id}/restore", auth(writeLimiter.Wrap(smallBody(handlers.RestoreFile(cfg, pool)))))
 	mux.Handle("GET /api/admin/audit", auth(readLimiter.Wrap(handlers.AuditTrail(cfg))))
-	mux.Handle("DELETE /api/admin/audit", auth(writeLimiter.Wrap(handlers.ClearAuditTrail(cfg))))
+	mux.Handle("DELETE /api/admin/audit", auth(writeLimiter.Wrap(smallBody(handlers.ClearAuditTrail(cfg)))))
 
 	// Downloads (ticket + streaming proxy with ranges). The download
 	// limiter sits after ticket/session auth.

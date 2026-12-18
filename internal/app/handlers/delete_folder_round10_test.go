@@ -22,6 +22,10 @@ type fakeDeleteDrive struct {
 	deleted  []string
 	children map[string][]map[string]interface{}
 	failIDs  map[string]bool
+	// gone is shared across fakes (same tree, different owner
+	// services): a deleted id disappears from every listing,
+	// like real Drive (round 11 empty-check re-lists).
+	gone map[string]bool
 }
 
 func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
@@ -30,10 +34,14 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 	mux.HandleFunc("/drive/v3/files", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query().Get("q")
 		parent := strings.Split(strings.TrimPrefix(q, "'"), "'")[0]
-		files := f.children[parent]
-		if files == nil {
-			files = []map[string]interface{}{}
+		f.mu.Lock()
+		files := []map[string]interface{}{}
+		for _, c := range f.children[parent] {
+			if id, _ := c["id"].(string); !f.gone[id] {
+				files = append(files, c)
+			}
 		}
+		f.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"files": files})
 	})
 	mux.HandleFunc("/drive/v3/files/", func(w http.ResponseWriter, r *http.Request) {
@@ -48,6 +56,9 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 			}
 			f.mu.Lock()
 			f.deleted = append(f.deleted, id)
+			if f.gone != nil {
+				f.gone[id] = true
+			}
 			f.mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -82,8 +93,9 @@ func TestDeleteFolderTreeCrossOwner(t *testing.T) {
 		},
 		"sub1": {child("fileC", "text/plain", "b@example.com")},
 	}
-	fakeA := &fakeDeleteDrive{children: tree}
-	fakeB := &fakeDeleteDrive{children: tree}
+	gone := map[string]bool{}
+	fakeA := &fakeDeleteDrive{children: tree, gone: gone}
+	fakeB := &fakeDeleteDrive{children: tree, gone: gone}
 	pool := drive.NewPool(cfg)
 	svcA := fakeA.service(t)
 	pool.SetClient("a@example.com", svcA)
@@ -137,8 +149,9 @@ func TestDeleteFolderTreePartialFailureKeepsFolder(t *testing.T) {
 	tree := map[string][]map[string]interface{}{
 		"fold1": {child("fileB", "text/plain", "b@example.com")},
 	}
-	fakeA := &fakeDeleteDrive{children: tree}
-	fakeB := &fakeDeleteDrive{children: tree, failIDs: map[string]bool{"fileB": true}}
+	gone := map[string]bool{}
+	fakeA := &fakeDeleteDrive{children: tree, gone: gone}
+	fakeB := &fakeDeleteDrive{children: tree, gone: gone, failIDs: map[string]bool{"fileB": true}}
 	pool := drive.NewPool(cfg)
 	svcA := fakeA.service(t)
 	pool.SetClient("a@example.com", svcA)
@@ -153,5 +166,61 @@ func TestDeleteFolderTreePartialFailureKeepsFolder(t *testing.T) {
 	}
 	if len(fakeA.deleted) != 0 {
 		t.Fatalf("folder deleted despite partial failure: %v", fakeA.deleted)
+	}
+}
+
+// Round 11 H1 nested: fileB (owner B) inside sub1 (owner A) fails to
+// delete -> sub1 and fold1 must NOT be deleted (that would orphan
+// fileB to B's My Drive root). Shallower levels stop.
+func TestDeleteFolderTreeNestedPartialFailureKeepsParents(t *testing.T) {
+	cfg := testConfig(t)
+	tree := map[string][]map[string]interface{}{
+		"fold1": {child("sub1", drive.FolderMimeType, "a@example.com")},
+		"sub1":  {child("fileB", "text/plain", "b@example.com")},
+	}
+	gone := map[string]bool{}
+	fakeA := &fakeDeleteDrive{children: tree, gone: gone}
+	fakeB := &fakeDeleteDrive{children: tree, gone: gone, failIDs: map[string]bool{"fileB": true}}
+	pool := drive.NewPool(cfg)
+	svcA := fakeA.service(t)
+	pool.SetClient("a@example.com", svcA)
+	pool.SetClient("b@example.com", fakeB.service(t))
+	req := httptest.NewRequest("DELETE", "/api/files/fold1", nil)
+	rec := httptest.NewRecorder()
+	found := &drive.Found{Service: svcA, Email: "a@example.com",
+		Stamp: pool.CaptureHealthStamp("a@example.com")}
+	deleteFolderTree(cfg, pool, rec, req, "fold1", found)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("got %d (%s), want 502", rec.Code, rec.Body.String())
+	}
+	if len(fakeA.deleted) != 0 {
+		t.Fatalf("parent folders deleted despite nested failure (orphaning): %v", fakeA.deleted)
+	}
+	if folderDeleteInProgress("fold1") || folderDeleteInProgress("sub1") {
+		t.Fatal("delete registry not released after partial failure")
+	}
+}
+
+// Round 11 M3: top folder owned outside pool refused before contents.
+func TestDeleteFolderTreeForeignTopOwnerRefused(t *testing.T) {
+	cfg := testConfig(t)
+	tree := map[string][]map[string]interface{}{
+		"fold1": {child("fileA", "text/plain", "a@example.com")},
+	}
+	fakeA := &fakeDeleteDrive{children: tree, gone: map[string]bool{}}
+	pool := drive.NewPool(cfg)
+	svcA := fakeA.service(t)
+	pool.SetClient("a@example.com", svcA)
+	req := httptest.NewRequest("DELETE", "/api/files/fold1", nil)
+	rec := httptest.NewRecorder()
+	found := &drive.Found{Service: svcA, Email: "a@example.com",
+		File:  &gdrive.File{Id: "fold1", MimeType: drive.FolderMimeType, Owners: []*gdrive.User{{EmailAddress: "outsider@example.com"}}},
+		Stamp: pool.CaptureHealthStamp("a@example.com")}
+	deleteFolderTree(cfg, pool, rec, req, "fold1", found)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("got %d (%s), want 403", rec.Code, rec.Body.String())
+	}
+	if len(fakeA.deleted) != 0 {
+		t.Fatalf("contents deleted despite foreign top owner: %v", fakeA.deleted)
 	}
 }

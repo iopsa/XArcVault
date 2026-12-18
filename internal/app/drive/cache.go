@@ -1066,9 +1066,17 @@ func (p *Pool) sharedSemaphores() (walk, node, find chan struct{}) {
 
 // acquireSlot takes a semaphore slot or gives up when ctx
 // ends. The returned release must be called exactly once.
+// Cancellation is re-checked after acquiring: when a slot is
+// free AND ctx is already done, select picks randomly, and
+// handing the slot out would let the caller spawn detached
+// work for a request that is already gone.
 func acquireSlot(ctx context.Context, sem chan struct{}) (func(), bool) {
 	select {
 	case sem <- struct{}{}:
+		if ctx.Err() != nil {
+			<-sem
+			return nil, false
+		}
 		return func() { <-sem }, true
 	case <-ctx.Done():
 		return nil, false
@@ -1331,6 +1339,19 @@ func (p *Pool) IsWithinArchiveRootAllowTrashed(ctx context.Context, svc *gdrive.
 // outside-the-archive (403).
 func (p *Pool) CheckWithinArchiveRootAllowTrashed(ctx context.Context, svc *gdrive.Service, id string, stamp HealthStamp) ArchiveVerdict {
 	return p.checkWithin(ctx, svc, id, stamp, true, false)
+}
+
+// CheckWithinArchiveRootAllowTrashedFresh is
+// CheckWithinArchiveRootAllowTrashed with every node on the
+// ancestry walk re-read from Drive instead of the metadata
+// cache (the fresh walk machinery of
+// CheckWithinArchiveRootFresh, allow-trashed mode): the final
+// authorization check before a restore mutation, where acting
+// on a membership verdict cached before a wait — the file may
+// have been moved out of the archive meanwhile — would be a
+// TOCTOU hole. A trashed node/ancestor still does not block.
+func (p *Pool) CheckWithinArchiveRootAllowTrashedFresh(ctx context.Context, svc *gdrive.Service, id string, stamp HealthStamp) ArchiveVerdict {
+	return p.checkWithin(ctx, svc, id, stamp, true, true)
 }
 
 // ancestryWalkTimeout bounds one whole ancestry walk: per-node lookups

@@ -97,6 +97,29 @@ var shortcutCache = struct {
 	order   []shortcutCacheKey
 }{entries: map[shortcutCacheKey]shortcutCacheEntry{}}
 
+// shortcutCacheRemoveFromOrderLocked drops every occurrence of
+// key from the FIFO order slice. Caller holds the lock. The
+// slice is bounded by shortcutCacheMaxEntries, so the scan is
+// trivially cheap. Every removal path (expiry, explicit delete,
+// re-put) must go through here: previously expiry/delete left
+// the key in order and the next put appended a duplicate, so
+// order grew without bound across expire/re-put cycles of the
+// same shortcut (round 11) while entries stayed capped.
+func shortcutCacheRemoveFromOrderLocked(key shortcutCacheKey) {
+	order := shortcutCache.order[:0]
+	for _, k := range shortcutCache.order {
+		if k != key {
+			order = append(order, k)
+		}
+	}
+	// Zero the tail so dropped keys (pool pointers) are not
+	// retained by the backing array.
+	for i := len(order); i < len(shortcutCache.order); i++ {
+		shortcutCache.order[i] = shortcutCacheKey{}
+	}
+	shortcutCache.order = order
+}
+
 func shortcutCacheGet(key shortcutCacheKey) (shortcutCacheEntry, bool) {
 	shortcutCache.Lock()
 	defer shortcutCache.Unlock()
@@ -106,6 +129,7 @@ func shortcutCacheGet(key shortcutCacheKey) (shortcutCacheEntry, bool) {
 	}
 	if !time.Now().Before(entry.expires) {
 		delete(shortcutCache.entries, key)
+		shortcutCacheRemoveFromOrderLocked(key)
 		return shortcutCacheEntry{}, false
 	}
 	return entry, true
@@ -117,9 +141,11 @@ func shortcutCachePut(key shortcutCacheKey, downloadID string, file *gdrive.File
 	}
 	shortcutCache.Lock()
 	defer shortcutCache.Unlock()
-	if _, exists := shortcutCache.entries[key]; !exists {
-		shortcutCache.order = append(shortcutCache.order, key)
-	}
+	// Dedupe + refresh FIFO position on every put (round 11):
+	// a re-put is a fresh resolution, so it evicts last, and
+	// order never carries the key twice.
+	shortcutCacheRemoveFromOrderLocked(key)
+	shortcutCache.order = append(shortcutCache.order, key)
 	shortcutCache.entries[key] = shortcutCacheEntry{
 		downloadID: downloadID, file: *file,
 		expires: time.Now().Add(shortcutCacheTTL),
@@ -134,6 +160,7 @@ func shortcutCachePut(key shortcutCacheKey, downloadID string, file *gdrive.File
 func shortcutCacheDelete(key shortcutCacheKey) {
 	shortcutCache.Lock()
 	delete(shortcutCache.entries, key)
+	shortcutCacheRemoveFromOrderLocked(key)
 	shortcutCache.Unlock()
 }
 
@@ -370,6 +397,14 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 					writeErr(w, http.StatusGone, "File is in the trash.")
 					return
 				case hitVerdict.Uncertain:
+					// Evict on Uncertain too (round 11): the
+					// cached target's ancestry is unproven —
+					// it may have been moved out / trashed
+					// in a way the walk could not confirm —
+					// so the next request re-resolves from
+					// the shortcut instead of re-trusting
+					// this entry for its whole TTL.
+					shortcutCacheDelete(shortcutKey)
 					writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
 					return
 				case !hitVerdict.Allowed:
@@ -515,9 +550,14 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 		// Inline text preview without an explicit range: serve only the
-		// first chunk the panel can render, as a proper 206.
+		// first chunk the panel can render, as a proper 206. Any
+		// Range header suppresses the cap (round 11): a valid
+		// multi-range is ignored above (full body), and answering
+		// it with an unrelated single 0..cap-1 range instead
+		// would hand a range client bytes it never asked for.
 		inline := r.URL.Query().Get("inline") == "1"
-		if inline && !present && totalSize > textPreviewCapBytes && isTextPreviewMime(mimeType) {
+		if inline && !present && r.Header.Get("Range") == "" &&
+			totalSize > textPreviewCapBytes && isTextPreviewMime(mimeType) {
 			rng = byteRange{start: 0, end: textPreviewCapBytes - 1}
 			present = true
 		}

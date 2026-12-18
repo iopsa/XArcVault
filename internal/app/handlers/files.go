@@ -37,6 +37,17 @@ type filesListResponse struct {
 	IsRoot        bool       `json:"is_root"`
 	Files         []fileItem `json:"files"`
 	Truncated     bool       `json:"truncated,omitempty"`
+	// TruncatedReason/Detail (round 11): why the listing is
+	// partial — "limit" (page cap: folder really has more),
+	// "error" (mid-pagination upstream failure), or "timeout"
+	// (total budget exhausted). The panel note previously
+	// always read "this folder has more, split it into
+	// subfolders", which is wrong advice for error/timeout
+	// (a retry may complete); the frontend can key its
+	// wording off the reason/detail. Truncated stays for
+	// compatibility.
+	TruncatedReason string `json:"truncated_reason,omitempty"`
+	TruncatedDetail string `json:"truncated_detail,omitempty"`
 	// Degraded-pool surfacing (round 9 M8): present only when
 	// the installed pool snapshot is degraded / a reload retry
 	// is pending, so the panel can warn that accounts (and
@@ -155,7 +166,7 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 		defer putListBuffers(bufs)
 		items := bufs.items[:0]
 		pageToken := ""
-		truncated := false
+		truncatedReason := ""
 		pagesFetched := 0
 		// budgetExhausted reports total-budget expiry with the
 		// client still present: after >=1 page that yields a
@@ -168,7 +179,7 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		for page := 0; page < maxPages; page++ {
 			if budgetExhausted() {
-				truncated = true
+				truncatedReason = "timeout"
 				break
 			}
 			call := client.Files.List().
@@ -185,7 +196,7 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			if err != nil {
 				if budgetExhausted() {
 					log.Printf("Listing folder %s: budget exhausted after %d page(s), returning %d entries truncated", target, pagesFetched, len(items))
-					truncated = true
+					truncatedReason = "timeout"
 					break
 				}
 				if pagesFetched > 0 && r.Context().Err() == nil {
@@ -195,7 +206,7 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 					// of entries and forcing a full refetch.
 					pool.HandleAuthError(stamp, err)
 					log.Printf("Listing folder %s: error after %d page(s), returning %d entries truncated: %v", target, pagesFetched, len(items), err)
-					truncated = true
+					truncatedReason = "error"
 					break
 				}
 				bufs.items = items
@@ -213,7 +224,7 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 			pageToken = res.NextPageToken
 			if page == maxPages-1 {
-				truncated = true
+				truncatedReason = "limit"
 			}
 		}
 		bufs.items = items
@@ -223,7 +234,9 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			CurrentFolder:      current,
 			IsRoot:             current == cfg.RootFolderID(),
 			Files:              items,
-			Truncated:          truncated,
+			Truncated:          truncatedReason != "",
+			TruncatedReason:    truncatedReason,
+			TruncatedDetail:    truncatedDetail(truncatedReason),
 			PoolReloadDegraded: loadStatus.Degraded,
 			ReloadDirty:        loadStatus.ReloadDirty,
 		}, listCtx)
@@ -233,6 +246,23 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 // listFilesBudget is the total upstream budget for one listing
 // (ancestry check + all pages). A var so tests can shrink it.
 var listFilesBudget = 90 * time.Second
+
+// truncatedDetail is the client-safe wording for a partial
+// listing, keyed by reason (round 11): only "limit" means the
+// folder really has more entries; "error"/"timeout" are
+// transient and a retry may complete the listing, so the
+// wording must not tell the user to split the folder.
+func truncatedDetail(reason string) string {
+	switch reason {
+	case "limit":
+		return "This folder has more items than can be shown at once. Split it into subfolders to see the rest."
+	case "error":
+		return "Loading stopped partway due to a storage error. Refresh to try loading the rest."
+	case "timeout":
+		return "Loading timed out partway. Refresh to try loading the rest."
+	}
+	return ""
+}
 
 // listBuffers is the reusable scratch for one listing: the item
 // slice plus the arena backing fileItem's pointer fields.

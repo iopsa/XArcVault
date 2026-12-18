@@ -183,6 +183,11 @@ const reloadDegradedCooldown = refreshCooldown
 // cooldown after a SUCCESSFUL reload). It reports whether a
 // reload actually installed a snapshot (clean or degraded), so
 // callers only retry their lookup against a fresh snapshot.
+// The caller's wait is bounded by ctx at every stage (slot
+// queue and the load itself): on cancellation it reports
+// false promptly, while a load already started continues
+// detached (holding the slot, so throttling/cooldown state
+// still lands exactly once) for the next caller.
 func (p *Pool) ReloadThrottled(ctx context.Context) bool {
 	// Cancellable wait for the reload slot: refreshMu held across
 	// Load blocked queued callers past their own cancellation
@@ -198,7 +203,17 @@ func (p *Pool) ReloadThrottled(ctx context.Context) bool {
 	case <-ctx.Done():
 		return false
 	}
-	defer func() { <-sem }()
+	// Recheck after acquiring (free slot + done ctx selects
+	// randomly): a cancelled caller must not spawn a detached
+	// load or burn the cooldown.
+	if ctx.Err() != nil {
+		<-sem
+		return false
+	}
+	// The slot is released by whichever path ends the call:
+	// the gates below, or the detached load goroutine once
+	// ownership transfers to it.
+	release := func() { <-sem }
 
 	p.refreshMu.Lock()
 	lastRefresh, lastFail := p.lastRefresh, p.lastRefreshFail
@@ -213,6 +228,7 @@ func (p *Pool) ReloadThrottled(ctx context.Context) bool {
 	if p.ReloadDirty() && !lastDegraded.IsZero() &&
 		time.Since(lastDegraded) < reloadDegradedCooldown &&
 		p.tokenStoreGen.Load() == degradedGen {
+		release()
 		return false
 	}
 	// A dirty pool (last Load failed, snapshot stale or empty)
@@ -221,41 +237,59 @@ func (p *Pool) ReloadThrottled(ctx context.Context) bool {
 	// the cooldown predates the failure. The fail cooldown still
 	// bounds retries of a persistently failing load.
 	if !p.ReloadDirty() && time.Since(lastRefresh) < refreshCooldown {
+		release()
 		return false
 	}
 	if time.Since(lastFail) < reloadFailCooldown {
+		release()
 		return false
 	}
 	// Detached bounded load: once started, a caller disconnect
 	// must not cancel the reload halfway and leave the pool
 	// dirty/stale for everyone (and a cancelled load used to
-	// poison the fail cooldown).
-	loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
-	err := p.Load(loadCtx)
-	cancel()
-	degraded := errors.Is(err, ErrPoolLoadDegraded)
-	p.refreshMu.Lock()
-	if err != nil && !degraded {
-		p.lastRefreshFail = time.Now()
-	} else {
-		// Clean or degraded: a snapshot was installed. The
-		// degraded repeat suppression lives in the gate above
-		// (recordLoadOutcome stamped it during Load); the
-		// success timestamp also stops a later clean state
-		// from immediately re-loading.
-		p.lastRefresh = time.Now()
-		p.lastRefreshFail = time.Time{}
-	}
-	p.refreshMu.Unlock()
-	if degraded {
-		logErr("Reloaded the Google Drive pool with warnings (degraded snapshot installed):", err)
-		return true
-	}
-	if err != nil {
-		logErr("Failed to reload the Google Drive pool:", err)
+	// poison the fail cooldown) — but the caller itself must
+	// not wait out the load past its own cancellation either
+	// (a stuck Load held the handler for the full 90s budget).
+	// The load runs in its own goroutine holding the slot;
+	// the caller selects on its result vs ctx.
+	done := make(chan bool, 1)
+	go func() {
+		defer release()
+		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
+		err := p.Load(loadCtx)
+		cancel()
+		degraded := errors.Is(err, ErrPoolLoadDegraded)
+		p.refreshMu.Lock()
+		if err != nil && !degraded {
+			p.lastRefreshFail = time.Now()
+		} else {
+			// Clean or degraded: a snapshot was installed. The
+			// degraded repeat suppression lives in the gate above
+			// (recordLoadOutcome stamped it during Load); the
+			// success timestamp also stops a later clean state
+			// from immediately re-loading.
+			p.lastRefresh = time.Now()
+			p.lastRefreshFail = time.Time{}
+		}
+		p.refreshMu.Unlock()
+		if degraded {
+			logErr("Reloaded the Google Drive pool with warnings (degraded snapshot installed):", err)
+			done <- true
+			return
+		}
+		if err != nil {
+			logErr("Failed to reload the Google Drive pool:", err)
+			done <- false
+			return
+		}
+		done <- true
+	}()
+	select {
+	case ok := <-done:
+		return ok
+	case <-ctx.Done():
 		return false
 	}
-	return true
 }
 
 // --- upload reservations (strict, incremental, idle-expiring) ---

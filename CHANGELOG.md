@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Fixed
+- Audit round 11: folder delete stops at the first failing level
+  and re-checks each folder is empty before deleting it (no
+  orphaned cross-owner children); delete-in-progress registry
+  blocks concurrent move/upload/create/delete into a deleting
+  tree; parallel enumeration; foreign-owned top folder refused
+  before contents are touched; landed-upload lookup only claims
+  new file IDs; revoked-account lookup correctness; restore uses
+  fresh ancestry; delete/clear-log in-flight UI guards; breadcrumb
+  busy/focus; mobile SIZE header and ACTION label alignment;
+  clear-log partial failure still records audit_cleared; DELETE
+  routes body-capped.
+
 ### Changed
 - Clear audit log now needs only login + confirmation (no step-up
   password/TOTP), same as file/folder delete.

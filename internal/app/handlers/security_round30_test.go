@@ -104,6 +104,37 @@ func TestClearAuditTrailNoStepUpAndEntry(t *testing.T) {
 	}
 }
 
+// Partial clear (round 11 L1): if one generation cannot be
+// removed, the handler still records audit_cleared (marked
+// partial) instead of erasing the trail silently, and answers 500.
+func TestClearAuditTrailPartialFailureStillRecords(t *testing.T) {
+	cfg := strongTestConfig(t)
+	auditLog(cfg, "login", "admin")
+	// audit.log.1 as a non-empty directory cannot be os.Remove'd.
+	rotated := filepath.Join(cfg.CredentialsDir(), "audit.log.1")
+	if err := os.MkdirAll(rotated, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rotated, "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	ClearAuditTrail(cfg).ServeHTTP(rec, httptest.NewRequest("DELETE", "/api/admin/audit", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("partial clear: got %d (%s), want 500", rec.Code, rec.Body.String())
+	}
+	raw, err := os.ReadFile(filepath.Join(cfg.CredentialsDir(), "audit.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "audit_cleared") || !strings.Contains(string(raw), "partial") {
+		t.Fatalf("partial clear left no audit_cleared record: %s", raw)
+	}
+	if strings.Contains(string(raw), `"event":"login"`) {
+		t.Fatalf("main log was not cleared: %s", raw)
+	}
+}
+
 // Revoke-sessions requires both factors when TOTP is enabled.
 func TestRevokeSessionsRequiresBothFactors(t *testing.T) {
 	resetAuthLimitersForTest()

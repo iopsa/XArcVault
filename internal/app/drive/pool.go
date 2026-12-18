@@ -556,6 +556,12 @@ type Pool struct {
 	// quotaGen alone did). quotaGen remains the pool-wide epoch
 	// bumped by ClearCaches/InvalidateQuotaAll.
 	quotaAcctGen map[string]uint64
+	// quotaAcctGenCounter issues quotaAcctGen values from one
+	// monotonic counter (guarded by quotaMu): trimming or
+	// resetting the map can never make a later bump reissue a
+	// value an in-flight probe snapshotted before the trim
+	// (ABA resurrection of a stale store).
+	quotaAcctGenCounter uint64
 	// quotaCalls is the per-account quota-probe singleflight:
 	// concurrent quotaFor cache misses for one account share one
 	// Google probe instead of stampeding About.Get.

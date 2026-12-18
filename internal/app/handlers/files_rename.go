@@ -142,6 +142,13 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 
+		// Round 11 M1: an item inside a tree being permanently
+		// deleted, or a destination inside it, must not be
+		// renamed/moved mid-delete.
+		if folderDeleteInProgress(fileID) || folderDeleteInProgress(parentID) {
+			writeErr(w, http.StatusConflict, "That folder is being deleted. Try again shortly.")
+			return
+		}
 		// Owner lookup (+ reload fallback) BEFORE any lock
 		// (round 10): the pool-wide scan and a possible pool
 		// reload are the slowest phases and need no
@@ -285,6 +292,11 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		parentChange := parentID != "" &&
 			!(len(current.Parents) == 1 && current.Parents[0] == parentID)
 		if !nameChange && !parentChange {
+			// No-op still clears stale caches (round 11 low):
+			// the fresh snapshot just proved current state.
+			pool.AncestryDelete(fileID)
+			pool.MetaDelete(fileID)
+			drive.FindCacheDelete(fileID)
 			writeJSON(w, http.StatusOK, filePatchedResponse{
 				Status: "success",
 				File:   map[string]string{"id": fileID, "name": current.Name},

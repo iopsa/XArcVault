@@ -408,13 +408,17 @@ func (p *Pool) scanPool(ctx context.Context, snap poolSnapshot, fields googleapi
 	// whole scan behind a dead/slow account (a revoked primary
 	// burned the full lookupTimeout before the parallel scan
 	// even started, on every non-primary file). A reconnect-
-	// required primary is excluded entirely (its grant is dead;
-	// the miss is then not definitive, so nothing is negative-
-	// cached); a merely error-marked primary joins the parallel
-	// scan last, so its slowness cannot block winner
-	// determination for the healthy accounts.
+	// required primary is excluded entirely only while its
+	// revoked rescan backoff is active (its grant was just
+	// rejected; the miss is then not definitive, so nothing is
+	// negative-cached); once the backoff expires it joins the
+	// parallel scan last like a merely error-marked primary,
+	// so a grant fixed outside the reconnect flow is re-probed
+	// instead of excluded forever, and its slowness still
+	// cannot block winner determination for healthy accounts.
 	if snap.primary != "" && len(snap.emails) > 1 {
-		if status, _ := p.AccountHealth(snap.primary); status == HealthReconnectRequired {
+		if status, _ := p.AccountHealth(snap.primary); status == HealthReconnectRequired &&
+			p.revokedBackoffActive(snap.stamps[snap.primary]) {
 			primaryDefinitive = false
 			rest = snap.emails[1:]
 			snap.primary = ""
@@ -553,7 +557,13 @@ func (p *Pool) scanPool(ctx context.Context, snap poolSnapshot, fields googleapi
 			if o.idx < 0 {
 				primaryResolved = true
 				primaryFound = o.found
-				primaryDefinitive = o.definitive
+				// Monotonic: a skipped revoked-backoff rest
+				// account already cleared primaryDefinitive
+				// above; the primary's own definitive 404
+				// must not overwrite that back to true, or
+				// the miss would be negative-cached despite
+				// an account never being asked.
+				primaryDefinitive = primaryDefinitive && o.definitive
 				if primaryFound == nil && !restLaunched {
 					// Primary missed fast: fan out now, no
 					// need to wait for the hedge.

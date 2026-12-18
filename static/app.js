@@ -480,6 +480,11 @@ let previewSeq = 0;
 let settingsSeq = 0;
 let wizardSeq = 0;
 let auditSeq = 0;
+// In-flight guards (round 11): a permanent delete (folder trees can
+// take minutes) or audit-log clear must not be started twice, and
+// the row being deleted must not accept rename/move/open meanwhile.
+const deletingFileIds = new Set();
+let clearAuditInFlight = false;
 // Modal generation guards (round 21): the folder/rename/move
 // modals stay closable while their request runs and can be
 // reopened — for a different item, or a new folder name — before
@@ -540,18 +545,36 @@ function renderDirectoryTitle(pathHistory = folderHistory) {
     }
     nodes.push(button);
   });
+  // Keep keyboard focus in the breadcrumb across the re-render
+  // (round 11): replaceChildren would otherwise drop it to <body>
+  // after Enter on a crumb. Restore the same crumb, or the new
+  // current crumb when the path shrank past it.
+  const focusedCrumb = nav.contains(document.activeElement)
+    ? document.activeElement.closest?.("button[data-crumb-index]")
+    : null;
   nav.replaceChildren(...nodes);
   syncBreadcrumbBusy();
+  if (focusedCrumb) {
+    const wanted = Number(focusedCrumb.dataset.crumbIndex);
+    const target = nav.querySelector(
+      'button[data-crumb-index="' + wanted + '"]') ||
+      nav.querySelector('button[aria-current="page"]');
+    target?.focus({ preventScroll: true });
+  }
 }
 
 // While a directory load/render is pending, breadcrumb clicks are
 // guarded off in handleBreadcrumbClick; show that state instead of
 // a silent dead click (round 10).
+function breadcrumbBusy() {
+  return pendingFolderLoad ||
+    document.getElementById("directory-list")?.getAttribute("aria-busy") === "true";
+}
+
 function syncBreadcrumbBusy() {
   const nav = document.getElementById("archive-title");
   if (!nav) return;
-  const busy = pendingFolderLoad ||
-    document.getElementById("directory-list")?.getAttribute("aria-busy") === "true";
+  const busy = breadcrumbBusy();
   nav.classList.toggle("crumbs-busy", busy);
   nav.querySelectorAll("button").forEach((button) => {
     if (busy) button.setAttribute("aria-disabled", "true");
@@ -567,7 +590,7 @@ function syncBreadcrumbBusy() {
 function handleBreadcrumbClick(event) {
   const button = event.target.closest?.("button[data-crumb-index]");
   if (!button || !isAuthenticated || mustChangePassword) return;
-  if (pendingFolderLoad) return;
+  if (breadcrumbBusy()) return; // same definition as the busy visual
   const index = Number(button.dataset.crumbIndex);
   if (index >= archiveTitlePath.length) return;
   if (index === archiveTitlePath.length - 1) return; // current folder
@@ -2691,31 +2714,45 @@ function renderAuditEntries(list, entries, expanded) {
 }
 
 async function clearAuditLog() {
-  if (!isAuthenticated) return;
-  const epoch = authEpoch;
-  const ok = await showConfirmDialog({
-    title: "Clear audit log",
-    message: "Delete all audit log entries? This cannot be undone.",
-    okText: "Clear log",
-    danger: true
-  });
-  if (!ok || !authEpochCurrent(epoch)) return;
+  if (!isAuthenticated || clearAuditInFlight) return;
+  clearAuditInFlight = true;
+  const clearBtn = document.getElementById("audit-clear-btn");
+  if (clearBtn) {
+    clearBtn.disabled = true;
+    clearBtn.setAttribute("aria-disabled", "true");
+  }
   try {
-    // Confirm-only (user decision round 10): no step-up proof.
-    const res = await apiFetch(AUTH_URL + "/api/admin/audit", { method: "DELETE" });
-    if (!authEpochCurrent(epoch)) return;
-    if (res.status === 401) { clearExpiredSession(); return; }
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
+    const epoch = authEpoch;
+    const ok = await showConfirmDialog({
+      title: "Clear audit log",
+      message: "Delete all audit log entries? This cannot be undone.",
+      okText: "Clear log",
+      danger: true
+    });
+    if (!ok || !authEpochCurrent(epoch)) return;
+    try {
+      // Confirm-only (user decision round 10): no step-up proof.
+      const res = await apiFetch(AUTH_URL + "/api/admin/audit", { method: "DELETE" });
       if (!authEpochCurrent(epoch)) return;
-      throw new Error(data.detail || "Failed to clear the audit log.");
+      if (res.status === 401) { clearExpiredSession(); return; }
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        if (!authEpochCurrent(epoch)) return;
+        throw new Error(data.detail || "Failed to clear the audit log.");
+      }
+      toast("Audit log cleared.");
+      // The backend leaves an audit_cleared entry as the fresh
+      // log's first row; reload instead of showing an empty list.
+      loadAuditLog();
+    } catch (err) {
+      if (authEpochCurrent(epoch)) toast(err.message || "Failed to clear the audit log.", "error");
     }
-    toast("Audit log cleared.");
-    // The backend leaves an audit_cleared entry as the fresh
-    // log's first row; reload instead of showing an empty list.
-    loadAuditLog();
-  } catch (err) {
-    if (authEpochCurrent(epoch)) toast(err.message || "Failed to clear the audit log.", "error");
+  } finally {
+    clearAuditInFlight = false;
+    if (clearBtn) {
+      clearBtn.disabled = false;
+      clearBtn.removeAttribute("aria-disabled");
+    }
   }
 }
 
@@ -2905,7 +2942,43 @@ function createAdminDirectoryRow(file, index) {
     actionCell.appendChild(actionGroup);
     row.append(ownerCell, actionCell);
   }
+  if (deletingFileIds.has(String(file.id))) markRowDeleting(row);
   return row;
+}
+
+// markRowDeleting shows a row whose permanent delete is in flight
+// (round 11): dimmed, every button disabled. The delegated click
+// handler also refuses actions for deleting ids, covering rows
+// rendered before the delete started.
+function markRowDeleting(row) {
+  row.classList.add("row-deleting");
+  row.setAttribute("aria-busy", "true");
+  row.querySelectorAll("button").forEach((button) => {
+    button.disabled = true;
+    button.setAttribute("aria-disabled", "true");
+  });
+}
+
+function unmarkDeletingRows(fileId) {
+  document.querySelectorAll(
+    '#directory-list button[data-id="' + CSS.escape(String(fileId)) + '"]'
+  ).forEach((button) => {
+    const row = button.closest(".directory-row");
+    if (!row) return;
+    row.classList.remove("row-deleting");
+    row.removeAttribute("aria-busy");
+    button.disabled = false;
+    button.removeAttribute("aria-disabled");
+  });
+}
+
+function syncDeletingRows(fileId) {
+  document.querySelectorAll(
+    '#directory-list button[data-id="' + CSS.escape(String(fileId)) + '"]'
+  ).forEach((button) => {
+    const row = button.closest(".directory-row");
+    if (row) markRowDeleting(row);
+  });
 }
 
 function createAdminParentRow() {
@@ -3000,8 +3073,11 @@ function appendDirectoryChunk() {
     fragment.appendChild(row);
   } else if (currentListing.truncated) {
     const note = createArchiveState(
-      "Showing the first " + currentListing.files.length +
-      " items \u2014 this folder has more. Split it into subfolders to see the rest.");
+      currentListing.truncatedReason === "error" || currentListing.truncatedReason === "timeout"
+        ? "Showing " + currentListing.files.length +
+          " items \u2014 loading the rest failed. Reload to try again."
+        : "Showing the first " + currentListing.files.length +
+          " items \u2014 this folder has more. Split it into subfolders to see the rest.");
     note.classList.add("truncated-row");
     currentListing.truncatedRow = note;
     fragment.appendChild(note);
@@ -3051,6 +3127,9 @@ function handleDirectoryListClick(event) {
   }
   const file = currentListing?.files?.[Number(button.dataset.index)];
   if (!file || String(file.id) !== button.dataset.id) return;
+  // Row is being permanently deleted: no open/download/preview/
+  // rename/move/second delete until it settles (round 11).
+  if (deletingFileIds.has(String(file.id))) return;
   if (action === "open-folder") {
     folderHistory.push({ id: navigationFolderId(), name: file.name });
     history.pushState({ folderHistory: folderHistory.map((entry) => ({ ...entry })), currentFolderId: file.id }, "");
@@ -3342,7 +3421,7 @@ async function loadDirectory(folderId = null) {
     }
 
     const files = Array.isArray(data.files) ? data.files : [];
-    currentListing = { files, isRoot: !!data.is_root, truncated: !!data.truncated };
+    currentListing = { files, isRoot: !!data.is_root, truncated: !!data.truncated, truncatedReason: data.truncated_reason || "" };
     directoryList.inert = false;
     renderDirectory(preserve);
     itemCount.textContent = files.length + (files.length === 1 ? " Item" : " Items") + (data.truncated ? "+" : "");
@@ -4283,6 +4362,7 @@ function handleUpload(event) {
 }
 
 async function deleteItem(fileId, filename, isFolder = false) {
+  if (deletingFileIds.has(String(fileId))) return;
   // Epoch captured before the confirm (round 22): signing out
   // (or expiry/revocation) under the confirm or the delete must
   // not let the delete run under, toast
@@ -4298,7 +4378,15 @@ async function deleteItem(fileId, filename, isFolder = false) {
     danger: true
   });
   if (!ok || !authEpochCurrent(epoch)) return;
+  if (deletingFileIds.has(String(fileId))) return;
+  deletingFileIds.add(String(fileId));
+  syncDeletingRows(fileId);
+  if (isFolder) {
+    toast("Deleting folder '" + filename + "' and everything inside it\u2026",
+      "info", 8000);
+  }
   let sessionExpired = false;
+  let deleted = false;
   try {
     const res = await apiFetch(API_URL + "/api/files/" + fileId, {
       method: "DELETE",
@@ -4314,12 +4402,21 @@ async function deleteItem(fileId, filename, isFolder = false) {
       if (!authEpochCurrent(epoch)) return;
       throw new Error(errData.detail || "Failed to delete file.");
     }
+    deleted = true;
     invalidateFolderCacheForId(fileId);
     toast("Deleted permanently: " + filename);
-    loadDirectory(navigationFolderId());
   } catch (err) {
     if (authEpochCurrent(epoch) || sessionExpired) {
       showSuccessModal(err.message, true);
+    }
+  } finally {
+    deletingFileIds.delete(String(fileId));
+    if (deleted && authEpochCurrent(epoch)) {
+      loadDirectory(navigationFolderId());
+    } else {
+      // Failure (or dead session): make the row usable in place
+      // without a disruptive reload behind the error modal.
+      unmarkDeletingRows(fileId);
     }
   }
 }

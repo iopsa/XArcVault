@@ -61,6 +61,7 @@ type round10FakeDrive struct {
 	getCalls        atomic.Int32
 	uploadStatus    int
 	landed          bool
+	uploadAttempted atomic.Bool
 }
 
 func newRound10FakeDrive(t *testing.T, f *round10FakeDrive) *gdrive.Service {
@@ -83,7 +84,7 @@ func newRound10FakeDrive(t *testing.T, f *round10FakeDrive) *gdrive.Service {
 	mux.HandleFunc("/drive/v3/files", func(w http.ResponseWriter, r *http.Request) {
 		f.listCalls.Add(1)
 		files := []map[string]interface{}{}
-		if f.landed {
+		if f.landed && f.uploadAttempted.Load() {
 			files = append(files, map[string]interface{}{
 				"id": "landed1", "name": "hello.txt", "size": "5",
 				"parents": []string{"abc"}, "trashed": false,
@@ -138,6 +139,7 @@ func newRound10FakeDrive(t *testing.T, f *round10FakeDrive) *gdrive.Service {
 		_, _ = w.Write([]byte("{}"))
 	})
 	mux.HandleFunc("/upload/session1", func(w http.ResponseWriter, r *http.Request) {
+		f.uploadAttempted.Store(true)
 		body, _ := io.ReadAll(r.Body)
 		if f.uploadStatus != 0 {
 			w.WriteHeader(f.uploadStatus)
@@ -249,23 +251,23 @@ func TestPickLandedUpload(t *testing.T) {
 			Parents: []string{"abc"}, MimeType: "text/plain",
 			CreatedTime: created.UTC().Format(time.RFC3339Nano)}
 	}
-	if got := pickLandedUpload([]*gdrive.File{mk("a", now)}, "abc", "hello.txt", 5, now.Add(-time.Minute)); got == nil || got.Id != "a" {
+	if got := pickLandedUpload([]*gdrive.File{mk("a", now)}, "abc", "hello.txt", 5, now.Add(-time.Minute), nil); got == nil || got.Id != "a" {
 		t.Fatalf("single match: got %v", got)
 	}
-	if got := pickLandedUpload([]*gdrive.File{mk("old", now.Add(-time.Hour))}, "abc", "hello.txt", 5, now.Add(-time.Minute)); got != nil {
+	if got := pickLandedUpload([]*gdrive.File{mk("old", now.Add(-time.Hour))}, "abc", "hello.txt", 5, now.Add(-time.Minute), nil); got != nil {
 		t.Fatal("pre-existing twin claimed")
 	}
-	if got := pickLandedUpload([]*gdrive.File{mk("a", now), mk("b", now)}, "abc", "hello.txt", 5, now.Add(-time.Minute)); got != nil {
+	if got := pickLandedUpload([]*gdrive.File{mk("a", now), mk("b", now)}, "abc", "hello.txt", 5, now.Add(-time.Minute), nil); got != nil {
 		t.Fatal("two candidates claimed")
 	}
 	wrong := mk("a", now)
 	wrong.Size = 6
-	if got := pickLandedUpload([]*gdrive.File{wrong}, "abc", "hello.txt", 5, now.Add(-time.Minute)); got != nil {
+	if got := pickLandedUpload([]*gdrive.File{wrong}, "abc", "hello.txt", 5, now.Add(-time.Minute), nil); got != nil {
 		t.Fatal("wrong-size match claimed")
 	}
 	trashed := mk("a", now)
 	trashed.Trashed = true
-	if got := pickLandedUpload([]*gdrive.File{trashed}, "abc", "hello.txt", 5, now.Add(-time.Minute)); got != nil {
+	if got := pickLandedUpload([]*gdrive.File{trashed}, "abc", "hello.txt", 5, now.Add(-time.Minute), nil); got != nil {
 		t.Fatal("trashed match claimed")
 	}
 }
@@ -303,8 +305,11 @@ func TestUploadDefinitiveErrorNoLandedLookup(t *testing.T) {
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("quota rejection: got %d (%s), want 502", rec.Code, rec.Body.String())
 	}
-	if fake.listCalls.Load() != 0 {
-		t.Fatal("landed lookup ran for a definitive rejection")
+	// Round 11: exactly one list call — the pre-leg candidate
+	// snapshot. No post-error landed lookup for a definitive
+	// rejection.
+	if got := fake.listCalls.Load(); got != 1 {
+		t.Fatalf("list calls = %d, want 1 (pre-leg snapshot only)", got)
 	}
 }
 

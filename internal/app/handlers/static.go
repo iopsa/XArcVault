@@ -452,18 +452,23 @@ func assetCacheControl(r *http.Request) string {
 	return "public, max-age=3600, must-revalidate"
 }
 
-// ifNoneMatch reports whether If-None-Match matches etag (or
-// "*"), scanning a bounded prefix without splitting/allocating:
-// the static routes are unauthenticated and headers may be
-// 64KiB, so an unbounded Split per request was free churn. A
-// match hiding past the budget simply answers 200 — always
-// correct, just uncached.
-func ifNoneMatch(r *http.Request, etag string) bool {
+// etagListContains reports whether an ETag list header
+// (If-None-Match / If-Match) contains "*" or one of etags,
+// scanning a bounded prefix without splitting/allocating: the
+// static routes are unauthenticated and headers may be 64KiB,
+// so an unbounded Split per request was free churn. A match
+// hiding past the budget simply answers false — for
+// If-None-Match that is a 200 (always correct, just uncached);
+// for If-Match it is a 412, the safe direction for a
+// precondition the client explicitly demanded. weakOK applies
+// weak comparison (W/ prefix ignored, If-None-Match); strong
+// comparison (If-Match) never matches a weak candidate.
+func etagListContains(headers []string, weakOK bool, etags ...string) bool {
 	const scanBudget = 4096
 	const maxCandidates = 64
 	budget := scanBudget
 	candidates := 0
-	for _, header := range r.Header.Values("If-None-Match") {
+	for _, header := range headers {
 		for len(header) > 0 && budget > 0 && candidates < maxCandidates {
 			part := header
 			terminated := false
@@ -480,9 +485,23 @@ func ifNoneMatch(r *http.Request, etag string) bool {
 			}
 			budget -= len(part) + 1
 			candidates++
-			candidate := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(part), "W/"))
-			if candidate == etag || candidate == "*" {
+			candidate := strings.TrimSpace(part)
+			if strings.HasPrefix(candidate, "W/") {
+				if !weakOK {
+					if !terminated {
+						break
+					}
+					continue
+				}
+				candidate = strings.TrimSpace(candidate[len("W/"):])
+			}
+			if candidate == "*" {
 				return true
+			}
+			for _, etag := range etags {
+				if candidate == etag {
+					return true
+				}
 			}
 			if !terminated {
 				break
@@ -493,6 +512,53 @@ func ifNoneMatch(r *http.Request, etag string) bool {
 		}
 	}
 	return false
+}
+
+func ifNoneMatch(r *http.Request, etag string) bool {
+	return etagListContains(r.Header.Values("If-None-Match"), true, etag)
+}
+
+// staticPreconditionFailed evaluates the If-Match /
+// If-Unmodified-Since preconditions (RFC 9110 §13.2.2 order:
+// If-Match first; If-Unmodified-Since only when If-Match is
+// absent) that must gate EVERY response variant — including
+// the If-Modified-Since / If-None-Match 304 shortcuts, which
+// previously answered 304 to a client whose If-Match had
+// already failed (round 11; the plain ServeContent path
+// checked them, the gzip/304 shortcuts did not). If-Match is
+// strong comparison against either variant ETag: both name
+// the same file version, and which encoding this request
+// negotiates must not fail a version precondition the client
+// proved against the other variant.
+func staticPreconditionFailed(r *http.Request, plainETag, gzipETag string, modTime time.Time) bool {
+	if values := r.Header.Values("If-Match"); len(values) > 0 {
+		return !etagListContains(values, false, plainETag, gzipETag)
+	}
+	if ius := r.Header.Get("If-Unmodified-Since"); ius != "" {
+		if t, err := http.ParseTime(ius); err == nil &&
+			!modTime.Before(t.Add(time.Second)) {
+			return true
+		}
+	}
+	return false
+}
+
+// gzipVariantKnown peeks at the gzip cache without compressing:
+// known reports whether the variant this asset version will
+// serve is already decided (cached gzip bytes, or a live
+// negative entry), gzipped which one. Used to put a
+// variant-correct ETag on an If-Modified-Since 304 (round 11).
+func gzipVariantKnown(path string, info os.FileInfo) (known, gzipped bool) {
+	key := fmt.Sprintf("%s|%d|%d", path, info.Size(), info.ModTime().UnixNano())
+	gzipCache.mu.Lock()
+	defer gzipCache.mu.Unlock()
+	if _, ok := gzipCache.entries[key]; ok {
+		return true, true
+	}
+	if exp, ok := gzipCache.negative[key]; ok && time.Now().Before(exp) {
+		return true, false
+	}
+	return false, false
 }
 
 // serveStaticFile serves one file from the static directory with an ETag
@@ -525,16 +591,32 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 	// plain 200 below, which is correct, just uncached.
 	wantGzip := r.Header.Get("Range") == "" && acceptsGzip(r) &&
 		compressibleStaticExt(path)
-	etag := fmt.Sprintf("\"%x-%x\"", info.Size(), info.ModTime().UnixNano())
+	plainETag := fmt.Sprintf("\"%x-%x\"", info.Size(), info.ModTime().UnixNano())
+	gzipETag := fmt.Sprintf("\"%x-%x-gzip\"", info.Size(), info.ModTime().UnixNano())
+	etag := plainETag
 	if wantGzip {
-		etag = fmt.Sprintf("\"%x-%x-gzip\"", info.Size(), info.ModTime().UnixNano())
+		etag = gzipETag
 	}
 	h := w.Header()
 	h.Set("ETag", etag)
 	h.Set("Cache-Control", cacheControl)
 	h.Add("Vary", "Accept-Encoding")
 	h.Set("Last-Modified", info.ModTime().UTC().Format(http.TimeFormat))
+	// If-Match / If-Unmodified-Since gate every variant,
+	// 304 shortcuts included (round 11): a failed
+	// precondition is 412 even when If-Modified-Since or
+	// If-None-Match would otherwise answer 304.
+	if staticPreconditionFailed(r, plainETag, gzipETag, info.ModTime()) {
+		w.WriteHeader(http.StatusPreconditionFailed)
+		return
+	}
 	if ifNoneMatch(r, etag) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			// If-None-Match match on a state-changing
+			// method is 412, not 304 (RFC 9110 §13.1.2).
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
@@ -551,6 +633,29 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 		if ims := r.Header.Get("If-Modified-Since"); ims != "" {
 			if t, err := http.ParseTime(ims); err == nil &&
 				info.ModTime().Before(t.Add(time.Second)) {
+				// Variant-correct ETag (round 11): IMS is
+				// a date validator — it does not prove
+				// which encoding the client holds, and
+				// a gzip-accepting request for an asset
+				// that turns out incompressible would
+				// have served the PLAIN variant. Only
+				// claim the gzip ETag when the cache
+				// already knows gzip bytes exist for
+				// this version; claim plain when a live
+				// negative entry decides it; otherwise
+				// omit ETag rather than guess (the
+				// client keeps its cached variant and
+				// validator untouched) — and never pay
+				// a cold compression just to label a 304.
+				if wantGzip {
+					if known, gzipped := gzipVariantKnown(path, info); known {
+						if !gzipped {
+							h.Set("ETag", plainETag)
+						}
+					} else {
+						h.Del("ETag")
+					}
+				}
 				w.WriteHeader(http.StatusNotModified)
 				return
 			}
@@ -564,7 +669,7 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 			// Incompressible/unreadable: the plain variant
 			// is what ServeContent sends, so its ETag is
 			// the one the response must carry.
-			h.Set("ETag", fmt.Sprintf("\"%x-%x\"", info.Size(), info.ModTime().UnixNano()))
+			h.Set("ETag", plainETag)
 		}
 	}
 	// Static assets are small panel files, never long streams, so a

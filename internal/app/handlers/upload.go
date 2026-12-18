@@ -1007,6 +1007,50 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				// server close the connection.
 				return
 			}
+			// Round 11 M1: a destination folder whose tree
+			// is being permanently deleted must not accept
+			// an upload (it would land in a dying folder
+			// and be deleted with it, or resurrect part of
+			// the tree). Checked before any quota probe /
+			// invalidation, for declared and chunked
+			// uploads alike, and re-checked before the
+			// Drive leg in case the delete starts while
+			// staging.
+			if folderDeleteInProgress(uploadFolder) {
+				reject(http.StatusConflict, "Destination folder is being deleted. Try again shortly.")
+				return
+			}
+			// Destination validation BEFORE account
+			// selection (round 11): selection probes quota
+			// and, on the chunked fresh-quota retry,
+			// invalidates the pool's quota cache — churn a
+			// request headed for a trashed/outside/non-
+			// folder destination must not cause. Validated
+			// through the primary client when one exists;
+			// only definitive verdicts (410/403/400) reject
+			// here. An uncertain verdict (503/500: the
+			// primary may simply be unable to see the
+			// folder) falls through to the authoritative
+			// check through the selected upload account
+			// below, and an empty pool falls through to
+			// selection's reload/503 handling.
+			if primarySvc, primaryStamp, perr := pool.PrimaryClientStamped(); perr == nil {
+				var preStatus int
+				var preDetail string
+				var preOK bool
+				withUploadHeartbeat(func() {
+					preStatus, preDetail, preOK = checkDestFolder(ctx, cfg, pool, primarySvc, uploadFolder, primaryStamp)
+				})
+				if !preOK && (preStatus == http.StatusGone ||
+					preStatus == http.StatusForbidden ||
+					preStatus == http.StatusBadRequest) {
+					reject(preStatus, preDetail)
+					return
+				}
+				if respondedNow() {
+					return
+				}
+			}
 			// Account selection, deferred until the file part
 			// and folder are validated (round 10). The
 			// heartbeat keeps the read deadline fresh while
@@ -1171,6 +1215,13 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			fail(status, detail)
 			return
 		}
+		// Round 11 M1 re-check: the destination's delete may
+		// have started while the file was staging.
+		if folderDeleteInProgress(uploadFolder) {
+			removeTmp()
+			fail(http.StatusConflict, "Destination folder is being deleted. Try again shortly.")
+			return
+		}
 
 		// Re-validate/extend the reservation right before the Drive leg
 		// (it may have been idle-swept while staging finished), then pin
@@ -1220,6 +1271,17 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				}
 			}
 		}()
+		// Round 11 M4: snapshot the ids of pre-existing
+		// parent+name+size candidates BEFORE the Drive leg,
+		// so the ambiguous-error landed lookup below can
+		// only claim a NEW id. Without it, a same-name/
+		// same-size twin created inside the clock-skew
+		// window before the leg (e.g. a concurrent upload)
+		// could be falsely claimed as this upload's file.
+		// Bounded inside; a failed/incomplete snapshot
+		// never blocks the upload — it only means no
+		// landed claim can be proven afterwards.
+		landedSnap := snapshotLandedCandidates(ctx, svc, uploadFolder, filename, stagedSize)
 		driveLegStart := time.Now()
 		uploaded, uerr := resumeUpload(uploadCtx, svc, gdrive.File{
 			Name:    filename,
@@ -1249,7 +1311,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				// landed bytes matters. Bounded inside.
 				if landed := lookupLandedUpload(context.WithoutCancel(ctx), svc,
 					uploadFolder, filename, stagedSize,
-					driveLegStart.Add(-landedUploadClockSkew)); landed != nil {
+					driveLegStart.Add(-landedUploadClockSkew), landedSnap); landed != nil {
 					log.Printf("[Upload] Drive leg errored (%v) but '%s' landed as %s; treating as success",
 						uerr, filename, landed.Id)
 					uploaded = landed
@@ -1371,13 +1433,17 @@ func isAmbiguousDriveUploadError(err error) bool {
 
 // landedUploadClockSkew is how far before the Drive leg start a
 // createdTime may fall and still count as this upload's file
-// (server clock vs Google's). Pre-existing same-name files are
-// normally far older than the leg, so a small skew is safe.
-const landedUploadClockSkew = 2 * time.Minute
+// (server clock vs Google's). Round 11: the pre-leg id snapshot
+// is the primary guard against claiming a pre-existing twin,
+// so the skew only needs to cover clock disagreement — the old
+// 2-minute window is exactly what let a just-created twin be
+// claimed.
+const landedUploadClockSkew = 30 * time.Second
 
 // landedUploadLookupDelay separates the two landed-upload list
-// attempts (Drive list visibility can lag creation briefly). A
-// var so tests can shrink it.
+// attempts (Drive list visibility can lag creation briefly) and
+// the one transient-error retry of a single list call. A var so
+// tests can shrink it.
 var landedUploadLookupDelay = 750 * time.Millisecond
 
 // landedUploadLookupTimeout bounds the whole landed-upload
@@ -1385,29 +1451,125 @@ var landedUploadLookupDelay = 750 * time.Millisecond
 // second long hang on the error path.
 const landedUploadLookupTimeout = 15 * time.Second
 
-// pickLandedUpload returns the single file matching parent +
-// exact name + exact size created at/after notBefore, or nil
-// when there is no match or more than one (ambiguous: claiming
-// either could report the wrong file id). Trashed files and
-// folders never match; an unparseable/missing createdTime never
-// matches, so a pre-existing twin cannot be claimed.
-func pickLandedUpload(files []*gdrive.File, parent, name string, size int64, notBefore time.Time) *gdrive.File {
-	var match *gdrive.File
-	for _, f := range files {
-		if f == nil || f.Id == "" || f.Trashed ||
-			f.Name != name || f.Size != size ||
-			f.MimeType == drive.FolderMimeType {
-			continue
+// landedSnapshotTimeout bounds the pre-leg candidate snapshot.
+// A var so tests can shrink it.
+var landedSnapshotTimeout = 10 * time.Second
+
+// landedListMaxPages bounds pagination of the exact-name
+// candidate list (100/page): 2000 same-name files in one folder
+// is far past plausible, and hitting the cap with a
+// nextPageToken remaining means "incomplete" — never a proven
+// snapshot/lookup (round 11: previously PageSize(10) with no
+// pagination could miss the real file, or claim one while a
+// second candidate sat on the next page).
+const landedListMaxPages = 20
+
+// landedCandidateMatch reports whether f is a parent + exact
+// name + exact size candidate (trashed files and folders never
+// match). createdTime is judged separately by pickLandedUpload.
+func landedCandidateMatch(f *gdrive.File, parent, name string, size int64) bool {
+	if f == nil || f.Id == "" || f.Trashed ||
+		f.Name != name || f.Size != size ||
+		f.MimeType == drive.FolderMimeType {
+		return false
+	}
+	for _, p := range f.Parents {
+		if p == parent {
+			return true
 		}
-		inParent := false
-		for _, p := range f.Parents {
-			if p == parent {
-				inParent = true
+	}
+	return false
+}
+
+// listLandedCandidates paginates the exact-name candidate list
+// fully (bounded by landedListMaxPages). complete=false means
+// a nextPageToken remained past the cap, so the candidate set
+// is not fully known. Each page call is retried once on a
+// transient error (network / 408 / 429 / 5xx — the same
+// classification as an ambiguous upload error); a definitive
+// 4xx is returned immediately.
+func listLandedCandidates(ctx context.Context, svc *gdrive.Service, parent, name string, size int64) (candidates []*gdrive.File, complete bool, err error) {
+	query := "'" + escapeDriveQueryValue(parent) + "' in parents" +
+		" and name = '" + escapeDriveQueryValue(name) + "'" +
+		" and trashed = false"
+	pageToken := ""
+	for page := 0; page < landedListMaxPages; page++ {
+		var list *gdrive.FileList
+		for attempt := 0; ; attempt++ {
+			call := svc.Files.List().Q(query).PageSize(100).
+				Fields("nextPageToken, files(id, name, size, webContentLink, parents, trashed, mimeType, createdTime)").
+				Context(ctx)
+			if pageToken != "" {
+				call = call.PageToken(pageToken)
+			}
+			list, err = call.Do()
+			if err == nil {
 				break
 			}
+			if attempt > 0 || !isAmbiguousDriveUploadError(err) || ctx.Err() != nil {
+				return nil, false, err
+			}
+			select {
+			case <-time.After(landedUploadLookupDelay):
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			}
 		}
-		if !inParent {
+		for _, f := range list.Files {
+			if landedCandidateMatch(f, parent, name, size) {
+				candidates = append(candidates, f)
+			}
+		}
+		if list.NextPageToken == "" {
+			return candidates, true, nil
+		}
+		pageToken = list.NextPageToken
+	}
+	return candidates, false, nil
+}
+
+// landedSnapshot is the set of candidate ids that already
+// existed before the Drive leg. complete=false (list error or
+// pagination cap) means newness cannot be proven, so no landed
+// claim may be made from it.
+type landedSnapshot struct {
+	ids      map[string]struct{}
+	complete bool
+}
+
+// snapshotLandedCandidates records the pre-existing candidate
+// ids before the Drive leg (round 11 M4). Bounded by
+// landedSnapshotTimeout; failure is logged and reported as an
+// incomplete snapshot, never as an upload failure.
+func snapshotLandedCandidates(ctx context.Context, svc *gdrive.Service, parent, name string, size int64) landedSnapshot {
+	ctx, cancel := context.WithTimeout(ctx, landedSnapshotTimeout)
+	defer cancel()
+	candidates, complete, err := listLandedCandidates(ctx, svc, parent, name, size)
+	if err != nil {
+		log.Printf("[Upload] landed-upload snapshot failed (no landed claim possible): %v", err)
+		return landedSnapshot{}
+	}
+	snap := landedSnapshot{ids: make(map[string]struct{}, len(candidates)), complete: complete}
+	for _, f := range candidates {
+		snap.ids[f.Id] = struct{}{}
+	}
+	return snap
+}
+
+// pickLandedUpload returns the single NEW file (id not in
+// exclude, the pre-leg snapshot) matching parent + exact name
+// + exact size created at/after notBefore, or nil when there
+// is no match or more than one (ambiguous: claiming either
+// could report the wrong file id). An unparseable/missing
+// createdTime never matches.
+func pickLandedUpload(files []*gdrive.File, parent, name string, size int64, notBefore time.Time, exclude map[string]struct{}) *gdrive.File {
+	var match *gdrive.File
+	for _, f := range files {
+		if !landedCandidateMatch(f, parent, name, size) {
 			continue
+		}
+		if _, existed := exclude[f.Id]; existed {
+			continue // pre-existing twin: never this upload's file
 		}
 		created, err := time.Parse(time.RFC3339Nano, f.CreatedTime)
 		if err != nil || created.Before(notBefore) {
@@ -1423,16 +1585,21 @@ func pickLandedUpload(files []*gdrive.File, parent, name string, size int64, not
 
 // lookupLandedUpload searches the destination folder for the
 // file this upload may have landed despite the Drive-leg error.
-// Two attempts separated by landedUploadLookupDelay cover
-// list-visibility lag; the whole lookup is bounded by
+// Only ids absent from the pre-leg snapshot can match, and an
+// incomplete snapshot proves nothing (nil). Two attempts
+// separated by landedUploadLookupDelay cover list-visibility
+// lag; each list paginates fully and retries once on a
+// transient error; a match found while pagination is
+// incomplete (nextPageToken past the cap) is ambiguous, never
+// a false success. The whole lookup is bounded by
 // landedUploadLookupTimeout. Nil means "not proven landed" —
 // the caller keeps the original error.
-func lookupLandedUpload(ctx context.Context, svc *gdrive.Service, parent, name string, size int64, notBefore time.Time) *gdrive.File {
+func lookupLandedUpload(ctx context.Context, svc *gdrive.Service, parent, name string, size int64, notBefore time.Time, snap landedSnapshot) *gdrive.File {
+	if !snap.complete {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, landedUploadLookupTimeout)
 	defer cancel()
-	query := "'" + escapeDriveQueryValue(parent) + "' in parents" +
-		" and name = '" + escapeDriveQueryValue(name) + "'" +
-		" and trashed = false"
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt > 0 {
 			select {
@@ -1441,15 +1608,26 @@ func lookupLandedUpload(ctx context.Context, svc *gdrive.Service, parent, name s
 				return nil
 			}
 		}
-		list, err := svc.Files.List().Q(query).PageSize(10).
-			Fields("files(id, name, size, webContentLink, parents, trashed, mimeType, createdTime)").
-			Context(ctx).Do()
+		candidates, complete, err := listLandedCandidates(ctx, svc, parent, name, size)
 		if err != nil {
 			log.Printf("[Upload] landed-upload lookup failed: %v", err)
+			if !isAmbiguousDriveUploadError(err) {
+				return nil // definitive: a second attempt cannot help
+			}
+			continue
+		}
+		landed := pickLandedUpload(candidates, parent, name, size, notBefore, snap.ids)
+		if landed != nil && complete {
+			return landed
+		}
+		if landed != nil && !complete {
+			// A second candidate may sit past the page
+			// cap: ambiguous, claim neither.
+			log.Printf("[Upload] landed-upload lookup incomplete (page cap) with a candidate; not claiming")
 			return nil
 		}
-		if landed := pickLandedUpload(list.Files, parent, name, size, notBefore); landed != nil {
-			return landed
+		if !complete {
+			return nil
 		}
 	}
 	return nil

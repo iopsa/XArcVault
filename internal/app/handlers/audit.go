@@ -299,7 +299,9 @@ func ClearAuditTrail(cfg *config.Config) http.Handler {
 		}
 		auditMu.Lock()
 		var clearErr error
-		for _, path := range []string{auditPath(cfg), auditPath(cfg) + ".1"} {
+		// Rotated generation first: if it cannot be removed the
+		// main log is still there to record the partial clear in.
+		for _, path := range []string{auditPath(cfg) + ".1", auditPath(cfg)} {
 			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) && clearErr == nil {
 				clearErr = err
 			}
@@ -307,14 +309,23 @@ func ClearAuditTrail(cfg *config.Config) http.Handler {
 		// The cached size/mode describe the removed files.
 		resetAuditCacheLocked()
 		auditMu.Unlock()
+		// Record the clear (full or partial) BEFORE releasing the
+		// write lock: a backup import queuing behind us must not
+		// mark journal-pending ahead of this entry, and a partial
+		// clear must never erase the trail without a record of
+		// who did it (round 11 L1/L2). auditMu is separate from
+		// LockWrites, so this cannot deadlock.
+		detail := cfg.AdminUsername()
+		if clearErr != nil {
+			detail += " (partial: " + clearErr.Error() + ")"
+		}
+		auditLogReq(cfg, r, "audit_cleared", detail)
+		releaseWrites()
 		if clearErr != nil {
 			log.Printf("clearing audit log: %v", clearErr)
 			writeErr(w, http.StatusInternalServerError, "Failed to clear the audit log.")
 			return
 		}
-		username := cfg.AdminUsername()
-		releaseWrites()
-		auditLogReq(cfg, r, "audit_cleared", username)
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 }

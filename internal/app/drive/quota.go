@@ -330,12 +330,13 @@ func (p *Pool) bumpQuotaAcctGenLocked(email string) {
 	// Bound growth from removed/renamed accounts (the map was
 	// only reset by pool-wide clears): evicting an entry drops
 	// that account's in-flight probe store (generation
-	// mismatch), never resurrects a stale one in practice —
-	// the detached probe is also superseded/cancelled below,
-	// and its sequence check still gates the store. Same
-	// tradeoff as quotaBackoffClearGen's trim.
+	// mismatch). Values come from the monotonic
+	// quotaAcctGenCounter, never a per-account increment, so
+	// an evicted-then-rebumped account cannot reissue the
+	// exact value a pre-trim probe snapshotted (ABA).
 	trimMapSample(p.quotaAcctGen, quotaProbeSeqMax)
-	p.quotaAcctGen[email]++
+	p.quotaAcctGenCounter++
+	p.quotaAcctGen[email] = p.quotaAcctGenCounter
 	for key, call := range p.quotaCalls {
 		if key.email == email {
 			delete(p.quotaCalls, key)

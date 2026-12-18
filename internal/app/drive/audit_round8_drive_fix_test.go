@@ -232,8 +232,11 @@ func TestRound8InvalidateCancelsProbe(t *testing.T) {
 	}
 }
 
-// ML5: a reconnect-required primary is excluded from FindFile
-// instead of serializing the scan behind its timeout.
+// ML5: a reconnect-required primary inside its revoked
+// rescan backoff is excluded from FindFile instead of
+// serializing the scan behind its timeout. (Round11: after
+// the backoff expires it re-enters the parallel scan last —
+// see TestRound11FindFilePrimaryBackoffExpiry.)
 func TestRound8FindFileUnhealthyPrimary(t *testing.T) {
 	ClearFindCache()
 	t.Cleanup(ClearFindCache)
@@ -255,7 +258,11 @@ func TestRound8FindFileUnhealthyPrimary(t *testing.T) {
 	bSvc := fakeDriveSvc(t)
 	p.SetClient("a@example.com", aSvc)
 	p.SetClient("b@example.com", bSvc)
-	p.markHealth("a@example.com", HealthReconnectRequired, "dead")
+	// Arm the revoked backoff the way production does:
+	// HandleAuthError marks reconnect_required AND the
+	// backoff window during which scans skip the account.
+	p.HandleAuthError(p.CaptureHealthStamp("a@example.com"),
+		errors.New("oauth2: cannot fetch token: invalid_grant"))
 	start := time.Now()
 	found := p.FindFile(context.Background(), "file1")
 	if found == nil || found.Email != "b@example.com" {
