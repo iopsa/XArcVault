@@ -1846,7 +1846,7 @@ function renderAuditEntries(list, entries, expanded) {
     event.textContent = entry.event || "";
     const detail = document.createElement("span");
     detail.className = "audit-detail";
-    detail.textContent = entry.detail || "";
+    detail.textContent = (entry.detail || "") + (entry.ip ? " \u00b7 " + entry.ip : "");
     row.append(time, event, detail);
     list.appendChild(row);
   });

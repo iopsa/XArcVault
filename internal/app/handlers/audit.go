@@ -3,6 +3,7 @@ package handlers
 import (
 	"bufio"
 	"encoding/json"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/middleware"
 )
 
 // Audit log: append-only JSON lines next to the credentials, recording who
@@ -25,6 +27,7 @@ type auditEntry struct {
 	Time   string `json:"time"`
 	Event  string `json:"event"`
 	Detail string `json:"detail,omitempty"`
+	IP     string `json:"ip,omitempty"`
 }
 
 func auditPath(cfg *config.Config) string {
@@ -38,7 +41,36 @@ const (
 	auditMaxDetailRunes = 512
 )
 
+// clientIPForAudit resolves the public client IP for auth audit
+// entries. Behind Cloudflare Tunnel the direct peer is loopback
+// (cloudflared) and the real visitor IP arrives in
+// CF-Connecting-IP; that header is trusted only from a loopback
+// peer, mirroring the X-Forwarded-For rule in middleware.ClientIP,
+// which handles the generic reverse-proxy case.
+func clientIPForAudit(r *http.Request) string {
+	remote := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(remote); err == nil {
+		remote = h
+	}
+	if ip := net.ParseIP(remote); ip != nil && ip.IsLoopback() {
+		if cf := net.ParseIP(r.Header.Get("CF-Connecting-IP")); cf != nil && !cf.IsLoopback() {
+			return cf.String()
+		}
+	}
+	return middleware.ClientIP(r)
+}
+
+// auditLogReq is auditLog plus the client IP, for auth events
+// (login, logout, step-up) where "from where" matters.
+func auditLogReq(cfg *config.Config, r *http.Request, event, detail string) {
+	auditLogEntry(cfg, event, detail, clientIPForAudit(r))
+}
+
 func auditLog(cfg *config.Config, event, detail string) {
+	auditLogEntry(cfg, event, detail, "")
+}
+
+func auditLogEntry(cfg *config.Config, event, detail, ip string) {
 	auditMu.Lock()
 	defer auditMu.Unlock()
 	if err := os.MkdirAll(cfg.CredentialsDir(), 0o700); err != nil {
@@ -48,6 +80,7 @@ func auditLog(cfg *config.Config, event, detail string) {
 		Time:   time.Now().UTC().Format(time.RFC3339),
 		Event:  truncateRunes(stripControl(event), auditMaxEventRunes),
 		Detail: truncateRunes(stripControl(detail), auditMaxDetailRunes),
+		IP:     ip,
 	})
 	if err != nil {
 		return

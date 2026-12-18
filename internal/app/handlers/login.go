@@ -59,7 +59,7 @@ func Login(cfg *config.Config) http.Handler {
 		// prompt; kept as a recorded failure otherwise.
 		slot, budgetOK := globalAuthBudget.reserve()
 		if !budgetOK {
-			auditLog(cfg, "login_rate_limited", "global failure budget exhausted")
+			auditLogReq(cfg, r, "login_rate_limited", "global failure budget exhausted")
 			w.Header().Set("Retry-After", "900")
 			writeErr(w, http.StatusTooManyRequests, "Too many failed sign-in attempts. Try again in 15 minutes.")
 			return
@@ -95,7 +95,7 @@ func Login(cfg *config.Config) http.Handler {
 			}
 			counter, valid := crypto.VerifyTOTPCounter(snap.TOTPSecret, code, time.Now())
 			if !valid || !cfg.ConsumeTOTPCounter(counter, snap.TOTPSecretHash) {
-				auditLog(cfg, "login_failed", auditUser+" (bad TOTP code)")
+				auditLogReq(cfg, r, "login_failed", auditUser+" (bad TOTP code)")
 				time.Sleep(1500 * time.Millisecond)
 				writeErr(w, http.StatusBadRequest, "The two-factor code is incorrect.")
 				return
@@ -117,13 +117,13 @@ func Login(cfg *config.Config) http.Handler {
 				writeErr(w, http.StatusInternalServerError, err.Error())
 				return
 			}
-			auditLog(cfg, "login", auditUser)
+			auditLogReq(cfg, r, "login", auditUser)
 			setSessionCookie(cfg, w, r, token, 120*60)
 			writeJSON(w, http.StatusOK, loginResponse{AccessToken: token, TokenType: "bearer"})
 			return
 		}
 
-		auditLog(cfg, "login_failed", auditUser)
+		auditLogReq(cfg, r, "login_failed", auditUser)
 		time.Sleep(1500 * time.Millisecond)
 		writeErr(w, http.StatusBadRequest, "The password is incorrect.")
 	})
@@ -288,7 +288,7 @@ func Logout(cfg *config.Config) http.Handler {
 					writeErr(w, http.StatusInternalServerError, "Failed to revoke the session: "+err.Error())
 					return
 				}
-				auditLog(cfg, "logout", cfg.AdminUsername())
+				auditLogReq(cfg, r, "logout", cfg.AdminUsername())
 			}
 		}
 		setSessionCookie(cfg, w, r, "", -1)
@@ -691,14 +691,14 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 	globalSlot, globalOK := globalAuthBudget.reserve()
 	if !globalOK {
 		globalStepUpLimiter.release(ip, ipSlot)
-		auditLog(cfg, "step_up_rate_limited", "global failure budget exhausted")
+		auditLogReq(cfg, r, "step_up_rate_limited", "global failure budget exhausted")
 		writeStepUpErr(w, r, http.StatusTooManyRequests, "step_up_rate_limited",
 			"Too many failed authentication attempts. Try again in 15 minutes.")
 		return 0, false, "", false
 	}
 	fail := func() (int64, bool, string, bool) {
 		// Reserved slots stay as recorded failures.
-		auditLog(cfg, "step_up_failed", cfg.AdminUsername())
+		auditLogReq(cfg, r, "step_up_failed", cfg.AdminUsername())
 		writeStepUpErr(w, r, http.StatusForbidden, "step_up_failed",
 			"Step-up authentication failed: the password or two-factor code is incorrect.")
 		return 0, false, "", false
