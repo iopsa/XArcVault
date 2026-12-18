@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.5.1 — 2026-12-18
+
 ### Fixed
 - Audit round 3: `CF-Connecting-IP` trusted only with
   `TRUST_CF_CONNECTING_IP=1` (enable only behind Cloudflare
@@ -24,7 +26,6 @@
   backup passphrase entry is a masked modal with confirmation;
   Cancel all uploads; split-origin CORS/CORP preview fixes.
 
-### Fixed
 - Total audit fix round: file manager visible after refresh with a
   valid session; graceful shutdown drains in-flight requests;
   OAuth secret rotation reaches existing accounts; pool reload no
