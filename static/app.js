@@ -1326,6 +1326,27 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (isAuthenticated) loadStoragePoolQuota();
 });
 
+// RAM pill (bottom-left, mirroring the XArcVault label bottom-right):
+// the server process RSS from the authenticated health endpoint,
+// refreshed every 10s while signed in and the tab is visible.
+async function updateRamPill() {
+  const pill = document.getElementById("ram-pill");
+  if (!pill || !isAuthenticated) return;
+  try {
+    const res = await apiFetch(API_URL + "/api/health");
+    if (!res.ok || !isAuthenticated) return;
+    const data = await res.json().catch(() => ({}));
+    const bytes = Number(data.memory_bytes);
+    if (!Number.isFinite(bytes) || bytes <= 0) return;
+    const mb = bytes / (1024 * 1024);
+    pill.textContent = "RAM " + (mb >= 1 ? mb.toFixed(1) + " MB" : Math.round(bytes / 1024) + " KB");
+    pill.classList.remove("hidden");
+  } catch (_) { /* pill just keeps its last value */ }
+}
+setInterval(() => {
+  if (isAuthenticated && !document.hidden) updateRamPill();
+}, 10000);
+
 function checkAuthStatus() {
   const settingsBtn = document.getElementById("settings-btn");
   const authBtn = document.getElementById("auth-btn");
@@ -1340,6 +1361,7 @@ function checkAuthStatus() {
     adminTabs?.classList.remove("hidden");
     document.getElementById("login-page")?.classList.add("hidden");
     document.getElementById("dashboard")?.classList.remove("hidden");
+    updateRamPill();
   } else {
     settingsBtn?.classList.add("hidden");
     authBtn?.classList.add("hidden");
@@ -1347,6 +1369,7 @@ function checkAuthStatus() {
     adminTabs?.classList.add("hidden");
     document.getElementById("dashboard")?.classList.add("hidden");
     document.getElementById("login-page")?.classList.remove("hidden");
+    document.getElementById("ram-pill")?.classList.add("hidden");
     const banner = document.getElementById("account-health-banner");
     if (banner) { banner.replaceChildren(); banner.classList.add("hidden"); }
     const summary = document.getElementById("pool-summary");

@@ -9,7 +9,7 @@
     <link rel="alternate icon" href="/favicon.svg">
     <meta name="description" content="Administrative control surface for XArcVault.">
     <title>XArcVault</title>
-    <link rel="stylesheet" href="/style.css?v=19">
+    <link rel="stylesheet" href="/style.css?v=20">
     <script src="/theme-init.js?v=16"></script>
 </head>
 <body class="admin-page">
@@ -53,7 +53,7 @@
             <div id="dashboard" class="hidden">
             <section class="console-hero" aria-labelledby="console-title">
                 <h1 id="console-title">A quiet vault<br>for <em>every drive.</em></h1>
-                <p class="lede">Move files through the storage pool, shape the directory tree, and inspect account capacity from one controlled interface.</p>
+                <p class="lede">Upload, organize, and check your pooled drives.</p>
             </section>
 
             <nav id="admin-tabs" class="hidden admin-tabs" role="tablist" aria-label="Admin workspace">
@@ -78,7 +78,7 @@
                     <article class="admin-card upload-card">
                         <div class="card-copy">
                             <h3>Upload files</h3>
-                            <p>Files are queued in order, staged on the server, then routed to the drive with the most free space.</p>
+                            <p>Files go to the drive with the most free space.</p>
                         </div>
                         <form id="upload-form">
                             <label class="upload-dropzone" id="upload-dropzone" for="file-input">
@@ -107,7 +107,7 @@
                     <article class="admin-card action-card">
                         <div class="card-copy">
                             <h3>Manage archive</h3>
-                            <p>Create a directory at the current path or authorize another Google Drive account for the pool.</p>
+                            <p>Create folders or connect another Drive account.</p>
                         </div>
                         <div class="actions-grid">
                             <button id="create-folder-btn" class="btn btn-action" type="button">
@@ -174,7 +174,7 @@
                     <div>
                         <h2 id="storage-pool-title">Google Drive pool.</h2>
                     </div>
-                    <p class="heading-description">Inspect available capacity or detach OAuth accounts. Removing an account never deletes its Drive files.</p>
+                    <p class="heading-description">Check capacity or remove accounts. Drive files are never deleted.</p>
                 </div>
                 <div id="pool-summary" class="pool-summary hidden" aria-live="polite"></div>
                 <div id="app-quota-container" class="quota-grid" aria-live="polite"></div>
@@ -183,6 +183,7 @@
         </main>
 
         <div class="foot">XArcVault</div>
+        <div class="ram-pill hidden" id="ram-pill" title="Server RAM used by XArcVault">RAM —</div>
     </div>
 
     <div id="preview-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="preview-title">
@@ -264,7 +265,7 @@
     <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
         <div class="modal-content modal-content-wide" tabindex="-1">
             <h3 id="settings-modal-title">Settings.</h3>
-            <p class="modal-sub">Adjust the archive backend. Saved values apply immediately without a restart and persist to the server config file.</p>
+            <p class="modal-sub">Changes apply immediately and are saved on the server.</p>
             <form id="settings-form">
                 <p class="settings-group">Storage</p>
                 <div class="form-group">
@@ -275,13 +276,13 @@
                 <div class="form-group">
                     <label for="setting-primary-account">Primary download account</label>
                     <input type="email" id="setting-primary-account" maxlength="320" autocomplete="off" spellcheck="false" placeholder="Optional account email">
-                    <small class="field-hint">Preferred account for serving downloads. Leave empty for automatic selection.</small>
+                    <small class="field-hint">Preferred for downloads. Empty = automatic.</small>
                 </div>
                 <div class="form-group">
                     <label for="setting-cap-gib">Account storage cap (GiB)</label>
                     <input type="number" id="setting-cap-gib" required min="0" max="1048576" step="any" placeholder="13">
-                    <small class="field-hint">Each pooled account stops receiving new uploads above this. Use 0 for no cap.</small>
-                    <small class="field-hint env-locked-note hidden" id="env-locked-account-storage-cap">Set by the ACCOUNT_STORAGE_CAP_BYTES environment variable &mdash; edits here are discarded. Unset it and restart to change this in the panel.</small>
+                    <small class="field-hint">Accounts stop receiving uploads above this. 0 = no cap.</small>
+                    <small class="field-hint env-locked-note hidden" id="env-locked-account-storage-cap">Locked by the ACCOUNT_STORAGE_CAP_BYTES environment variable. Unset it and restart to edit here.</small>
                 </div>
 
                 <p class="settings-group">Admin access</p>
@@ -295,8 +296,8 @@
                         <input type="checkbox" id="setting-admin-domain-only">
                         <span>Restrict admin panel to domain</span>
                     </label>
-                    <small class="field-hint">Block localhost/IP access. Applies immediately &mdash; open the panel from a domain host afterwards.</small>
-                    <small class="field-hint env-locked-note hidden" id="env-locked-admin-domain-only">Set by the ADMIN_DOMAIN_ONLY environment variable &mdash; edits here are discarded. Unset it and restart to change this in the panel.</small>
+                    <small class="field-hint">Blocks localhost access. Use your domain afterwards.</small>
+                    <small class="field-hint env-locked-note hidden" id="env-locked-admin-domain-only">Locked by the ADMIN_DOMAIN_ONLY environment variable. Unset it and restart to edit here.</small>
                 </div>
 
                 <p class="settings-group">Google OAuth</p>
@@ -318,32 +319,32 @@
                         <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3l7 4v5c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V7z"/></svg>
                         <span>Launch setup wizard</span>
                     </button>
-                    <small class="field-hint">Step-by-step guide to create your own Google Cloud OAuth client with automatic validation.</small>
+                    <small class="field-hint">Guided Google OAuth setup with automatic checks.</small>
                 </div>
 
                 <p class="settings-group">Endpoints</p>
                 <div class="form-group">
                     <label for="setting-backend-url">Backend URL</label>
                     <input type="url" id="setting-backend-url" maxlength="1024" autocomplete="off" spellcheck="false" placeholder="https://api.example.com:8065">
-                    <small class="field-hint">Optional nginx proxy for uploads/downloads. Leave empty to use this page's origin.</small>
-                    <small class="field-hint env-locked-note hidden" id="env-locked-backend-url">Set by the BACKEND_URL environment variable &mdash; edits here are discarded. Unset it and restart to change this in the panel.</small>
+                    <small class="field-hint">Optional proxy for uploads/downloads. Empty = this page.</small>
+                    <small class="field-hint env-locked-note hidden" id="env-locked-backend-url">Locked by the BACKEND_URL environment variable. Unset it and restart to edit here.</small>
                 </div>
                 <div class="form-group">
                     <label for="setting-auth-url">Auth URL</label>
                     <input type="url" id="setting-auth-url" maxlength="1024" autocomplete="off" spellcheck="false" placeholder="https://upload.example.com">
-                    <small class="field-hint">Receives login and API requests. Leave empty to use this page's origin.</small>
-                    <small class="field-hint env-locked-note hidden" id="env-locked-auth-url">Set by the AUTH_URL environment variable &mdash; edits here are discarded. Unset it and restart to change this in the panel.</small>
+                    <small class="field-hint">For login and API requests. Empty = this page.</small>
+                    <small class="field-hint env-locked-note hidden" id="env-locked-auth-url">Locked by the AUTH_URL environment variable. Unset it and restart to edit here.</small>
                 </div>
 
                 <p class="settings-group">Security</p>
                 <div class="form-group">
                     <button type="button" class="btn" id="revoke-sessions-btn">Sign out everywhere</button>
-                    <small class="field-hint">Revokes every admin session (including this one). You will need to sign in again.</small>
+                    <small class="field-hint">Revokes all sessions. You will sign in again.</small>
                 </div>
                 <div class="form-group" id="totp-settings-group">
                     <p class="field-hint" id="totp-status">Two-factor authentication is off.</p>
                     <div id="totp-setup-area" class="hidden">
-                        <p class="field-hint">Add this secret to your authenticator app (manual entry), then enter a code to enable:</p>
+                        <p class="field-hint">Add this secret to your authenticator app, then enter a code:</p>
                         <p><code id="totp-secret-value"></code></p>
                         <p class="field-hint"><code id="totp-uri-value"></code></p>
                         <label for="totp-enable-code">Authenticator code</label>
@@ -356,7 +357,7 @@
                         <input type="password" id="totp-disable-password" autocomplete="current-password" placeholder="Enter password">
                         <label for="totp-disable-code">Authenticator code</label>
                         <input type="text" id="totp-disable-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit code">
-                        <small class="field-hint">Fill in whichever proof is asked for &mdash; both fields when both are required.</small>
+                        <small class="field-hint">Fill in the proof asked for.</small>
                         <button type="button" class="btn" id="totp-disable-btn">Disable two-factor authentication</button>
                     </div>
                 </div>
@@ -364,19 +365,19 @@
                 <p class="settings-group">Backup</p>
                 <div class="form-group">
                     <button type="button" class="btn" id="backup-export-btn">Export backup</button>
-                    <small class="field-hint">Downloads config + connected accounts. <strong>Sensitive:</strong> the file contains the keys that decrypt every stored secret — store it like a password.</small>
+                    <small class="field-hint">Config + accounts. <strong>Sensitive</strong> — store like a password.</small>
                 </div>
                 <div class="form-group">
                     <label for="backup-import-file">Import backup</label>
                     <input type="file" id="backup-import-file" accept="application/json,.json">
-                    <small class="field-hint">Replaces the current config and connected accounts, then signs you out. You will confirm by typing RESTORE.</small>
+                    <small class="field-hint">Replaces config and accounts, then signs you out. Confirm by typing RESTORE.</small>
                     <button type="button" class="btn" id="backup-import-btn">Import backup</button>
                 </div>
 
                 <p class="settings-group">Audit log</p>
                 <div class="form-group">
                     <button type="button" class="btn" id="audit-load-btn">Refresh audit log</button>
-                    <small class="field-hint">Most recent admin actions (logins, uploads, deletes, settings changes), newest first.</small>
+                    <small class="field-hint">Recent admin actions, newest first.</small>
                     <div id="audit-list" class="audit-list" aria-live="polite"></div>
                 </div>
 
@@ -391,7 +392,7 @@
     <div id="oauth-wizard-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="oauth-wizard-title">
         <div class="modal-content modal-content-wide" tabindex="-1">
             <h3 id="oauth-wizard-title">Google Drive setup.</h3>
-            <p class="modal-sub">Create your own Google Cloud OAuth client and connect it to this archive. Each step is checked automatically.</p>
+            <p class="modal-sub">Connect your Google Cloud OAuth client. Each step is checked.</p>
 
             <div id="wizard-steps" class="wizard-steps" aria-label="Setup progress">
                 <div class="wizard-step is-active" data-step="1"><span>1</span>Prepare</div>
@@ -401,7 +402,7 @@
             </div>
 
             <div class="wizard-pane is-active" id="wizard-pane-1">
-                <p class="wizard-lead">You need a Google Cloud project with the Drive API enabled and an OAuth consent screen. Complete the steps below, then confirm.</p>
+                <p class="wizard-lead">You need a Google Cloud project with the Drive API and consent screen.</p>
                 <ol class="wizard-list">
                     <li>Open the <a href="https://console.cloud.google.com/projectcreate" target="_blank" rel="noopener">Google Cloud Console</a> and create a project (or select an existing one).</li>
                     <li>Go to <strong>APIs &amp; Services &rarr; Library</strong>, search for <strong>Google Drive API</strong>, and click <strong>Enable</strong>.</li>
@@ -454,7 +455,7 @@
             </div>
 
             <div class="wizard-pane hidden" id="wizard-pane-3">
-                <p class="wizard-lead">The panel checks the format and asks Google whether the credentials work.</p>
+                <p class="wizard-lead">Checking the credentials with Google.</p>
                 <div id="wizard-validation-results" class="wizard-results" aria-live="polite"></div>
                 <div class="modal-actions">
                     <button type="button" class="btn" id="wizard-back-3">Back</button>
@@ -463,7 +464,7 @@
             </div>
 
             <div class="wizard-pane hidden" id="wizard-pane-4">
-                <p class="wizard-lead">Credentials saved. Test the connection by signing in with a Google account &mdash; this is the real end-to-end check.</p>
+                <p class="wizard-lead">Saved. Now test by signing in with a Google account.</p>
                 <div class="modal-actions">
                     <button type="button" class="btn" id="wizard-finish-btn">Finish</button>
                     <button type="button" class="btn btn-primary" id="wizard-test-btn">Test connection</button>
@@ -475,7 +476,7 @@
     <div id="stepup-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="stepup-modal-title">
         <div class="modal-content" tabindex="-1">
             <h3 id="stepup-modal-title">Confirm it is you.</h3>
-            <p class="modal-sub" id="stepup-modal-sub">This action needs a fresh proof of identity. Enter your admin password, a two-factor code, or both.</p>
+            <p class="modal-sub" id="stepup-modal-sub">Enter your password, a two-factor code, or both.</p>
             <form id="stepup-form">
                 <p class="field-hint stepup-error hidden" id="stepup-error" role="alert"></p>
                 <div class="form-group" id="stepup-password-group">
@@ -496,6 +497,6 @@
 
     <div id="toast-container" aria-live="polite" aria-atomic="true"></div>
     <script src="/config.js"></script>
-    <script src="/app.js?v=21"></script>
+    <script src="/app.js?v=22"></script>
 </body>
 </html>

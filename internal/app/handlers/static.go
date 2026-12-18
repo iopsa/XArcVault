@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -134,8 +135,27 @@ func Health(cfg *config.Config, pool *drive.Pool) http.Handler {
 			"accounts":                   accounts,
 			"accounts_needing_reconnect": needingReconnect,
 			"root_configured":            rootConfigured,
+			"memory_bytes":               processRSSBytes(),
 		})
 	})
+}
+
+// processRSSBytes reports the process resident set size — the RAM
+// the panel actually occupies on the server, shown in the dashboard
+// corner pill. Linux reads /proc/self/statm; elsewhere it falls back
+// to the Go runtime's total obtained memory.
+func processRSSBytes() int64 {
+	if data, err := os.ReadFile("/proc/self/statm"); err == nil {
+		fields := strings.Fields(string(data))
+		if len(fields) >= 2 {
+			if pages, err := strconv.ParseInt(fields[1], 10, 64); err == nil && pages > 0 {
+				return pages * int64(os.Getpagesize())
+			}
+		}
+	}
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return int64(ms.Sys)
 }
 
 // NotFoundAPI mirrors app.use('/api', 404 JSON).
