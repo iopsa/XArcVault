@@ -1494,7 +1494,6 @@ function initThemeToggle() {
 // All handlers are bound here rather than via inline on* attributes, so the CSP
 // no longer needs script-src 'unsafe-inline'.
 function bindUiHandlers() {
-  initThemeToggle();
   document.getElementById("auth-btn")?.addEventListener("click", () => {
     if (isAuthenticated) handleLogout();
   });
@@ -1640,6 +1639,10 @@ function bindUiHandlers() {
   document.getElementById("pick-files-btn")?.addEventListener("click", () => fileInput?.click());
   document.getElementById("pick-folder-btn")?.addEventListener("click", () => folderInput?.click());
 }
+
+// Same as the XArchive viewer: initialise the theme toggle as soon
+// as this script loads (end of body), not at DOMContentLoaded.
+initThemeToggle();
 
 document.addEventListener("DOMContentLoaded", async () => {
   if (!history.state) {
