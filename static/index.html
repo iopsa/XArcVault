@@ -11,7 +11,7 @@
     <title>XArcVault</title>
     <!-- Versioned assets are served immutable by the backend:
          bump ?v= on every app.js/style.css change. -->
-    <link rel="stylesheet" href="/style.css?v=28">
+    <link rel="stylesheet" href="/style.css?v=29">
     <script src="/theme-init.js?v=18"></script>
 </head>
 <body class="admin-page">
@@ -148,7 +148,7 @@
             <section id="file-manager-pane" class="archive-section hidden" role="tabpanel" aria-labelledby="tab-btn-files">
                 <div class="section-heading">
                     <div>
-                        <h2 id="archive-title">Index of /</h2>
+                        <nav id="archive-title" class="crumbs" aria-label="Breadcrumb"><button type="button" data-crumb-index="-1">Root</button></nav>
                     </div>
                     <div class="section-note">
                         <span id="item-count">SYNCING</span>
@@ -525,6 +525,6 @@
 
     <div id="toast-container" aria-live="polite" aria-atomic="true"></div>
     <script src="/config.js"></script>
-    <script src="/app.js?v=38"></script>
+    <script src="/app.js?v=39"></script>
 </body>
 </html>

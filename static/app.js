@@ -515,10 +515,50 @@ function navigationFolderId() {
 // the live folderHistory on a successful load, the displayed
 // path when a failed load reconciles title with what is shown
 // (round 23).
+let archiveTitlePath = [];
 function renderDirectoryTitle(pathHistory = folderHistory) {
-  const path = pathHistory.map((entry) => entry.name).join(" / ");
-  document.getElementById("archive-title").textContent =
-    path ? "Index / " + path : "Index of /";
+  archiveTitlePath = pathHistory.map((entry) => ({ ...entry }));
+  const nav = document.getElementById("archive-title");
+  if (!nav) return;
+  const crumbs = [{ name: "Root" }, ...archiveTitlePath];
+  const nodes = [];
+  crumbs.forEach((crumb, i) => {
+    if (i) {
+      const sep = document.createElement("span");
+      sep.textContent = "/";
+      sep.setAttribute("aria-hidden", "true");
+      nodes.push(sep);
+    }
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = crumb.name;
+    button.dataset.crumbIndex = String(i - 1);
+    if (i === crumbs.length - 1) button.setAttribute("aria-current", "page");
+    nodes.push(button);
+  });
+  nav.replaceChildren(...nodes);
+}
+
+// Breadcrumb navigation, like the XArchive viewer: clicking Root or
+// an ancestor folder jumps straight there. folderHistory entries
+// carry the parent id plus the entered folder's name, so crumb i's
+// folder id is the next entry's parent id (or the displayed folder
+// for the last crumb).
+function handleBreadcrumbClick(event) {
+  const button = event.target.closest?.("button[data-crumb-index]");
+  if (!button || !isAuthenticated || mustChangePassword) return;
+  if (pendingFolderLoad) return;
+  const index = Number(button.dataset.crumbIndex);
+  if (index >= archiveTitlePath.length) return;
+  if (index === archiveTitlePath.length - 1) return; // current folder
+  const targetId = index < 0 ? null
+    : (archiveTitlePath[index + 1]?.id ?? displayedFolderId ?? null);
+  folderHistory = archiveTitlePath.slice(0, index + 1);
+  history.pushState({
+    folderHistory: folderHistory.map((entry) => ({ ...entry })),
+    currentFolderId: targetId
+  }, "");
+  loadDirectory(targetId);
 }
 
 function syncModalState() {
@@ -812,8 +852,7 @@ function resetAuthedUi() {
   }
   const itemCount = document.getElementById("item-count");
   if (itemCount) itemCount.textContent = "AUTH REQUIRED";
-  const title = document.getElementById("archive-title");
-  if (title) title.textContent = "Index of /";
+  renderDirectoryTitle([]);
   archiveFolderCache.clear();
   archiveUploadQueue.length = 0;
   uploadCancelAllLoopId = 0;
@@ -1447,6 +1486,7 @@ function bindUiHandlers() {
     if (isAuthenticated) handleLogout();
   });
   document.getElementById("auth-form")?.addEventListener("submit", handleLogin);
+  document.getElementById("archive-title")?.addEventListener("click", handleBreadcrumbClick);
 
   document.getElementById("folder-form")?.addEventListener("submit", handleCreateFolder);
   document.getElementById("folder-cancel-btn")?.addEventListener("click", closeFolderModal);

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+- The file manager path is now an XArchive-style breadcrumb
+  (Root / folder / folder, mono, clickable ancestors) instead of
+  the "Index of /" heading.
+
 ### Fixed
 - Refresh no longer flashes the login page when the session is
   still valid (last-known-authenticated paint hint, always

@@ -111,6 +111,14 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
 /* Section headings */
 .section-heading{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end;justify-content:space-between;margin:36px 0 14px}
 .section-heading h2{font-size:34px;font-weight:400;margin:4px 0 0}
+/* Breadcrumb path, same as the XArchive viewer: mono, accent links,
+   muted separators. Replaces the old "Index of /" heading. */
+.crumbs{font:13px ui-monospace,Menlo,monospace;margin:4px 0 0}
+.crumbs button{background:none;border:0;color:var(--accent);cursor:pointer;font:inherit;padding:0}
+.crumbs button:hover{text-decoration:underline}
+.crumbs button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.crumbs button[aria-current="page"]{color:var(--ink);cursor:default;text-decoration:none}
+.crumbs span{color:var(--muted);margin:0 6px}
 .section-note{display:flex;gap:14px;font:12px ui-monospace,Menlo,monospace;letter-spacing:.1em;color:var(--muted);text-transform:uppercase}
 .heading-description{color:var(--muted);max-width:30em;margin:0}
 
