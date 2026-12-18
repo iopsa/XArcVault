@@ -115,6 +115,16 @@ func TestRound7QuotaDeadlineRowNotCachedOrMarked(t *testing.T) {
 
 	quotaProbeTimeout = old
 	fast := round7AboutSvc(t, 0, &calls)
+	// Round 8: the deadline failure backs off re-probes
+	// (served row, no new Google call) instead of re-probing a
+	// blackhole account every poll; explicit invalidation
+	// clears the backoff and the next caller re-probes.
+	before := calls.Load()
+	q = p.quotaFor(context.Background(), stamp, fast)
+	if q.Free >= 0 || calls.Load() != before {
+		t.Fatalf("backoff row = %+v calls %d->%d, want served backoff without re-probe", q, before, calls.Load())
+	}
+	p.InvalidateQuota("a@example.com")
 	q = p.quotaFor(context.Background(), stamp, fast)
 	if q.Free != 900 || q.Health != HealthOK {
 		t.Fatalf("re-probe row = %+v, want fresh success, not cached error", q)

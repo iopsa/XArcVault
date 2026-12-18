@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"runtime"
 	"sync"
@@ -298,42 +297,42 @@ func copyIdleProgress(dst io.Writer, src io.Reader, idle time.Duration, onProgre
 					onProgress()
 				}
 			}
-			// Coalesce the batch into one write: net.Buffers
-			// uses writev where the destination supports it
-			// and a single WriteTo call everywhere else,
-			// instead of one Write (and, through the HTTP
-			// response writer, one flush decision) per
-			// 16KiB TLS record.
-			var vecArr [8][]byte
-			vec := net.Buffers(vecArr[:0])
-			var batchBytes int64
+			// Write chunk by chunk, refreshing progress (the
+			// caller's write deadline) between chunks: writing
+			// the whole coalesced batch as one blocking Write
+			// meant a slow-but-progressing client (~1-2KiB/s)
+			// got no deadline refresh for up to 8 chunks and
+			// was killed mid-batch by the absolute deadline,
+			// even though every chunk was making progress.
+			// (net.Buffers bought no writev here anyway:
+			// http.ResponseWriter is not a *net.TCPConn.)
 			var streamErr error
 			for i := 0; i < count; i++ {
 				c := batch[i]
-				if c.n > 0 {
-					vec = append(vec, (*c.buf)[:c.n])
-					batchBytes += int64(c.n)
-				}
 				if c.err != nil {
 					streamErr = c.err
 				}
-			}
-			if batchBytes > 0 {
-				n, err := vec.WriteTo(dst)
-				written += n
-				for i := 0; i < count; i++ {
-					downloadBufPools[batch[i].class].Put(batch[i].buf)
+				if c.n > 0 {
+					if now := time.Now(); lastProgress.IsZero() || now.Sub(lastProgress) >= progressInterval {
+						lastProgress = now
+						if onProgress != nil {
+							onProgress()
+						}
+					}
+					n, err := dst.Write((*c.buf)[:c.n])
+					written += int64(n)
+					lastActivity = time.Now()
+					if err != nil || n != c.n {
+						for j := i; j < count; j++ {
+							downloadBufPools[batch[j].class].Put(batch[j].buf)
+						}
+						if err != nil {
+							return written, err
+						}
+						return written, io.ErrShortWrite
+					}
 				}
-				if err != nil {
-					return written, err
-				}
-				if n != batchBytes {
-					return written, io.ErrShortWrite
-				}
-			} else {
-				for i := 0; i < count; i++ {
-					downloadBufPools[batch[i].class].Put(batch[i].buf)
-				}
+				downloadBufPools[c.class].Put(c.buf)
 			}
 			if streamErr != nil {
 				if streamErr == io.EOF {

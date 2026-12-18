@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Fixed
+- Audit round 8: health no-op polls no longer invalidate quota
+  probes or dismiss newer warnings; move picker history/focus/
+  reopen/submit-lock correctness; fresh ancestry checks never
+  join pre-caller walks; quota probe backoff, tombstone lifetime,
+  stamp-validated cache stores; passphrase aggregate dictionary/
+  sequence coverage and generalized word+year shapes; durability
+  discharge for landed renames.
 - Audit round 7: reconnect banner identity cannot go stale on
   same-count swaps and health changes invalidate the quota TTL;
   move picker destination guarded while loading/failed with

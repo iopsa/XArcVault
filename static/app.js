@@ -135,6 +135,13 @@ function ensureToastContainer() {
 //                    cannot be read before a timed dismissal.
 // A timed toast also pauses its countdown while hovered or focused,
 // so scrolling/reading it cannot race the dismissal.
+// Toast creation sequence (round 8): a clean quota/health
+// response may only dismiss pool-warning toasts that already
+// existed when its probe started — a warning created while the
+// probe was in flight describes newer state and must survive
+// the older clean result landing after it.
+let toastSeq = 0;
+const toastSeqById = new Map();
 function toast(message, type = "success", duration = 2800, options = {}) {
   const container = ensureToastContainer();
   const el = document.createElement("div");
@@ -143,6 +150,7 @@ function toast(message, type = "success", duration = 2800, options = {}) {
   if (options.id) {
     document.getElementById(options.id)?.remove();
     el.id = options.id;
+    toastSeqById.set(options.id, ++toastSeq);
   }
 
   const icons = {
@@ -210,8 +218,17 @@ function toast(message, type = "success", duration = 2800, options = {}) {
   schedule();
 }
 
-function dismissToastById(id) {
+// dismissToastById(id, createdBeforeOrAtSeq): with a sequence
+// cutoff, only dismiss if the toast was created at or before it
+// (i.e. it predates the probe whose clean result is landing).
+function dismissToastById(id, createdBeforeOrAtSeq = null) {
+  if (createdBeforeOrAtSeq !== null &&
+      (toastSeqById.get(id) || 0) > createdBeforeOrAtSeq) return;
   document.getElementById(id)?.remove();
+  toastSeqById.delete(id);
+}
+function poolWarningToastExists(id) {
+  return !!document.getElementById(id);
 }
 
 function showSuccessModal(message, isError = false) {
@@ -233,6 +250,10 @@ let currentFolderId = null;
 // folder, not the one being left.
 let pendingFolderId = null;
 let pendingFolderLoad = false;
+// Preserve-intent listeners of the latest directory load /
+// chunked render (round 8 M6): they live until restore runs,
+// not a fixed 10s that a slow load or hidden-tab rAF outlives.
+let activeDirectoryPreserve = null;
 let folderHistory = [];
 // Displayed directory state (round 23): what the listing area
 // actually shows, as opposed to where history/currentFolderId
@@ -379,6 +400,7 @@ let accountHealthBannerDetailedKey = null;
 // downgrade to the generic count banner and revalidate (round 7).
 let accountHealthBannerDetailedAt = 0;
 const ACCOUNT_HEALTH_DETAILED_TRUST_MS = 90000;
+let accountHealthBannerTrustTimer = null;
 // In-flight directory/move fetches, aborted when superseded so a
 // stale listing is neither downloaded nor parsed (round 6).
 let directoryAbortController = null;
@@ -393,6 +415,12 @@ let moveFolderRendered = 0;
 // remembers the failed destination for the Retry row.
 let movePickerPending = false;
 let movePickerFailed = false;
+// Move submit in flight (round 8): picker navigation locks
+// until the PATCH settles, so a second Move-here cannot race
+// the first. Owner is the modal generation that submitted, so
+// a stale completion only clears its own lock.
+let moveSubmitting = false;
+let moveSubmittingOwner = null;
 let moveRetryTarget = null; // {folderId, history}
 let moveShowMoreRow = null;
 let moveSeq = 0;
@@ -609,17 +637,26 @@ function resetAuthedUi() {
   accountHealthBannerDetailed = false;
   accountHealthBannerDetailedKey = null;
   accountHealthBannerDetailedAt = 0;
+  if (accountHealthBannerTrustTimer !== null) {
+    clearTimeout(accountHealthBannerTrustTimer);
+    accountHealthBannerTrustTimer = null;
+  }
+  toastSeqById.clear();
   // Invalidate banner generations so a dead session's in-flight
   // health/quota response can never render into the next one.
   accountHealthBannerGen = ++accountHealthBannerNextGen;
   directoryAbortController?.abort();
   directoryAbortController = null;
+  activeDirectoryPreserve?.cleanup?.();
+  activeDirectoryPreserve = null;
   moveAbortController?.abort();
   moveAbortController = null;
   moveFolderRows = [];
   moveFolderRendered = 0;
   movePickerPending = false;
   movePickerFailed = false;
+  moveSubmitting = false;
+  moveSubmittingOwner = null;
   moveRetryTarget = null;
   moveSeq++;
   previewSeq++;
@@ -1184,6 +1221,12 @@ function visibleFocusableElements(container) {
     // sentinel/media cycle is handled separately, never here.
     if (el.matches("iframe, audio, video, [data-focus-sentinel]")) return false;
     if (el.tabIndex < 0 || el.matches(":disabled") || el.closest("[inert]")) return false;
+    if (el.closest(".hidden, [hidden]")) return false;
+    // Row buttons (move picker: 200+ per Tab) skip layout/style
+    // measurement (round 8 M9): a rendered row in the active
+    // modal is tabbable; content-visibility-skipped rows still
+    // take focus and scroll into view natively.
+    if (el.closest(".move-folder-row, .directory-row")) return true;
     if (el.getClientRects().length === 0) return false;
     const style = window.getComputedStyle(el);
     return style.display !== "none" &&
@@ -1511,6 +1554,16 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (now - lastOAuthCompleteAt < 2000) return; // duplicate postMessage
     lastOAuthCompleteAt = now;
     toast("Google Drive account connected.");
+    // Degraded reload (round 8): the account pooled, but
+    // another account failed to load and a retry is pending —
+    // surface the callback's warning instead of an unqualified
+    // success (the popup auto-closes in 700ms).
+    if (event.data.pool_reload_degraded) {
+      toast(typeof event.data.warning === "string" && event.data.warning
+        ? event.data.warning
+        : "Account connected, but the storage pool reload was degraded: another account failed to load and a reload retry is pending. Check the storage pool / server log.",
+        "error", 0, { persist: true, id: "pool-reload-degraded-toast" });
+    }
     if (isAuthenticated) refreshAccountHealthOrQuota(true);
   });
   bindGlassModalChrome();
@@ -1563,6 +1616,10 @@ document.addEventListener("DOMContentLoaded", async () => {
 let ramPillInFlight = false;
 let ramPillOwnerEpoch = null; // session that owns the in-flight fetch
 let ramPillRefreshQueued = false; // explicit refresh during a poll
+// Health-surfaced pool warnings: create once per episode, so
+// closing the toast is not undone by the next 30s poll.
+let healthDegradedToastSurfaced = false;
+let healthReloadFailedToastSurfaced = false;
 async function updateRamPill(forceRefresh = false) {
   const pill = document.getElementById("ram-pill");
   if (!pill || !isAuthenticated) return;
@@ -1580,6 +1637,7 @@ async function updateRamPill(forceRefresh = false) {
   }
   const epoch = authEpoch;
   const bannerGen = ++accountHealthBannerNextGen;
+  const toastSeqAtStart = toastSeq;
   ramPillInFlight = true;
   ramPillOwnerEpoch = epoch;
   const controller = new AbortController();
@@ -1590,7 +1648,34 @@ async function updateRamPill(forceRefresh = false) {
     const data = await res.json().catch(() => ({}));
     if (!authEpochCurrent(epoch)) return;
     if (data.accounts_needing_reconnect !== undefined) {
-      renderAccountHealthBannerFromHealth(data.accounts_needing_reconnect, bannerGen);
+      renderAccountHealthBannerFromHealth(
+        data.accounts_needing_reconnect, bannerGen, toastSeqAtStart);
+    }
+    // Consume pool reload state (round 8): a degraded/dirty
+    // reload the save/delete paths never surfaced (or that
+    // appeared since) gets its persistent warning; explicit
+    // clean flags dismiss warnings that predate this poll.
+    if (data.pool_reload_degraded === true) {
+      if (!healthDegradedToastSurfaced &&
+          !poolWarningToastExists("pool-reload-degraded-toast")) {
+        healthDegradedToastSurfaced = true;
+        toast("The storage pool reload was degraded: an account failed to load and a reload retry is pending. Check the storage pool / server log.",
+          "error", 0, { persist: true, id: "pool-reload-degraded-toast" });
+      }
+    } else if (data.pool_reload_degraded === false) {
+      healthDegradedToastSurfaced = false;
+      dismissToastById("pool-reload-degraded-toast", toastSeqAtStart);
+    }
+    if (data.reload_dirty === true && data.pool_reload_degraded !== true) {
+      if (!healthReloadFailedToastSurfaced &&
+          !poolWarningToastExists(POOL_WARNING_TOAST_IDS.reloadFailed)) {
+        healthReloadFailedToastSurfaced = true;
+        toast("The storage pool could not reload, so connected accounts may still use the previous credentials. Save settings again to retry, or restart the panel.",
+          "error", 0, { persist: true, id: POOL_WARNING_TOAST_IDS.reloadFailed });
+      }
+    } else if (data.reload_dirty === false) {
+      healthReloadFailedToastSurfaced = false;
+      dismissToastById(POOL_WARNING_TOAST_IDS.reloadFailed, toastSeqAtStart);
     }
     const bytes = Number(data.memory_bytes);
     if (!Number.isFinite(bytes) || bytes <= 0) return;
@@ -1689,6 +1774,10 @@ function checkAuthStatus() {
     accountHealthBannerDetailed = false;
     accountHealthBannerDetailedKey = null;
     accountHealthBannerDetailedAt = 0;
+    if (accountHealthBannerTrustTimer !== null) {
+      clearTimeout(accountHealthBannerTrustTimer);
+      accountHealthBannerTrustTimer = null;
+    }
     const banner = document.getElementById("account-health-banner");
     if (banner) { banner.replaceChildren(); banner.classList.add("hidden"); }
     const summary = document.getElementById("pool-summary");
@@ -2139,10 +2228,12 @@ function poolReloadWarnings(data) {
   return warnings;
 }
 
-function showPoolReloadWarningToasts(warnings) {
+function showPoolReloadWarningToasts(warnings, toastSeqAtStart = toastSeq) {
   const shown = new Set(warnings.map((warning) => warning.id));
   Object.values(POOL_WARNING_TOAST_IDS).forEach((id) => {
-    if (!shown.has(id)) dismissToastById(id);
+    // Only warnings predating the save are reconciled away; a
+    // warning created while the save ran is newer state.
+    if (!shown.has(id)) dismissToastById(id, toastSeqAtStart);
   });
   warnings.forEach((warning) => {
     toast(warning.message, "error", 0,
@@ -2152,9 +2243,9 @@ function showPoolReloadWarningToasts(warnings) {
 
 // Returns the warnings shown, so the settings save can persist
 // them across its reload_required reload.
-function surfacePoolReloadWarnings(data) {
+function surfacePoolReloadWarnings(data, toastSeqAtStart = toastSeq) {
   const warnings = poolReloadWarnings(data);
-  showPoolReloadWarningToasts(warnings);
+  showPoolReloadWarningToasts(warnings, toastSeqAtStart);
   return warnings;
 }
 
@@ -2225,6 +2316,7 @@ async function handleSaveSettings(event) {
   // a stale save never acts on a newer session's panel.
   const epoch = authEpoch;
   const seq = settingsSeq;
+  const toastSeqAtStart = toastSeq;
   const saveCurrent = () => authEpochCurrent(epoch) && seq === settingsSeq;
   let sessionExpired = false;
   const btn = document.getElementById("settings-submit-btn");
@@ -2318,7 +2410,7 @@ async function handleSaveSettings(event) {
     mustChangePassword = false;
     dismissToastById("must-change-password-toast");
     toast("Settings saved.");
-    const poolWarnings = surfacePoolReloadWarnings(data);
+    const poolWarnings = surfacePoolReloadWarnings(data, toastSeqAtStart);
     if (discardedEnvLocked.length) {
       const labels = discardedEnvLocked.map((key) =>
         ENV_LOCKED_SETTINGS_FIELDS[key]?.label || key);
@@ -2813,7 +2905,12 @@ function renderDirectory(preserve = null) {
     appendDirectoryChunk();
   }
   const restoreFocusScroll = () => {
+    listing.rendering = false;
+    if (currentListing === listing) {
+      directoryList.setAttribute("aria-busy", "false");
+    }
     preserve?.cleanup?.();
+    if (activeDirectoryPreserve === preserve) activeDirectoryPreserve = null;
     if (!preserve || currentListing !== listing) return;
     // Conditional restore (round 7): never steal focus/scroll
     // from a user who moved on during the load — another tab,
@@ -2845,7 +2942,12 @@ function renderDirectory(preserve = null) {
       // load (interacted checked above), so any scroll delta is
       // the list collapsing/expanding under replaceChildren:
       // restore the depth the admin was at.
-      window.scrollTo(0, preserve.scrollY);
+      // Instant, not the stylesheet's smooth scroll (M6).
+      try {
+        window.scrollTo({ top: preserve.scrollY, left: 0, behavior: "instant" });
+      } catch (error) {
+        window.scrollTo(0, preserve.scrollY);
+      }
     }
   };
   // Same-folder reload: restore how many rows were shown, so
@@ -2860,19 +2962,36 @@ function renderDirectory(preserve = null) {
     restoreFocusScroll();
     return;
   }
+  // Busy until the chunked render finishes (round 8 M7): the
+  // delegation guard keys off aria-busy, so Show-more/rows
+  // cannot be acted on (or focus-stolen by a chunk replacing
+  // the focused Show-more row) mid-restore.
+  listing.rendering = true;
+  directoryList.setAttribute("aria-busy", "true");
+  if (preserve) preserve.renderPending = true;
   const step = () => {
-    if (currentListing !== listing || listing.renderToken !== renderToken) return;
+    if (currentListing !== listing || listing.renderToken !== renderToken) {
+      // Superseded: the newer render owns listing.rendering.
+      if (preserve) preserve.renderPending = false;
+      return;
+    }
     // Two chunks per frame: fast enough to feel instant, slow
     // enough to keep input/scroll responsive.
     appendDirectoryChunk();
     if (listing.rendered < target) appendDirectoryChunk();
     if (listing.rendered < target) requestAnimationFrame(step);
-    else restoreFocusScroll();
+    else {
+      if (preserve) preserve.renderPending = false;
+      restoreFocusScroll();
+    }
   };
   requestAnimationFrame(step);
 }
 
 async function loadDirectory(folderId = null) {
+  // A new load supersedes any pending preserve restore.
+  activeDirectoryPreserve?.cleanup?.();
+  activeDirectoryPreserve = null;
   if (isAuthenticated && mustChangePassword) {
     // Every directory load is gated until the password changes
     // (popstate, tab round-trips, reloads after operations):
@@ -2941,8 +3060,14 @@ async function loadDirectory(folderId = null) {
       window.removeEventListener("pointerdown", markInteracted, true);
       document.removeEventListener("keydown", markInteracted, true);
       preserve.cleanup = null;
+      if (activeDirectoryPreserve === preserve) activeDirectoryPreserve = null;
     };
-    setTimeout(() => preserve.cleanup?.(), 10000);
+    // Superseding load: the previous preserve's restore will
+    // never run, so its listeners end here. No fixed timeout:
+    // a slow load / hidden-tab chunked render keeps recording
+    // intent until restore or supersession (round 8 M6).
+    activeDirectoryPreserve?.cleanup?.();
+    activeDirectoryPreserve = preserve;
   }
   // Keep the previous listing on screen (aria-busy) while the
   // reload runs: replacing it with a placeholder flickered and
@@ -2973,6 +3098,7 @@ async function loadDirectory(folderId = null) {
       // also resets the history entry to the root.
       folderHistory = displayedFolderHistory.map((entry) => ({ ...entry }));
       renderDirectoryTitle(displayedFolderHistory);
+      preserve?.cleanup?.();
       directoryList.replaceChildren(createArchiveState("Sign in to open the admin panel"));
       itemCount.textContent = "AUTH REQUIRED";
       return;
@@ -2981,6 +3107,7 @@ async function loadDirectory(folderId = null) {
     const data = await res.json().catch(() => ({}));
     if (seq !== directorySeq) return; // superseded by navigation/logout
     if (res.status === 401 && isAuthenticated) {
+      preserve?.cleanup?.();
       clearExpiredSession();
       toast("Your admin session expired. Sign in again.", "error");
       directoryList.replaceChildren(createArchiveState("Sign in to open the admin panel"));
@@ -2999,6 +3126,7 @@ async function loadDirectory(folderId = null) {
     renderDirectoryTitle();
 
     if (data.message) {
+      preserve?.cleanup?.();
       currentListing = null;
       directoryList.replaceChildren();
       if (!data.is_root) directoryList.appendChild(createAdminParentRow());
@@ -3066,7 +3194,11 @@ async function loadDirectory(folderId = null) {
         directoryAbortController = null;
       }
       directoryList.inert = false;
-      directoryList.setAttribute("aria-busy", "false");
+      // Chunked preserve render still appending: stay busy
+      // until restoreFocusScroll clears it (round 8 M7).
+      directoryList.setAttribute("aria-busy",
+        currentListing?.rendering ? "true" : "false");
+      if (preserve && !preserve.renderPending) preserve.cleanup?.();
     }
   }
 }
@@ -4016,11 +4148,52 @@ async function handleRenameSubmit(event) {
 function syncMovePickerButtons() {
   const hereBtn = document.getElementById("move-here-btn");
   if (hereBtn) {
-    hereBtn.disabled = movePickerPending || movePickerFailed || !moveFolderId;
+    hereBtn.disabled = moveSubmitting || movePickerPending ||
+      movePickerFailed || !moveFolderId;
   }
   const upBtn = document.getElementById("move-up-btn");
   if (upBtn) {
-    upBtn.disabled = movePickerPending || moveFolderHistory.length === 0;
+    upBtn.disabled = moveSubmitting || movePickerPending ||
+      moveFolderHistory.length === 0;
+  }
+}
+
+// Snapshot of the destination actually displayed, captured by
+// callers BEFORE they mutate moveFolderHistory for the target
+// (round 8 H3): a failed load restores exactly this, so title,
+// history, rows and Move-here target can never describe
+// different folders (retry/open/up all mutated history first).
+function snapshotDisplayedMovePicker() {
+  const list = document.getElementById("move-folder-list");
+  const title = document.getElementById("move-folder-title");
+  return {
+    folderId: moveFolderId,
+    history: moveFolderHistory.map((entry) => ({ ...entry })),
+    title: title ? title.textContent : "Move to: Root",
+    hadRows: !!list?.querySelector(".move-folder-row")
+  };
+}
+
+// Clear picker display/state (round 8 H5): reopening must not
+// flash the previous session's rows/title, and a failed first
+// load must not keep stale rows actionable under a root title.
+function clearMovePickerDisplay() {
+  moveFolderHistory = [];
+  moveFolderId = null;
+  moveFolderRows = [];
+  moveFolderRendered = 0;
+  moveShowMoreRow = null;
+  movePickerPending = false;
+  movePickerFailed = false;
+  moveRetryTarget = null;
+  const title = document.getElementById("move-folder-title");
+  if (title) title.textContent = "Move to: Root";
+  const list = document.getElementById("move-folder-list");
+  if (list) {
+    list.replaceChildren();
+    list.scrollTop = 0;
+    list.inert = false;
+    list.setAttribute("aria-busy", "false");
   }
 }
 
@@ -4028,12 +4201,10 @@ function closeMoveModal() {
   moveSeq++;
   moveAbortController?.abort();
   moveAbortController = null;
-  movePickerPending = false;
-  movePickerFailed = false;
-  moveRetryTarget = null;
+  clearMovePickerDisplay();
   closeGlassModal("move-modal");
   const btn = document.getElementById("move-here-btn");
-  if (btn) btn.textContent = "Move here";
+  if (btn && !moveSubmitting) btn.textContent = "Move here";
   syncMovePickerButtons();
 }
 
@@ -4041,13 +4212,12 @@ function showMoveModal(file) {
   moveModalSeq++;
   moveTargetId = file.id;
   moveTargetName = file.name || "";
-  moveFolderHistory = [];
-  moveFolderId = null;
-  movePickerFailed = false;
-  moveRetryTarget = null;
+  clearMovePickerDisplay();
   document.getElementById("move-modal-title").textContent = "Move '" + file.name + "'";
   openGlassModal("move-modal");
-  loadMoveFolder(null);
+  const displayed = snapshotDisplayedMovePicker();
+  displayed.hadRows = false;
+  loadMoveFolder(null, { displayed, targetHistory: [] });
 }
 
 // Move picker chunked render (round 6): fragment append +
@@ -4101,8 +4271,10 @@ function handleMoveFolderListClick(event) {
   const list = document.getElementById("move-folder-list");
   if (!button || !list?.contains(button)) return;
   // Rows kept during a picker load are display-only (same
-  // double-click history corruption as the directory list).
-  if (list.getAttribute("aria-busy") === "true") return;
+  // double-click history corruption as the directory list);
+  // navigation also locks while a move submits (round 8 M5).
+  if (moveSubmitting || movePickerPending ||
+      list.getAttribute("aria-busy") === "true") return;
   if (button.dataset.action === "move-show-more") {
     const firstNewRow = appendMoveChunk();
     if (event.detail === 0) {
@@ -4114,36 +4286,38 @@ function handleMoveFolderListClick(event) {
   }
   if (button.dataset.action === "move-retry") {
     if (!moveRetryTarget) return;
-    moveFolderHistory = moveRetryTarget.history.map((entry) => ({ ...entry }));
-    loadMoveFolder(moveRetryTarget.folderId);
+    const displayed = snapshotDisplayedMovePicker();
+    const targetHistory = moveRetryTarget.history.map((entry) => ({ ...entry }));
+    const folderId = moveRetryTarget.folderId;
+    moveFolderHistory = targetHistory.map((entry) => ({ ...entry }));
+    loadMoveFolder(folderId, { displayed, targetHistory });
     return;
   }
   if (button.dataset.action !== "move-open") return;
   const folder = moveFolderRows[Number(button.dataset.index)];
   if (!folder || String(folder.id) !== button.dataset.id) return;
+  const displayed = snapshotDisplayedMovePicker();
   moveFolderHistory.push({ id: moveFolderId, name: folder.name });
-  loadMoveFolder(folder.id);
+  const targetHistory = moveFolderHistory.map((entry) => ({ ...entry }));
+  loadMoveFolder(folder.id, { displayed, targetHistory });
 }
 
-async function loadMoveFolder(folderId) {
+async function loadMoveFolder(folderId, options = {}) {
+  if (moveSubmitting) return;
   const seq = ++moveSeq;
   const list = document.getElementById("move-folder-list");
   const title = document.getElementById("move-folder-title");
-  // Displayed destination before this load: on failure the
-  // picker restores it (title/history/rows) instead of leaving
-  // history describing the failed folder while Move-here still
-  // targets the previous one (round 7).
-  const displayed = {
-    folderId: moveFolderId,
-    history: moveFolderHistory.map((entry) => ({ ...entry })),
-    title: title.textContent,
-    hadRows: !!list.querySelector(".move-folder-row")
-  };
-  const targetHistory = moveFolderHistory.map((entry) => ({ ...entry }));
-  // Keyboard navigation focus: inert drops it to <body>; after
-  // the load, restore it into the list (or to Retry on failure)
-  // instead of leaving it outside the modal.
-  const focusWasInList = list.contains(document.activeElement);
+  const displayed = options.displayed || snapshotDisplayedMovePicker();
+  const targetHistory = (options.targetHistory || moveFolderHistory)
+    .map((entry) => ({ ...entry }));
+  // Keyboard focus source: inert drops list focus to <body>;
+  // Up-to-root disables the focused Up button. Restore after
+  // inert clears, only if focus did not deliberately move on
+  // (e.g. Tab to Cancel during the load) (round 8 H4).
+  const active = document.activeElement;
+  const focusSource = list.contains(active) ? "list"
+    : active?.id === "move-up-btn" ? "up" : null;
+  let focusTarget = null; // element to focus in finally
   moveAbortController?.abort();
   const abortController = new AbortController();
   moveAbortController = abortController;
@@ -4185,6 +4359,7 @@ async function loadMoveFolder(folderId) {
     if (seq !== moveSeq) return;
 
     moveFolderId = data.current_folder || null;
+    moveFolderHistory = targetHistory.map((entry) => ({ ...entry }));
     moveRetryTarget = null;
     const path = moveFolderHistory.map((entry) => entry.name).join(" / ");
     title.textContent = path ? "Move to: " + path : "Move to: Root";
@@ -4195,6 +4370,7 @@ async function loadMoveFolder(folderId) {
     );
     moveFolderRendered = 0;
     list.replaceChildren();
+    list.scrollTop = 0; // new destination starts at the top (M8)
     if (moveFolderRows.length === 0) {
       const empty = document.createElement("div");
       empty.className = "move-folder-empty";
@@ -4205,23 +4381,24 @@ async function loadMoveFolder(folderId) {
     }
     movePickerPending = false;
     syncMovePickerButtons();
-    if (focusWasInList) {
-      const target = list.querySelector(".move-folder-row button") ||
+    if (focusSource === "list" ||
+        (focusSource === "up" && moveFolderHistory.length === 0)) {
+      focusTarget = list.querySelector(".move-folder-row button") ||
         document.getElementById("move-up-btn");
-      if (target && !target.disabled) target.focus({ preventScroll: true });
-      else document.getElementById("move-cancel-btn")?.focus({ preventScroll: true });
+      if (focusTarget?.disabled) {
+        focusTarget = document.getElementById("move-cancel-btn");
+      }
     }
   } catch (err) {
     if (seq === moveSeq && err?.name !== "AbortError") {
-      // Failure keep (round 7): restore the displayed
-      // destination and its rows, offer Retry for the folder
-      // that failed, and keep Move-here disabled until a load
-      // succeeds — the picker must not dead-end on an error
-      // state with Up stuck disabled.
+      // Failure keep (round 7/8): restore the displayed
+      // destination (snapshot taken before history mutation)
+      // and its rows, offer Retry for the folder that failed,
+      // and keep Move-here disabled until a load succeeds.
       movePickerFailed = true;
       moveRetryTarget = { folderId: folderId || null, history: targetHistory };
       moveFolderId = displayed.folderId;
-      moveFolderHistory = displayed.history;
+      moveFolderHistory = displayed.history.map((entry) => ({ ...entry }));
       title.textContent = displayed.title;
       list.querySelector(".load-error-row")?.remove();
       const retryRow = createDirectoryRetryRow(
@@ -4232,9 +4409,8 @@ async function loadMoveFolder(folderId) {
       } else {
         list.replaceChildren(retryRow);
       }
-      if (focusWasInList) {
-        retryRow.querySelector("button")?.focus({ preventScroll: true });
-      }
+      list.scrollTop = 0; // Retry row visible (M8)
+      if (focusSource) focusTarget = retryRow.querySelector("button");
     }
   } finally {
     if (seq === moveSeq) {
@@ -4243,22 +4419,34 @@ async function loadMoveFolder(folderId) {
       list.inert = false;
       list.setAttribute("aria-busy", "false");
       syncMovePickerButtons();
+      // Focus only now that inert is cleared (H4), and only if
+      // focus is still free / on the source control — a user
+      // who Tabbed to Cancel during the load keeps their place.
+      if (focusTarget && document.contains(focusTarget) && !focusTarget.disabled) {
+        const now = document.activeElement;
+        const focusFree = !now || now === document.body ||
+          list.contains(now) || now.id === "move-up-btn";
+        if (focusFree) focusTarget.focus({ preventScroll: true });
+      }
     }
   }
 }
 
 function handleMoveUp() {
-  if (movePickerPending || moveFolderHistory.length === 0) return;
+  if (moveSubmitting || movePickerPending || moveFolderHistory.length === 0) return;
   if (document.getElementById("move-folder-list")?.getAttribute("aria-busy") === "true") return;
+  const displayed = snapshotDisplayedMovePicker();
   const parent = moveFolderHistory.pop();
-  loadMoveFolder(parent.id);
+  const targetHistory = moveFolderHistory.map((entry) => ({ ...entry }));
+  loadMoveFolder(parent.id, { displayed, targetHistory });
 }
 
 async function handleMoveHere() {
-  // Pending/failed picker guard (round 7): the displayed
-  // destination is not the one history describes until a load
-  // succeeds, so moving now could land in the wrong folder.
-  if (movePickerPending || movePickerFailed ||
+  // Pending/failed/submitting picker guard (round 7/8): the
+  // displayed destination is not the one history describes
+  // until a load succeeds, and a second submit must not race
+  // the first.
+  if (moveSubmitting || movePickerPending || movePickerFailed ||
       document.getElementById("move-folder-list")?.getAttribute("aria-busy") === "true") {
     toast("Wait for the destination folder to finish loading.", "info");
     return;
@@ -4269,12 +4457,11 @@ async function handleMoveHere() {
   }
   const btn = document.getElementById("move-here-btn");
   // Capture the target, destination and modal generation at
-  // submit (round 21): closing and reopening for another item —
-  // or navigating the destination picker — while this runs
-  // replaces the move target/destination, and this completion must
-  // invalidate the entries for the move it actually made and
-  // must not close/reset the reopened modal or re-enable a
-  // button its own submit disabled.
+  // submit (round 21): closing and reopening for another item
+  // while this runs replaces the move target/destination, and
+  // this completion must invalidate the entries for the move
+  // it actually made and must not close/reset the reopened
+  // modal or re-enable a button its own submit disabled.
   const targetId = moveTargetId;
   const targetName = moveTargetName;
   const destinationId = moveFolderId;
@@ -4282,10 +4469,10 @@ async function handleMoveHere() {
   const epoch = authEpoch;
   const modalCurrent = () => seq === moveModalSeq && epoch === authEpoch;
   let sessionExpired = false;
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = "Moving...";
-  }
+  moveSubmitting = true;
+  moveSubmittingOwner = seq;
+  if (btn) btn.textContent = "Moving...";
+  syncMovePickerButtons();
   try {
     const res = await apiFetch(API_URL + "/api/files/" + targetId, {
       method: "PATCH",
@@ -4316,9 +4503,24 @@ async function handleMoveHere() {
     if (authEpochCurrent(epoch) || sessionExpired) {
       toast(err.message || "Failed to move item.", "error");
     }
-    if (btn && modalCurrent()) {
-      btn.textContent = "Move here";
+    if (btn && modalCurrent()) btn.textContent = "Move here";
+  } finally {
+    if (moveSubmittingOwner === seq) {
+      moveSubmitting = false;
+      moveSubmittingOwner = null;
+      if (btn && modalCurrent() && btn.textContent === "Moving...") {
+        btn.textContent = "Move here";
+      }
       syncMovePickerButtons();
+      // Picker reopened for another item while this submitted:
+      // its initial load was refused by the submit lock, so
+      // start it now instead of leaving an empty picker.
+      if (!modalCurrent() && isAuthenticated &&
+          activeGlassModalId === "move-modal") {
+        const displayed = snapshotDisplayedMovePicker();
+        displayed.hadRows = false;
+        loadMoveFolder(null, { displayed, targetHistory: [] });
+      }
     }
   }
 }
@@ -4765,6 +4967,7 @@ async function saveWizardCredentials() {
   }
 
   const seq = wizardSeq;
+  const toastSeqAtStart = toastSeq;
   let sessionExpired = false;
   btn.disabled = true;
   btn.textContent = "Saving...";
@@ -4784,7 +4987,7 @@ async function saveWizardCredentials() {
     wizardValidatedPayload = null;
     clearFieldValue("wizard-client-secret");
     toast("Google OAuth credentials saved.");
-    surfacePoolReloadWarnings(data);
+    surfacePoolReloadWarnings(data, toastSeqAtStart);
     // Pool composition/health may have changed: refresh now if
     // Storage is visible, else mark dirty for tab open.
     refreshAccountHealthOrQuota(true);
@@ -4851,6 +5054,7 @@ async function removeStorageAccount(email, button) {
   // not let the removal run under, toast into, or clear a newer
   // session — a stale 401 included.
   const epoch = authEpoch;
+  const toastSeqAtStart = toastSeq;
   const ok = await showConfirmDialog({
     title: "Remove Drive Account",
     message: "Remove '" + email + "' from this storage pool? The Google account and its Drive files will not be deleted.",
@@ -4888,7 +5092,7 @@ async function removeStorageAccount(email, button) {
         : "Account removed, but the storage pool reload was degraded: another account failed to load and a reload retry is pending. Check the storage pool / server log.",
         "error", 0, { persist: true, id: "pool-reload-degraded-toast" });
     } else {
-      dismissToastById("pool-reload-degraded-toast");
+      dismissToastById("pool-reload-degraded-toast", toastSeqAtStart);
     }
     loadStoragePoolQuota(true);
   } catch (err) {
@@ -4939,115 +5143,54 @@ function switchMainTab(tab) {
   }
 }
 
-// Returns true when the render was accepted. A quota probe that
-// started before the last accepted banner render is stale as a
-// whole — its identity list may predate a health poll that
-// already moved on — so there is no same-count "upgrade"
-// exception anymore: that exception installed a dead account's
-// identity over a newer generic banner after an identity swap
-// (round 7). The caller discards the probe and reruns.
-function renderAccountHealthBanner(data, gen = ++accountHealthBannerNextGen) {
-  const banner = document.getElementById("account-health-banner");
-  if (!banner) return false;
-  const dead = (Array.isArray(data) ? data : []).filter((q) => q.health === "reconnect_required");
-  const detailedKey = dead.map((q) => q.email).sort().join("\n");
-  if (gen < accountHealthBannerGen) return false;
-  accountHealthBannerGen = gen;
-  // Same detailed banner already shown: keep DOM/focus as-is,
-  // but refresh its trust timestamp — this probe re-verified
-  // the identities just now.
-  if (dead.length > 0 && accountHealthBannerDetailed &&
-      detailedKey === accountHealthBannerDetailedKey &&
-      !banner.classList.contains("hidden")) {
-    accountHealthBannerCount = dead.length;
-    accountHealthBannerDetailedAt = Date.now();
-    return true;
+// Detailed-banner trust expiry (round 8): a timer, not the
+// health poll, bounds how long a detailed (email) banner is
+// trusted — health failure, a hidden tab, or must-change must
+// not leave a possibly identity-swapped banner naming the
+// wrong account indefinitely. On expiry: downgrade to the
+// generic count banner, mark quota dirty, reload if visible.
+function clearAccountHealthBannerTrustTimer() {
+  if (accountHealthBannerTrustTimer !== null) {
+    clearTimeout(accountHealthBannerTrustTimer);
+    accountHealthBannerTrustTimer = null;
   }
-  accountHealthBannerCount = dead.length;
-  accountHealthBannerDetailed = dead.length > 0;
-  accountHealthBannerDetailedKey = dead.length > 0 ? detailedKey : null;
-  accountHealthBannerDetailedAt = dead.length > 0 ? Date.now() : 0;
-  banner.replaceChildren();
-  if (dead.length === 0 || !isAuthenticated) {
-    banner.classList.add("hidden");
-    if (dead.length === 0 && isAuthenticated) {
-      // Recovery verified by a full probe: persistent pool
-      // warnings about reconnect/degraded state are stale.
-      dismissToastById(POOL_WARNING_TOAST_IDS.reconnect);
-      dismissToastById(POOL_WARNING_TOAST_IDS.reconnectUnknown);
-      dismissToastById("pool-reload-degraded-toast");
-    }
-    return true;
-  }
-  const text = document.createElement("span");
-  text.textContent = "Reconnect required: " + dead.map((q) => q.email).join(", ") +
-    " — Google rejected the stored grant, so these accounts cannot serve files until reconnected.";
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.className = "btn btn-compact";
-  btn.textContent = "Reconnect";
-  btn.addEventListener("click", () => connectGoogleDrive(dead.length === 1 ? dead[0].email : null));
-  banner.append(text, btn);
-  banner.classList.remove("hidden");
-  return true;
 }
-
-// Banner from the health poll's accounts_needing_reconnect count:
-// no emails are available without a quota probe, so the action
-// opens the Storage tab, whose load renders the detailed banner
-// with per-account Reconnect buttons.
-function renderAccountHealthBannerFromHealth(count, gen = ++accountHealthBannerNextGen) {
-  const banner = document.getElementById("account-health-banner");
-  if (!banner || !isAuthenticated || mustChangePassword) return;
-  // A health poll that started before the last accepted banner
-  // render (e.g. before a reconnect + quota refresh) is stale.
-  if (gen < accountHealthBannerGen) return;
-  accountHealthBannerGen = gen;
-  const n = Math.max(0, Math.floor(Number(count) || 0));
-  const prevCount = accountHealthBannerCount;
-  const countChanged = prevCount !== null && n !== prevCount;
-  if (n === 0) {
-    // Recovery: reconnect warnings are stale whatever the
-    // previous count was.
-    dismissToastById(POOL_WARNING_TOAST_IDS.reconnect);
-    dismissToastById(POOL_WARNING_TOAST_IDS.reconnectUnknown);
-  }
-  if (countChanged) {
-    // Pool health changed under the cached cards: the TTL must
-    // not defeat the banner's own Review action, and a visible
-    // Storage pane reloads now instead of at the next tab
-    // round-trip (round 7).
+function scheduleAccountHealthBannerTrustExpiry() {
+  clearAccountHealthBannerTrustTimer();
+  if (!accountHealthBannerDetailed || !accountHealthBannerDetailedAt) return;
+  const remaining = ACCOUNT_HEALTH_DETAILED_TRUST_MS -
+    (Date.now() - accountHealthBannerDetailedAt);
+  accountHealthBannerTrustTimer = setTimeout(() => {
+    accountHealthBannerTrustTimer = null;
+    if (!isAuthenticated || !accountHealthBannerDetailed ||
+        accountHealthBannerCount === null || accountHealthBannerCount === 0) return;
+    if (Date.now() - accountHealthBannerDetailedAt <
+        ACCOUNT_HEALTH_DETAILED_TRUST_MS) {
+      scheduleAccountHealthBannerTrustExpiry();
+      return;
+    }
     markStorageQuotaDirty();
     storageQuotaLoadedAt = 0;
-    if (!document.getElementById("storage-pool-pane")?.classList.contains("hidden")) {
+    renderGenericAccountHealthBanner(accountHealthBannerCount);
+    if (!mustChangePassword &&
+        !document.getElementById("storage-pool-pane")?.classList.contains("hidden")) {
       loadStoragePoolQuota(true);
     }
-  }
-  if (n === prevCount) {
-    if (n === 0) return; // already hidden
-    if (accountHealthBannerDetailed) {
-      // Same count is not same identity: trust the detailed
-      // banner only briefly after its verifying probe, then
-      // downgrade to generic + revalidate (round 7).
-      if (Date.now() - accountHealthBannerDetailedAt <
-          ACCOUNT_HEALTH_DETAILED_TRUST_MS) return;
-      markStorageQuotaDirty();
-      storageQuotaLoadedAt = 0;
-      if (!document.getElementById("storage-pool-pane")?.classList.contains("hidden")) {
-        loadStoragePoolQuota(true);
-      }
-      // Fall through: render the generic count banner below.
-    } else if (!banner.classList.contains("hidden") &&
-        banner.childElementCount > 0) {
-      return; // generic banner already shown; don't rebuild it
-    }
-  }
+  }, Math.max(0, remaining));
+}
+
+// Generic count banner (health poll / trust downgrade): no
+// emails without a quota probe, so the action opens Storage.
+function renderGenericAccountHealthBanner(n) {
+  const banner = document.getElementById("account-health-banner");
+  if (!banner) return;
+  clearAccountHealthBannerTrustTimer();
   accountHealthBannerCount = n;
   accountHealthBannerDetailed = false;
   accountHealthBannerDetailedKey = null;
   accountHealthBannerDetailedAt = 0;
   banner.replaceChildren();
-  if (n === 0) {
+  if (n === 0 || !isAuthenticated) {
     banner.classList.add("hidden");
     return;
   }
@@ -5062,6 +5205,154 @@ function renderAccountHealthBannerFromHealth(count, gen = ++accountHealthBannerN
   btn.addEventListener("click", () => switchMainTab("storage"));
   banner.append(text, btn);
   banner.classList.remove("hidden");
+}
+
+// Returns true when the render was accepted. A quota probe that
+// started before the last accepted banner *change* is stale as
+// a whole — its identity list may predate a health poll that
+// already moved on — so there is no same-count "upgrade"
+// exception anymore: that exception installed a dead account's
+// identity over a newer generic banner after an identity swap
+// (round 7). The caller discards the probe and reruns.
+// options.toastSeqAtStart bounds toast dismissal/reconciliation
+// to warnings predating the probe (round 8 H2/M2);
+// options.verifiedClean is the strict clean shape (non-empty,
+// every row ok + identified + non-stale) — anything else does
+// not dismiss degraded/reconnect warnings (round 8 M4).
+function renderAccountHealthBanner(data, gen = ++accountHealthBannerNextGen, options = {}) {
+  const banner = document.getElementById("account-health-banner");
+  if (!banner) return false;
+  const rows = Array.isArray(data) ? data : [];
+  const dead = rows.filter((q) => q && q.health === "reconnect_required");
+  const detailedKey = dead.map((q) => q.email).sort().join("\n");
+  if (gen < accountHealthBannerGen) return false;
+  const toastCutoff = options.toastSeqAtStart ?? toastSeq;
+  // Same detailed banner already shown: keep DOM/focus as-is,
+  // but refresh its trust timestamp — this probe re-verified
+  // the identities just now. No generation bump: nothing
+  // changed, so an in-flight probe must not go stale (H1).
+  if (dead.length > 0 && accountHealthBannerDetailed &&
+      detailedKey === accountHealthBannerDetailedKey &&
+      !banner.classList.contains("hidden")) {
+    accountHealthBannerCount = dead.length;
+    accountHealthBannerDetailedAt = Date.now();
+    scheduleAccountHealthBannerTrustExpiry();
+    reconcileReconnectToasts(dead, toastCutoff);
+    return true;
+  }
+  const changed = accountHealthBannerCount !== dead.length ||
+    accountHealthBannerDetailed !== (dead.length > 0) ||
+    accountHealthBannerDetailedKey !== (dead.length > 0 ? detailedKey : null) ||
+    banner.classList.contains("hidden") !== (dead.length === 0 || !isAuthenticated);
+  if (changed) accountHealthBannerGen = gen;
+  accountHealthBannerCount = dead.length;
+  accountHealthBannerDetailed = dead.length > 0;
+  accountHealthBannerDetailedKey = dead.length > 0 ? detailedKey : null;
+  accountHealthBannerDetailedAt = dead.length > 0 ? Date.now() : 0;
+  if (dead.length > 0) scheduleAccountHealthBannerTrustExpiry();
+  else clearAccountHealthBannerTrustTimer();
+  banner.replaceChildren();
+  if (dead.length === 0 || !isAuthenticated) {
+    banner.classList.add("hidden");
+    if (dead.length === 0 && isAuthenticated && options.verifiedClean) {
+      // Recovery verified by a strict-clean full probe:
+      // persistent warnings predating the probe are stale.
+      dismissToastById(POOL_WARNING_TOAST_IDS.reconnect, toastCutoff);
+      dismissToastById(POOL_WARNING_TOAST_IDS.reconnectUnknown, toastCutoff);
+      // Degraded is NOT dismissed here: an all-ok row set can
+      // still be a degraded snapshot missing an account. The
+      // health poll's explicit pool_reload_degraded=false is
+      // the authoritative clear.
+    }
+    return true;
+  }
+  reconcileReconnectToasts(dead, toastCutoff);
+  const text = document.createElement("span");
+  text.textContent = "Reconnect required: " + dead.map((q) => q.email).join(", ") +
+    " — Google rejected the stored grant, so these accounts cannot serve files until reconnected.";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn btn-compact";
+  btn.textContent = "Reconnect";
+  btn.addEventListener("click", () => connectGoogleDrive(dead.length === 1 ? dead[0].email : null));
+  banner.append(text, btn);
+  banner.classList.remove("hidden");
+  return true;
+}
+
+// A verified dead set reconciles older persistent toasts
+// (round 8 M2): reconnect-unknown is answered, and a reconnect
+// toast naming a previous set is replaced with this one.
+// Toasts created after the probe started are newer state and
+// are left alone; no toast is created where none existed (the
+// banner already carries the state).
+function reconcileReconnectToasts(dead, toastCutoff) {
+  dismissToastById(POOL_WARNING_TOAST_IDS.reconnectUnknown, toastCutoff);
+  if (!poolWarningToastExists(POOL_WARNING_TOAST_IDS.reconnect)) return;
+  if ((toastSeqById.get(POOL_WARNING_TOAST_IDS.reconnect) || 0) > toastCutoff) return;
+  const emails = dead.map((q) => q.email)
+    .filter((email) => typeof email === "string" && email !== "");
+  toast("Reconnect required for " + emails.length + " account" +
+    (emails.length === 1 ? "" : "s") +
+    " before uploads can use them again.",
+    "error", 0, { persist: true, id: POOL_WARNING_TOAST_IDS.reconnect, items: emails });
+}
+
+// Banner from the health poll's accounts_needing_reconnect count.
+function renderAccountHealthBannerFromHealth(count, gen = ++accountHealthBannerNextGen, toastSeqAtStart = toastSeq) {
+  const banner = document.getElementById("account-health-banner");
+  if (!banner || !isAuthenticated || mustChangePassword) return;
+  // A health poll that started before the last accepted banner
+  // change (e.g. before a reconnect + quota refresh) is stale.
+  if (gen < accountHealthBannerGen) return;
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  const prevCount = accountHealthBannerCount;
+  const countChanged = prevCount !== null && n !== prevCount;
+  if (n === 0) {
+    // Recovery: reconnect warnings predating this poll are
+    // stale whatever the previous count was.
+    dismissToastById(POOL_WARNING_TOAST_IDS.reconnect, toastSeqAtStart);
+    dismissToastById(POOL_WARNING_TOAST_IDS.reconnectUnknown, toastSeqAtStart);
+  }
+  if (countChanged) {
+    // Pool health changed under the cached cards: the TTL must
+    // not defeat the banner's own Review action, and a visible
+    // Storage pane reloads now instead of at the next tab
+    // round-trip (round 7). This is an actual banner change,
+    // so it takes the generation (round 8 H1).
+    accountHealthBannerGen = gen;
+    markStorageQuotaDirty();
+    storageQuotaLoadedAt = 0;
+    if (!document.getElementById("storage-pool-pane")?.classList.contains("hidden")) {
+      loadStoragePoolQuota(true);
+    }
+  }
+  if (n === prevCount) {
+    if (n === 0) return; // already hidden; no-op poll, no gen bump
+    if (accountHealthBannerDetailed) {
+      // Same count is not same identity: trust the detailed
+      // banner only briefly after its verifying probe. The
+      // trust timer downgrades on expiry even if polls stop;
+      // a poll landing after expiry downgrades here too.
+      if (Date.now() - accountHealthBannerDetailedAt <
+          ACCOUNT_HEALTH_DETAILED_TRUST_MS) return;
+      accountHealthBannerGen = gen;
+      markStorageQuotaDirty();
+      storageQuotaLoadedAt = 0;
+      if (!document.getElementById("storage-pool-pane")?.classList.contains("hidden")) {
+        loadStoragePoolQuota(true);
+      }
+      renderGenericAccountHealthBanner(n);
+      return;
+    }
+    if (!banner.classList.contains("hidden") &&
+        banner.childElementCount > 0) {
+      return; // generic banner already shown; no-op, no gen bump
+    }
+  }
+  // First render (prevCount null) or count change: actual change.
+  accountHealthBannerGen = gen;
+  renderGenericAccountHealthBanner(n);
 }
 
 // Pool state changed somewhere that may not be looking at the
@@ -5125,10 +5416,14 @@ function loadStoragePoolQuota(refresh = false) {
     storageSeq++;
     storageQuotaInFlight = null;
     storageQuotaRefreshQueued = false;
-    storageQuotaDirty = false;
+    // Must-change is "unknown", not verified clean (round 8
+    // M3): keep the dirty intent and the existing banner/toasts
+    // untouched — rendering an empty banner here dismissed
+    // persistent pool warnings with no probe behind it. The
+    // first post-change Storage entry probes fresh.
+    markStorageQuotaDirty();
     storageQuotaLoadedAt = 0;
     storageQuotaLoadedEpoch = -1;
-    renderAccountHealthBanner([]);
     renderPoolSummary([]);
     quotaContainer?.replaceChildren(createArchiveState(
       "Set a new admin password in Settings to continue."));
@@ -5155,13 +5450,21 @@ function loadStoragePoolQuota(refresh = false) {
       do {
         storageQuotaRefreshQueued = false;
         const result = await loadStoragePoolQuotaOnce();
-        // Probe discarded as banner-stale (a newer health render
+        // Probe discarded as banner-stale (a newer banner change
         // landed mid-probe): rerun for a consistent banner +
-        // cards + TTL, bounded so a health-poll storm cannot
-        // loop probes forever.
-        if (result === "stale" && staleReruns < 2) {
+        // cards + TTL. Unbounded while dirty + Storage visible
+        // (round 8 H1 — a capped rerun left the pane stuck on
+        // stale cards / the loading state), with backoff so a
+        // health-change storm cannot loop probes hot. Hidden:
+        // stop; the dirty flag makes the next entry probe.
+        if (result === "stale" && storageQuotaDirty &&
+            !document.getElementById("storage-pool-pane")?.classList.contains("hidden")) {
           staleReruns++;
-          storageQuotaRefreshQueued = true;
+          const backoff = Math.min(5000, 250 * 2 ** Math.min(staleReruns - 1, 5));
+          await new Promise((resolve) => setTimeout(resolve, backoff));
+          if (authEpochCurrent(epoch) && isAuthenticated && !mustChangePassword) {
+            storageQuotaRefreshQueued = true;
+          }
         }
       } while (storageQuotaRefreshQueued && authEpochCurrent(epoch) && isAuthenticated);
     } finally {
@@ -5184,6 +5487,7 @@ async function loadStoragePoolQuotaOnce() {
   // Intents landing during the probe keep the flag (and queue
   // a rerun via the wrapper); failure keeps/sets it too.
   const dirtySeqAtStart = storageQuotaDirtySeq;
+  const toastSeqAtStart = toastSeq;
   // No loading churn when cards are already on screen: keep them
   // (aria-busy) until the fresh probe lands.
   const hasCards = !!quotaContainer?.querySelector(".quota-card");
@@ -5203,7 +5507,22 @@ async function loadStoragePoolQuotaOnce() {
     if (!res.ok) throw new Error("Failed to fetch quota status.");
     const data = await res.json();
     if (seq !== storageSeq || !isAuthenticated) return;
-    const rows = Array.isArray(data) ? data : [];
+    // Strict shape (round 8 M4): a non-array success body is
+    // malformed, not an empty clean pool.
+    if (!Array.isArray(data) || data.some((q) => !q ||
+        typeof q.email !== "string" || q.email === "" ||
+        !["ok", "error", "reconnect_required"].includes(q.health))) {
+      throw new Error("Malformed storage status response.");
+    }
+    const rows = data;
+    // Stale rows (superseded probe round): render them, but
+    // they describe the previous account set/grant — no TTL
+    // stamp, dirty stays set, and they never verify clean.
+    const stale = res.headers.get("X-Storage-Status-Stale") === "true" ||
+      rows.some((q) => q && q.stale === true);
+    const verifiedClean = !stale && rows.length > 0 && rows.every((q) =>
+      q && typeof q.email === "string" && q.email !== "" &&
+      q.health === "ok" && q.stale !== true);
     // Banner-stale probe (round 7): a newer health render landed
     // while this probe ran, so its identities/cards may already
     // be wrong. Discard the whole result — no TTL stamp, no
@@ -5213,13 +5532,19 @@ async function loadStoragePoolQuotaOnce() {
       markStorageQuotaDirty();
       return "stale";
     }
-    storageQuotaLoadedAt = Date.now();
-    storageQuotaLoadedEpoch = epoch;
-    if (storageQuotaDirtySeq === dirtySeqAtStart) {
-      storageQuotaDirty = false;
+    if (stale) {
+      markStorageQuotaDirty();
+      storageQuotaLoadedAt = 0;
+    } else {
+      storageQuotaLoadedAt = Date.now();
+      storageQuotaLoadedEpoch = epoch;
+      if (storageQuotaDirtySeq === dirtySeqAtStart) {
+        storageQuotaDirty = false;
+      }
     }
     quotaContainer.replaceChildren();
-    renderAccountHealthBanner(rows, bannerGen);
+    renderAccountHealthBanner(rows, bannerGen,
+      { toastSeqAtStart, verifiedClean });
     renderPoolSummary(rows);
     if (rows.length === 0) { quotaContainer.appendChild(createArchiveState("No active storage pool")); return; }
 
@@ -5293,7 +5618,8 @@ async function loadStoragePoolQuotaOnce() {
       const percent = document.createElement("span");
       percent.className = "quota-used-label";
       percent.style.color = progressColor;
-      percent.textContent = usedPercent + "% used";
+      percent.textContent = usedPercent + "% used" +
+        (quota.stale ? " (stale)" : "");
       footer.append(freeEl, percent);
       card.append(header, info, track, footer);
 
@@ -5864,7 +6190,7 @@ function promptBackupPassphrase(mode, invokerId = null) {
     document.getElementById("backup-passphrase-title").textContent =
       exporting ? "Encrypt this backup?" : "Backup passphrase.";
     document.getElementById("backup-passphrase-sub").textContent = exporting
-      ? "Enter a passphrase (at least 12 bytes) to encrypt the backup, or leave it empty for a plaintext backup."
+      ? "Enter a passphrase (at least 12 characters) to encrypt the backup, or leave it empty for a plaintext backup."
       : "If this backup is passphrase-encrypted, enter its passphrase. Leave empty for a plaintext backup.";
     document.getElementById("backup-passphrase-confirm-group")
       ?.classList.toggle("hidden", !exporting);
@@ -5903,21 +6229,33 @@ function resolveBackupPassphrase(value) {
 
 // backupPassphraseWeak mirrors the backend rule EXACTLY
 // (handlers/backup.go backupPassphraseWeak + helpers, same order,
-// round 6 M8 + round 7 spec): NFC, invisible/padding (ZWNJ/ZWJ allowed
-// between letters), exact + near repetition (unit >= 4,
-// mismatches <= max(1, n/10)), common list on the NFKC +
-// homoglyph (small capitals included) + leet/separator-folded
-// form including reversed words, <=2-insertion subsequences
-// either direction, and edit-distance-1 (substitution/deletion)
-// for alphabetic words of 6+ letters, with the >=28-rune waiver,
-// step 5b word+year shape / word sequences / 2-3 all-word
-// phrases, core+reverse palindrome, length-scaled classes
-// (caseless Lo its own class, caseless + longVaried waivers),
+// round 8 spec): NFC, invisible padding + padding density
+// (Cf/Cc/Cn/noncharacters, single interior ASCII spaces only,
+// 3+ stacked marks, >2 private-use, joiner density; ZWNJ/ZWJ
+// allowed between letters or emoji bases, VS16 after an emoji
+// base), exact + near repetition (unit >= 4,
+// mismatches <= max(1, n/10)), common list (317 words) on the
+// NFKC + homoglyph (small capitals included) +
+// leet/separator-folded form including reversed words,
+// <=2-insertion subsequences either direction, and
+// edit-distance-1 (substitution/deletion) for alphabetic words
+// of 6+ letters, with the >=28-rune per-word waiver but NO
+// aggregate waiver (>=60% dictionary coverage, or 3+ listed
+// words covering >=40%, is weak however long), step 5b
+// generalized word+year shape + aggregate (any n, Nd digits in
+// any script), word sequences (9 lists, forward AND reverse;
+// any 3+ run under 28 runes, >=50% coverage at/above),
+// all-words phrases (letter tokens separated by space/-/_,
+// 2-3 tokens unless random-looking, 4 short tokens), core+reverse
+// palindrome, length-scaled classes (caseless Lo its own class
+// only at >=2 runes or >=10% of letters, Lo-dominant +
+// longVaried waivers, private-use mints no class),
 // sequence
 // (step 1-4) + keyboard row/column runs at limits 4/6/8,
 // keyboard-graph walk (main + numpad adjacency and column/row
-// jumps) at limit 6 (n < 20) / 8, distinct >= 6, entropy >= 40
-// (36 for exactly 12 runes with 4 classes).
+// jumps) at limit 6 (n < 20) / 8, distinct >= 6 and entropy
+// >= 40 (36 for exactly 12 runes with 4 classes) over the
+// counted runes (joiners/VS16/private-use excluded).
 // All metrics rune-based (code points). Checked here so the
 // admin learns before burning a both-factors step-up on a
 // doomed export. Import never weak-checks.
@@ -6142,50 +6480,206 @@ function longestKeyboardWalk(folded) {
 }
 
 
-// Word sequences (round 7): counting words, NATO alphabet,
-// months/weekdays in order are sequences, not passphrases.
-// Mirrors wordSequences/isWordSequence in handlers/backup.go,
-// copied exactly.
+// Word sequences (round 8): counting words, ordinals, NATO
+// alphabet, months/weekdays, colors, Indonesian counting /
+// months / weekdays in order — forward or reverse — are
+// sequences, not passphrases. Mirrors wordSequences /
+// longestWordSequenceRun in handlers/backup.go, copied exactly.
 const WORD_SEQUENCES = [
   ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"],
+  ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "eleventh", "twelfth"],
   ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliett", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra", "tango", "uniform", "victor", "whiskey", "xray", "yankee", "zulu"],
   ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"],
   ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"],
-  ["satu", "dua", "tiga", "empat", "lima", "enam", "tujuh", "delapan", "sembilan", "sepuluh"]
+  ["red", "orange", "yellow", "green", "blue", "indigo", "violet"],
+  ["satu", "dua", "tiga", "empat", "lima", "enam", "tujuh", "delapan", "sembilan", "sepuluh"],
+  ["januari", "februari", "maret", "april", "mei", "juni", "juli", "agustus", "september", "oktober", "november", "desember"],
+  ["senin", "selasa", "rabu", "kamis", "jumat", "sabtu", "minggu"]
 ];
 
-function isWordSequence(normalized) {
+// longestWordSequenceRun: longest run of 3+ consecutive
+// sequence words (either direction) occurring concatenated in
+// normalized, as [word count, rune length of the run]. Runs
+// extend word by word; each longer join has the previous as a
+// prefix, so once absent no extension can occur either.
+function longestWordSequenceRun(normalized) {
+  let words = 0, runes = 0;
   for (const seq of WORD_SEQUENCES) {
-    for (let start = 0; start + 2 < seq.length; start++) {
-      if (normalized.includes(seq[start] + seq[start + 1] + seq[start + 2])) {
+    for (const dir of [1, -1]) {
+      for (let start = 0; start < seq.length; start++) {
+        if (!normalized.includes(seq[start])) continue;
+        let joined = seq[start];
+        for (let count = 1; ; count++) {
+          const next = start + dir * count;
+          if (next < 0 || next >= seq.length) break;
+          joined += seq[next];
+          if (!normalized.includes(joined)) break;
+          const joinedRunes = [...joined].length;
+          if (count + 1 >= 3 && (count + 1 > words ||
+              (count + 1 === words && joinedRunes > runes))) {
+            words = count + 1;
+            runes = joinedRunes;
+          }
+        }
+      }
+    }
+  }
+  return [words, runes];
+}
+
+// isWordYearShape (round 8): word+year/digits shape anchored
+// to the whole passphrase, either order, optional single
+// separator between core and digits, small tail — judged on
+// the original runes at ANY length. Digits are category Nd in
+// any script (Arabic-Indic, fullwidth, Devanagari, ...).
+// Mirrors isWordYearShape in handlers/backup.go.
+function isWordYearShape(runes) {
+  const n = runes.length;
+  const letterRun = (from) => {
+    let i = from;
+    while (i < n && /\p{L}/u.test(runes[i])) i++;
+    return i - from;
+  };
+  const digitRun = (from) => {
+    let i = from;
+    while (i < n && /\p{Nd}/u.test(runes[i])) i++;
+    return i - from;
+  };
+  // Core-first: letters, optional separator, digits, tail.
+  const core = letterRun(0);
+  if (core >= 3) {
+    let i = core;
+    if (i < n && !/\p{Nd}/u.test(runes[i])) i++; // single separator
+    const digits = digitRun(i);
+    if (digits >= 2 && digits <= 5) {
+      const tail = n - (i + digits);
+      if (tail <= 3 || (core <= 5 && digits >= 4 && tail <= 8)) {
         return true;
       }
     }
   }
+  // Digits-first: digits, optional separator, core, tail.
+  const digits = digitRun(0);
+  if (digits >= 2 && digits <= 5) {
+    let i = digits;
+    if (i < n && !/\p{L}/u.test(runes[i])) i++; // single separator
+    const coreAfter = letterRun(i);
+    if (coreAfter >= 3 && n - (i + coreAfter) <= 4) return true;
+  }
   return false;
 }
 
-// isWordYearShape (round 7): letters (5+), then a year
-// 1900-2099 or 2-4 digits, then at most 3 tail runes, judged
-// on the original runes. Mirrors isWordYearShape in
-// handlers/backup.go.
-function isWordYearShape(runes) {
-  let i = 0;
-  while (i < runes.length && /\p{L}/u.test(runes[i])) i++;
-  if (i < 5 || i === runes.length) return false;
-  let j = i;
-  while (j < runes.length && /\p{Nd}/u.test(runes[j])) j++;
-  const digits = j - i;
-  if (digits < 2 || digits > 4) return false;
-  if (digits === 4) {
-    let year = 0;
-    for (let k = i; k < j; k++) year = year * 10 + (runes[k].codePointAt(0) - 48);
-    if (year < 1900 || year > 2099) return false;
+// wordYearAggregateWeak: 2+ occurrences of (3+ letters,
+// optional single separator, 2-5 digits) whose spans cover at
+// least 60% of the passphrase, scanned left to right,
+// non-overlapping. Mirrors handlers/backup.go.
+function wordYearAggregateWeak(runes) {
+  const n = runes.length;
+  let occurrences = 0, covered = 0;
+  for (let i = 0; i < n;) {
+    if (!/\p{L}/u.test(runes[i])) { i++; continue; }
+    const start = i;
+    while (i < n && /\p{L}/u.test(runes[i])) i++;
+    const core = i - start;
+    let j = i;
+    if (j < n && !/\p{Nd}/u.test(runes[j]) && !/\p{L}/u.test(runes[j])) {
+      j++; // single separator
+    }
+    const digitStart = j;
+    while (j < n && /\p{Nd}/u.test(runes[j])) j++;
+    if (core >= 3 && j - digitStart >= 2 && j - digitStart <= 5) {
+      occurrences++;
+      covered += j - start;
+      i = j;
+    }
   }
-  return runes.length - j <= 3;
+  return occurrences >= 2 && covered * 5 >= n * 3;
+}
+
+// allWordsWeak: all-letter tokens however separated (space/-/_
+// separators, plus at most 2 trailing punctuation runes).
+// 2-3 tokens under 28 runes are weak unless every token looks
+// random (6+ runes, mixed case or vowel ratio <= 20%); 4
+// tokens need 20+ total letters. Mirrors handlers/backup.go.
+function allWordsWeak(runes, n) {
+  if (n >= 28) return false;
+  const tokens = [];
+  let i = 0;
+  while (i < runes.length) {
+    if (/\p{L}/u.test(runes[i])) {
+      const start = i;
+      while (i < runes.length && /\p{L}/u.test(runes[i])) i++;
+      tokens.push(runes.slice(start, i));
+      continue;
+    }
+    const r = runes[i];
+    if (r === " " || r === "-" || r === "_") { i++; continue; }
+    // Trailing punctuation only, at most 2 runes, nothing after.
+    if (runes.length - i <= 2) return allWordsTokensWeak(tokens);
+    return false;
+  }
+  return allWordsTokensWeak(tokens);
+}
+
+function allWordsTokensWeak(tokens) {
+  if (tokens.length >= 2 && tokens.length <= 3) {
+    const total = tokens.reduce((sum, tok) => sum + tok.length, 0);
+    if (total >= 20) return false;
+    for (const tok of tokens) {
+      if (tok.length < 6 || !tokenLooksRandom(tok)) return true;
+    }
+    return false;
+  }
+  if (tokens.length === 4) {
+    const total = tokens.reduce((sum, tok) => sum + tok.length, 0);
+    return total < 20;
+  }
+  return false;
+}
+
+// tokenLooksRandom: mixed case, or a vowel ratio at most 20%
+// (vowels aeiou, either case).
+function tokenLooksRandom(tok) {
+  let lower = false, upper = false, vowels = 0;
+  for (const r of tok) {
+    if (/\p{Ll}/u.test(r)) lower = true;
+    else if (/\p{Lu}/u.test(r)) upper = true;
+    if ("aeiouAEIOU".includes(r)) vowels++;
+  }
+  return (lower && upper) || vowels * 5 <= tok.length;
+}
+
+// isEmojiBase: can flank a ZWJ / carry VS16 in a legitimate
+// emoji sequence (category So, misc-symbols/dingbats block, or
+// the pictographic planes). Mirrors handlers/backup.go.
+function isEmojiBase(r) {
+  const cp = r.codePointAt(0);
+  return /\p{So}/u.test(r) ||
+    (cp >= 0x2600 && cp <= 0x27bf) ||
+    (cp >= 0x1f000 && cp <= 0x1faff);
+}
+
+// runeOccurrences: every [start, end) interval where needle
+// (rune array) occurs in haystack (rune array), overlapping
+// included. Mirrors handlers/backup.go.
+function runeOccurrences(haystack, needle) {
+  const out = [];
+  if (!needle.length || haystack.length < needle.length) return out;
+  for (let i = 0; i + needle.length <= haystack.length; i++) {
+    let match = true;
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) { match = false; break; }
+    }
+    if (match) out.push([i, i + needle.length]);
+  }
+  return out;
 }
 
 function backupPassphraseWeak(passphrase) {
+  // Raw-length cap before normalize/spread (round 8 perf): a
+  // giant paste must not freeze the tab. 8192 UTF-16 units is
+  // far above any 1024-code-point passphrase that could pass.
+  if (passphrase.length > 8192) return true;
   passphrase = passphrase.normalize("NFC");
   const runes = [...passphrase];
   const n = runes.length;
@@ -6203,32 +6697,65 @@ function backupPassphraseWeak(passphrase) {
   const goTrimmed = passphrase.replace(
     /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g, "");
   if (goTrimmed !== passphrase) return true;
+  // Padding density (round 8): private-use runes and joiners
+  // between letters are legitimate in small numbers but
+  // inflate length/distinct/entropy when stacked; emoji
+  // ZWJ/VS16 sequences are legitimate text. Stacked combining
+  // marks (3+ in a row) likewise inflate without guesswork.
+  let letters = 0, joiners = 0, privateUse = 0, markRun = 0;
   for (let i = 0; i < n; i++) {
     const r = runes[i];
     const cp = r.codePointAt(0);
-    // ZWNJ/ZWJ are legitimate orthography between letters (a
-    // mark may precede, as in Indic consonant+virama+ZWJ+
-    // consonant); at an end or next to digits/symbols/spaces
-    // they are padding again.
+    if (/\p{L}/u.test(r)) letters++;
+    if (/\p{M}/u.test(r)) {
+      if (++markRun >= 3) return true;
+    } else {
+      markRun = 0;
+    }
     if (cp === 0x200c || cp === 0x200d) {
-      if (i > 0 && i < n - 1 &&
-          (/\p{L}|\p{M}/u.test(runes[i - 1])) &&
-          /\p{L}/u.test(runes[i + 1])) {
+      // ZWNJ/ZWJ: legitimate between letters (a mark may
+      // precede, as in Indic consonant+virama+ZWJ+consonant)
+      // or between emoji bases; at an end or next to
+      // digits/symbols/spaces they are padding again.
+      if (i === 0 || i === n - 1) return true;
+      const prev = runes[i - 1], next = runes[i + 1];
+      if (isEmojiBase(prev) && isEmojiBase(next)) continue;
+      if ((/\p{L}|\p{M}/u.test(prev)) && /\p{L}/u.test(next)) {
+        joiners++;
         continue;
       }
       return true;
     }
-    if (/\p{Cf}/u.test(r) || (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    if (cp === 0xfe0f) {
+      // VS16: emoji presentation selector, only after an
+      // emoji base.
+      if (i > 0 && isEmojiBase(runes[i - 1])) continue;
+      return true;
+    }
+    if (/\p{Co}/u.test(r)) {
+      if (++privateUse > 2) return true;
+      continue;
+    }
+    if (/\p{White_Space}/u.test(r)) {
+      // Only single interior ASCII spaces: tabs, newlines,
+      // NBSP and doubled spaces are invisible length.
+      if (r !== " " || (i > 0 && runes[i - 1] === " ")) return true;
+      continue;
+    }
+    if (/\p{Cf}|\p{Cc}|\p{Cn}/u.test(r) ||
+        (cp >= 0xfe00 && cp <= 0xfe0e) ||
         (cp >= 0xe0100 && cp <= 0xe01ef) ||
-        // U+180B-180D Mongolian separators: kept strict here;
-        // backend invisible list is being aligned to match.
-        (cp >= 0x180b && cp <= 0x180d) ||
-        cp === 0x115f || cp === 0x1160 || cp === 0x3164 ||
-        cp === 0xffa0 ||
-        cp === 0x00ad || cp === 0x2028 || cp === 0x2029) {
+        (cp >= 0x180b && cp <= 0x180f) ||
+        (cp >= 0xfdd0 && cp <= 0xfdef) ||
+        (cp & 0xfffe) === 0xfffe ||
+        cp === 0x00ad || cp === 0x034f || cp === 0x17b4 ||
+        cp === 0x17b5 || cp === 0x2028 || cp === 0x2029 ||
+        cp === 0x2800 || cp === 0xfffc || cp === 0x115f ||
+        cp === 0x1160 || cp === 0x3164 || cp === 0xffa0) {
       return true;
     }
   }
+  if (3 * joiners > letters) return true;
   // Repetition of a shorter unit, exact or case-folded. Fold
   // per rune like Go strings.ToLower: JS toLowerCase expands
   // U+0130 (İ) to two code points, shifting the repetition
@@ -6259,7 +6786,8 @@ function backupPassphraseWeak(passphrase) {
   // folded form, including reversed words and words with up to
   // two inserted characters.
   const normalized = foldPassphraseForCommonCheck(passphrase);
-  const normalizedRunes = [...normalized].length;
+  const normalizedArr = [...normalized];
+  const normalizedRunes = normalizedArr.length;
   const common = [
     "password", "passwd", "qwerty", "letmein", "welcome", "admin",
     "changeme", "xarcvault", "xarchive", "123456", "654321", "123456789",
@@ -6309,11 +6837,21 @@ function backupPassphraseWeak(passphrase) {
     "rainbow", "sunset", "sunrise", "winter", "summer", "autumn", "spring",
     "season", "holiday", "birthday", "family", "friend", "forever", "always",
     "never", "secret", "private", "public", "access", "system", "server",
-    "network", "security"];
+    "network", "security", "quick", "brown", "jumps", "lazy",
+    "elephant"];
+  // Aggregate dictionary coverage (round 8): the per-word
+  // waiver judges each listed word alone, so a passphrase
+  // CONSTRUCTED from listed words waived every word
+  // individually. Exact/reverse occurrence intervals of waived
+  // words are collected and judged in aggregate, no waiver.
+  const covered = new Array(normalizedRunes).fill(false);
+  let coveredRunes = 0, distinctCovered = 0;
   for (const word of common) {
     const reversed = [...word].reverse().join("");
-    let matched = normalized.includes(word) ||
-      normalized.includes(reversed) ||
+    const intervals = [
+      ...runeOccurrences(normalizedArr, [...word]),
+      ...runeOccurrences(normalizedArr, [...reversed])];
+    let matched = intervals.length > 0 ||
       containsWithInsertions(normalized, word, 2) ||
       containsWithInsertions(normalized, reversed, 2);
     if (!matched && word.length >= 6 && /^\p{L}+$/u.test(word)) {
@@ -6325,56 +6863,95 @@ function backupPassphraseWeak(passphrase) {
         containsDeletion(normalized, reversed);
     }
     if (!matched) continue;
-    const cover = word.length / normalizedRunes;
-    if (n >= 28 && cover <= 0.30 && normalizedRunes - word.length >= 20) {
-      continue;
-    }
-    return true;
-  }
-  // Step 5b (round 7): dictionary word + year/digit tail
-  // generically (any core word, listed or not), word
-  // sequences, and 2-3 all-letter-word phrases under 24 runes.
-  if (n < 28 && isWordYearShape(runes)) return true;
-  if (n < 28 && isWordSequence(normalized)) return true;
-  if (n < 24) {
-    const fields = passphrase.split(
-      /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/u)
-      .filter(Boolean);
-    if (fields.length >= 2 && fields.length <= 3 &&
-        fields.every((f) => [...f].every((r) => /\p{L}/u.test(r)))) {
+    // Waiver: a long passphrase merely containing a common
+    // word, where the word covers at most 30% of the folded
+    // form and at least 20 folded runes remain outside it.
+    // Waived words still count toward aggregate coverage.
+    const wordRunes = [...word].length;
+    if (n < 28 || wordRunes > 0.30 * normalizedRunes ||
+        normalizedRunes - wordRunes < 20) {
       return true;
     }
+    if (intervals.length > 0) {
+      distinctCovered++;
+      for (const [from, to] of intervals) {
+        for (let i = from; i < to; i++) {
+          if (!covered[i]) { covered[i] = true; coveredRunes++; }
+        }
+      }
+    }
   }
+  if (normalizedRunes > 0 && (coveredRunes * 5 >= normalizedRunes * 3 ||
+      (distinctCovered >= 3 && coveredRunes * 5 >= normalizedRunes * 2))) {
+    // >= 60% dictionary-built, or 3+ listed words covering
+    // >= 40%: construction, not coincidence.
+    return true;
+  }
+  // Step 5b (round 8): word+year/digit shape generically (any
+  // core word, listed or not, either order, Nd digits in any
+  // script) at any length, plus the 2+-occurrence aggregate;
+  // word sequences forward/reverse (any 3+ run under 28
+  // runes, >= 50% normalized coverage at/above); all-words
+  // phrases however separated.
+  if (isWordYearShape(runes) || wordYearAggregateWeak(runes)) {
+    return true;
+  }
+  const [seqWords, seqRunes] = longestWordSequenceRun(normalized);
+  if (seqWords >= 3 && (n < 28 || seqRunes * 2 >= normalizedRunes)) {
+    return true;
+  }
+  if (allWordsWeak(runes, n)) return true;
   // Core+reverse palindrome on the normalized form.
   if (isCorePlusReverse(normalized)) return true;
-  // Character classes, length-scaled (Go unicode.IsLower/IsUpper/
-  // IsDigit = Ll/Lu/Nd; caseless Lo letters — CJK, Arabic,
-  // Hebrew, Thai, Hangul — are their own class, not symbol;
-  // everything else counts as symbol).
-  let lower = false, upper = false, digit = false, symbol = false,
-    caseless = false;
+  // Character classes, length-scaled (Go unicode.IsLower/
+  // IsUpper/IsDigit = Ll/Lu/Nd; caseless Lo letters — CJK,
+  // Arabic, Hebrew, Thai, Hangul — are their own class, not
+  // symbol, but only when Lo runes >= 2 or >= 10% of letters:
+  // one token Lo rune does not mint a class. Private-use
+  // runes mint no symbol class; everything else is symbol).
+  let lower = false, upper = false, digit = false, symbol = false;
+  let loRunes = 0;
   for (const r of runes) {
     if (/\p{Ll}/u.test(r)) lower = true;
     else if (/\p{Lu}/u.test(r)) upper = true;
     else if (/\p{Nd}/u.test(r)) digit = true;
-    else if (/\p{Lo}/u.test(r)) caseless = true;
+    else if (/\p{Lo}/u.test(r)) loRunes++;
+    else if (/\p{Co}/u.test(r)) { /* padding: no class credit */ }
     else symbol = true;
   }
+  const caseless = loRunes >= 2 ||
+    (loRunes > 0 && letters > 0 && loRunes * 10 >= letters);
   const classes = [lower, upper, digit, symbol, caseless]
     .filter(Boolean).length;
   const words = passphrase.split(
     /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/u)
     .filter(Boolean).length;
+  // Distinct/entropy exclude padding runes (joiners, VS16,
+  // private-use): they must not inflate either metric.
+  const counts = new Map();
+  let counted = 0;
+  for (const r of runes) {
+    const cp = r.codePointAt(0);
+    if (cp === 0x200c || cp === 0x200d || cp === 0xfe0f ||
+        /\p{Co}/u.test(r)) {
+      continue;
+    }
+    counts.set(r, (counts.get(r) || 0) + 1);
+    counted++;
+  }
   // A long passphrase with many distinct runes carries its
   // strength in length+variety even in one class and with no
-  // spaces (a 37-rune Mandarin sentence, a long spaceless
-  // phrase); entropy below still applies.
-  const distinctRunes = new Set(runes).size;
+  // spaces; Lo-dominant text (spaceless CJK phrase) is judged
+  // on length+distinct+entropy, not Latin class counts.
+  // Entropy below still applies to both.
+  const distinctRunes = counts.size;
   const longVaried = n >= 24 && distinctRunes >= 12;
-  if (n < 16 && classes < 3 &&
-      !(caseless && n >= 12 && distinctRunes >= 10)) return true;
-  if (n < 24 && classes < 2 && !longVaried) return true;
-  if (n >= 24 && classes < 2 && words < 4 && !longVaried) return true;
+  const loDominant = letters > 0 && loRunes * 5 >= letters * 3 &&
+    n >= 12 && distinctRunes >= 10;
+  if (n < 16 && classes < 3 && !loDominant) return true;
+  if (n < 24 && classes < 2 && !longVaried && !loDominant) return true;
+  if (n >= 24 && classes < 2 && words < 4 && !longVaried &&
+      !loDominant) return true;
   // Sequence runs, length-scaled.
   let seqLimit = 4;
   if (n >= 20) seqLimit = 6;
@@ -6385,19 +6962,18 @@ function backupPassphraseWeak(passphrase) {
   // seqLimit (a column is at most 4 keys): 6 for short
   // passphrases, 8 from n >= 20.
   if (longestKeyboardWalk(folded) >= (n >= 20 ? 8 : 6)) return true;
-  // Distinct runes + per-rune Shannon entropy.
-  const counts = new Map();
-  for (const r of runes) counts.set(r, (counts.get(r) || 0) + 1);
-  if (counts.size < 6) return true;
+  // Distinct runes + per-rune Shannon entropy over the
+  // counted (non-padding) runes.
+  if (counts.size < 6 || counted === 0) return true;
   let entropyPerRune = 0;
   for (const c of counts.values()) {
-    const p = c / n;
+    const p = c / counted;
     entropyPerRune -= p * Math.log2(p);
   }
   // Exactly 12 runes with 4 classes: sample-entropy ceiling is
   // ~43 bits, so the floor relaxes to 36 for that shape only.
   const entropyFloor = (n === 12 && classes === 4) ? 36 : 40;
-  return entropyPerRune * n < entropyFloor;
+  return entropyPerRune * counted < entropyFloor;
 }
 
 function submitBackupPassphrase(event) {
@@ -6409,8 +6985,18 @@ function submitBackupPassphrase(event) {
     error.classList.remove("hidden");
     document.getElementById(focusId)?.focus();
   };
+  // Import cap too: an over-long paste fails fast instead of
+  // normalizing/encoding megabytes (backend cap is 1024 runes).
+  if (passphrase.length > 8192) {
+    fail("Passphrase must be at most 1024 characters.", "backup-passphrase");
+    return;
+  }
   if (backupPassphraseMode === "export") {
     const confirm = document.getElementById("backup-passphrase-confirm").value;
+    if (confirm.length > 8192) {
+      fail("Passphrase must be at most 1024 characters.", "backup-passphrase-confirm");
+      return;
+    }
     // Either field filled means encryption was intended: an empty
     // passphrase with a filled confirmation (autofill, or the first
     // field cleared after typing) must never silently fall through
@@ -6422,11 +7008,12 @@ function submitBackupPassphrase(event) {
         return;
       }
       // The backend minimum is 12 code points after NFC.
-      if ([...passphrase.normalize("NFC")].length < 12) {
+      const normalizedLength = [...passphrase.normalize("NFC")].length;
+      if (normalizedLength < 12) {
         fail("Passphrase must be at least 12 characters.", "backup-passphrase");
         return;
       }
-      if ([...passphrase.normalize("NFC")].length > 1024) {
+      if (normalizedLength > 1024) {
         fail("Passphrase must be at most 1024 characters.", "backup-passphrase");
         return;
       }

@@ -55,6 +55,59 @@ const (
 // can shrink it.
 var maxCredentialsFiles = 512
 
+// maxCredentialsScanEntries bounds how many directory entries
+// one Load scans looking for service-account candidates: the
+// credentials dir is operator-controlled, but a stuffed dir
+// (tens of thousands of stray files) must not turn every reload
+// into an unbounded ReadDir allocation/sort. A var so tests can
+// shrink it.
+var maxCredentialsScanEntries = 65536
+
+// scanCredentialsDir streams the credentials directory in
+// batches and returns the sorted service-account candidate
+// filenames, keeping only the smallest maxCredentialsFiles+1
+// (enough for Load to parse the cap and report the overflow):
+// memory stays bounded however many files the directory holds,
+// and the kept set is the same sorted prefix an unbounded
+// ReadDir+sort would have produced. truncated reports that
+// the entry-scan cap stopped the scan early (candidates past
+// it were not seen).
+func scanCredentialsDir(dir string) (names []string, truncated bool, err error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	keep := maxCredentialsFiles + 1
+	scanned := 0
+	for {
+		entries, rerr := f.ReadDir(256)
+		for _, entry := range entries {
+			scanned++
+			if scanned > maxCredentialsScanEntries {
+				truncated = true
+				break
+			}
+			if entry.IsDir() || !IsServiceAccountCandidateFilename(entry.Name()) {
+				continue
+			}
+			names = append(names, entry.Name())
+			if len(names) > 2*keep {
+				sort.Strings(names)
+				names = names[:keep]
+			}
+		}
+		if truncated || rerr != nil {
+			break
+		}
+	}
+	sort.Strings(names)
+	if len(names) > keep {
+		names = names[:keep]
+	}
+	return names, truncated, nil
+}
+
 // Sentinel errors mirroring the thrown error messages in the original Node version.
 var (
 	ErrNoAccounts  = fmt.Errorf("No Google Drive account is connected. Connect one in the admin panel.")
@@ -292,6 +345,9 @@ type ancestryEntry struct {
 	// new one, even in the window before ClearCaches lands.
 	root    string
 	expires time.Time
+	// deleteSeq: ancestry delete counter at store time; a
+	// later tombstone lazily invalidates on read.
+	deleteSeq uint64
 }
 
 // accountNodeKey keys the per-account node caches: parents and
@@ -306,6 +362,9 @@ type accountNodeKey struct {
 type metaEntry struct {
 	parents []string
 	expires time.Time
+	// deleteSeq: meta delete counter at store time; a later
+	// tombstone lazily invalidates on read.
+	deleteSeq uint64
 }
 
 type quotaEntry struct {
@@ -439,7 +498,11 @@ type Pool struct {
 	// invalidations (concurrent chunked uploads invalidating the
 	// same scanned set): email -> last invalidation + probe seq.
 	quotaInvalidateAt map[string]quotaInvalidateMark
-	reserved          map[string]int64 // bytes promised to in-flight uploads, per account
+	// quotaBackoff holds per-account probe backoff rows for
+	// deadline/revoked probe failures (see quota.go): served
+	// instead of re-probing a blackhole/dead grant every poll.
+	quotaBackoff map[string]quotaBackoffEntry
+	reserved     map[string]int64 // bytes promised to in-flight uploads, per account
 	// pendingDeductions are completed-upload bytes Google's quota
 	// probe may not reflect yet (see quota.go): fresh probes have
 	// them subtracted until they expire, so invalidating the quota
@@ -503,6 +566,7 @@ func NewPool(cfg *config.Config) *Pool {
 		quotaAcctGen:      map[string]uint64{},
 		quotaCalls:        map[quotaCallKey]*quotaCall{},
 		quotaInvalidateAt: map[string]quotaInvalidateMark{},
+		quotaBackoff:      map[string]quotaBackoffEntry{},
 		refreshSem:        make(chan struct{}, 1),
 		reserved:          map[string]int64{},
 		pendingDeductions: map[string][]pendingQuotaDeduction{},
@@ -559,10 +623,14 @@ type PoolLoadStatus struct {
 
 // LoadStatus returns the current PoolLoadStatus.
 func (p *Pool) LoadStatus() PoolLoadStatus {
+	// Dirty and degraded are read as one pair under refreshMu
+	// (recordLoadOutcome stores both there): reading the atomic
+	// dirty flag separately could pair a fresh dirty verdict
+	// with the previous degraded timestamp (or vice versa).
 	p.refreshMu.Lock()
 	lastDegraded := p.lastDegradedRefresh
-	p.refreshMu.Unlock()
 	dirty := p.reloadDirty.Load()
+	p.refreshMu.Unlock()
 	st := PoolLoadStatus{ReloadDirty: dirty}
 	if dirty && !lastDegraded.IsZero() {
 		st.Degraded = true
@@ -576,8 +644,13 @@ func (p *Pool) Load(ctx context.Context) error {
 	// bound the whole call, including queueing behind a stuck
 	// loadMu/tokenMu holder (fsync stall), not just construction.
 	if err := lockMutexCtx(ctx, &p.loadMu); err != nil {
-		p.reloadDirty.Store(true)
-		p.recordLoadOutcome(err)
+		// Never attempted: dirty is set (the mutation that
+		// prompted this Load may not be pooled, so a re-save
+		// must retry) but the degraded mark/suppression is
+		// untouched — a queued caller cancelling must not
+		// re-arm or clear state describing the installed
+		// snapshot.
+		p.recordLoadOutcome(err, false)
 		return err
 	}
 	// reloadDirty is stored while loadMu is still held: storing it
@@ -587,8 +660,7 @@ func (p *Pool) Load(ctx context.Context) error {
 	// the snapshot actually installed (false-clean defeated the
 	// credential re-save retry).
 	err := p.loadLocked(ctx)
-	p.reloadDirty.Store(err != nil)
-	p.recordLoadOutcome(err)
+	p.recordLoadOutcome(err, true)
 	p.loadMu.Unlock()
 	return err
 }
@@ -604,9 +676,12 @@ func (p *Pool) Load(ctx context.Context) error {
 // clearing on any non-degraded error let one cancelled reload
 // re-arm the degraded-repeat thrash and report the pool as
 // merely dirty while the degraded snapshot was still serving.
-func (p *Pool) recordLoadOutcome(err error) {
+func (p *Pool) recordLoadOutcome(err error, attempted bool) {
 	p.refreshMu.Lock()
 	defer p.refreshMu.Unlock()
+	// reloadDirty stores inside refreshMu so LoadStatus reads
+	// the dirty/degraded pair atomically.
+	p.reloadDirty.Store(err != nil)
 	switch {
 	case errors.Is(err, ErrPoolLoadDegraded):
 		p.lastDegradedRefresh = time.Now()
@@ -615,8 +690,19 @@ func (p *Pool) recordLoadOutcome(err error) {
 		p.lastDegradedRefresh = time.Time{}
 	default:
 		// Hard failure / cancellation: previous snapshot (possibly
-		// the degraded one) retained; keep its mark and timestamp
-		// (the cooldown is not extended by the failure).
+		// the degraded one) retained; keep its mark. An ATTEMPTED
+		// load re-arms the suppression (timestamp + current
+		// token-store generation): after a token-store change
+		// bypassed the cooldown and the retry hard-failed, the
+		// old generation no longer matched, so every later
+		// throttled reload bypassed suppression again and
+		// thrashed on the fail cooldown. A further store change
+		// still bypasses the re-armed suppression.
+		if attempted && !p.lastDegradedRefresh.IsZero() &&
+			p.tokenStoreGen.Load() != p.degradedStoreGen {
+			p.lastDegradedRefresh = time.Now()
+			p.degradedStoreGen = p.tokenStoreGen.Load()
+		}
 	}
 }
 
@@ -742,22 +828,21 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 		tokenFP := map[string]string{}
 		grantFP := map[string]string{}
 
-		if entries, err := os.ReadDir(dir); err == nil {
-			// Deterministic scan order (ReadDir already sorts;
-			// sort explicitly so duplicate resolution below —
-			// first file wins — never depends on that).
-			sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+		if names, truncated, err := scanCredentialsDir(dir); err == nil {
+			if truncated {
+				log.Printf("Credentials directory has more than %d entries; scan stopped early — remove stray files from credentials/", maxCredentialsScanEntries)
+				partial = append(partial, "credentials directory too large; scan stopped early")
+			}
+			// Deterministic scan order (sorted candidate names)
+			// so duplicate resolution below — first file wins —
+			// never depends on filesystem order.
 			// First file wins for a duplicated service-account
 			// email: silently letting the last file overwrite
 			// the client made the pooled credential depend on
 			// scan order with no trace of the shadowed file.
 			saSource := map[string]string{}
 			candidates := 0
-			for _, entry := range entries {
-				name := entry.Name()
-				if entry.IsDir() || !IsServiceAccountCandidateFilename(name) {
-					continue
-				}
+			for _, name := range names {
 				// Caller gone mid-scan: stop parsing/building
 				// instead of finishing a snapshot nobody will
 				// swap in (the pre-swap ctx check caught it only

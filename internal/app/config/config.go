@@ -229,6 +229,19 @@ type Config struct {
 	// the next persist instead of bricking every write — including
 	// the TOTP replay-counter persist — until a restart.
 	fileCanonical string
+	// durabilityPending: a persist/ensureSecrets rename landed
+	// but its directory fsync failed, so the new file is live
+	// yet may not survive a crash. The fingerprint was adopted
+	// (the write is ours), but no later persist may report
+	// success — least of all the canonical no-op skip, which
+	// writes nothing — until a directory fsync actually
+	// succeeds. pendingBakRemoval: the .bak copy that same
+	// persist wrote (it holds every secret the config holds)
+	// still has to be verified-and-removed once durability is
+	// confirmed; only a .bak this process wrote is ever
+	// removed this way. Guarded by mu.
+	durabilityPending bool
+	pendingBakRemoval bool
 
 	secretKey          string
 	tokenKey           string
@@ -1819,20 +1832,13 @@ func configFileHash(data []byte) string {
 // proportional to its own spelling (1e1000000 stays a dozen bytes —
 // it is never expanded into a million-digit integer).
 func canonicalJSONValue(v interface{}) string {
-	// Round-trip through JSON first: callers pass both decoded
-	// values (json.Number) and the persist path's raw map (native
-	// int64/bool/map[string]int64 values), and the fingerprint of
-	// the in-memory map must equal the fingerprint of the file it
-	// was written to. Marshaling is proportional to the config
-	// size and preserves number spellings, so no amplification.
-	if data, err := json.Marshal(v); err == nil {
-		dec := json.NewDecoder(bytes.NewReader(data))
-		dec.UseNumber()
-		var decoded interface{}
-		if err := dec.Decode(&decoded); err == nil {
-			v = decoded
-		}
-	}
+	// Callers pass both decoded values (json.Number) and the
+	// persist path's raw map (native int64/bool/map[string]int64
+	// values); writeCanonicalJSON renders both shapes to the
+	// same canonical stream directly, so the fingerprint of
+	// the in-memory map equals the fingerprint of the file it
+	// was written to without a marshal+decode round-trip on
+	// every persist.
 	h := sha256.New()
 	writeCanonicalJSON(h, v)
 	return hex.EncodeToString(h.Sum(nil))
@@ -1866,8 +1872,38 @@ func writeCanonicalJSON(w io.Writer, v interface{}) {
 			writeCanonicalJSON(w, e)
 		}
 		_, _ = io.WriteString(w, "]")
+	case map[string]int64:
+		// The persist path's revoked_jtis shape; must render
+		// exactly like its decoded map[string]interface{}
+		// form (sorted keys, canonical numbers).
+		keys := make([]string, 0, len(t))
+		for k := range t {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		_, _ = io.WriteString(w, "{")
+		for i, k := range keys {
+			if i > 0 {
+				_, _ = io.WriteString(w, ",")
+			}
+			kb, _ := json.Marshal(k)
+			_, _ = w.Write(kb)
+			_, _ = io.WriteString(w, ":")
+			_, _ = io.WriteString(w, canonicalJSONNumber(strconv.FormatInt(t[k], 10)))
+		}
+		_, _ = io.WriteString(w, "}")
 	case json.Number:
 		_, _ = io.WriteString(w, canonicalJSONNumber(t.String()))
+	case int64:
+		_, _ = io.WriteString(w, canonicalJSONNumber(strconv.FormatInt(t, 10)))
+	case int:
+		_, _ = io.WriteString(w, canonicalJSONNumber(strconv.Itoa(t)))
+	case float64:
+		// Marshal spelling first (shortest round-trip), then
+		// canonicalize like a decoded json.Number of the
+		// same value.
+		data, _ := json.Marshal(t)
+		_, _ = io.WriteString(w, canonicalJSONNumber(string(data)))
 	default:
 		data, _ := json.Marshal(t)
 		_, _ = w.Write(data)
@@ -2334,6 +2370,13 @@ func (c *Config) ensureSecrets() error {
 		if info, serr := os.Stat(c.path); serr == nil && info.Mode().Perm()&0o077 != 0 {
 			_ = os.Chmod(c.path, 0o600)
 		}
+		// A previous landed-but-unsynced rename still needs
+		// its directory fsync (and .bak clear) confirmed;
+		// failure keeps the flag for the next persist, which
+		// must not report success until it discharges.
+		if err := c.dischargeDurabilityLocked(); err != nil {
+			c.warnfKey("config_secrets_reseal", "a previous config write landed but its directory fsync has not yet succeeded; durability confirmation retries on the next write (details in server log)")
+		}
 		return nil
 	}
 
@@ -2351,26 +2394,32 @@ func (c *Config) ensureSecrets() error {
 	}
 	out = append(out, '\n')
 	if err := writeFileAtomicSync(c.path, out); err != nil {
-		if !essentialChanged {
-			// Best-effort only: if the rename actually landed
-			// (directory fsync failed after it), adopt the new
-			// fingerprint so the next persist does not refuse
-			// our own write as an external change.
-			if back, rerr := os.ReadFile(c.path); rerr == nil && configFileHash(back) == configFileHash(out) {
-				c.fileHash, c.fileExists = configFileHash(out), true
-				if parsed, perr := decodeRawObject(out); perr == nil {
-					c.fileCanonical = canonicalJSONValue(parsed)
-				}
+		if errors.Is(err, errRenameLandedSyncFailed) {
+			// The rename landed; only crash-durability is
+			// unconfirmed. Adopt the fingerprint (essential
+			// and best-effort alike) and flag durability
+			// pending so the next persist — even a canonical
+			// no-op — fsyncs the directory before reporting
+			// success instead of succeeding on a write a
+			// crash can undo.
+			c.fileHash, c.fileExists = configFileHash(out), true
+			c.fileCanonical = canonicalJSONValue(raw)
+			c.durabilityPending = true
+			if c.mustChangePasswordOverride {
+				c.mustChangePassword = true
 			}
+		}
+		if !essentialChanged {
 			c.warnfKey("config_secrets_reseal", "could not persist must_change_password / re-sealed config secrets; the must-change gate still applies in memory and migration retries on the next write or restart (details in server log)")
 			return nil
 		}
 		return err
 	}
 	c.fileHash, c.fileExists = configFileHash(out), true
-	if parsed, perr := decodeRawObject(out); perr == nil {
-		c.fileCanonical = canonicalJSONValue(parsed)
-	}
+	c.fileCanonical = canonicalJSONValue(raw)
+	// This write's directory fsync succeeded, confirming any
+	// earlier landed rename in the same directory too.
+	c.durabilityPending = false
 	if c.mustChangePasswordOverride {
 		// The flag write above landed; it is durable now.
 		c.mustChangePassword = true
@@ -3136,6 +3185,46 @@ const (
 	persistBakNone
 )
 
+// dischargeDurabilityLocked confirms a landed-but-unsynced
+// rename (durabilityPending) with a directory fsync and then
+// removes the .bak that persist wrote (pendingBakRemoval),
+// verifying the live file still matches the adopted
+// fingerprint first. It is the only path that clears either
+// flag, and every persist that would otherwise report success
+// without writing (the canonical no-op skip) or after writing
+// runs it first: success must never be reported for a rename
+// whose crash-durability was never confirmed, and the
+// secret-bearing .bak must not linger once it is. A failure
+// leaves the flags set for the next persist to retry. Must
+// hold c.mu.
+func (c *Config) dischargeDurabilityLocked() error {
+	if !c.durabilityPending && !c.pendingBakRemoval {
+		return nil
+	}
+	if err := configSyncDirFn(filepath.Dir(c.path)); err != nil {
+		return fmt.Errorf("fsyncing config directory to confirm a previous landed write: %w", err)
+	}
+	c.durabilityPending = false
+	if c.pendingBakRemoval {
+		back, rerr := os.ReadFile(c.path)
+		if rerr != nil || configFileHash(back) != c.fileHash {
+			return fmt.Errorf("verifying persisted oauth_config.json before removing oauth_config.json.bak: %v", rerr)
+		}
+		if rerr := os.Remove(c.path + ".bak"); rerr != nil && !os.IsNotExist(rerr) {
+			return fmt.Errorf("removing oauth_config.json.bak after confirming durability: %w", rerr)
+		}
+		if serr := configSyncDirFn(filepath.Dir(c.path)); serr != nil {
+			// The .bak is gone but its removal is not yet
+			// crash-durable; keep pendingBakRemoval set so
+			// the next persist re-syncs (removal then
+			// reports NotExist, which is fine).
+			return fmt.Errorf("fsyncing config directory after .bak removal: %w", serr)
+		}
+		c.pendingBakRemoval = false
+	}
+	return nil
+}
+
 func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 	if c.journalPending {
 		// A prepared import journal may still be on disk (its
@@ -3279,9 +3368,18 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 			if err := os.Chmod(c.path, 0o600); err != nil {
 				return fmt.Errorf("tightening oauth_config.json permissions to 0600: %w", err)
 			}
-			if err := syncDir(filepath.Dir(c.path)); err != nil {
+			if err := configSyncDirFn(filepath.Dir(c.path)); err != nil {
 				return fmt.Errorf("fsyncing config directory after tightening oauth_config.json permissions: %w", err)
 			}
+		}
+		// A previous rename may have landed without its
+		// directory fsync (durabilityPending): this no-op
+		// writes nothing, so it must confirm that rename —
+		// and clear the .bak it left — before reporting
+		// success, or the retry of the very mutation that
+		// landed would succeed on a write a crash can undo.
+		if err := c.dischargeDurabilityLocked(); err != nil {
+			return err
 		}
 		if c.mustChangePasswordOverride {
 			c.mustChangePassword = true
@@ -3325,6 +3423,15 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 			// state over the landed file deliberately.
 			c.fileHash, c.fileExists = configFileHash(out), true
 			c.fileCanonical = rawCanonical
+			// Durability is NOT confirmed: the next persist
+			// (even a canonical no-op retry of this same
+			// mutation) must fsync the directory and clear
+			// the .bak written above before it may report
+			// success (dischargeDurabilityLocked).
+			c.durabilityPending = true
+			if bakWritten {
+				c.pendingBakRemoval = true
+			}
 			if c.mustChangePasswordOverride {
 				c.mustChangePassword = true
 			}
@@ -3334,6 +3441,10 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 	}
 	c.fileHash, c.fileExists = configFileHash(out), true
 	c.fileCanonical = rawCanonical
+	// This write's directory fsync succeeded, which also
+	// confirms any earlier landed-but-unsynced rename in the
+	// same directory.
+	c.durabilityPending = false
 	if c.mustChangePasswordOverride {
 		c.mustChangePassword = true
 	}
@@ -3349,12 +3460,17 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 	// best-effort TOTP .bak). A failed verify/removal keeps the
 	// .bak and logs; the persist itself already succeeded.
 	if bakWritten {
-		if back, rerr := os.ReadFile(c.path); rerr != nil || configFileHash(back) != c.fileHash {
-			log.Printf("WARNING: could not verify persisted oauth_config.json (%v); keeping oauth_config.json.bak", rerr)
-		} else if rerr := os.Remove(c.path + ".bak"); rerr != nil && !os.IsNotExist(rerr) {
-			log.Printf("WARNING: could not remove oauth_config.json.bak after successful persist (%v); it contains secrets — remove it manually", rerr)
-		} else if serr := syncDir(filepath.Dir(c.path)); serr != nil {
-			log.Printf("WARNING: fsyncing config directory after .bak removal: %v", serr)
+		// This persist's .bak supersedes any pending one.
+		c.pendingBakRemoval = true
+		if err := c.dischargeDurabilityLocked(); err != nil {
+			log.Printf("WARNING: %v; keeping oauth_config.json.bak for the next persist to clear", err)
+		}
+	} else if c.pendingBakRemoval {
+		// An earlier landed persist's .bak (this persist
+		// wrote none, e.g. the TOTP no-bak path): clear it
+		// now that durability is confirmed above.
+		if err := c.dischargeDurabilityLocked(); err != nil {
+			log.Printf("WARNING: %v; keeping oauth_config.json.bak for the next persist to clear", err)
 		}
 	}
 	return nil

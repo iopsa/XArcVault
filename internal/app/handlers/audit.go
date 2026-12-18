@@ -298,7 +298,9 @@ func ClearAuditTrail(cfg *config.Config) http.Handler {
 			return
 		}
 		unlockWrites := cfg.LockWrites()
-		defer unlockWrites()
+		var releaseOnce sync.Once
+		releaseWrites := func() { releaseOnce.Do(unlockWrites) }
+		defer releaseWrites()
 		if !proof.confirmLocked(cfg, w, r) {
 			return
 		}
@@ -317,7 +319,9 @@ func ClearAuditTrail(cfg *config.Config) http.Handler {
 			writeErr(w, http.StatusInternalServerError, "Failed to clear the audit log.")
 			return
 		}
-		auditLogReq(cfg, r, "audit_cleared", cfg.AdminUsername())
+		username := cfg.AdminUsername()
+		releaseWrites()
+		auditLogReq(cfg, r, "audit_cleared", username)
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 }

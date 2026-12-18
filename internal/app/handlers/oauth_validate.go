@@ -56,13 +56,12 @@ func ValidateOAuth(cfg *config.Config) http.Handler {
 		if !ok {
 			return
 		}
-		unlockWrites := cfg.LockWrites()
-		confirmed := proof.confirmLocked(cfg, w, r)
-		unlockWrites()
-		if !confirmed {
-			return
-		}
-
+		// Format checks run BEFORE confirmLocked consumes the
+		// TOTP counter: a malformed client ID/secret/URI is a
+		// predictable refusal and must not burn the one-time
+		// code. Step-up presence is still required first (the
+		// deferred proof above), and the credential-oracle
+		// probe below still runs only after confirmation.
 		clientID := config.TrimIdentifier(body["client_id"])
 		clientSecret := body["client_secret"]
 		redirectURI := config.TrimIdentifier(body["redirect_uri"])
@@ -99,6 +98,12 @@ func ValidateOAuth(cfg *config.Config) http.Handler {
 
 		valid := idOK && secretOK && uriOK
 		if valid {
+			unlockWrites := cfg.LockWrites()
+			confirmed := proof.confirmLocked(cfg, w, r)
+			unlockWrites()
+			if !confirmed {
+				return
+			}
 			probeOK, probeMsg := probeGoogleCredentials(clientID, clientSecret, redirectURI)
 			add("google_credentials", probeOK, probeMsg)
 			valid = probeOK

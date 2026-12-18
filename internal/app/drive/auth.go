@@ -62,6 +62,32 @@ func (p *Pool) captureHealthStampLocked(email string) HealthStamp {
 	return HealthStamp{Email: email, epoch: p.healthEpoch, gen: p.healthGen[email]}
 }
 
+// stampCurrentLocked reports whether stamp still identifies
+// the account's current grant generation. Caller holds healthMu.
+func (p *Pool) stampCurrentLocked(stamp HealthStamp) bool {
+	return stamp.Email == "" ||
+		(stamp.epoch == p.healthEpoch && stamp.gen == p.healthGen[stamp.Email])
+}
+
+// withCurrentStamp runs fn only if stamp is still current,
+// holding healthMu across the check and fn: a reconnect/import
+// (ClearHealth/ClearAllHealth, Load grant change — all bump the
+// generation under healthMu) cannot land between the check and
+// a cache store, so a caller holding a pre-swap client that
+// registers its fetch AFTER ClearCaches cannot refill the
+// cleared caches with old-grant entries. Lock order:
+// healthMu -> cache mutexes (ancestryMu/metaMu/nodeMetaMu/
+// quotaMu); no cache path takes healthMu while holding those.
+func (p *Pool) withCurrentStamp(stamp HealthStamp, fn func()) bool {
+	p.healthMu.Lock()
+	defer p.healthMu.Unlock()
+	if !p.stampCurrentLocked(stamp) {
+		return false
+	}
+	fn()
+	return true
+}
+
 // HandleAuthError records an account as needing reconnection when err
 // shows its OAuth token was revoked. stamp must be the HealthStamp
 // captured when the failing client was acquired: if the account was
@@ -271,8 +297,9 @@ func (p *Pool) ClearAllHealth() {
 // the grant dies. Persistence failure is logged loudly but does not
 // fail the API call that triggered the refresh.
 // journalRotationRetryBackoff bounds how often a token source
-// retries (and logs) rotation persistence while a backup-import
-// journal is pending. Without it every Token() call — i.e. every
+// retries (and logs) rotation persistence after ANY persist
+// failure (journal pending, disk full, permission, corrupt
+// store). Without it every Token() call — i.e. every
 // Drive call — took the source mutex, attempted persistence and
 // logged, serializing the account's traffic behind a known-
 // blocked write. A var so tests can shrink it.
@@ -285,7 +312,7 @@ type persistingTokenSource struct {
 
 	mu      sync.Mutex
 	current string // last refresh token known to be persisted
-	// nextPersistRetry is the journal-pending backoff deadline:
+	// nextPersistRetry is the persist-failure backoff deadline:
 	// Token() returns the in-memory token immediately until it
 	// passes, without attempting persistence or logging.
 	nextPersistRetry time.Time
@@ -309,20 +336,24 @@ func (s *persistingTokenSource) Token() (*oauth2.Token, error) {
 		return tok, nil
 	}
 	if time.Now().Before(s.nextPersistRetry) {
-		// Journal-pending backoff: the rotation stays in memory
+		// Persist-failure backoff: the rotation stays in memory
 		// and a Token() after the deadline retries the CAS.
 		return tok, nil
 	}
 	expected := s.current
 	applied, merr := s.pool.persistRotatedRefreshToken(s.email, expected, refresh)
 	if merr != nil {
-		if errors.Is(merr, config.ErrJournalPending) {
-			s.nextPersistRetry = time.Now().Add(journalRotationRetryBackoff)
-			// persistRotatedRefreshToken already logged
-			// (throttled per account); do not log again here.
-		} else {
+		// Backoff on EVERY persist error, not just journal-
+		// pending: disk-full/permission/corrupt-store failures
+		// otherwise retry (and log) under s.mu on every Token()
+		// call, serializing the account's Drive traffic behind
+		// a known-failing write.
+		s.nextPersistRetry = time.Now().Add(journalRotationRetryBackoff)
+		if !errors.Is(merr, config.ErrJournalPending) {
 			logErr("Failed to persist rotated refresh token for "+s.email+":", merr)
 		}
+		// Journal-pending already logged (throttled per
+		// account) inside persistRotatedRefreshToken.
 		// s.current stays at expected, so a later Token() retries
 		// the same compare-and-swap instead of losing the
 		// rotation (including after a journal-pending block

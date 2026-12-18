@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"xarcvault/internal/app/config"
@@ -44,7 +45,9 @@ func TOTPSetup(cfg *config.Config) http.Handler {
 			return
 		}
 		unlockWrites := cfg.LockWrites()
-		defer unlockWrites()
+		var releaseOnce sync.Once
+		releaseWrites := func() { releaseOnce.Do(unlockWrites) }
+		defer releaseWrites()
 		if cfg.TOTPSecret() != "" {
 			writeErr(w, http.StatusConflict, "Two-factor authentication is already enabled.")
 			return
@@ -57,6 +60,7 @@ func TOTPSetup(cfg *config.Config) http.Handler {
 			writeErr(w, http.StatusInternalServerError, "Failed to generate a TOTP secret.")
 			return
 		}
+		releaseWrites()
 		auditLogReq(cfg, r, "totp_setup_candidate", cfg.AdminUsername())
 		label := url.PathEscape("XArcVault:" + cfg.AdminUsername())
 		uri := "otpauth://totp/" + label + "?secret=" + secret +
@@ -98,7 +102,9 @@ func TOTPEnable(cfg *config.Config) http.Handler {
 			return
 		}
 		unlockWrites := cfg.LockWrites()
-		defer unlockWrites()
+		var releaseOnce sync.Once
+		releaseWrites := func() { releaseOnce.Do(unlockWrites) }
+		defer releaseWrites()
 		if cfg.TOTPSecret() != "" {
 			writeErr(w, http.StatusConflict, "Two-factor authentication is already enabled.")
 			return
@@ -127,7 +133,7 @@ func TOTPEnable(cfg *config.Config) http.Handler {
 			writeErr(w, http.StatusInternalServerError, "Failed to store the TOTP secret.")
 			return
 		}
-		auditLog(cfg, "totp_enabled", cfg.AdminUsername())
+		username := cfg.AdminUsername()
 		// Sign inside the lock with the post-enrollment snapshot, so
 		// the reissued cookie's key/version pair is consistent even
 		// if enrollment rotated the secret at the version bound.
@@ -140,6 +146,10 @@ func TOTPEnable(cfg *config.Config) http.Handler {
 		} else {
 			log.Printf("session version moved during TOTP change; caller must sign in again")
 		}
+		// Release before audit + response: a slow client
+		// must not hold the config writer for the write.
+		releaseWrites()
+		auditLog(cfg, "totp_enabled", username)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"ok": true, "totp_enabled": true, "sessions_revoked": true,
 		})
@@ -180,7 +190,9 @@ func TOTPDisable(cfg *config.Config) http.Handler {
 			return
 		}
 		unlockWrites := cfg.LockWrites()
-		defer unlockWrites()
+		var releaseOnce sync.Once
+		releaseWrites := func() { releaseOnce.Do(unlockWrites) }
+		defer releaseWrites()
 		if cfg.TOTPSecret() == "" {
 			writeErr(w, http.StatusConflict, "Two-factor authentication is not enabled.")
 			return
@@ -203,7 +215,7 @@ func TOTPDisable(cfg *config.Config) http.Handler {
 			writeErr(w, http.StatusInternalServerError, "Failed to disable two-factor authentication.")
 			return
 		}
-		auditLog(cfg, "totp_disabled", cfg.AdminUsername())
+		username := cfg.AdminUsername()
 		if snap := cfg.AuthSnapshot(); snap.SessionVersion == sv {
 			if token, err := crypto.SignAdmin(snap.SecretKey, 120*time.Minute, sv); err == nil {
 				setSessionCookie(cfg, w, r, token, 120*60)
@@ -213,6 +225,8 @@ func TOTPDisable(cfg *config.Config) http.Handler {
 		} else {
 			log.Printf("session version moved during TOTP change; caller must sign in again")
 		}
+		releaseWrites()
+		auditLog(cfg, "totp_disabled", username)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"ok": true, "totp_enabled": false, "sessions_revoked": true,
 		})

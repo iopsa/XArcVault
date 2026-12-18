@@ -45,7 +45,16 @@ func StorageStatus(cfg *config.Config, pool *drive.Pool) http.Handler {
 // captures its grant (deleted+revoked as part of the delete) or
 // stores after the revoke completed (live grant). Lock order:
 // accountGrantMu -> LockWrites -> tokenMu, everywhere.
-var accountGrantMu sync.Mutex
+// grantMutex is a channel semaphore with mutex-shaped
+// Lock/Unlock so context-cancellable acquisition
+// (lockAccountGrantMuContext) waits on the channel instead
+// of polling TryLock every 2ms.
+type grantMutex struct{ ch chan struct{} }
+
+func (g *grantMutex) Lock()   { g.ch <- struct{}{} }
+func (g *grantMutex) Unlock() { <-g.ch }
+
+var accountGrantMu = &grantMutex{ch: make(chan struct{}, 1)}
 
 // revokedGrantTokens remembers hashes of grant tokens a
 // DeleteAccount revoke just killed, for a short window. The
@@ -108,15 +117,11 @@ func grantTokenRecentlyRevoked(tokens ...string) bool {
 // must not queue behind it). Lock order stays
 // accountGrantMu -> LockWrites -> tokenMu.
 func lockAccountGrantMuContext(ctx context.Context) (func(), bool) {
-	for {
-		if accountGrantMu.TryLock() {
-			return accountGrantMu.Unlock, true
-		}
-		select {
-		case <-ctx.Done():
-			return nil, false
-		case <-time.After(2 * time.Millisecond):
-		}
+	select {
+	case accountGrantMu.ch <- struct{}{}:
+		return accountGrantMu.Unlock, true
+	case <-ctx.Done():
+		return nil, false
 	}
 }
 

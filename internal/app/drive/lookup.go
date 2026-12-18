@@ -321,6 +321,25 @@ func (p *Pool) scanPool(ctx context.Context, snap poolSnapshot, fields googleapi
 	// included.
 	primaryDefinitive := true
 	rest := snap.emails
+	// Unhealthy primary: probing it alone first serializes the
+	// whole scan behind a dead/slow account (a revoked primary
+	// burned the full lookupTimeout before the parallel scan
+	// even started, on every non-primary file). A reconnect-
+	// required primary is excluded entirely (its grant is dead;
+	// the miss is then not definitive, so nothing is negative-
+	// cached); a merely error-marked primary joins the parallel
+	// scan last, so its slowness cannot block winner
+	// determination for the healthy accounts.
+	if snap.primary != "" && len(snap.emails) > 1 {
+		if status, _ := p.AccountHealth(snap.primary); status == HealthReconnectRequired {
+			primaryDefinitive = false
+			rest = snap.emails[1:]
+			snap.primary = ""
+		} else if status != HealthOK {
+			rest = append(append([]string{}, snap.emails[1:]...), snap.primary)
+			snap.primary = ""
+		}
+	}
 	if snap.primary != "" && len(snap.emails) > 1 {
 		email := snap.emails[0]
 		svc, stamp := snap.clients[email], snap.stamps[email]

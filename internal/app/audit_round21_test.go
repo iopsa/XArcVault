@@ -152,10 +152,18 @@ func TestModalCompletionGenerationGuardFrontendWiring(t *testing.T) {
 			// session that submitted.
 			"if (modalCurrent()) "+m.closeCall,
 			"if (authEpochCurrent(epoch)) {",
-			// The error path re-enables the button only for its
-			// own generation, never a newer submit's.
-			"if (btn && modalCurrent()) {",
 		)
+		// The error path re-enables the button only for its own
+		// generation, never a newer submit's. Round 8: move's
+		// error path is a single guarded statement; its finally
+		// re-syncs the picker buttons under the submit owner.
+		if m.name == "move" {
+			wantAll21(t, m.name+" handler", handler,
+				`if (btn && modalCurrent()) btn.textContent = "Move here";`,
+				"if (moveSubmittingOwner === seq) {")
+		} else {
+			wantAll21(t, m.name+" handler", handler, "if (btn && modalCurrent()) {")
+		}
 		// Round 7: the move button's enabled state is owned by
 		// syncMovePickerButtons (pending/failed picker guard), so
 		// its error path re-syncs instead of force-enabling.

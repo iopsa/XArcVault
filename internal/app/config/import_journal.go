@@ -432,8 +432,9 @@ func (j *ImportJournal) createCommittedMarker() error {
 		// by an earlier ambiguous attempt may already be
 		// committed, and a plain error would let the caller
 		// roll back over it. Classify by existence, exactly
-		// like the EEXIST branch: only a marker provably
-		// absent (Lstat NotExist) is a plain, rollback-safe
+		// like the EEXIST branch: only a marker provably AND
+		// durably absent (Lstat NotExist plus a directory
+		// fsync) is a plain, rollback-safe
 		// error; present-but-unclassifiable, non-regular, or
 		// present-but-not-durably-confirmed is ambiguous, and
 		// a present regular marker whose directory fsyncs is
@@ -441,6 +442,17 @@ func (j *ImportJournal) createCommittedMarker() error {
 		info, serr := os.Lstat(markerPath)
 		if serr != nil {
 			if os.IsNotExist(serr) {
+				// Absent now is not absent durably: a marker
+				// created by an earlier attempt whose
+				// directory entry was never fsynced could
+				// be resurrected by a crash over the
+				// rolled-back state. The plain-error
+				// contract is durable absence, so fsync
+				// the directory first; only then is
+				// rollback safe.
+				if derr := committedMarkerSyncDir(filepath.Dir(j.ConfigPath)); derr != nil {
+					return fmt.Errorf("%w: creating committed marker failed (%v), marker is absent but fsyncing its directory to confirm durable absence failed (%v)", ErrImportJournalCommitAmbiguous, err, derr)
+				}
 				return err
 			}
 			return fmt.Errorf("%w: creating committed marker failed (%v) and checking for an existing marker failed (%v)", ErrImportJournalCommitAmbiguous, err, serr)

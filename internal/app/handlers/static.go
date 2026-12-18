@@ -252,10 +252,19 @@ func acceptsGzip(r *http.Request) bool {
 		budget -= len(header)
 		for len(header) > 0 {
 			part := header
+			terminated := false
 			if i := strings.IndexByte(header, ','); i >= 0 {
 				part, header = header[:i], header[i+1:]
+				terminated = true
 			} else {
 				header = ""
+			}
+			if truncated && !terminated {
+				// The final segment straddles the scan cutoff:
+				// its tail is unexamined, so "gzip" here may
+				// really be "gzip;q=0" past the budget. Never
+				// decide from a truncated segment.
+				break
 			}
 			token, params := part, ""
 			if i := strings.IndexByte(part, ';'); i >= 0 {
