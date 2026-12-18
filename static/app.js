@@ -1830,6 +1830,38 @@ async function handleSaveSettings(event) {
 
 // Audit log (Settings): newest entries from GET /api/admin/audit, rendered
 // with textContent only — details can contain account emails/file names.
+// Audit entries render collapsed to the newest 5 so Settings stays
+// short; "See more" expands to the full list, "Show less" folds back.
+function renderAuditEntries(list, entries, expanded) {
+  list.replaceChildren();
+  const visible = expanded ? entries : entries.slice(0, 5);
+  visible.forEach((entry) => {
+    const row = document.createElement("div");
+    row.className = "audit-row";
+    const time = document.createElement("span");
+    time.className = "audit-time";
+    time.textContent = entry.time || "";
+    const event = document.createElement("strong");
+    event.className = "audit-event";
+    event.textContent = entry.event || "";
+    const detail = document.createElement("span");
+    detail.className = "audit-detail";
+    detail.textContent = entry.detail || "";
+    row.append(time, event, detail);
+    list.appendChild(row);
+  });
+  if (entries.length > 5) {
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "btn audit-more-btn";
+    toggle.textContent = expanded
+      ? "Show less"
+      : "See more (" + (entries.length - 5) + " more)";
+    toggle.addEventListener("click", () => renderAuditEntries(list, entries, !expanded));
+    list.appendChild(toggle);
+  }
+}
+
 async function loadAuditLog() {
   const list = document.getElementById("audit-list");
   if (!list || !isAuthenticated) return;
@@ -1851,21 +1883,7 @@ async function loadAuditLog() {
       list.appendChild(createArchiveState("No audit entries yet"));
       return;
     }
-    entries.slice(0, 50).forEach((entry) => {
-      const row = document.createElement("div");
-      row.className = "audit-row";
-      const time = document.createElement("span");
-      time.className = "audit-time";
-      time.textContent = entry.time || "";
-      const event = document.createElement("strong");
-      event.className = "audit-event";
-      event.textContent = entry.event || "";
-      const detail = document.createElement("span");
-      detail.className = "audit-detail";
-      detail.textContent = entry.detail || "";
-      row.append(time, event, detail);
-      list.appendChild(row);
-    });
+    renderAuditEntries(list, entries.slice(0, 50), false);
   } catch (err) {
     if (seq === auditSeq) {
       list.replaceChildren(createArchiveState(err.message || "Failed to load the audit log.", true));

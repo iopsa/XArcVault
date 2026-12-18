@@ -198,6 +198,7 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
 .audit-row{display:grid;grid-template-columns:150px 150px 1fr;gap:12px;padding:9px 4px;border-bottom:1px solid var(--line);font:12.5px ui-monospace,Menlo,monospace;color:var(--muted)}
 .audit-event{color:var(--accent);text-transform:uppercase;letter-spacing:.06em}
 .audit-detail{color:var(--ink);word-break:break-word}
+.audit-more-btn{margin-top:12px}
 
 /* Toast: viewer pill */
 #toast-container {max-height: calc(100dvh - 2rem);overflow-y: auto;padding:4px;position:fixed;left:50%;bottom:26px;transform:translateX(-50%);z-index:60;display:flex;flex-direction:column;gap:8px;align-items:center;width:min(560px,92vw)}
