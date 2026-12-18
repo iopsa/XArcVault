@@ -18,7 +18,7 @@ import (
 // noise cannot burn the admin's budget — and cannot use 429-vs-401 as an
 // oracle for whether a session is valid.
 //
-// Client identity is ClientIP (CF-Connecting-IP first, then exactly
+// Client identity is ClientIP (CF-Connecting-IP first when TRUST_CF_CONNECTING_IP=1, then exactly
 // the rightmost X-Forwarded-For entry, honoured only from a loopback
 // peer; see clientip.go), bucketed by clientBucketKey so IPv6 clients
 // share one bucket per /64. Deployments whose proxy does not connect

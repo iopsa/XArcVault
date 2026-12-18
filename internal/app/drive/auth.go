@@ -230,8 +230,7 @@ func (p *Pool) ClearAllHealth() {
 	p.mu.Unlock()
 	// Restored grants: no pre-import status round or cached quota
 	// may be served for them.
-	p.InvalidateQuota()
-	p.invalidateStorageStatus()
+	p.InvalidateQuotaAll()
 }
 
 // persistingTokenSource wraps an oauth2 token source and persists any

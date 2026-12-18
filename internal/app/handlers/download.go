@@ -165,6 +165,12 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			writeErr(w, http.StatusGone, "File is in the trash.")
 			return
 		}
+		if verdict.Uncertain {
+			// Ancestry walk timed out / Drive error: membership
+			// is unproven, not disproven — 503, not 403.
+			writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
+			return
+		}
 		if !verdict.Allowed {
 			writeErr(w, http.StatusForbidden, "File is outside the archive.")
 			return
@@ -248,6 +254,10 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			targetVerdict := pool.CheckWithinArchiveRootFresh(resolveCtx, found.Service, targetID, found.Stamp)
 			if targetVerdict.Trashed {
 				writeErr(w, http.StatusGone, "File is in the trash.")
+				return
+			}
+			if targetVerdict.Uncertain {
+				writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
 				return
 			}
 			if !targetVerdict.Allowed {

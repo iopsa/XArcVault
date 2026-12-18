@@ -3,6 +3,15 @@
 ## Unreleased
 
 ### Fixed
+- Audit round 3: `CF-Connecting-IP` trusted only with
+  `TRUST_CF_CONNECTING_IP=1` (enable only behind Cloudflare
+  Tunnel); passphrase modal cannot silently export plaintext;
+  Cancel all no longer aborts manual folder creation and reloads
+  the directory; pool-reload failures surface in the panel and
+  retry on re-save; client-ID rotation reports accounts needing
+  reconnect; drive tokens proactively reseal to AAD-bound form;
+  a stuck import journal blocks mutations instead of silently
+  rolling back later changes.
 - Audit round 2: must-change gate now also covers direct downloads
   and health detail, legacy default-password flagging is fail-closed
   and detected at startup, and `ChangeMe` is rejected as a new

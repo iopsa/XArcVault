@@ -36,7 +36,12 @@ func ownPool(t *testing.T) (*Pool, string) {
 
 // A cancelled request context must not poison the pool: Load ignores it
 // for client construction.
-func TestLoadIgnoresCancelledContext(t *testing.T) {
+// Round-3 M8: Load respects caller cancellation (aborts before
+// swapping, marks the pool dirty for a retry on the next
+// credential save) instead of ignoring ctx entirely. Token
+// sources still capture Background-lifetime contexts, so a
+// completed load is never poisoned by a dead request ctx.
+func TestLoadRespectsCancelledContext(t *testing.T) {
 	p, tokensPath := ownPool(t)
 	if err := p.MutateTokens(func(data map[string]TokenRecord) error {
 		data["a@example.com"] = TokenRecord{RefreshToken: "refresh-1", Scopes: []string{"https://www.googleapis.com/auth/drive"}}
@@ -46,11 +51,23 @@ func TestLoadIgnoresCancelledContext(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := p.Load(ctx); err != nil {
-		t.Fatalf("Load with cancelled ctx: %v", err)
+	if err := p.Load(ctx); err == nil {
+		t.Fatal("Load with cancelled ctx succeeded")
+	}
+	if !p.ReloadDirty() {
+		t.Fatal("cancelled load did not mark pool dirty")
+	}
+	if p.ClientByEmail("a@example.com") != nil {
+		t.Fatal("cancelled load swapped in a snapshot")
+	}
+	if err := p.Load(context.Background()); err != nil {
+		t.Fatalf("retry load: %v", err)
+	}
+	if p.ReloadDirty() {
+		t.Fatal("successful retry did not clear dirty")
 	}
 	if p.ClientByEmail("a@example.com") == nil {
-		t.Fatal("account not loaded under cancelled ctx")
+		t.Fatal("account not loaded on retry")
 	}
 	raw, err := os.ReadFile(tokensPath)
 	if err != nil {

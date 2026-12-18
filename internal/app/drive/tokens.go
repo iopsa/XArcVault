@@ -312,9 +312,17 @@ func (p *Pool) ensureTokensEncrypted(ctx context.Context) error {
 		// Corrupt store: report it; never overwrite it silently.
 		return fmt.Errorf("parsing oauth_tokens.json: %w", err)
 	}
-	if tokensFullyEncrypted(tokens) {
+	aead, err := p.tokenAEAD()
+	if err != nil {
+		return err
+	}
+	if !tokensNeedReseal(aead, tokens) {
 		return nil
 	}
+	// mutateTokensLocked decrypts (canonical or legacy binding),
+	// normalizes keys and re-seals every field bound to the
+	// canonical account identity; undecryptable records are
+	// preserved untouched.
 	return p.mutateTokensLocked(func(map[string]TokenRecord) error { return nil })
 }
 
@@ -344,6 +352,34 @@ func tokensFullyEncrypted(tokens map[string]TokenRecord) bool {
 		}
 	}
 	return true
+}
+
+// tokensNeedReseal reports whether any stored secret is not yet in
+// the canonical-bound v2 form and can be migrated: legacy
+// plaintext, v1, unbound v2 (every pre-AAD-binding store), or
+// bound to a legacy raw-key spelling. Round 2 only resealed on an
+// unrelated MutateTokens rewrite, so an idle pool kept
+// transplantable unbound ciphertexts indefinitely; Load now
+// migrates proactively. The check decrypts each field once
+// (strict bound attempt, then legacy forms) — a handful of
+// AES-GCM opens per load — and is idempotent: once bound, every
+// field passes the strict attempt and no rewrite happens.
+// Undecryptable values never count (see secretFieldNeedsReseal),
+// so a wrong-key store is not rewritten on every load.
+func tokensNeedReseal(aead cipher.AEAD, tokens map[string]TokenRecord) bool {
+	if !tokensFullyEncrypted(tokens) {
+		// Plaintext field or case-variant shadow: migrate/refuse
+		// exactly as before.
+		return true
+	}
+	for email, rec := range tokens {
+		if secretFieldNeedsReseal(aead, email, "token", rec.Token) ||
+			secretFieldNeedsReseal(aead, email, "refresh_token", rec.RefreshToken) ||
+			secretFieldNeedsReseal(aead, email, "client_secret", rec.ClientSecret) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Pool) mutateTokensLocked(mutator func(map[string]TokenRecord) error) error {

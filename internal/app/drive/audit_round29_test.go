@@ -112,7 +112,7 @@ func TestServiceAccountEmailAndFilenameLoggedSafely(t *testing.T) {
 		"client_email": longEmail,
 	})
 	logs := round29CaptureLog(t, func() {
-		if svc, email := p.loadServiceAccount(context.Background(), templatePath); svc != nil || email != "" {
+		if svc, email, _ := p.loadServiceAccount(context.Background(), templatePath); svc != nil || email != "" {
 			t.Errorf("template SA pooled: %v %q", svc, email)
 		}
 	})
@@ -129,7 +129,7 @@ func TestServiceAccountEmailAndFilenameLoggedSafely(t *testing.T) {
 		"client_email": longEmail,
 	})
 	logs = round29CaptureLog(t, func() {
-		if svc, email := p.loadServiceAccount(context.Background(), unusablePath); svc != nil || email != "" {
+		if svc, email, _ := p.loadServiceAccount(context.Background(), unusablePath); svc != nil || email != "" {
 			t.Errorf("unusable SA pooled: %v %q", svc, email)
 		}
 	})

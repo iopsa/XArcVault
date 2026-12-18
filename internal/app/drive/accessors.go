@@ -162,17 +162,33 @@ func (p *Pool) orderedEmails() []string {
 	return emails
 }
 
-// ReloadThrottled mirrors refreshDrivePoolThrottled() (60s cooldown).
+// reloadFailCooldown throttles ReloadThrottled after a failed
+// load: long enough to stop a lookup-miss stampede re-running a
+// failing load back-to-back, far shorter than the success
+// cooldown a failure used to burn (a transient load failure
+// answered stale 404/503 for a full minute).
+const reloadFailCooldown = 5 * time.Second
+
+// ReloadThrottled mirrors refreshDrivePoolThrottled() (60s
+// cooldown after a SUCCESSFUL reload). It reports whether a
+// reload actually succeeded, so callers only retry their lookup
+// against a fresh snapshot.
 func (p *Pool) ReloadThrottled(ctx context.Context) bool {
 	p.refreshMu.Lock()
 	defer p.refreshMu.Unlock()
 	if time.Since(p.lastRefresh) < refreshCooldown {
 		return false
 	}
-	p.lastRefresh = time.Now()
-	if err := p.Load(ctx); err != nil {
-		logErr("Failed to reload the Google Drive pool:", err)
+	if time.Since(p.lastRefreshFail) < reloadFailCooldown {
+		return false
 	}
+	if err := p.Load(ctx); err != nil {
+		p.lastRefreshFail = time.Now()
+		logErr("Failed to reload the Google Drive pool:", err)
+		return false
+	}
+	p.lastRefresh = time.Now()
+	p.lastRefreshFail = time.Time{}
 	return true
 }
 

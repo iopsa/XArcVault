@@ -398,6 +398,9 @@ func Me(cfg *config.Config) http.Handler {
 // Requires step-up proof. Route attaches RequireAuth.
 func RevokeSessions(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if journalPendingBlock(cfg, w) {
+			return
+		}
 		body, ok := parseOptionalTextBody(cfg, w, r)
 		if !ok {
 			return

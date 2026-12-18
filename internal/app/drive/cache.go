@@ -473,6 +473,11 @@ func (p *Pool) nodeInfoMode(ctx context.Context, svc *gdrive.Service, id string,
 type ArchiveVerdict struct {
 	Allowed bool
 	Trashed bool
+	// Uncertain: the walk could not prove membership either way
+	// (Drive error, deadline, depth/node budget) — distinct from
+	// a certain "outside the archive". Handlers answer 503, not
+	// a misleading 403, for an uncertain verdict.
+	Uncertain bool
 }
 
 // IsWithinArchiveRoot reports whether id is inside the archive subtree and

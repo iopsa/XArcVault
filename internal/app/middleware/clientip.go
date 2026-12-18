@@ -4,7 +4,29 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 )
+
+// trustCFConnectingIP gates honouring CF-Connecting-IP. It is
+// OFF by default and enabled only via TRUST_CF_CONNECTING_IP=1
+// (config.TrustCFConnectingIP, wired in New): the header is only
+// trustworthy when Cloudflare itself overwrites it (Cloudflare
+// Tunnel / CF-fronted proxy). A generic loopback reverse proxy
+// (nginx/Caddy) forwards a client-supplied CF-Connecting-IP
+// verbatim unless explicitly configured to strip it, so trusting
+// it by default would let any client rotate the header to mint
+// fresh rate-limit buckets and forge audit identities. Process-
+// wide because ClientIP's callers (handlers, limiters) do not
+// all carry the config; New sets it from the loaded config.
+var trustCFConnectingIP atomic.Bool
+
+// SetTrustCFConnectingIP sets the CF-Connecting-IP trust gate
+// (see trustCFConnectingIP). New calls it from config; tests may
+// set it directly and must restore it.
+func SetTrustCFConnectingIP(trust bool) { trustCFConnectingIP.Store(trust) }
+
+// TrustCFConnectingIP reports the current gate state.
+func TrustCFConnectingIP() bool { return trustCFConnectingIP.Load() }
 
 // ClientIP is the single client-IP resolver for the whole panel: rate
 // limiting, audit logging and login bookkeeping must all call this so
@@ -16,8 +38,12 @@ import (
 // this resolver re-checks the peer itself so callers outside Wrap are
 // equally safe. From a loopback peer, in order:
 //
-//  1. CF-Connecting-IP (set by Cloudflare, single value): used when it
-//     parses as a non-loopback, non-unspecified IP.
+//  1. CF-Connecting-IP — ONLY when TRUST_CF_CONNECTING_IP=1
+//     (SetTrustCFConnectingIP): set by Cloudflare, single value,
+//     used when it parses as a non-loopback, non-unspecified IP.
+//     Off by default: a non-Cloudflare loopback proxy forwards a
+//     client-supplied value verbatim, which would be a spoofable
+//     rate-limit/audit identity.
 //  2. Exactly the RIGHTMOST X-Forwarded-For entry — the one appended
 //     by the trusted loopback hop. Earlier entries are whatever the
 //     client sent the proxy and are never scanned: if the rightmost
@@ -34,8 +60,10 @@ func ClientIP(r *http.Request) string {
 	if peer == nil || !peer.IsLoopback() {
 		return peerStr
 	}
-	if ip := parseForwardedIP(joinedHeader(r, "CF-Connecting-IP")); ip != nil {
-		return ip.String()
+	if trustCFConnectingIP.Load() {
+		if ip := parseForwardedIP(joinedHeader(r, "CF-Connecting-IP")); ip != nil {
+			return ip.String()
+		}
 	}
 	xff := joinedHeader(r, "X-Forwarded-For")
 	if xff != "" {

@@ -8,10 +8,13 @@ import (
 	"time"
 )
 
-// Unified ClientIP resolver: CF-Connecting-IP first, then exactly the
+// Unified ClientIP resolver: CF-Connecting-IP first (only with
+// TRUST_CF_CONNECTING_IP enabled, as here), then exactly the
 // rightmost X-Forwarded-For entry, honoured only from a loopback
 // peer, multi-line headers joined, no leftward scan.
 func TestClientIPResolver(t *testing.T) {
+	SetTrustCFConnectingIP(true)
+	defer SetTrustCFConnectingIP(false)
 	cases := []struct {
 		name   string
 		peer   string
@@ -73,6 +76,10 @@ func TestClientIPResolver(t *testing.T) {
 // Forwarded headers from a non-loopback peer are stripped before any
 // downstream consumer sees them; from loopback they pass through.
 func TestStripUntrustedForwardedHeaders(t *testing.T) {
+	// With CF trust on, loopback peers keep every forwarded
+	// header; the default-off stripping is covered separately.
+	SetTrustCFConnectingIP(true)
+	defer SetTrustCFConnectingIP(false)
 	names := []string{"CF-Connecting-IP", "X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host", "X-Real-IP", "Forwarded"}
 	var seen http.Header
 	handler := stripUntrustedForwarded(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

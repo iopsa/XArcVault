@@ -90,7 +90,7 @@ cd XArcVault
 go build -o xarcvault .
 
 cp oauth_config.example.json oauth_config.json
-APP_DOMAIN=panel.example.org ./xarcvault
+APP_DOMAIN=panel.example.com ./xarcvault
 ```
 
 Then open `http://localhost:3098` and log in with the
@@ -101,7 +101,11 @@ setup of choice and point your domain at it. Any host under `APP_DOMAIN`
 (the apex or any subdomain) may serve the panel same-origin; other hosts
 get `403`. Cross-origin (credentialed CORS) trust is stricter — see the
 trust model under Security. `APP_DOMAIN` should be a bare domain
-(`example.com`); a pasted scheme/port/path is normalised away.
+(e.g. `vault.your-domain.tld`); a pasted scheme/port/path is
+normalised away. Replace the `panel.example.com` placeholder above
+with your real domain: `example.com` (and its subdomains) is a
+reserved placeholder that is **never trusted** — with it unset or
+left as the placeholder, only loopback hosts may open the panel.
 
 ### Release tarball install (systemd)
 
@@ -216,7 +220,7 @@ build context so secrets are never baked into an image):
 ```bash
 docker build -t xarcvault .
 docker run -d --name xarcvault -p 127.0.0.1:3098:3098 \
-  -e APP_DOMAIN=panel.example.org -v xarcvault-data:/data xarcvault
+  -e APP_DOMAIN=panel.example.com -v xarcvault-data:/data xarcvault
 ```
 
 ## Upgrading
@@ -295,11 +299,13 @@ changes accumulated through v1.3.2–v1.4.0 are:
   sent to another. If `BACKEND_URL` and `AUTH_URL` point at
   different hosts, uploads/API calls will answer `401` — keep both
   on the same host or leave both empty for single-origin use.
-  Credentialed CORS is likewise exact-origin only (apex,
-  `api.<APP_DOMAIN>`, the configured backend/auth origins, loopback
-  at `PORT`); sibling subdomains and other localhost ports are no
-  longer trusted, and proxy headers (`X-Forwarded-For`/`-Proto`)
-  are honoured only from a loopback peer.
+  Credentialed CORS is likewise exact-origin only (apex, the
+  configured backend/auth origins, loopback at `PORT`);
+  `api.<APP_DOMAIN>` is trusted only when actually configured as
+  `BACKEND_URL`/`AUTH_URL`, never by default. Sibling subdomains
+  and other localhost ports are not trusted, and proxy headers
+  (`X-Forwarded-For`/`-Proto`) are honoured only from a loopback
+  peer.
 - **systemd state directory.** The unit runs with
   `ProtectSystem=strict`: `/opt/xarcvault` (binary + `static/`) is
   read-only for the service and all writable state
@@ -348,7 +354,9 @@ to edit them there. The Docker image presets `BASE_DIR=/app`,
 `CONFIG_PATH=/data/oauth_config.json`,
 `CREDENTIALS_DIR=/data/credentials`, `BIND_ADDR=0.0.0.0` and
 `PORT=3098`; the systemd unit presets `PORT=3098`,
-`APP_DOMAIN=example.com` (edit this), `BASE_DIR=/opt/xarcvault`,
+`APP_DOMAIN=example.com` (placeholder — edit this; it is never
+trusted, so only loopback works until you set a real domain),
+`BASE_DIR=/opt/xarcvault`,
 `CONFIG_PATH=/var/lib/xarcvault/oauth_config.json` and
 `CREDENTIALS_DIR=/var/lib/xarcvault/credentials`.
 
@@ -356,7 +364,8 @@ to edit them there. The Docker image presets `BASE_DIR=/app`,
 |---|---|---|
 | `PORT` | `3098` | Listen port (1–65535) |
 | `BIND_ADDR` | `127.0.0.1` | Listen address (IP, IPv6 with optional `%zone`, or hostname); loopback by default — put a reverse proxy in front for remote access |
-| `APP_DOMAIN` | `example.com` | Parent domain; the apex or any subdomain may serve the panel same-origin, other hosts get `403`. A pasted scheme/port/path is normalised away |
+| `APP_DOMAIN` | `example.com` (placeholder, never trusted) | Parent domain; the apex or any subdomain may serve the panel same-origin, other hosts get `403`. Unset/placeholder = loopback hosts only. A pasted scheme/port/path is normalised away |
+| `TRUST_CF_CONNECTING_IP` | unset (off) | `1` trusts `CF-Connecting-IP` from a loopback peer as the client identity (rate limits, audit). Enable **only** behind Cloudflare Tunnel / a Cloudflare-fronted proxy that overwrites the header; a generic nginx/Caddy proxy forwards a client-supplied value verbatim, so with this off the header is stripped and the rightmost `X-Forwarded-For` entry is used instead |
 | `ADMIN_DOMAIN_ONLY` | unset (config/panel decide, default off) | `true`/`1` blocks loopback panel access; when set it overrides and locks the Settings checkbox |
 | `BASE_DIR` | Directory of the binary if `static/` sits beside it, else the working directory | Install directory holding `static/` |
 | `CONFIG_PATH` | `oauth_config.json` (working directory) | Path to the config file |
@@ -373,7 +382,10 @@ to edit them there. The Docker image presets `BASE_DIR=/app`,
 upload/download and login/API; leave both empty for single-origin
 use. If you set them, keep them on the **same host**: the session
 cookie is host-only, so a cookie set by the auth host is not sent
-to a different backend host.
+to a different backend host. Placeholder values naming a reserved
+example domain (`example.com`/`.org`/`.net` or a subdomain) are
+never trusted: they earn no CORS/CSP grant and the panel falls
+back to its own origin until a real origin is configured.
 
 ## Google OAuth setup
 
@@ -423,9 +435,10 @@ accounts you control.
 ### Trust model
 
 - **Exact-origin CORS.** Credentialed cross-origin calls are trusted only
-  from these exact browser origins: `https://<APP_DOMAIN>`,
-  `https://api.<APP_DOMAIN>` and `https://api.<APP_DOMAIN>:8065`, the exact
-  configured `BACKEND_URL` / `AUTH_URL` origins, the panel on loopback at
+  from these exact browser origins: `https://<APP_DOMAIN>`, the exact
+  configured `BACKEND_URL` / `AUTH_URL` origins (so
+  `https://api.<APP_DOMAIN>` counts only when you actually configured
+  it there — there is no default `api.` trust), the panel on loopback at
   the exact configured `PORT` (`http://localhost:3098`,
   `http://127.0.0.1:3098`, `http://[::1]:3098`), and the exact same origin
   as the request. Sibling subdomains (`https://anything.example.com`) and
@@ -438,8 +451,17 @@ accounts you control.
 - **Loopback proxy trust.** `X-Forwarded-For` (rate-limit identity) and
   `X-Forwarded-Proto` (Secure cookie / HSTS) are honoured **only** when
   the direct peer is loopback — i.e. your reverse proxy runs on the same
-  host and connects to `127.0.0.1:3098`. From any other peer those headers
-  are stripped, so they cannot be spoofed. A proxy on another host (or a
+  host and connects to `127.0.0.1:3098`, and only the rightmost
+  `X-Forwarded-For` entry (the one your proxy appended) is used. From
+  any other peer those headers are stripped, so they cannot be spoofed.
+  `CF-Connecting-IP` is stricter still: it is honoured only with
+  `TRUST_CF_CONNECTING_IP=1`, which you should set **only** behind
+  Cloudflare Tunnel (or another Cloudflare-fronted proxy) where
+  Cloudflare overwrites the header. Behind nginx/Caddy, leave it off —
+  those proxies forward a client-supplied `CF-Connecting-IP` verbatim
+  unless you strip it (`proxy_set_header CF-Connecting-IP "";` in
+  nginx; `header_up -Cf-Connecting-Ip` in Caddy) — and the app strips
+  it itself while the flag is off. A proxy on another host (or a
   Docker bridge gateway) is therefore treated as a single client: rate
   limits share one bucket and HTTPS must be terminated where the app can
   see it, or the `Secure` flag will not be set. Prefer host networking /

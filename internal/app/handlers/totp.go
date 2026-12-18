@@ -23,6 +23,9 @@ import (
 // enrollment.
 func TOTPSetup(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if journalPendingBlock(cfg, w) {
+			return
+		}
 		body, ok := parseOptionalTextBody(cfg, w, r)
 		if !ok {
 			return
@@ -64,6 +67,9 @@ func TOTPSetup(cfg *config.Config) http.Handler {
 // the caller receives a fresh session cookie.
 func TOTPEnable(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if journalPendingBlock(cfg, w) {
+			return
+		}
 		body, ok := parseTextBody(cfg, w, r)
 		if !ok {
 			return
@@ -131,6 +137,9 @@ func TOTPEnable(cfg *config.Config) http.Handler {
 // reissues the caller's session cookie.
 func TOTPDisable(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if journalPendingBlock(cfg, w) {
+			return
+		}
 		body, ok := parseTextBody(cfg, w, r)
 		if !ok {
 			return

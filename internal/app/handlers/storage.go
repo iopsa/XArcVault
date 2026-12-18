@@ -19,11 +19,16 @@ import (
 // list for the whole pool; requires the admin Bearer token (wired at route).
 func StorageStatus(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		status := pool.StorageStatus(r.Context())
+		status, stale := pool.StorageStatusStale(r.Context())
 		if status == nil {
 			// Caller cancelled while the shared probe round ran; the
 			// round continues detached for other callers.
 			return
+		}
+		if stale {
+			// Superseded-round rows (also flagged per-row): never
+			// present them as fresh numbers.
+			w.Header().Set("X-Storage-Status-Stale", "true")
 		}
 		writeJSON(w, http.StatusOK, status)
 	})
@@ -42,12 +47,26 @@ func StorageStatus(cfg *config.Config, pool *drive.Pool) http.Handler {
 // accounts) and audit-logs the removal.
 func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if journalPendingBlock(cfg, w) {
+			return
+		}
 		email := drive.NormalizeAccountEmail(r.PathValue("email"))
 
-		if !drive.ValidAccountEmail(email) {
+		if email == "" || len(email) > 320 {
 			writeErr(w, http.StatusBadRequest, "Invalid account email.")
 			return
 		}
+		// A normalized-but-invalid address (Cf/zero-width chars,
+		// internal space, no @) is NOT rejected outright: such a
+		// hand-edited token-store key or SA file is exactly what
+		// the admin needs to delete, and rejecting it here made
+		// the record undeletable via the panel (it also blocks
+		// backup export). The operation is step-up-bound below,
+		// matches only records whose normalized key equals this
+		// exact address, and 404s when nothing matches — so an
+		// arbitrary invalid string deletes nothing. Audit/log
+		// output strips control characters (auditLog) and the
+		// success log line below uses %q.
 		// Hold the config write lock across step-up proof and the
 		// token-store deletion (lock order writeMu -> tokenMu, as in
 		// backup import and the connect callback): a concurrent
@@ -202,7 +221,7 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 		} else {
 			auditLog(cfg, "account_removed", email)
 		}
-		log.Printf("OAuth account removed from storage pool: %s", email)
+		log.Printf("OAuth account removed from storage pool: %q", email)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"message":                 "Account removed from the storage pool.",
 			"email":                   email,

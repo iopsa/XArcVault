@@ -189,7 +189,15 @@ func parseBackupEnvelopeHeader(data []byte) (*backupEnvelope, error) {
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, errBackupDecryption
 	}
-	if _, _, err := env.validateHeader(); err != nil || env.Ciphertext == "" {
+	if _, _, err := env.validateHeader(); err != nil {
+		return nil, errBackupDecryption
+	}
+	// Ciphertext shape is checked here too, before step-up: a
+	// missing/non-base64/truncated ciphertext (shorter than the
+	// GCM tag) can never decrypt, and must not burn a TOTP code
+	// plus an argon2 derivation to discover that.
+	ciphertext, err := base64.StdEncoding.DecodeString(env.Ciphertext)
+	if err != nil || len(ciphertext) <= 16 {
 		return nil, errBackupDecryption
 	}
 	return &env, nil
@@ -232,12 +240,78 @@ func writeBackupBusy(w http.ResponseWriter) {
 }
 
 // backupPassphraseWeak reports whether an export passphrase meets
-// the length floor but is trivially guessable: too few distinct
-// bytes, or under ~36 bits of per-character Shannon entropy
-// (all-same-character, short repeats like "abcabcabcabc"). The
-// envelope is only as strong as this passphrase against offline
-// guessing, so length alone is not enough.
+// the length floor but is trivially guessable. The envelope is
+// only as strong as this passphrase against offline guessing, so
+// length alone is not enough. Weak means any of:
+//
+//   - too few distinct bytes, or under ~36 bits of per-character
+//     Shannon entropy (all-same-character, short repeats like
+//     "abcabcabcabc");
+//   - under 16 bytes without at least three character classes
+//     (lower/upper/digit/symbol) — a 12-byte single- or
+//     two-class passphrase is a small search space;
+//   - a common-password pattern ("password", "qwerty",
+//     "letmein", the app name, ...) anywhere in it, unless it is
+//     at least 20 bytes (a long passphrase merely containing a
+//     common word is a different proposition from
+//     "Password123!");
+//   - an ascending/descending sequence run ("abcd…",
+//     "9876…") of 4+ in a short passphrase.
 func backupPassphraseWeak(passphrase string) bool {
+	if len(passphrase) < 20 {
+		lower := strings.ToLower(passphrase)
+		for _, common := range []string{
+			"password", "passwd", "qwerty", "letmein", "welcome",
+			"admin", "changeme", "xarcvault", "xarchive",
+			"123456", "654321", "abc123", "iloveyou", "monkey",
+			"dragon", "football", "sunshine", "master", "shadow",
+		} {
+			if strings.Contains(lower, common) {
+				return true
+			}
+		}
+	}
+	if len(passphrase) < 16 {
+		var lower, upper, digit, symbol bool
+		for i := 0; i < len(passphrase); i++ {
+			switch c := passphrase[i]; {
+			case c >= 'a' && c <= 'z':
+				lower = true
+			case c >= 'A' && c <= 'Z':
+				upper = true
+			case c >= '0' && c <= '9':
+				digit = true
+			default:
+				symbol = true
+			}
+		}
+		classes := 0
+		for _, present := range []bool{lower, upper, digit, symbol} {
+			if present {
+				classes++
+			}
+		}
+		if classes < 3 {
+			return true
+		}
+		// Sequence runs: 4+ strictly ascending/descending bytes.
+		run, dir := 1, 0
+		for i := 1; i < len(passphrase); i++ {
+			d := int(passphrase[i]) - int(passphrase[i-1])
+			if d == 1 || d == -1 {
+				if d == dir {
+					run++
+				} else {
+					run, dir = 2, d
+				}
+				if run >= 4 {
+					return true
+				}
+			} else {
+				run, dir = 1, 0
+			}
+		}
+	}
 	var counts [256]int
 	distinct := 0
 	for i := 0; i < len(passphrase); i++ {
@@ -1696,25 +1770,13 @@ func writeExportReadError(w http.ResponseWriter, what string, err error) {
 // loudly instead of producing a file that only fails at restore time.
 func ExportBackup(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		unlockWrites := cfg.LockWrites()
-		unlockTokens := cfg.LockTokens()
-		unlocked := false
-		unlockAll := func() {
-			if !unlocked {
-				unlocked = true
-				unlockTokens()
-				unlockWrites()
-			}
-		}
-		defer unlockAll()
-
-		// Both factors when TOTP is enabled: the export contains
-		// every key that decrypts every stored secret, so neither a
-		// leaked password nor a stolen authenticator code alone
-		// suffices.
-		if _, _, _, ok := verifyStepUpModeLocked(cfg, w, r, nil, stepUpBoth, false); !ok {
-			return
-		}
+		// Passphrase shape is validated, and the argon2 slot
+		// claimed, BEFORE the locks and step-up: a busy
+		// semaphore must not burn a TOTP code, and queueing for
+		// a slot must not hold the config+token locks. Lock
+		// order is therefore argon2-slot -> write -> token,
+		// the same order import uses, so the two cannot
+		// deadlock against each other.
 		passphrase, _, passphraseValid := backupPassphraseFromHeader(r)
 		if !passphraseValid {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{
@@ -1732,9 +1794,36 @@ func ExportBackup(cfg *config.Config) http.Handler {
 		}
 		if passphrase != "" && backupPassphraseWeak(passphrase) {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{
-				"detail": "Backup passphrase is too weak (too repetitive). Use a longer, varied passphrase. Nothing was exported.",
+				"detail": "Backup passphrase is too weak. Use at least 16 characters, or 12+ mixing upper/lowercase, digits and symbols, without common words or sequences. Nothing was exported.",
 				"code":   "backup_passphrase_too_weak",
 			})
+			return
+		}
+		if passphrase != "" {
+			release, ok := acquireBackupArgon2(r)
+			if !ok {
+				writeBackupBusy(w)
+				return
+			}
+			defer release()
+		}
+		unlockWrites := cfg.LockWrites()
+		unlockTokens := cfg.LockTokens()
+		unlocked := false
+		unlockAll := func() {
+			if !unlocked {
+				unlocked = true
+				unlockTokens()
+				unlockWrites()
+			}
+		}
+		defer unlockAll()
+
+		// Both factors when TOTP is enabled: the export contains
+		// every key that decrypts every stored secret, so neither a
+		// leaked password nor a stolen authenticator code alone
+		// suffices.
+		if _, _, _, ok := verifyStepUpModeLocked(cfg, w, r, nil, stepUpBoth, false); !ok {
 			return
 		}
 		// Fingerprint preflight: never export a config file that
@@ -1886,13 +1975,9 @@ func ExportBackup(cfg *config.Config) http.Handler {
 		// settings/token mutations.
 		unlockAll()
 		if encrypted {
-			release, ok := acquireBackupArgon2(r)
-			if !ok {
-				writeBackupBusy(w)
-				return
-			}
+			// Argon2 slot already held (claimed before the
+			// locks/step-up above).
 			envelope, eerr := encryptBackupEnvelope(data, passphrase)
-			release()
 			if eerr != nil {
 				writeBackup500(w, "encrypting backup for export", eerr)
 				return
@@ -2353,7 +2438,7 @@ func validateBackup(backup *backupFile) (int64, error) {
 // "config:totp_secret", "drive:<email>:refresh_token") must
 // validate/restore exactly like unbound ones, while a ciphertext
 // transplanted from another field still fails every binding.
-// Reseal still seals unbound, matching the drive/config readers.
+// Reseal seals bound to the canonical account/field form.
 func decryptBackupSecret(aead cipher.AEAD, stored string, bindings ...string) (string, error) {
 	if len(bindings) == 0 {
 		return crypto.DecryptSecret(aead, stored)
@@ -2419,7 +2504,17 @@ func resealPreservedTokens(prevTokens []byte, currentKey, backupKey string) (out
 	if berr != nil {
 		return nil, 0, 0, fmt.Errorf("backup token encryption key is unusable")
 	}
+	normalized := make(map[string]drive.TokenRecord, len(records))
 	for email, rec := range records {
+		// Install under the canonical key (lowercase,
+		// TrimIdentifier — FEFF/whitespace stripped) and seal
+		// bound to that same form: a FEFF-edged store key kept
+		// verbatim, with fields bound to the trimmed form,
+		// could not be opened by the pool after the import.
+		canonical := strings.ToLower(config.TrimIdentifier(email))
+		if _, dup := normalized[canonical]; dup {
+			return nil, 0, 0, fmt.Errorf("existing token store has duplicate records for %s after normalization; fix oauth_tokens.json and import again", canonical)
+		}
 		recordReadable := true
 		for _, named := range []struct {
 			name  string
@@ -2436,21 +2531,24 @@ func resealPreservedTokens(prevTokens []byte, currentKey, backupKey string) (out
 			if crypto.IsEncryptedSecret(v) {
 				plain, derr := decryptBackupSecret(currentAEAD, v,
 					"drive:"+email+":"+named.name,
-					"drive:"+strings.ToLower(config.TrimIdentifier(email))+":"+named.name)
+					"drive:"+strings.ToLower(strings.TrimSpace(email))+":"+named.name,
+					"drive:"+canonical+":"+named.name)
 				if derr != nil {
 					recordReadable = false
 					continue // preserve ciphertext verbatim
 				}
 				if currentKey != backupKey {
-					sealed, eerr := crypto.EncryptSecretBound(backupAEAD, plain, "drive:"+strings.ToLower(config.TrimIdentifier(email))+":"+named.name)
+					sealed, eerr := crypto.EncryptSecretBound(backupAEAD, plain, "drive:"+canonical+":"+named.name)
 					if eerr != nil {
 						return nil, 0, 0, fmt.Errorf("re-sealing preserved account %s failed", email)
 					}
 					*field = sealed
 				}
 			} else if currentKey != backupKey {
-				// Legacy plaintext: seal under the restored key.
-				sealed, eerr := crypto.EncryptSecret(backupAEAD, v)
+				// Legacy plaintext: seal under the restored
+				// key, field-bound like every other reseal —
+				// never mint a fresh unbound ciphertext.
+				sealed, eerr := crypto.EncryptSecretBound(backupAEAD, v, "drive:"+canonical+":"+named.name)
 				if eerr != nil {
 					return nil, 0, 0, fmt.Errorf("sealing preserved account %s failed", email)
 				}
@@ -2462,12 +2560,12 @@ func resealPreservedTokens(prevTokens []byte, currentKey, backupKey string) (out
 		} else {
 			unreadable++
 		}
-		records[email] = rec
+		normalized[canonical] = rec
 	}
 	if currentKey == backupKey {
 		return nil, readable, unreadable, nil
 	}
-	out, merr := json.MarshalIndent(records, "", "  ")
+	out, merr := json.MarshalIndent(normalized, "", "  ")
 	if merr != nil {
 		return nil, 0, 0, merr
 	}
@@ -2600,6 +2698,19 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
+		// Claim the argon2 slot BEFORE the locks and step-up
+		// (same order as export): queueing for a slot must not
+		// hold the config+token locks, and a busy semaphore
+		// must not burn the step-up TOTP code. The derivation
+		// itself still runs only after step-up proof below.
+		if encrypted {
+			release, ok := acquireBackupArgon2(r)
+			if !ok {
+				writeBackupBusy(w)
+				return
+			}
+			defer release()
+		}
 		unlockWrites := cfg.LockWrites()
 		defer unlockWrites()
 		unlockTokens := cfg.LockTokens()
@@ -2635,13 +2746,9 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 		if encrypted {
-			release, ok := acquireBackupArgon2(r)
-			if !ok {
-				writeBackupBusy(w)
-				return
-			}
+			// Argon2 slot already held (claimed before the
+			// locks/step-up above).
 			plaintext, derr := decryptBackupEnvelope(data, envelopePassphrase)
-			release()
 			if derr != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]interface{}{
 					"detail": "Could not decrypt this backup: wrong passphrase or corrupted file. Nothing was changed.",
@@ -2892,11 +2999,19 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		if err := config.WriteImportJournal(journal); err != nil {
 			if errors.Is(err, config.ErrImportJournalExists) {
+				// Includes the journal-landed-but-directory-
+				// fsync-failed case: a prepared journal is on
+				// disk and the next restart will roll back to
+				// it, so mutations are blocked until then.
+				cfg.MarkJournalPending()
 				writeJSON(w, http.StatusConflict, map[string]interface{}{
-					"detail": "A previous backup import was interrupted and its recovery journal is still present. Restart the server to run journal recovery, then import again. Nothing was changed.",
+					"detail": "A previous backup import was interrupted and its recovery journal is still present. Restart the server to run journal recovery, then import again. Nothing was changed. WARNING: configuration changes are blocked until the server is restarted.",
 					"code":   "import_journal_pending",
 				})
 				return
+			}
+			if _, serr := os.Lstat(config.ImportJournalPath(cfg.ConfigPath())); serr == nil {
+				cfg.MarkJournalPending()
 			}
 			writeBackup500(w, "writing backup import journal", err)
 			return
@@ -2915,11 +3030,22 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		writeBak := func(path string, data []byte) bool {
 			if err := writeFileAtomic(path+".bak", data); err != nil {
-				writeBackup500(w, "writing .bak copy of "+filepath.Base(path), err)
 				removeBakCopies()
 				if cerr := journal.Clear(); cerr != nil {
+					// The prepared journal may still be on
+					// disk: the next restart would roll back
+					// to the pre-import snapshot, undoing any
+					// change made meanwhile. Block mutations
+					// and warn the operator hard.
+					cfg.MarkJournalPending()
 					log.Printf("backup: clearing import journal after .bak failure: %v", cerr)
+					writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+						"detail": "Backup import failed before anything was changed, but its recovery journal could not be removed. WARNING: restart the server to run journal recovery before making any configuration changes; changes are blocked until then. Check the server log for details.",
+						"code":   "import_journal_pending",
+					})
+					return false
 				}
+				writeBackup500(w, "writing .bak copy of "+filepath.Base(path), err)
 				return false
 			}
 			bakPaths = append(bakPaths, path+".bak")
@@ -2983,7 +3109,11 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			log.Printf("backup: import failed: %s%v", msg, err)
 			if rerr := rollback(); rerr != nil {
 				// Keep journal + .bak copies: startup recovery
-				// retries the rollback from the journal.
+				// retries the rollback from the journal. Block
+				// mutations meanwhile: anything changed now
+				// would be rolled back (or resurrected) at
+				// that restart.
+				cfg.MarkJournalPending()
 				log.Printf("backup: import rollback failed: %v (journal and .bak copies kept for startup recovery)", rerr)
 				writeErr(w, http.StatusInternalServerError,
 					"Backup import failed and rollback did not complete. Restart the server to run journal recovery, or restore the .bak copies manually. Check the server log for details.")
@@ -2991,7 +3121,19 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 			removeBakCopies()
 			if cerr := journal.Clear(); cerr != nil {
+				// Rollback succeeded but the prepared journal
+				// could not be cleared: the next restart may
+				// roll back AGAIN to the pre-import snapshot,
+				// undoing any change made meanwhile. Block
+				// mutations and warn the operator hard instead
+				// of reporting a clean restore.
+				cfg.MarkJournalPending()
 				log.Printf("backup: clearing import journal after rollback: %v", cerr)
+				writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+					"detail": "Backup import failed; the previous configuration was restored, but the import recovery journal could not be removed. WARNING: restart the server to run journal recovery before making any configuration changes; changes are blocked until then. Check the server log for details.",
+					"code":   "import_journal_pending",
+				})
+				return
 			}
 			writeErr(w, http.StatusInternalServerError,
 				"Backup import failed; the previous configuration was restored. Check the server log for details.")

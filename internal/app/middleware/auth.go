@@ -210,7 +210,7 @@ func RequireDownloadAuth(cfg *config.Config) func(http.Handler) http.Handler {
 				// outright (issuance has required a jti since
 				// the fail-closed ticket fix; TTL is 60s, so
 				// no live ticket is affected).
-				if claims.Scope == "download" && claims.FileID == fileID &&
+				if claims.Scope == "download" && claims.Sub == "admin" && claims.FileID == fileID &&
 					claims.JTI != "" &&
 					claims.SessionVersion == cfg.SessionVersion() &&
 					!cfg.IsTokenRevoked(claims.JTI) {

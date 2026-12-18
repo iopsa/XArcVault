@@ -19,6 +19,9 @@ import (
 // burn a TOTP code. The change is audit-logged by field name.
 func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if journalPendingBlock(cfg, w) {
+			return
+		}
 		body, ok := parseTextBody(cfg, w, r)
 		if !ok {
 			return
@@ -93,6 +96,13 @@ func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 				needsReload = true
 			}
 		}
+		// A previous rotation whose pool reload failed leaves the
+		// pool dirty: a no-change re-save must retry the reload,
+		// not report plain success while pooled clients keep
+		// refreshing with the old (possibly revoked) secret.
+		if pool != nil && pool.ReloadDirty() {
+			needsReload = true
+		}
 		unlockWrites()
 		locked = false
 		if needsReload && pool != nil {
@@ -101,9 +111,21 @@ func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 				reloadFailed = true
 			}
 		}
+		// Accounts still bound to a different client ID are not
+		// reached by the rotation; name them so the panel can
+		// tell the admin to reconnect them.
+		reconnect := []string{}
+		if pool != nil {
+			if list, err := pool.ReconnectRequiredAccounts(); err != nil {
+				log.Printf("listing reconnect-required accounts: %v", err)
+			} else {
+				reconnect = list
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"status":             "ok",
-			"pool_reload_failed": reloadFailed,
+			"status":                      "ok",
+			"pool_reload_failed":          reloadFailed,
+			"reconnect_required_accounts": reconnect,
 		})
 	})
 }

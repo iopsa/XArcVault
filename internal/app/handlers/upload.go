@@ -423,11 +423,14 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				// preserved by pending deductions, but there is
 				// still no reason to force re-probes of accounts
 				// this upload never considered).
-				triedEmails := make([]string, 0, len(tried))
-				for email := range tried {
-					triedEmails = append(triedEmails, email)
-				}
-				pool.InvalidateQuota(triedEmails...)
+				// The scanned set is every pooled account:
+				// BestUploadAccountExcluding considered all of
+				// them (cached-full accounts error before ever
+				// entering `tried`), so invalidating only
+				// `tried` — empty in the common case, and empty
+				// is now a no-op — would never refresh the
+				// stale-full snapshot this retry exists for.
+				pool.InvalidateQuota(pool.Emails()...)
 				tried = map[string]bool{}
 				picked = pickTarget(initialNeed)
 			}
@@ -492,13 +495,19 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				return false
 			}
 			switches++
-			triedEmails := make([]string, 0, len(tried))
-			for email := range tried {
+			// Scanned set: every account except the current
+			// target (excluded from the re-pick because its
+			// fresh grow already failed). Passing only `tried`
+			// missed the switch target itself — excluded from
+			// `tried` on the first switch — and an empty list
+			// is a no-op, not pool-wide.
+			scanned := make([]string, 0, pool.Size())
+			for _, email := range pool.Emails() {
 				if email != target.email {
-					triedEmails = append(triedEmails, email)
+					scanned = append(scanned, email)
 				}
 			}
-			pool.InvalidateQuota(triedEmails...)
+			pool.InvalidateQuota(scanned...)
 			tried = map[string]bool{target.email: true}
 			return pickTarget(func(_ string, free int64) int64 {
 				if free < targetBytes {
@@ -562,6 +571,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return false
 		}
 
+		declaredSwitches := 0
 		// ensure grows the reservation (and re-checks disk) ahead of the
 		// staged bytes. Called by the staging sink before each write.
 		ensure := func(targetBytes int64) error {
@@ -614,7 +624,13 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 						switched := false
 						if declaredBytes <= 0 {
 							switched = switchAccount(targetBytes)
-						} else {
+						} else if declaredSwitches < maxAccountSwitches {
+							// Declared switches were uncapped
+							// (only pool-bounded via `tried`, which
+							// a large pool makes a long re-probe
+							// chain per chunk): same cap as the
+							// chunked switch path.
+							declaredSwitches++
 							switched = pickTarget(func(_ string, free int64) int64 {
 								if free < targetBytes {
 									return middleware.SaturatingAdd(free, 1)

@@ -15,6 +15,11 @@
 //     CF-Connecting-IP / X-Forwarded-For / X-Forwarded-Proto from any
 //     other peer are stripped before routing, so they cannot spoof
 //     client IPs (rate limiting, audit) or the Secure-cookie decision.
+//     CF-Connecting-IP is additionally honoured only with
+//     TRUST_CF_CONNECTING_IP=1 (Cloudflare Tunnel deployments):
+//     a generic loopback proxy forwards a client-supplied value
+//     verbatim, so by default it is stripped even from loopback
+//     and the rightmost X-Forwarded-For entry is the identity.
 package middleware
 
 import (
@@ -44,6 +49,11 @@ type M struct {
 
 // New builds the middleware bundle.
 func New(cfg *config.Config) *M {
+	// Wire the CF-Connecting-IP trust gate from the loaded
+	// config (TRUST_CF_CONNECTING_IP, default off — see
+	// clientip.go). Process-wide: ClientIP callers in handlers
+	// and limiters do not all carry the config.
+	SetTrustCFConnectingIP(cfg != nil && cfg.TrustCFConnectingIP())
 	return &M{
 		cfg:           cfg,
 		rejectLimiter: NewLimiter(300, time.Minute, "Too many requests. Try again shortly.", true),
@@ -118,9 +128,20 @@ func (m *M) rejectionGuard(next http.Handler) http.Handler {
 	})
 }
 
-// guardExempt reports whether r is a health/static GET that the
-// rejection guard must never 429 (see rejectionGuard).
+// guardExempt reports whether r is a health/static GET — or the
+// login POST — that the rejection guard must never 429 (see
+// rejectionGuard). Login is exempt for the same reason the mux
+// flood limiter exempts it: a noisy neighbour sharing the
+// admin's egress IP (CGNAT/VPN) must not be able to burn the
+// rejection bucket and lock the admin's login submit out while
+// the login page itself still loads. The login route keeps its
+// own strict failure limiter downstream, so the exemption does
+// not weaken brute-force protection; login rejections
+// (host/CSRF) still count toward the bucket.
 func guardExempt(r *http.Request) bool {
+	if r.Method == http.MethodPost && r.URL.Path == "/api/auth/login" {
+		return true
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return false
 	}
@@ -263,6 +284,12 @@ func exactOrigin(raw string) string {
 	}
 	host := strings.ToLower(u.Host)
 	if strings.ContainsAny(host, " \t\r\n;,'\"<>\\") {
+		return ""
+	}
+	if config.IsReservedExampleHost(u.Hostname()) {
+		// Placeholder BACKEND_URL/AUTH_URL copied verbatim from
+		// documentation (example.com & friends): never a real
+		// origin, so it earns no credentialed CORS/CSP trust.
 		return ""
 	}
 	return scheme + "://" + host
@@ -487,6 +514,13 @@ func secureRequest(r *http.Request, domain string, anyNonLoopbackHost bool) bool
 // every consumer (CORS, CSRF, rate limiting, audit, cookie flags).
 func stripUntrustedForwarded(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !trustCFConnectingIP.Load() {
+			// Not a Cloudflare-fronted deployment: a loopback
+			// proxy would forward a client-supplied
+			// CF-Connecting-IP verbatim, so it is stripped
+			// here too, not only from remote peers.
+			r.Header.Del("CF-Connecting-IP")
+		}
 		if !peerIsLoopback(r) {
 			r.Header.Del("CF-Connecting-IP")
 			r.Header.Del("X-Forwarded-For")
@@ -682,11 +716,18 @@ func (w *inlinePreviewWriter) WriteHeader(code int) {
 			// never reach here (attachment-only allowlist), and
 			// script-src 'self' without unsafe-inline blocks
 			// inline script in text previews regardless.
-			h.Set("Content-Security-Policy", w.m.csp(w.m.frameAncestors())+"; sandbox allow-scripts")
-			// Split panel/backend origins are same-site, so this
-			// still blocks cross-site embedding of ticketed content
-			// while letting the panel origin load the preview.
-			h.Set("Cross-Origin-Resource-Policy", "same-site")
+			// Minimal preview CSP, not the full panel policy:
+			// the preview document (PDF/text/image/media) loads
+			// no subresources of its own, so default-src 'none'
+			// with script-src 'self' (the PDF viewer's script)
+			// is the whole surface. frame-ancestors still
+			// limits embedding to the exact panel origins.
+			h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; frame-ancestors "+w.m.frameAncestors()+"; base-uri 'none'; form-action 'none'; object-src 'none'; sandbox allow-scripts")
+			// CORP is owned by inlineCORPWriter (under this
+			// writer): it widens to cross-origin for this same
+			// successful-inline case. Setting same-site here
+			// was dead — always overwritten — and contradicted
+			// the documented split-origin behaviour.
 		}
 	}
 	w.ResponseWriter.WriteHeader(code)

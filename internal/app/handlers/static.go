@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -30,8 +31,8 @@ func ConfigJS(cfg *config.Config) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		payload := cfgJS{
-			BackendURL:  cfg.BackendURL(),
-			AuthURL:     cfg.AuthURL(),
+			BackendURL:  trustedOriginURL(cfg.BackendURL()),
+			AuthURL:     trustedOriginURL(cfg.AuthURL()),
 			OAuthOrigin: oauthURLHost(cfg.RedirectURI()),
 		}
 		data, _ := json.Marshal(payload)
@@ -39,6 +40,22 @@ func ConfigJS(cfg *config.Config) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write([]byte("window.ARCHIVE_CONFIG = " + string(data) + ";\n"))
 	})
+}
+
+// trustedOriginURL blanks a placeholder BACKEND_URL/AUTH_URL
+// naming a reserved example domain (copied verbatim from
+// documentation): the frontend must fall back to its own origin
+// instead of calling example.com, matching the middleware's
+// refusal to trust such an origin for CORS/CSP.
+func trustedOriginURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || config.IsReservedExampleHost(u.Hostname()) {
+		return ""
+	}
+	return raw
 }
 
 // panelGate returns 403 only when the panel is restricted to domain hosts
@@ -128,7 +145,7 @@ func Health(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// while the forced default-password change is pending: a
 		// ChangeMe session gets the same minimal body as an
 		// unauthenticated caller.
-		if cfg.MustChangePassword() || !middleware.IsAdminRequest(cfg, r) {
+		if mustChangeEffective(cfg) || !middleware.IsAdminRequest(cfg, r) {
 			writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok"})
 			return
 		}

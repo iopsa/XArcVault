@@ -5,7 +5,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
-	"sync"
+	"time"
 
 	"xarcvault/internal/app/config"
 	"xarcvault/internal/app/drive"
@@ -22,12 +22,33 @@ import (
 // Renames are rare, panel-driven operations, so serializing them all
 // costs nothing in practice; each holder is bounded by the Drive call
 // timeouts below.
-var renameMoveMu sync.Mutex
+// renameMoveSem is renameMoveMu as a 1-slot channel so lock
+// acquisition can time out / respect request cancellation
+// instead of queueing unboundedly behind a slow holder.
+var renameMoveSem = make(chan struct{}, 1)
 
-// lockRenameMove takes renameMoveMu and returns its release function.
+// renameMoveTimeout bounds the whole rename/move operation
+// (lock wait + owner lookup + fresh ancestry walks + update):
+// the sequential fresh walks previously stacked per-call
+// timeouts with no overall deadline while holding the lock.
+const renameMoveTimeout = 90 * time.Second
+
+// lockRenameMove takes the rename/move lock and returns its
+// release function.
 func lockRenameMove() func() {
-	renameMoveMu.Lock()
-	return renameMoveMu.Unlock
+	renameMoveSem <- struct{}{}
+	return func() { <-renameMoveSem }
+}
+
+// lockRenameMoveCtx is lockRenameMove bounded by ctx: ok=false
+// when ctx ends first (nothing held).
+func lockRenameMoveCtx(ctx context.Context) (func(), bool) {
+	select {
+	case renameMoveSem <- struct{}{}:
+		return func() { <-renameMoveSem }, true
+	case <-ctx.Done():
+		return nil, false
+	}
 }
 
 // RenameMoveFile handles PATCH /api/files/:file_id: rename and/or move one item
@@ -72,17 +93,27 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 
+		// One overall deadline for lock wait + lookups + fresh
+		// walks + update, so a queued/slow operation cannot hold
+		// the global lock (and every other rename/move) for
+		// stacked per-call timeouts.
+		ctx, cancel := context.WithTimeout(r.Context(), renameMoveTimeout)
+		defer cancel()
 		// Serialize from the parent snapshot read through the update
 		// (L15): validation above is lock-free, everything that
 		// observes or changes parents happens under the mutex.
-		unlock := lockRenameMove()
+		unlock, locked := lockRenameMoveCtx(ctx)
+		if !locked {
+			writeErr(w, http.StatusServiceUnavailable, "Another rename or move is in progress. Try again shortly.")
+			return
+		}
 		defer unlock()
 
-		found := pool.FindFileOwner(r.Context(), fileID)
+		found := pool.FindFileOwner(ctx, fileID)
 		if found == nil {
 			// Fallback: a new account may have been connected meanwhile.
-			if pool.ReloadThrottled(r.Context()) {
-				found = pool.FindFileOwner(r.Context(), fileID)
+			if pool.ReloadThrottled(ctx) {
+				found = pool.FindFileOwner(ctx, fileID)
 			}
 		}
 		if found == nil {
@@ -101,9 +132,13 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// destination: a cached verdict must not rename/move a file
 		// that has left the archive, or into a folder that has
 		// (TOCTOU).
-		verdict := pool.CheckWithinArchiveRootFresh(r.Context(), found.Service, fileID, found.Stamp)
+		verdict := pool.CheckWithinArchiveRootFresh(ctx, found.Service, fileID, found.Stamp)
 		if verdict.Trashed {
 			writeErr(w, http.StatusGone, "File is in the trash. Restore it before renaming or moving.")
+			return
+		}
+		if verdict.Uncertain {
+			writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
 			return
 		}
 		if !verdict.Allowed {
@@ -111,13 +146,13 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 		if parentID != "" {
-			if status, detail, ok := checkDestFolderFresh(r.Context(), cfg, pool, found.Service, parentID, found.Stamp); !ok {
+			if status, detail, ok := checkDestFolderFresh(ctx, cfg, pool, found.Service, parentID, found.Stamp); !ok {
 				writeErr(w, status, detail)
 				return
 			}
 			// Moving a folder into itself is rejected above; into its own
 			// descendant would orphan the subtree, so reject that too.
-			descendant, derr := pool.IsDescendantOrSelfFresh(r.Context(), found.Service, fileID, parentID, found.Stamp)
+			descendant, derr := pool.IsDescendantOrSelfFresh(ctx, found.Service, fileID, parentID, found.Stamp)
 			if derr != nil {
 				log.Printf("Failed to verify move destination %s: %v", parentID, derr)
 				writeErr(w, http.StatusInternalServerError, "Failed to verify the destination folder.")
@@ -149,7 +184,7 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 
-		updateCtx, updateCancel := context.WithTimeout(r.Context(), driveCallTimeout)
+		updateCtx, updateCancel := context.WithTimeout(ctx, driveCallTimeout)
 		updated, err := call.Context(updateCtx).Do()
 		updateCancel()
 		if err != nil {

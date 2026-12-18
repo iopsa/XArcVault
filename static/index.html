@@ -506,11 +506,11 @@
                 <p class="field-hint stepup-error hidden" id="backup-passphrase-error" role="alert"></p>
                 <div class="form-group">
                     <label for="backup-passphrase">Passphrase</label>
-                    <input type="password" id="backup-passphrase" autocomplete="new-password" placeholder="Leave empty for plaintext">
+                    <input type="password" id="backup-passphrase" autocomplete="new-password" placeholder="Leave empty for plaintext" aria-describedby="backup-passphrase-sub backup-passphrase-error">
                 </div>
                 <div class="form-group" id="backup-passphrase-confirm-group">
                     <label for="backup-passphrase-confirm">Confirm passphrase</label>
-                    <input type="password" id="backup-passphrase-confirm" autocomplete="new-password" placeholder="Repeat passphrase">
+                    <input type="password" id="backup-passphrase-confirm" autocomplete="new-password" placeholder="Repeat passphrase" aria-describedby="backup-passphrase-sub backup-passphrase-error">
                 </div>
                 <div class="modal-actions">
                     <button type="button" class="btn" id="backup-passphrase-cancel-btn">Cancel</button>
@@ -522,6 +522,6 @@
 
     <div id="toast-container" aria-live="polite" aria-atomic="true"></div>
     <script src="/config.js"></script>
-    <script src="/app.js?v=27"></script>
+    <script src="/app.js?v=28"></script>
 </body>
 </html>

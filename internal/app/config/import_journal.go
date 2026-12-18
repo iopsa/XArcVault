@@ -367,7 +367,13 @@ func writeFileAtomicSyncNoReplace(path string, data []byte) error {
 		}
 	}
 	if err := syncDir(dir); err != nil {
-		return fmt.Errorf("fsyncing directory %s after writing %s: %w", dir, filepath.Base(path), err)
+		// The journal has LANDED (link/rename succeeded); only
+		// its directory entry's durability is in doubt. The
+		// caller must treat this exactly like a pre-existing
+		// journal — a prepared journal is on disk and startup
+		// recovery may roll back to it — never as a clean
+		// "nothing was touched" abort.
+		return fmt.Errorf("%w (journal written but fsyncing directory %s failed: %v)", ErrImportJournalExists, dir, err)
 	}
 	return nil
 }
@@ -399,8 +405,15 @@ func (j *ImportJournal) createCommittedMarker() error {
 				return fmt.Errorf("committed import marker %s exists and is not a regular file (%s); refusing to guess the import state", markerPath, info.Mode().Type())
 			}
 			// Already committed; make sure the marker's
-			// existence is durable before relying on it.
-			return syncDir(filepath.Dir(j.ConfigPath))
+			// existence is durable before relying on it. A
+			// sync failure here is AMBIGUOUS, not plain: the
+			// marker is present, so startup recovery may
+			// already treat the import as committed and the
+			// caller must not roll back.
+			if serr := syncDir(filepath.Dir(j.ConfigPath)); serr != nil {
+				return fmt.Errorf("%w: committed marker already exists but fsyncing its directory failed (%v)", ErrImportJournalCommitAmbiguous, serr)
+			}
+			return nil
 		}
 		return err
 	}
@@ -515,6 +528,48 @@ func (j *ImportJournal) clear() (markerPresent bool, err error) {
 	return false, nil
 }
 
+// maxImportJournalBytes caps the journal read at startup: the
+// journal holds the config + token store + service-account
+// snapshot, all of which the import body cap (6 MiB) and the
+// on-disk files bound well below this; anything larger is not a
+// journal this server wrote and must not be read unbounded.
+const maxImportJournalBytes = 64 << 20
+
+// readJournalFile reads the journal with a size cap and a
+// permission/shape check: the journal holds every stored secret,
+// is written 0600 as a regular file, and recovery must not
+// follow a symlink or trust a group/world-readable (possibly
+// planted) file. Errors are wrapped by callers with recovery
+// instructions; os.IsNotExist is preserved.
+func readJournalFile(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("backup import journal %s exists and is not a regular file (%s); refusing to follow it", path, info.Mode().Type())
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return nil, fmt.Errorf("backup import journal %s has permissions %04o, want 0600 (it contains secrets); refusing to trust it — inspect it, restore from the .bak copies if present, then remove the journal and restart", path, perm)
+	}
+	if info.Size() > maxImportJournalBytes {
+		return nil, fmt.Errorf("backup import journal %s is %d bytes, over the %d-byte cap; refusing to read it", path, info.Size(), maxImportJournalBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxImportJournalBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxImportJournalBytes {
+		return nil, fmt.Errorf("backup import journal %s grew past the %d-byte cap while reading; refusing it", path, maxImportJournalBytes)
+	}
+	return data, nil
+}
+
 // RecoverPendingImport is the startup recovery entry point for
 // callers that only know the config path. It acquires the
 // credentials lock (for the credentials directory named in the
@@ -526,7 +581,7 @@ func (j *ImportJournal) clear() (markerPresent bool, err error) {
 // that directory.
 func RecoverPendingImport(configPath string) error {
 	journalPath := ImportJournalPath(configPath)
-	data, err := os.ReadFile(journalPath)
+	data, err := readJournalFile(journalPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			// No journal: at most a stale committed marker to
@@ -601,7 +656,7 @@ func recoverPendingImportUnderCredentialsLock(configPath, credDir string) error 
 func recoverPendingImport(configPath, expectedCredDir string) error {
 	path := ImportJournalPath(configPath)
 	markerPath := ImportJournalCommittedMarkerPath(configPath)
-	data, err := os.ReadFile(path)
+	data, err := readJournalFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			if _, merr := os.Lstat(markerPath); merr == nil {

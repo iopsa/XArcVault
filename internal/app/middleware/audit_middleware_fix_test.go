@@ -103,6 +103,8 @@ func TestInlinePreviewCORPCrossOriginOnlyOnSuccess(t *testing.T) {
 
 // Multicast forwarded addresses are never a client identity.
 func TestClientIPRejectsMulticastForwarded(t *testing.T) {
+	SetTrustCFConnectingIP(true)
+	defer SetTrustCFConnectingIP(false)
 	for _, v := range []string{"224.0.0.1", "239.1.2.3", "ff02::1", "ff05::1:3"} {
 		req := httptest.NewRequest("GET", "/", nil)
 		req.RemoteAddr = "127.0.0.1:5555"
@@ -123,6 +125,8 @@ func TestClientIPRejectsMulticastForwarded(t *testing.T) {
 // M7: IPv6 identities arriving via the trusted proxy bucket by /64
 // in the middleware limiter, same as direct peers.
 func TestLimiterIPv6ForwardedBucketBy64(t *testing.T) {
+	SetTrustCFConnectingIP(true)
+	defer SetTrustCFConnectingIP(false)
 	limiter := NewLimiter(2, time.Minute, "blocked", false)
 	handler := limiter.Wrap(okHandler())
 	serve := func(cf string) int {

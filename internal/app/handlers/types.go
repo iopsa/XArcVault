@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 
+	"xarcvault/internal/app/config"
 	"xarcvault/internal/app/middleware"
 )
 
@@ -179,6 +180,24 @@ func writeJSON(w http.ResponseWriter, status int, payload interface{}) {
 
 // writeJSONNoEscape matches res.json but keeps field order stable via structs.
 // json.NewEncoder already escapes HTML (< > &) like Express does.
+
+// journalPendingBlock refuses a mutating request with 503 while
+// a backup-import journal is pending recovery (config.
+// MarkJournalPending): the next restart rolls config/tokens/
+// service accounts back to the pre-import snapshot, so a
+// mutation now would be silently undone or resurrected.
+// Checked before step-up so no TOTP code is burned on a request
+// that cannot apply. Returns true when it answered.
+func journalPendingBlock(cfg *config.Config, w http.ResponseWriter) bool {
+	if !cfg.JournalPending() {
+		return false
+	}
+	writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{
+		"detail": "A backup import journal is still pending recovery. Restart the server to run journal recovery before making changes.",
+		"code":   "import_journal_pending",
+	})
+	return true
+}
 
 // writeErr writes {"detail":"..."} — the standard error envelope.
 func writeErr(w http.ResponseWriter, status int, detail string) {

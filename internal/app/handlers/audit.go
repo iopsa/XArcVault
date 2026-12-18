@@ -43,7 +43,7 @@ const (
 )
 
 // clientIPForAudit is the unified client-IP resolver shared with
-// rate limiting (middleware.ClientIP): CF-Connecting-IP first, then
+// rate limiting (middleware.ClientIP): CF-Connecting-IP first when TRUST_CF_CONNECTING_IP=1, then
 // the rightmost X-Forwarded-For entry, trusted only from a loopback
 // peer. Audit and limiter identities therefore never diverge.
 func clientIPForAudit(r *http.Request) string {
@@ -166,6 +166,9 @@ func AuditTrail(cfg *config.Config) http.Handler {
 // the first entry of the fresh log, with the client IP.
 func ClearAuditTrail(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if journalPendingBlock(cfg, w) {
+			return
+		}
 		body, ok := parseOptionalTextBody(cfg, w, r)
 		if !ok {
 			return

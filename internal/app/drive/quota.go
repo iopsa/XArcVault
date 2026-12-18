@@ -106,7 +106,11 @@ func (p *Pool) applyPendingDeductionsLocked(email string, val AccountQuota) Acco
 	for _, d := range p.pendingDeductions[email] {
 		if now.Before(d.expires) {
 			kept = append(kept, d)
-			pending += d.bytes
+			if d.bytes > 0 && pending > (1<<63-1)-d.bytes {
+				pending = 1<<63 - 1
+			} else {
+				pending += d.bytes
+			}
 		}
 	}
 	if len(kept) == 0 {
@@ -232,7 +236,14 @@ type storageStatusCall struct {
 	done    chan struct{}
 	results []AccountQuota
 	gen     uint64
+	// skipped: the round was superseded while queued for a probe
+	// slot and never probed; waiters must re-join, not serve it.
+	skipped bool
 }
+
+// maxStorageStatusRounds bounds concurrently probing rounds,
+// detached ones included.
+const maxStorageStatusRounds = 2
 
 // invalidateStorageStatus detaches any in-flight StorageStatus
 // round and bumps the status generation: the detached round keeps
@@ -277,16 +288,46 @@ var storageStatusRoundTimeout = 60 * time.Second
 // against the current pool. The loop only repeats when a pool
 // change actually landed during the wait.
 func (p *Pool) StorageStatus(ctx context.Context) []AccountQuota {
+	results, _ := p.StorageStatusStale(ctx)
+	return results
+}
+
+// StorageStatusStale is StorageStatus plus whether the returned
+// rows are stale (a superseded round served because the re-join
+// budget ran out). Stale rows also carry AccountQuota.Stale, and
+// the handler mirrors it in a response header, so stale numbers
+// are never presented as fresh.
+func (p *Pool) StorageStatusStale(ctx context.Context) ([]AccountQuota, bool) {
 	// Bounded re-joins: a pool-change storm must not loop a caller
 	// (and amplify Google probes) forever. After the cap the
 	// latest round's results are returned even if the generation
-	// moved again — slightly stale beats never answering.
+	// moved again — slightly stale beats never answering — but
+	// marked stale. Globally, at most maxStorageStatusRounds
+	// rounds probe at once (detached rounds count), and a queued
+	// round superseded before it starts probing skips the probe
+	// entirely, so an invalidate storm queues at most one real
+	// probe round per generation that is still current.
 	for attempt := 0; ; attempt++ {
 		p.statusMu.Lock()
+		if p.statusRoundSem == nil {
+			p.statusRoundSem = make(chan struct{}, maxStorageStatusRounds)
+		}
+		sem := p.statusRoundSem
 		if p.statusCall == nil {
 			call := &storageStatusCall{done: make(chan struct{}), gen: p.statusGen}
 			p.statusCall = call
 			go func() {
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				p.statusMu.Lock()
+				current := p.statusCall == call && call.gen == p.statusGen
+				p.statusMu.Unlock()
+				if !current {
+					call.skipped = true
+					call.results = []AccountQuota{}
+					close(call.done)
+					return
+				}
 				probeCtx, cancel := context.WithTimeout(context.Background(), storageStatusRoundTimeout)
 				results := p.storageStatusProbe(probeCtx)
 				cancel()
@@ -305,17 +346,31 @@ func (p *Pool) StorageStatus(ctx context.Context) []AccountQuota {
 		select {
 		case <-call.done:
 			p.statusMu.Lock()
-			current := call.gen == p.statusGen
+			current := call.gen == p.statusGen && !call.skipped
 			p.statusMu.Unlock()
-			if current || attempt >= 4 {
-				return call.results
+			if current {
+				return call.results, false
+			}
+			if attempt >= 4 {
+				if call.skipped || call.results == nil {
+					// Nothing probed to serve; an empty stale
+					// answer beats a nil that the handler
+					// would read as caller cancellation.
+					return []AccountQuota{}, true
+				}
+				stale := make([]AccountQuota, len(call.results))
+				copy(stale, call.results)
+				for i := range stale {
+					stale[i].Stale = true
+				}
+				return stale, true
 			}
 			// Pool changed mid-round: discard and re-join.
 			if ctx.Err() != nil {
-				return nil
+				return nil, false
 			}
 		case <-ctx.Done():
-			return nil
+			return nil, false
 		}
 	}
 }
@@ -464,25 +519,44 @@ func (p *Pool) ReleaseUpload(email string, bytes int64) {
 	}
 }
 
-// InvalidateQuota drops cached quota entries so the next upload re-probes
-// Google (used after a storageQuotaExceeded upload failure). The
-// generation bump stops an in-flight probe from re-caching its stale
-// result over the invalidation.
+// InvalidateQuota drops cached quota entries for the named
+// accounts so the next upload re-probes Google (used after a
+// storageQuotaExceeded upload failure). The generation bump stops
+// an in-flight probe from re-caching its stale result over the
+// invalidation.
+//
+// An EMPTY email list is a no-op, not pool-wide: the chunked
+// upload retry passes its tried/scanned set, which is empty in
+// the common all-cached-full case, and silently widening that to
+// every account forced pool-wide re-probes (and detached the
+// panel's StorageStatus round) on every such upload. Callers
+// that really mean every account use InvalidateQuotaAll.
+//
+// Per-account invalidation does not detach an in-flight
+// StorageStatus round: the round's own probes refresh the quota
+// cache, and detaching on every upload refresh/switch amplified
+// detached rounds. Account-set changes detach via ClearCaches /
+// SetClient / ClearHealth; cap changes via InvalidateQuotaAll.
 func (p *Pool) InvalidateQuota(emails ...string) {
+	if len(emails) == 0 {
+		return
+	}
 	p.quotaMu.Lock()
 	p.quotaGen++
-	if len(emails) == 0 {
-		p.quota = make(map[string]quotaEntry)
-	} else {
-		for _, e := range emails {
-			delete(p.quota, e)
-		}
+	for _, e := range emails {
+		delete(p.quota, e)
 	}
 	p.quotaMu.Unlock()
-	// An in-flight StorageStatus round probed against the
-	// pre-invalidation quota/cap: detach it so waiters re-join a
-	// fresh round instead of returning stale effective limits
-	// (cap changes rely on this).
+}
+
+// InvalidateQuotaAll drops every cached quota entry and detaches
+// any in-flight StorageStatus round (cap changes embed the old
+// effective limit in cached rows and in the round's results).
+func (p *Pool) InvalidateQuotaAll() {
+	p.quotaMu.Lock()
+	p.quotaGen++
+	p.quota = make(map[string]quotaEntry)
+	p.quotaMu.Unlock()
 	p.invalidateStorageStatus()
 }
 
@@ -509,6 +583,24 @@ func (p *Pool) adjustQuotaAfterUploadLocked(email string, bytes int64) {
 	p.quotaGen++
 	if p.pendingDeductions == nil {
 		p.pendingDeductions = map[string][]pendingQuotaDeduction{}
+	}
+	// Prune expired deductions on append, across accounts:
+	// entries for removed accounts otherwise accumulate forever
+	// (applyPendingDeductionsLocked only runs on a fresh probe of
+	// that same account, which a removed account never gets).
+	now := time.Now()
+	for acct, list := range p.pendingDeductions {
+		kept := list[:0]
+		for _, d := range list {
+			if now.Before(d.expires) {
+				kept = append(kept, d)
+			}
+		}
+		if len(kept) == 0 {
+			delete(p.pendingDeductions, acct)
+		} else {
+			p.pendingDeductions[acct] = kept
+		}
 	}
 	p.pendingDeductions[email] = append(p.pendingDeductions[email],
 		pendingQuotaDeduction{bytes: bytes, expires: time.Now().Add(pendingQuotaDeductionTTL)})

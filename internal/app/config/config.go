@@ -58,6 +58,37 @@ const DefaultAdminPassword = "ChangeMe"
 // password to the public default (DefaultAdminPassword).
 var ErrDefaultAdminPassword = errors.New("the admin password must not be the public default \"ChangeMe\"; choose a different password")
 
+// ErrJournalPending reports a config mutation refused because a
+// backup-import journal could not be cleared after an in-process
+// rollback (see MarkJournalPending): the prepared journal may
+// still be on disk, so the next restart would roll the config,
+// token store and service accounts back to the pre-import
+// snapshot. Any mutation made meanwhile would be silently undone
+// (or a revoked session / rotated credential resurrected), so
+// mutations fail closed with this error until the operator
+// restarts and startup journal recovery resolves it.
+var ErrJournalPending = errors.New("a backup import journal is still pending recovery; restart the server to run journal recovery before making changes")
+
+// IsReservedExampleHost reports whether host is one of the
+// RFC 2606 reserved example domains (example.com/.org/.net, the
+// .example TLD, or a subdomain of any of them): placeholder
+// values copied verbatim from documentation. Such a host is
+// never a real deployment origin, so BACKEND_URL/AUTH_URL values
+// naming one must not earn credentialed CORS/CSP trust or be
+// handed to the frontend as an API origin.
+func IsReservedExampleHost(host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(TrimIdentifier(host)), ".")
+	if i := strings.LastIndex(host, ":"); i != -1 && !strings.Contains(host[:i], ":") {
+		host = host[:i]
+	}
+	for _, reserved := range []string{"example.com", "example.org", "example.net", "example"} {
+		if host == reserved || strings.HasSuffix(host, "."+reserved) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsDefaultAdminPasswordHash reports whether hash is a usable
 // bcrypt hash of the public default password. A malformed or
 // out-of-cost-range hash never matches (login with it can never
@@ -230,6 +261,21 @@ type Config struct {
 	appDomainSet    bool
 	apiHost         string
 	adminDomainOnly bool
+	// trustCFConnectingIP: TRUST_CF_CONNECTING_IP=1 was set at
+	// load. Only then may the CF-Connecting-IP header (from a
+	// loopback peer) name the client: a generic loopback reverse
+	// proxy (nginx/Caddy) forwards a client-supplied
+	// CF-Connecting-IP verbatim unless told to strip it, so
+	// trusting it by default lets any client mint fresh
+	// rate-limit identities. Enable ONLY behind Cloudflare
+	// Tunnel / a Cloudflare-fronted proxy that overwrites the
+	// header. Immutable after load.
+	trustCFConnectingIP bool
+	// journalPending is set (MarkJournalPending) when an import
+	// rollback succeeded but its journal could not be cleared:
+	// config mutations then fail with ErrJournalPending until
+	// restart. Guarded by mu.
+	journalPending bool
 }
 
 // defaultString returns s if non-empty, else def.
@@ -708,6 +754,11 @@ func loadCommon(cfgPath string, strictTrial, recovery bool) (*Config, error) {
 	// default); trust decisions use AppDomainSet/TrustedAppDomain.
 	cfg.appDomainSet = TrimIdentifier(os.Getenv("APP_DOMAIN")) != "" && netErr == nil &&
 		!isExampleAppDomain(appDomain)
+	if v := TrimIdentifier(os.Getenv("TRUST_CF_CONNECTING_IP")); v != "" {
+		if parsed, ok := parseBoolStrict(v); ok {
+			cfg.trustCFConnectingIP = parsed
+		}
+	}
 	if !strictTrial {
 		if err := validateEnv(); err != nil {
 			return nil, err
@@ -838,6 +889,11 @@ func validateEnv() error {
 	if v := TrimIdentifier(os.Getenv("ADMIN_DOMAIN_ONLY")); v != "" {
 		if _, ok := parseBoolStrict(v); !ok {
 			return fmt.Errorf("ADMIN_DOMAIN_ONLY=%q is invalid: must be true or false", v)
+		}
+	}
+	if v := TrimIdentifier(os.Getenv("TRUST_CF_CONNECTING_IP")); v != "" {
+		if _, ok := parseBoolStrict(v); !ok {
+			return fmt.Errorf("TRUST_CF_CONNECTING_IP=%q is invalid: must be true or false (set 1 only behind Cloudflare Tunnel)", v)
 		}
 	}
 	if v := TrimIdentifier(os.Getenv("ACCOUNT_STORAGE_CAP_BYTES")); v != "" {
@@ -1923,7 +1979,7 @@ func (c *Config) legacyTokenStoreSealedFields() ([]sealedField, int, error) {
 			if raw, ok := rec[key]; ok && json.Unmarshal(raw, &v) == nil &&
 				crypto.IsEncryptedSecret(v) {
 				sealed = append(sealed, sealedField{
-					binding: "drive:" + strings.ToLower(strings.TrimSpace(email)) + ":" + key,
+					binding: "drive:" + strings.ToLower(TrimIdentifier(email)) + ":" + key,
 					value:   v,
 				})
 			}
@@ -2346,6 +2402,30 @@ func (c *Config) AuthURL() string {
 	return c.authURL
 }
 
+// TrustCFConnectingIP reports whether TRUST_CF_CONNECTING_IP was
+// enabled at load (see the field comment): only then is the
+// CF-Connecting-IP header from a loopback peer trusted as the
+// client identity. Default off.
+func (c *Config) TrustCFConnectingIP() bool { return c.trustCFConnectingIP }
+
+// MarkJournalPending records that a backup-import journal could
+// not be cleared after an in-process rollback, so a prepared
+// journal may still roll state back at the next restart. Config
+// mutations fail closed (ErrJournalPending) from here until the
+// process restarts and startup recovery resolves the journal.
+func (c *Config) MarkJournalPending() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.journalPending = true
+}
+
+// JournalPending reports the MarkJournalPending state.
+func (c *Config) JournalPending() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.journalPending
+}
+
 // FormatBytes exposes the shared human-readable byte formatter.
 func (c *Config) FormatBytes(n int64) string { return formatBytes(n) }
 
@@ -2682,6 +2762,18 @@ func (c *Config) persistLockedBestEffortBak() error {
 }
 
 func (c *Config) persistLockedMode(requireBak bool) error {
+	if c.journalPending {
+		// A prepared import journal may still be on disk (its
+		// Clear failed after a rollback): the next restart
+		// rolls config/tokens/service accounts back to the
+		// pre-import snapshot, so persisting any mutation now
+		// would be silently undone — or worse, a revocation
+		// or credential rotation resurrected. Fail closed
+		// until restart/recovery. (TOTP counter consumes go
+		// through here too: advancing the counter now would
+		// likewise be rolled back into a replay window.)
+		return ErrJournalPending
+	}
 	raw := map[string]interface{}{}
 	bakWritten := false
 	// External-change detection: if the file on disk is not the one

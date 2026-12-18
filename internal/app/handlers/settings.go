@@ -37,6 +37,15 @@ type settingsResponse struct {
 	// EnvLocked lists settings overridden by environment variables;
 	// panel edits to them neither take effect nor persist.
 	EnvLocked []string `json:"env_locked,omitempty"`
+	// ConfigWarnings surfaces load-time migration warnings
+	// (including a best-effort secret reseal / must-change flag
+	// persist that could not land) to the signed-in admin
+	// instead of only the server log. Omitted under the
+	// must-change gate, whose session gets no extra detail.
+	ConfigWarnings []string `json:"config_warnings,omitempty"`
+	// JournalPending: a backup-import journal is awaiting
+	// restart recovery and mutations are blocked (503).
+	JournalPending bool `json:"journal_pending,omitempty"`
 }
 
 // GetSettings mirrors GET /api/admin/settings (Bearer auth at the route).
@@ -61,6 +70,10 @@ func GetSettings(cfg *config.Config) http.Handler {
 			s.BackendURL = ""
 			s.AuthURL = ""
 		}
+		var configWarnings []string
+		if !mustChange {
+			configWarnings = cfg.Warnings()
+		}
 		w.Header().Set("ETag", `"`+version+`"`)
 		writeJSON(w, http.StatusOK, settingsResponse{
 			RootFolderID:           s.RootFolderID,
@@ -77,6 +90,8 @@ func GetSettings(cfg *config.Config) http.Handler {
 			MustChangePassword:     mustChange,
 			SettingsVersion:        version,
 			EnvLocked:              envLocked,
+			ConfigWarnings:         configWarnings,
+			JournalPending:         cfg.JournalPending(),
 		})
 	})
 }
@@ -111,6 +126,9 @@ func GetSettings(cfg *config.Config) http.Handler {
 // the API-side guarantee behind it.
 func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if journalPendingBlock(cfg, w) {
+			return
+		}
 		body, ok := parseTextBody(cfg, w, r)
 		if !ok {
 			return
@@ -466,7 +484,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// Cached quotas embed the old cap's effective
 			// limit/free; without this the panel and upload
 			// selection keep using it until the quota TTL.
-			pool.InvalidateQuota()
+			pool.InvalidateQuotaAll()
 		}
 		// Credential change revoked every other session in the same
 		// persist; the caller gets a fresh cookie so they are not
@@ -496,15 +514,25 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// UpdateOAuthCredentials): pooled clients captured the old
 		// secret at Load time.
 		poolReloadFailed := false
+		reconnect := []string{}
 		if pool != nil {
+			needsReload := pool.ReloadDirty()
 			for _, name := range changed {
 				if name == "client_id" || name == "client_secret" {
-					if err := pool.Load(r.Context()); err != nil {
-						log.Printf("pool reload after settings credential change failed: %v", err)
-						poolReloadFailed = true
-					}
+					needsReload = true
 					break
 				}
+			}
+			if needsReload {
+				if err := pool.Load(r.Context()); err != nil {
+					log.Printf("pool reload after settings credential change failed: %v", err)
+					poolReloadFailed = true
+				}
+			}
+			if list, err := pool.ReconnectRequiredAccounts(); err != nil {
+				log.Printf("listing reconnect-required accounts: %v", err)
+			} else {
+				reconnect = list
 			}
 		}
 		if sessionsRevoked {
@@ -529,6 +557,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// rather than applied (never in changed_fields).
 			"discarded_env_locked_fields": discarded,
 			"pool_reload_failed":          poolReloadFailed,
+			"reconnect_required_accounts": reconnect,
 		})
 	})
 }

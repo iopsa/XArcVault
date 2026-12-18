@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -237,25 +238,51 @@ func Run() {
 	// A second signal during the drain force-exits: NotifyContext
 	// keeps capturing signals until stop() runs, so without this a
 	// impatient operator's second Ctrl+C / SIGTERM is swallowed for
-	// the whole grace window.
-	go func() {
-		<-ctx.Done()
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-		<-sigCh
+	// the whole grace window. The second-signal channel is
+	// registered NOW, not after the first signal: registering it
+	// in the goroutine after ctx.Done raced a fast second signal
+	// (swallowed, needing a third). Buffer 2 holds both signals
+	// even if the goroutine has not run yet. serveDone disarms
+	// the force-exit once the drain finished cleanly, so a signal
+	// landing in the exit path cannot flip a clean stop to 1.
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	var serveDone atomic.Bool
+	go watchSecondSignal(ctx, sigCh, &serveDone, func() {
 		log.Printf("Second shutdown signal received, exiting immediately.")
 		os.Exit(1)
-	}()
+	})
 
 	listener, err := net.Listen("tcp", server.Addr)
 	if err != nil {
 		log.Fatalf("Failed to listen on %s: %v", server.Addr, err)
 	}
 	log.Printf("XArcVault (Go) %s running on %s (admin-only)", Version, net.JoinHostPort(cfg.BindAddr(), cfg.Port()))
-	if err := serveGracefully(server, listener, ctx, 30*time.Second); err != nil {
+	err = serveGracefully(server, listener, ctx, 30*time.Second)
+	serveDone.Store(true)
+	if err != nil {
 		log.Fatalf("Server stopped: %v", err)
 	}
 	log.Printf("Server stopped cleanly.")
+}
+
+// watchSecondSignal calls forceExit on the second shutdown
+// signal: it waits for ctx cancellation (first signal), drains
+// that first signal from sigCh (registered before serving, so
+// both signals are buffered even under a fast double Ctrl+C),
+// then waits for one more. Once done is set (clean drain
+// finished) a late signal no longer force-exits.
+func watchSecondSignal(ctx context.Context, sigCh <-chan os.Signal, done *atomic.Bool, forceExit func()) {
+	<-ctx.Done()
+	select {
+	case <-sigCh: // the first signal, already delivered
+	default:
+	}
+	<-sigCh
+	if !done.Load() {
+		forceExit()
+	}
 }
 
 // serveGracefully serves until ctx is cancelled (shutdown signal) or
@@ -547,7 +574,12 @@ func runSetPassword(cfgPath string, args []string) {
 	}
 	s := cfg.SettingsSnapshot()
 	unchanged := s.AdminPasswordHash != "" && crypto.CompareHashPassword(s.AdminPasswordHash, password)
-	if unchanged && !clearTOTP && !clearClientSecret {
+	// A stale must_change_password flag on a non-default hash
+	// (hand-edited config, interrupted flag clear) must not
+	// survive the "unchanged" shortcut: fall through to
+	// SetAdminPassword, which clears the flag (and revokes
+	// sessions) in one persist.
+	if unchanged && !clearTOTP && !clearClientSecret && !cfg.MustChangePassword() {
 		fmt.Println("Password is unchanged; nothing to do. (Use --clear-totp to also disable two-factor authentication.)")
 		return
 	}
@@ -720,11 +752,18 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 // floodExempt reports whether r skips the flood limiter (see
 // NewRouter): panel shell + static assets, health, and login.
 func floodExempt(r *http.Request) bool {
+	// Method-checked: path-only exemption let any method (POST /
+	// DELETE /app.js, ...) bypass the flood bucket and its
+	// per-IP concurrency cap, even though only the shell/assets
+	// GETs, health GET and login POST are the cheap/own-limited
+	// routes the exemption exists for.
 	switch r.URL.Path {
 	case "/", "/app.js", "/style.css", "/favicon.svg", "/theme-init.js",
 		"/config.js", "/fonts/ubuntu-400.woff2", "/fonts/ubuntu-500.woff2",
-		"/api/health", "/api/auth/login":
-		return true
+		"/api/health":
+		return r.Method == http.MethodGet || r.Method == http.MethodHead
+	case "/api/auth/login":
+		return r.Method == http.MethodPost
 	}
 	return false
 }

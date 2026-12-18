@@ -41,6 +41,14 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 				"The default password must be changed before connecting a Drive account. Change it in Settings, then connect again.")
 			return
 		}
+		if cfg.JournalPending() {
+			// Storing a grant now would be rolled back (or a
+			// revoked grant resurrected) by journal recovery
+			// at the next restart.
+			htmlError(w, http.StatusServiceUnavailable,
+				"A backup import journal is still pending recovery. Restart the server to run journal recovery, then connect the Drive account again.")
+			return
+		}
 		if errParam := r.URL.Query().Get("error"); errParam != "" {
 			renderOauthPage(w, false, escapeHTML("Google authorization was not completed ("+errParam+")."))
 			return
@@ -183,13 +191,18 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		if err := pool.Load(ctx); err != nil {
-			renderOauthPage(w, false, escapeHTML(err.Error()))
+		// A reconnected account starts with a clean health slate; Load
+		// otherwise preserves the old dead-grant mark. Clear and
+		// audit even when the reload fails: the grant IS stored,
+		// and skipping both left the fresh grant carrying the old
+		// dead-grant mark with no audit trace of the connect.
+		loadErr := pool.Load(ctx)
+		pool.ClearHealth(email)
+		if loadErr != nil {
+			auditLog(cfg, "account_connected", email+" (pool reload failed)")
+			renderOauthPage(w, false, escapeHTML(loadErr.Error()))
 			return
 		}
-		// A reconnected account starts with a clean health slate; Load
-		// otherwise preserves the old dead-grant mark.
-		pool.ClearHealth(email)
 		auditLog(cfg, "account_connected", email)
 		renderOauthPage(w, true, "")
 	})

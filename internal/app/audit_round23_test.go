@@ -276,7 +276,7 @@ func TestWizardValidateSaveOperationLockFrontendWiring(t *testing.T) {
 // upload loop's own epoch check ends the queue gracefully.
 func TestEnsureArchiveFolderEpochGuardFrontendWiring(t *testing.T) {
 	js := readAppJS(t)
-	ensure := jsFunctionSlice(t, js, "async function ensureArchiveFolder(parentId, name) {")
+	ensure := jsFunctionSlice(t, js, "async function ensureArchiveFolder(parentId, name, uploadLoopId = 0) {")
 	wantAll23(t, "ensureArchiveFolder", ensure,
 		"const epoch = authEpoch;",
 		"if (!authEpochCurrent(epoch)) {",
@@ -307,7 +307,7 @@ func TestEnsureArchiveFolderEpochGuardFrontendWiring(t *testing.T) {
 	// (or hang) under a newer session.
 	queue := jsFunctionSlice(t, js, "async function processArchiveUploadQueue() {")
 	wantAll23(t, "processArchiveUploadQueue", queue,
-		"const folderId = await resolveArchiveUploadFolderId(item.relativePath, item.file.name, item.destinationFolderId);",
+		"const folderId = await resolveArchiveUploadFolderId(item.relativePath, item.file.name, item.destinationFolderId, loopId);",
 		"if (epoch !== authEpoch || !isAuthenticated) break;",
 	)
 }

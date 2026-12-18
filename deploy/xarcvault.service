@@ -73,8 +73,11 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 # connect from loopback for X-Forwarded-For/Proto to be trusted).
 # APP_DOMAIN: parent domain — the panel/API may be served from the apex
 # or any subdomain, but credentialed CORS trusts only the exact origins
-# https://<APP_DOMAIN>, https://api.<APP_DOMAIN>[:8065], the configured
-# BACKEND_URL/AUTH_URL origins, and loopback at PORT.
+# https://<APP_DOMAIN>, the configured BACKEND_URL/AUTH_URL origins
+# (api.<APP_DOMAIN> only when actually configured there), and
+# loopback at PORT. APP_DOMAIN=example.com below is a placeholder
+# that is never trusted: only loopback works until it is replaced
+# with the real domain.
 # ADMIN_DOMAIN_ONLY is deliberately NOT set in this unit: an env value
 # overrides the Settings-panel checkbox and locks it (env-locked
 # settings neither take effect nor persist from the panel), so shipping
@@ -90,6 +93,12 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 # restarting with this unit.
 # BACKEND_URL/AUTH_URL: optional exact origins for upload/download and
 # login/API (empty = the page origin; single-origin is recommended).
+# TRUST_CF_CONNECTING_IP is deliberately NOT set: CF-Connecting-IP is
+# ignored unless it is 1, which is safe ONLY behind Cloudflare Tunnel
+# (Cloudflare overwrites the header). Behind nginx/Caddy leave it off
+# (they forward a client-supplied value verbatim) and the rightmost
+# X-Forwarded-For entry is the client identity instead.
+#Environment=TRUST_CF_CONNECTING_IP=1
 Environment=PORT=3098
 Environment=APP_DOMAIN=example.com
 Environment=BASE_DIR=/opt/xarcvault
