@@ -50,8 +50,9 @@ Download the tarball for your system from the
 [Releases page](https://github.com/iopsa/XArcVault/releases), then:
 
 ```bash
-tar -xzf XArcVault-<version>-linux-x64.tar.gz
-cd <extracted folder>
+mkdir xarcvault
+tar -xzf XArcVault-<version>-linux-x64.tar.gz -C xarcvault
+cd xarcvault
 ./xarcvault
 ```
 
@@ -96,6 +97,9 @@ To upgrade: replace the binary and `static/` together, then
 `sudo systemctl restart xarcvault`. Your data is not touched.
 
 ## Run with Docker
+
+Docker needs the source code (the Dockerfile is not in the release
+tarball), so clone the repo first (Option B above), then:
 
 ```bash
 docker build -t xarcvault .
