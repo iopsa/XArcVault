@@ -136,6 +136,14 @@ func grantTokenRecentlyRevoked(tokens ...string) bool {
 	return false
 }
 
+// deleteAccountLockWait bounds DeleteAccount's wait for the
+// grant + config-write locks (round 10): the holder may be a
+// revoke (15s Google timeout) or a backup import, and a queued
+// delete previously waited unboundedly — including after its
+// client disconnected, then mutated state for a gone caller.
+// A var so tests can shrink it.
+var deleteAccountLockWait = 30 * time.Second
+
 // lockAccountGrantMuContext takes accountGrantMu, honouring
 // ctx while waiting (backup import: a delete revoke can hold
 // it for the Google revoke timeout, and a disconnected import
@@ -191,16 +199,43 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 		if !ok {
 			return
 		}
-		accountGrantMu.Lock()
+		// Context-aware lock waits (round 10): bounded by the
+		// request context (client disconnect abandons the
+		// queue) and deleteAccountLockWait overall. The TOTP
+		// is only consumed in confirmLocked below, so giving
+		// up here burns nothing.
+		lockCtx, lockCancel := context.WithTimeout(r.Context(), deleteAccountLockWait)
+		grantUnlock, grantOK := lockAccountGrantMuContext(lockCtx)
+		if !grantOK {
+			lockCancel()
+			if r.Context().Err() == nil {
+				writeErr(w, http.StatusServiceUnavailable, "Another account operation is in progress. Try again shortly.")
+			}
+			return
+		}
 		grantLocked := true
 		unlockGrant := func() {
 			if grantLocked {
 				grantLocked = false
-				accountGrantMu.Unlock()
+				grantUnlock()
 			}
 		}
 		defer unlockGrant()
-		unlockWrites := cfg.LockWrites()
+		unlockWrites, lockErr := cfg.LockWritesContext(lockCtx)
+		lockCancel()
+		if lockErr != nil {
+			if r.Context().Err() == nil {
+				writeErr(w, http.StatusServiceUnavailable, "Another account operation is in progress. Try again shortly.")
+			}
+			return
+		}
+		if r.Context().Err() != nil {
+			// Disconnected while queueing (the locks were
+			// free enough to take anyway): do not consume
+			// the step-up proof or mutate for a gone caller.
+			unlockWrites()
+			return
+		}
 		if !proof.confirmLocked(cfg, w, r) {
 			unlockWrites()
 			return

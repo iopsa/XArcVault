@@ -532,11 +532,31 @@ function renderDirectoryTitle(pathHistory = folderHistory) {
     const button = document.createElement("button");
     button.type = "button";
     button.textContent = crumb.name;
+    button.title = crumb.name;
     button.dataset.crumbIndex = String(i - 1);
-    if (i === crumbs.length - 1) button.setAttribute("aria-current", "page");
+    if (i === crumbs.length - 1) {
+      button.setAttribute("aria-current", "page");
+      button.tabIndex = -1; // current folder: click is a no-op
+    }
     nodes.push(button);
   });
   nav.replaceChildren(...nodes);
+  syncBreadcrumbBusy();
+}
+
+// While a directory load/render is pending, breadcrumb clicks are
+// guarded off in handleBreadcrumbClick; show that state instead of
+// a silent dead click (round 10).
+function syncBreadcrumbBusy() {
+  const nav = document.getElementById("archive-title");
+  if (!nav) return;
+  const busy = pendingFolderLoad ||
+    document.getElementById("directory-list")?.getAttribute("aria-busy") === "true";
+  nav.classList.toggle("crumbs-busy", busy);
+  nav.querySelectorAll("button").forEach((button) => {
+    if (busy) button.setAttribute("aria-disabled", "true");
+    else button.removeAttribute("aria-disabled");
+  });
 }
 
 // Breadcrumb navigation, like the XArchive viewer: clicking Root or
@@ -850,6 +870,7 @@ function resetAuthedUi() {
     directoryList.inert = false;
     directoryList.setAttribute("aria-busy", "false");
   }
+  syncBreadcrumbBusy();
   const itemCount = document.getElementById("item-count");
   if (itemCount) itemCount.textContent = "Auth required";
   renderDirectoryTitle([]);
@@ -1649,6 +1670,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     history.replaceState({ folderHistory: [], currentFolderId: null }, "");
   }
   folderHistory = history.state.folderHistory || [];
+  // Title the boot shell with the real path immediately: a
+  // subfolder refresh must not flash the static "Root" crumb
+  // while auth/load resolve (round 10).
+  renderDirectoryTitle(folderHistory);
   window.addEventListener("popstate", (event) => {
     const state = event.state;
     if (!state) return;
@@ -1868,6 +1893,7 @@ function renderMustChangeDirectoryState() {
     directoryList.inert = false;
     directoryList.setAttribute("aria-busy", "false");
   }
+  syncBreadcrumbBusy();
   const itemCount = document.getElementById("item-count");
   if (itemCount) itemCount.textContent = "Password change required";
 }
@@ -2675,13 +2701,13 @@ async function clearAuditLog() {
   });
   if (!ok || !authEpochCurrent(epoch)) return;
   try {
-    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/audit", { method: "DELETE" });
+    // Confirm-only (user decision round 10): no step-up proof.
+    const res = await apiFetch(AUTH_URL + "/api/admin/audit", { method: "DELETE" });
     if (!authEpochCurrent(epoch)) return;
     if (res.status === 401) { clearExpiredSession(); return; }
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       if (!authEpochCurrent(epoch)) return;
-      if (data.code === "step_up_cancelled") return;
       throw new Error(data.detail || "Failed to clear the audit log.");
     }
     toast("Audit log cleared.");
@@ -2831,6 +2857,10 @@ function createAdminDirectoryRow(file, index) {
     actionGroup.className = "row-action-group";
 
     if (!file.is_folder && isPreviewable(file)) {
+      // Four action buttons wrap to two lines in the fitted
+      // ACTION track; the class sizes the content-visibility
+      // placeholder to the real two-line height (round 10).
+      row.classList.add("has-preview");
       const previewButton = document.createElement("button");
       previewButton.className = "row-action-btn";
       previewButton.type = "button";
@@ -3034,7 +3064,7 @@ function handleDirectoryListClick(event) {
   } else if (action === "move") {
     showMoveModal(file);
   } else if (action === "delete") {
-    deleteItem(file.id, file.name);
+    deleteItem(file.id, file.name, file.is_folder);
   }
 }
 
@@ -3060,6 +3090,7 @@ function renderDirectory(preserve = null) {
     listing.rendering = false;
     if (currentListing === listing) {
       directoryList.setAttribute("aria-busy", "false");
+      syncBreadcrumbBusy();
     }
     preserve?.cleanup?.();
     if (activeDirectoryPreserve === preserve) activeDirectoryPreserve = null;
@@ -3130,6 +3161,7 @@ function renderDirectory(preserve = null) {
   // the focused Show-more row) mid-restore.
   listing.rendering = true;
   directoryList.setAttribute("aria-busy", "true");
+  syncBreadcrumbBusy();
   if (preserve) preserve.renderPending = true;
   const step = () => {
     if (currentListing !== listing || renderToken !== directoryRenderSeq) {
@@ -3251,8 +3283,9 @@ async function loadDirectory(folderId = null) {
     directoryList.replaceChildren(createArchiveState("Reading archive index"));
   }
   directoryList.setAttribute("aria-busy", "true");
+  syncBreadcrumbBusy();
   directoryList.inert = true;
-  itemCount.textContent = "SYNCING";
+  itemCount.textContent = "Syncing";
 
   try {
     const url = new URL(API_URL + "/api/files");
@@ -3375,6 +3408,7 @@ async function loadDirectory(folderId = null) {
       // until restoreFocusScroll clears it (round 8 M7).
       directoryList.setAttribute("aria-busy",
         currentListing?.rendering ? "true" : "false");
+      syncBreadcrumbBusy();
       if (preserve && !preserve.renderPending) preserve.cleanup?.();
     }
   }
@@ -4248,7 +4282,7 @@ function handleUpload(event) {
   processArchiveUploadQueue();
 }
 
-async function deleteItem(fileId, filename) {
+async function deleteItem(fileId, filename, isFolder = false) {
   // Epoch captured before the confirm (round 22): signing out
   // (or expiry/revocation) under the confirm or the delete must
   // not let the delete run under, toast
@@ -4257,7 +4291,9 @@ async function deleteItem(fileId, filename) {
   const epoch = authEpoch;
   const ok = await showConfirmDialog({
     title: "Delete Permanently",
-    message: "Delete '" + filename + "' permanently? It will not go to the Drive trash, cannot be restored, and its storage quota is freed immediately.",
+    message: isFolder
+      ? "Delete folder '" + filename + "' and everything inside it permanently? It will not go to the Drive trash, cannot be restored, and its storage quota is freed immediately."
+      : "Delete '" + filename + "' permanently? It will not go to the Drive trash, cannot be restored, and its storage quota is freed immediately.",
     okText: "Delete permanently",
     danger: true
   });

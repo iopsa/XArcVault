@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"hash/fnv"
 	"log"
 	"net/http"
 	"strings"
@@ -13,28 +14,48 @@ import (
 	gdrive "google.golang.org/api/drive/v3"
 )
 
-// renameMoveMu serializes rename/move operations (L15). A move reads
-// the file's current parents and then issues addParents+removeParents
-// for that snapshot; two concurrent moves of the same file could each
-// remove only the parents they saw and leave the file in two folders.
-// A single global mutex (rather than per-file locks) also closes the
-// cross-file race of moving folder A into B while B moves into A.
-// Renames are rare, panel-driven operations, so serializing them all
-// costs nothing in practice; each holder is bounded by the Drive call
-// timeouts below.
-// renameMoveSem is renameMoveMu as a 1-slot channel so lock
-// acquisition can time out / respect request cancellation
-// instead of queueing unboundedly behind a slow holder.
+// Rename/move serialization (L15, narrowed round 10). A move
+// reads the file's current parents and then issues
+// addParents+removeParents for that snapshot; two concurrent
+// moves of the SAME file could each remove only the parents
+// they saw and leave the file in two folders — a per-file
+// (striped) lock closes that. Only a FOLDER move needs the
+// global lock, for the cross-file race of moving folder A into
+// B while B moves into A; renames and file moves no longer
+// queue behind an unrelated slow folder move (or each other).
+// The owner scan and pool reload also run BEFORE any lock is
+// taken; under the lock the metadata snapshot is refreshed, so
+// the parents/name the update is built from are current.
+// renameMoveSem is the global folder-move lock as a 1-slot
+// channel so acquisition can time out / respect request
+// cancellation instead of queueing unboundedly.
 var renameMoveSem = make(chan struct{}, 1)
 
-// renameMoveTimeout bounds the whole rename/move operation
-// (lock wait + owner lookup + fresh ancestry walks + update):
-// the sequential fresh walks previously stacked per-call
-// timeouts with no overall deadline while holding the lock.
+// renameMoveStripes are the per-file locks (hashed by file id,
+// bounded memory): same file serializes, unrelated files only
+// collide on a hash stripe.
+var renameMoveStripes = func() [64]chan struct{} {
+	var stripes [64]chan struct{}
+	for i := range stripes {
+		stripes[i] = make(chan struct{}, 1)
+	}
+	return stripes
+}()
+
+func renameMoveStripe(fileID string) chan struct{} {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(fileID))
+	return renameMoveStripes[h.Sum32()%uint32(len(renameMoveStripes))]
+}
+
+// renameMoveTimeout bounds each phase of a rename/move (owner
+// lookup, lock wait, fresh ancestry walks + update): the
+// sequential fresh walks previously stacked per-call timeouts
+// with no overall deadline while holding the lock.
 const renameMoveTimeout = 90 * time.Second
 
-// lockRenameMove takes the rename/move lock and returns its
-// release function.
+// lockRenameMove takes the global folder-move lock and returns
+// its release function.
 func lockRenameMove() func() {
 	renameMoveSem <- struct{}{}
 	return func() { <-renameMoveSem }
@@ -43,11 +64,39 @@ func lockRenameMove() func() {
 // lockRenameMoveCtx is lockRenameMove bounded by ctx: ok=false
 // when ctx ends first (nothing held).
 func lockRenameMoveCtx(ctx context.Context) (func(), bool) {
+	return lockSemCtx(ctx, renameMoveSem)
+}
+
+// lockSemCtx takes a 1-slot channel semaphore bounded by ctx.
+func lockSemCtx(ctx context.Context, sem chan struct{}) (func(), bool) {
 	select {
-	case renameMoveSem <- struct{}{}:
-		return func() { <-renameMoveSem }, true
+	case sem <- struct{}{}:
+		return func() { <-sem }, true
 	case <-ctx.Done():
 		return nil, false
+	}
+}
+
+// boundedReload runs reload (pool.ReloadThrottled) but bounds
+// the CALLER's wait by ctx (round 10): ReloadThrottled's load
+// itself is detached and may run up to its own bound after the
+// caller disconnects, and the rename handler previously waited
+// it out (holding the global lock) for a client that was gone.
+// The load continues detached for other callers; only the wait
+// is abandoned. The goroutine is bounded by the load's own
+// timeout and its result channel is buffered, so it never
+// blocks on send.
+func boundedReload(ctx context.Context, reload func(context.Context) bool) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	done := make(chan bool, 1)
+	go func() { done <- reload(ctx) }()
+	select {
+	case ok := <-done:
+		return ok
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -93,29 +142,21 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 
-		// Separate budgets for lock wait and the operation
-		// itself: sharing one deadline meant acquiring the lock
-		// at second ~89 left the walks/update no time and
-		// answered a misleading 404. The holder is bounded by
-		// its own operation budget, so the wait is bounded too.
-		lockCtx, lockCancel := context.WithTimeout(r.Context(), renameMoveTimeout)
-		unlock, locked := lockRenameMoveCtx(lockCtx)
-		lockCancel()
-		if !locked {
-			writeErr(w, http.StatusServiceUnavailable, "Another rename or move is in progress. Try again shortly.")
-			return
-		}
-		defer unlock()
-		ctx, cancel := context.WithTimeout(r.Context(), renameMoveTimeout)
-		defer cancel()
-
-		found := pool.FindFileOwner(ctx, fileID)
+		// Owner lookup (+ reload fallback) BEFORE any lock
+		// (round 10): the pool-wide scan and a possible pool
+		// reload are the slowest phases and need no
+		// serialization; holding the global lock across them
+		// stalled every other rename/move. The reload wait is
+		// bounded by ctx (boundedReload).
+		lookupCtx, lookupCancel := context.WithTimeout(r.Context(), renameMoveTimeout)
+		found := pool.FindFileOwner(lookupCtx, fileID)
 		if found == nil {
 			// Fallback: a new account may have been connected meanwhile.
-			if pool.ReloadThrottled(ctx) {
-				found = pool.FindFileOwner(ctx, fileID)
+			if boundedReload(lookupCtx, pool.ReloadThrottled) {
+				found = pool.FindFileOwner(lookupCtx, fileID)
 			}
 		}
+		lookupCancel()
 		if found == nil {
 			if poolScanMayBeTransient(pool) {
 				writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
@@ -125,6 +166,65 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 		if found.File != nil && found.File.Trashed {
+			writeErr(w, http.StatusGone, "File is in the trash. Restore it before renaming or moving.")
+			return
+		}
+
+		// Lock scope by operation kind: a folder move takes
+		// the global lock (cross-folder cycle race); a rename
+		// or file move takes only the file's stripe (same-file
+		// parents-snapshot race). An unknown type (nil File)
+		// is treated as a folder, fail-safe.
+		isFolderMove := parentID != "" &&
+			(found.File == nil || found.File.MimeType == drive.FolderMimeType)
+		// Separate budgets for lock wait and the operation
+		// itself: sharing one deadline meant acquiring the lock
+		// at second ~89 left the walks/update no time and
+		// answered a misleading 404. The holder is bounded by
+		// its own operation budget, so the wait is bounded too.
+		lockCtx, lockCancel := context.WithTimeout(r.Context(), renameMoveTimeout)
+		var unlock func()
+		var locked bool
+		if isFolderMove {
+			unlock, locked = lockRenameMoveCtx(lockCtx)
+		} else {
+			unlock, locked = lockSemCtx(lockCtx, renameMoveStripe(fileID))
+		}
+		lockCancel()
+		if !locked {
+			writeErr(w, http.StatusServiceUnavailable, "Another rename or move is in progress. Try again shortly.")
+			return
+		}
+		defer unlock()
+		ctx, cancel := context.WithTimeout(r.Context(), renameMoveTimeout)
+		defer cancel()
+
+		// Refresh the metadata snapshot under the lock: the
+		// owner scan ran before the lock wait, so name/parents
+		// may have changed meanwhile (a concurrent move of
+		// this file that finished first). The update and the
+		// no-op check are built from this current snapshot.
+		current := gdrive.File{Id: fileID}
+		if found.File != nil {
+			current = *found.File
+		}
+		metaCtx, metaCancel := context.WithTimeout(ctx, driveCallTimeout)
+		fresh, merr := found.Service.Files.Get(fileID).
+			Fields("id, name, parents, mimeType, trashed").
+			Context(metaCtx).Do()
+		metaCancel()
+		if merr != nil {
+			pool.HandleAuthError(found.Stamp, merr)
+			if !isOwnerResult(found, fileID, pool) {
+				writeErr(w, http.StatusForbidden, "This file is owned by an account outside the storage pool, so it cannot be changed here.")
+				return
+			}
+			log.Printf("Failed to refresh %s before update: %v", fileID, merr)
+			writeErr(w, driveErrorStatus(merr), "Failed to update the file.")
+			return
+		}
+		current = *fresh
+		if current.Trashed {
 			writeErr(w, http.StatusGone, "File is in the trash. Restore it before renaming or moving.")
 			return
 		}
@@ -162,7 +262,7 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// re-walk from the common file-move and
 			// move-to-root paths; folder-to-folder moves keep
 			// the fresh walk.
-			if (found.File == nil || found.File.MimeType == drive.FolderMimeType) && parentID != cfg.RootFolderID() {
+			if (current.MimeType == drive.FolderMimeType || current.MimeType == "") && parentID != cfg.RootFolderID() {
 				descendant, derr := pool.IsDescendantOrSelfFresh(ctx, found.Service, fileID, parentID, found.Stamp)
 				if derr != nil {
 					log.Printf("Failed to verify move destination %s: %v", parentID, derr)
@@ -176,17 +276,33 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 
+		// No-op rename/move (round 10): the requested name is
+		// already the name and/or the destination is already
+		// the sole parent — skip the Drive update entirely
+		// (authorization checks above still ran). A redundant
+		// name is also dropped from a real move's patch.
+		nameChange := name != "" && name != current.Name
+		parentChange := parentID != "" &&
+			!(len(current.Parents) == 1 && current.Parents[0] == parentID)
+		if !nameChange && !parentChange {
+			writeJSON(w, http.StatusOK, filePatchedResponse{
+				Status: "success",
+				File:   map[string]string{"id": fileID, "name": current.Name},
+			})
+			return
+		}
+
 		patch := &gdrive.File{}
-		if name != "" {
+		if nameChange {
 			patch.Name = name
 		}
 		call := found.Service.Files.Update(fileID, patch).Fields("id, name, parents")
-		if parentID != "" {
+		if parentChange {
 			call = call.AddParents(parentID)
 			// Drop every current parent except the destination so a move does
 			// not leave the item shared between two folders.
 			var remove []string
-			for _, p := range found.File.Parents {
+			for _, p := range current.Parents {
 				if p != parentID {
 					remove = append(remove, p)
 				}

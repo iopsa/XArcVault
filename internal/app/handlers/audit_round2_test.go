@@ -269,7 +269,10 @@ func TestCreateFolderRechecksDestAfterSlot(t *testing.T) {
 
 	// Hold the find-or-create slot so the request queues after its
 	// initial (passing) destination check.
-	folderCreateMu <- struct{}{}
+	releaseSlot, ok := acquireFolderCreate(context.Background(), "parent1", "x")
+	if !ok {
+		t.Fatal("hold slot")
+	}
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
 		rec := httptest.NewRecorder()
@@ -285,7 +288,7 @@ func TestCreateFolderRechecksDestAfterSlot(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	fake.trashed.Store(true)
-	<-folderCreateMu // release the slot
+	releaseSlot()
 	select {
 	case rec := <-done:
 		if rec.Code != http.StatusGone {
@@ -309,8 +312,11 @@ func TestCreateFolderBusy503(t *testing.T) {
 	oldWait := folderCreateWaitTimeout
 	folderCreateWaitTimeout = 50 * time.Millisecond
 	defer func() { folderCreateWaitTimeout = oldWait }()
-	folderCreateMu <- struct{}{}
-	defer func() { <-folderCreateMu }()
+	releaseSlot, ok := acquireFolderCreate(context.Background(), "parent1", "x")
+	if !ok {
+		t.Fatal("hold slot")
+	}
+	defer releaseSlot()
 	rec := httptest.NewRecorder()
 	CreateFolder(cfg, pool).ServeHTTP(rec, createFolderReq())
 	if rec.Code != http.StatusServiceUnavailable ||

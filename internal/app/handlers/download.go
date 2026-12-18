@@ -8,11 +8,13 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"xarcvault/internal/app/config"
 	"xarcvault/internal/app/drive"
 
+	gdrive "google.golang.org/api/drive/v3"
 	"google.golang.org/api/googleapi"
 )
 
@@ -61,6 +63,119 @@ func acquireDownloadSlot(ctx context.Context) (release func(), ok bool) {
 // shortcutMimeType is a Drive shortcut: no media of its own, it points
 // at a target file via shortcutDetails.
 const shortcutMimeType = "application/vnd.google-apps.shortcut"
+
+// Shortcut resolution cache (round 10): range seeks against a
+// shortcut previously re-ran the whole resolution chain
+// (shortcutDetails Get + target Get per hop) on every request.
+// The resolved target id + metadata snapshot is cached briefly,
+// keyed by pool + grant stamp + archive root + shortcut id, so
+// a reconnect, root change, or different pool can never serve a
+// stale resolution. Ancestry is NOT cached here: every hit
+// still re-verifies the target FRESH against the archive
+// subtree before streaming, exactly like an uncached hop, and a
+// failed verdict evicts the entry. Bounded FIFO.
+var shortcutCacheTTL = 15 * time.Second
+
+const shortcutCacheMaxEntries = 128
+
+type shortcutCacheKey struct {
+	pool  *drive.Pool
+	stamp drive.HealthStamp
+	root  string
+	id    string
+}
+
+type shortcutCacheEntry struct {
+	downloadID string
+	file       gdrive.File
+	expires    time.Time
+}
+
+var shortcutCache = struct {
+	sync.Mutex
+	entries map[shortcutCacheKey]shortcutCacheEntry
+	order   []shortcutCacheKey
+}{entries: map[shortcutCacheKey]shortcutCacheEntry{}}
+
+func shortcutCacheGet(key shortcutCacheKey) (shortcutCacheEntry, bool) {
+	shortcutCache.Lock()
+	defer shortcutCache.Unlock()
+	entry, ok := shortcutCache.entries[key]
+	if !ok {
+		return shortcutCacheEntry{}, false
+	}
+	if !time.Now().Before(entry.expires) {
+		delete(shortcutCache.entries, key)
+		return shortcutCacheEntry{}, false
+	}
+	return entry, true
+}
+
+func shortcutCachePut(key shortcutCacheKey, downloadID string, file *gdrive.File) {
+	if file == nil || downloadID == "" {
+		return
+	}
+	shortcutCache.Lock()
+	defer shortcutCache.Unlock()
+	if _, exists := shortcutCache.entries[key]; !exists {
+		shortcutCache.order = append(shortcutCache.order, key)
+	}
+	shortcutCache.entries[key] = shortcutCacheEntry{
+		downloadID: downloadID, file: *file,
+		expires: time.Now().Add(shortcutCacheTTL),
+	}
+	for len(shortcutCache.order) > 0 && len(shortcutCache.entries) > shortcutCacheMaxEntries {
+		oldest := shortcutCache.order[0]
+		shortcutCache.order = shortcutCache.order[1:]
+		delete(shortcutCache.entries, oldest)
+	}
+}
+
+func shortcutCacheDelete(key shortcutCacheKey) {
+	shortcutCache.Lock()
+	delete(shortcutCache.entries, key)
+	shortcutCache.Unlock()
+}
+
+func clearShortcutCache() {
+	shortcutCache.Lock()
+	shortcutCache.entries = map[shortcutCacheKey]shortcutCacheEntry{}
+	shortcutCache.order = nil
+	shortcutCache.Unlock()
+}
+
+// parseRangeList parses a multi-range header ("bytes=0-1,3-4").
+// valid=false for malformed syntax (or an absurd part count);
+// satisfiable reports whether at least one part overlaps the
+// file. Download ignores a valid multi-range and serves the
+// full body (RFC 9110 permits ignoring Range) instead of the
+// old 416 for a syntactically valid header; a multi-range with
+// no satisfiable part is still 416.
+func parseRangeList(header string, total int64) (satisfiable, valid bool) {
+	if len(header) > 2048 {
+		return false, false
+	}
+	rest, ok := strings.CutPrefix(strings.TrimSpace(header), "bytes=")
+	if !ok {
+		return false, false
+	}
+	parts := strings.Split(rest, ",")
+	if len(parts) < 2 || len(parts) > 32 {
+		return false, false
+	}
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		rawStart, rawEnd, cut := strings.Cut(part, "-")
+		if !cut || !allDigits(rawStart) || !allDigits(rawEnd) ||
+			(rawStart == "" && rawEnd == "") {
+			return false, false
+		}
+		if _, present, invalid := parseRange("bytes="+part, total); present && !invalid {
+			satisfiable = true
+		}
+	}
+	return satisfiable, true
+}
 
 // googleAppsExport maps a Google Workspace native type to the
 // files.export conversion Download serves for it (L11): Docs/Slides to
@@ -238,6 +353,36 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// ctx so a slow chain cannot stack per-call timeouts.
 		resolveCtx, resolveCancel := context.WithTimeout(ctx, 30*time.Second)
 		defer resolveCancel()
+		wasShortcut := file.MimeType == shortcutMimeType
+		shortcutKey := shortcutCacheKey{pool: pool, stamp: found.Stamp,
+			root: cfg.RootFolderID(), id: fileID}
+		fromShortcutCache := false
+		if wasShortcut {
+			if hit, ok := shortcutCacheGet(shortcutKey); ok {
+				// Cached resolution, fresh ancestry: the
+				// target is re-verified against the archive
+				// subtree on EVERY hit (round 10), and a
+				// failed verdict evicts the entry.
+				hitVerdict := pool.CheckWithinArchiveRootFresh(resolveCtx, found.Service, hit.downloadID, found.Stamp)
+				switch {
+				case hitVerdict.Trashed:
+					shortcutCacheDelete(shortcutKey)
+					writeErr(w, http.StatusGone, "File is in the trash.")
+					return
+				case hitVerdict.Uncertain:
+					writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
+					return
+				case !hitVerdict.Allowed:
+					shortcutCacheDelete(shortcutKey)
+					writeErr(w, http.StatusForbidden, "File is outside the archive.")
+					return
+				}
+				downloadID = hit.downloadID
+				cachedFile := hit.file
+				file = &cachedFile
+				fromShortcutCache = true
+			}
+		}
 		for hops := 0; file.MimeType == shortcutMimeType; hops++ {
 			if hops >= 5 {
 				writeErr(w, http.StatusBadGateway, "Failed to download the file.")
@@ -316,6 +461,9 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			downloadID = targetID
 			file = target
 		}
+		if wasShortcut && !fromShortcutCache {
+			shortcutCachePut(shortcutKey, downloadID, file)
+		}
 
 		filename := file.Name
 		if filename == "" {
@@ -348,7 +496,18 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		var present bool
 		if !isExport {
 			var invalid bool
-			rng, present, invalid = parseRange(r.Header.Get("Range"), totalSize)
+			rangeHeader := r.Header.Get("Range")
+			if strings.Contains(rangeHeader, ",") {
+				// Multi-range: serve the full body (Range may
+				// be ignored) when at least one part is
+				// satisfiable, instead of 416-ing a valid
+				// header; no satisfiable part stays 416.
+				if satisfiable, valid := parseRangeList(rangeHeader, totalSize); !valid || !satisfiable {
+					invalid = true
+				}
+			} else {
+				rng, present, invalid = parseRange(rangeHeader, totalSize)
+			}
 			if invalid {
 				w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(totalSize, 10))
 				writeErr(w, http.StatusRequestedRangeNotSatisfiable, "Invalid range.")
@@ -446,6 +605,9 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		resp, err := download()
 		initTimer.Stop()
 		if err != nil {
+			if fromShortcutCache {
+				shortcutCacheDelete(shortcutKey) // stale resolution: re-resolve next time
+			}
 			pool.HandleAuthError(found.Stamp, err)
 			// Ticket holders are not necessarily the admin: never relay
 			// Google's error text (or anything path-like) verbatim.
@@ -463,6 +625,9 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// 206 was promised, or a mismatched Content-Length, would corrupt
 		// range clients and hang keep-alive connections.
 		if resp.StatusCode != status {
+			if fromShortcutCache {
+				shortcutCacheDelete(shortcutKey)
+			}
 			log.Printf("Download %s: upstream status %d, expected %d", fileID, resp.StatusCode, status)
 			writeErr(w, http.StatusBadGateway, "Failed to download the file.")
 			return
@@ -473,6 +638,9 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			headers["Content-Length"] = strconv.FormatInt(expectedLen, 10)
 		}
 		if expectedLen >= 0 && resp.ContentLength >= 0 && resp.ContentLength != expectedLen {
+			if fromShortcutCache {
+				shortcutCacheDelete(shortcutKey)
+			}
 			log.Printf("Download %s: upstream Content-Length %d, expected %d", fileID, resp.ContentLength, expectedLen)
 			writeErr(w, http.StatusBadGateway, "Failed to download the file.")
 			return

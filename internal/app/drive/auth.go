@@ -103,6 +103,48 @@ func (p *Pool) withCurrentStamp(stamp HealthStamp, fn func()) bool {
 	return true
 }
 
+// revokedRescanBackoff bounds how often one revoked grant is
+// re-handled and rescanned: the first revoked error marks
+// reconnect_required, logs and invalidates quota; repeat
+// errors for the SAME grant inside the window are no-ops here
+// (the sticky mark already says everything), and pool lookups
+// skip the account instead of re-probing a dead grant on every
+// request (see revokedBackoffActive). After the window the
+// next error re-logs/re-invalidates and re-arms, and lookups
+// probe again — a grant fixed outside the reconnect flow is
+// picked up within one window, never excluded forever. A var
+// so tests can shrink it.
+var revokedRescanBackoff = time.Minute
+
+// revokedBackoffMark is one account's revoked-handling record:
+// the grant identity it applies to and when it expires.
+type revokedBackoffMark struct {
+	epoch uint64
+	gen   uint64
+	until time.Time
+}
+
+// revokedBackoffActive reports whether stamp's grant is inside
+// its revoked rescan backoff: health is reconnect_required for
+// exactly this grant generation and the last HandleAuthError
+// handling is still fresh. Pool scans skip such accounts (the
+// miss is then not definitive, like an excluded primary).
+func (p *Pool) revokedBackoffActive(stamp HealthStamp) bool {
+	if stamp.Email == "" {
+		return false
+	}
+	p.healthMu.RLock()
+	defer p.healthMu.RUnlock()
+	mark, ok := p.revokedBackoff[stamp.Email]
+	if !ok || mark.epoch != stamp.epoch || mark.gen != stamp.gen ||
+		!time.Now().Before(mark.until) {
+		return false
+	}
+	h, ok := p.health[stamp.Email]
+	return ok && h.epoch == stamp.epoch && h.gen == stamp.gen &&
+		h.status == HealthReconnectRequired
+}
+
 // HandleAuthError records an account as needing reconnection when err
 // shows its OAuth token was revoked. stamp must be the HealthStamp
 // captured when the failing client was acquired: if the account was
@@ -113,6 +155,13 @@ func (p *Pool) withCurrentStamp(stamp HealthStamp, fn func()) bool {
 // silently disappearing; quota checks keep failing for it, so uploads
 // already skip it. Any other error is ignored so callers can log and
 // continue.
+//
+// Repeat errors for the same grant inside revokedRescanBackoff
+// are dropped after the stamp check: health is already sticky
+// reconnect_required, so re-logging and re-invalidating quota
+// on every request that touches the dead account is pure spam
+// (and each invalidation churned the quota generation/backoff
+// state). The window expiry re-arms the full handling.
 func (p *Pool) HandleAuthError(stamp HealthStamp, err error) {
 	if stamp.Email == "" || !isTokenRevoked(err) {
 		return
@@ -130,9 +179,27 @@ func (p *Pool) HandleAuthError(stamp HealthStamp, err error) {
 	if !p.stampCurrentLocked(stamp) {
 		return
 	}
+	now := time.Now()
+	if mark, ok := p.revokedBackoff[stamp.Email]; ok &&
+		mark.epoch == stamp.epoch && mark.gen == stamp.gen &&
+		now.Before(mark.until) {
+		if h, ok := p.health[stamp.Email]; ok && h.epoch == stamp.epoch &&
+			h.gen == stamp.gen && h.status == HealthReconnectRequired {
+			return // already handled this window; mark stands
+		}
+	}
 	logErr("OAuth token for account "+stamp.Email+" is invalid/revoked; reconnect required.", err)
 	p.markHealthStampLocked(stamp, HealthReconnectRequired,
 		"Google rejected the stored grant (revoked or expired). Reconnect this account.")
+	if p.revokedBackoff == nil {
+		p.revokedBackoff = map[string]revokedBackoffMark{}
+	}
+	// Bound growth from removed/renamed accounts; evicting an
+	// entry only costs one extra log/invalidate/rescan.
+	trimMapSample(p.revokedBackoff, quotaProbeSeqMax)
+	p.revokedBackoff[stamp.Email] = revokedBackoffMark{
+		epoch: stamp.epoch, gen: stamp.gen, until: now.Add(revokedRescanBackoff),
+	}
 	// Self-invalidation: does not bump the backoff-clear
 	// generation, so the revoked probe that reported this
 	// error may still record its probe backoff afterwards.
@@ -259,6 +326,7 @@ func (p *Pool) ClearHealth(email string) {
 		p.healthGen = map[string]uint64{}
 	}
 	delete(p.health, email)
+	delete(p.revokedBackoff, email)
 	p.healthGen[email]++
 	p.healthMu.Unlock()
 	p.mu.Unlock()
@@ -324,6 +392,7 @@ func (p *Pool) ClearAllHealth() {
 		}
 	}
 	p.health = map[string]accountHealth{}
+	p.revokedBackoff = map[string]revokedBackoffMark{}
 	p.healthMu.Unlock()
 	p.mu.Unlock()
 	// Restored grants: no pre-import cache of any kind

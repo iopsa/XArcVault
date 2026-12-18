@@ -341,25 +341,25 @@ func TestAuditTrailConcurrentSnapshot(t *testing.T) {
 	}
 }
 
-// folderCreateMu acquisition times out instead of blocking forever.
+// keyed folder-create acquisition times out instead of blocking forever.
 func TestAcquireFolderCreateTimeout(t *testing.T) {
 	old := folderCreateWaitTimeout
 	folderCreateWaitTimeout = 50 * time.Millisecond
 	defer func() { folderCreateWaitTimeout = old }()
 
-	release, ok := acquireFolderCreate(context.Background())
+	release, ok := acquireFolderCreate(context.Background(), "parent1", "NewFolder")
 	if !ok {
 		t.Fatal("first acquire should succeed")
 	}
 	start := time.Now()
-	if _, ok := acquireFolderCreate(context.Background()); ok {
+	if _, ok := acquireFolderCreate(context.Background(), "parent1", "NewFolder"); ok {
 		t.Fatal("second acquire while held should time out")
 	}
 	if time.Since(start) > 5*time.Second {
 		t.Fatal("acquire timeout took too long")
 	}
 	release()
-	release2, ok := acquireFolderCreate(context.Background())
+	release2, ok := acquireFolderCreate(context.Background(), "parent1", "NewFolder")
 	if !ok {
 		t.Fatal("acquire after release should succeed")
 	}

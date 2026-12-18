@@ -70,6 +70,115 @@ var (
 // reservation heartbeat (round 9 M12). A var so tests can shrink it.
 var uploadHeartbeatInterval = 15 * time.Second
 
+// uploadHeartbeatState is the last-refresh timestamp shared by
+// every heartbeat phase of one upload, so frequent fast phases
+// (ensure per 256KiB staging flush) can skip redundant deadline
+// resets.
+type uploadHeartbeatState struct {
+	mu   sync.Mutex
+	last time.Time
+}
+
+// lazyUploadHeartbeat runs fn while keeping connection deadlines
+// and the reservation heartbeat fresh, WITHOUT spawning a
+// goroutine+ticker per call: ensure runs once per 256KiB staging
+// flush, and the old always-on heartbeat goroutine was pure churn
+// on the fast path (round 10). A runtime timer is armed instead;
+// only if fn is still running after one interval does the timer
+// start the periodic refresh goroutine, so a genuinely blocking
+// network phase (quota probe, account switch, destination check)
+// keeps exactly the old stall protection. Refreshes are also
+// throttled via the shared state: a phase starting within half
+// an interval of the last refresh skips its entry/exit refresh
+// (the write deadline it would extend still has >1.5 intervals
+// left, and the armed timer fires one interval in if fn blocks).
+type lazyUploadHeartbeat struct {
+	interval time.Duration
+	state    *uploadHeartbeatState
+	refresh  func()
+}
+
+func (h *lazyUploadHeartbeat) refreshNow() {
+	h.state.mu.Lock()
+	h.state.last = time.Now()
+	h.state.mu.Unlock()
+	h.refresh()
+}
+
+func (h *lazyUploadHeartbeat) refreshIfStale() {
+	h.state.mu.Lock()
+	stale := time.Since(h.state.last) >= h.interval/2
+	if stale {
+		h.state.last = time.Now()
+	}
+	h.state.mu.Unlock()
+	if stale {
+		h.refresh()
+	}
+}
+
+func (h *lazyUploadHeartbeat) run(fn func()) {
+	if h.interval <= 0 {
+		h.interval = uploadHeartbeatInterval
+	}
+	h.refreshIfStale()
+	var mu sync.Mutex
+	stopped := false
+	var done, exited chan struct{}
+	timer := time.AfterFunc(h.interval, func() {
+		mu.Lock()
+		if stopped {
+			mu.Unlock()
+			return
+		}
+		done = make(chan struct{})
+		exited = make(chan struct{})
+		d, e := done, exited
+		mu.Unlock()
+		go func() {
+			defer close(e)
+			ticker := time.NewTicker(h.interval)
+			defer ticker.Stop()
+			// Refresh under mu, checking stopped first, so a
+			// refresh can never run after run() returns and
+			// the caller moves on to writing the response.
+			refreshGuarded := func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				if stopped {
+					return false
+				}
+				h.refreshNow()
+				return true
+			}
+			if !refreshGuarded() {
+				return
+			}
+			for {
+				select {
+				case <-d:
+					return
+				case <-ticker.C:
+					if !refreshGuarded() {
+						return
+					}
+				}
+			}
+		}()
+	})
+	fn()
+	mu.Lock()
+	stopped = true
+	d, e := done, exited
+	mu.Unlock()
+	timer.Stop()
+	if d != nil {
+		close(d)
+		<-e
+	}
+	h.refreshIfStale()
+}
+
 // uploadTarget is the account currently claimed for this upload. It can
 // switch mid-staging when growing the reservation on the current account
 // fails and another account can claim the staged bytes instead.
@@ -169,6 +278,15 @@ func (d *diskStagingReservation) release() {
 	diskStagingMu.Lock()
 	delete(diskStagingLive, d)
 	diskStagingMu.Unlock()
+}
+
+// promisedBytes reports the current staging promise, so ensure
+// can tell whether growing to a target is pure bookkeeping
+// (within the promise) or needs a statfs.
+func (d *diskStagingReservation) promisedBytes() int64 {
+	diskStagingMu.Lock()
+	defer diskStagingMu.Unlock()
+	return d.promised
 }
 
 // othersUnwrittenLocked sums other live uploads' promised-but-not-
@@ -354,6 +472,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// goroutine must not race that assignment — touching
 		// the predecessor is harmless, and ensure touches the
 		// successor itself before returning.
+		heartbeatState := &uploadHeartbeatState{}
 		withUploadHeartbeat := func(fn func()) {
 			var res *drive.UploadReservation
 			if target != nil {
@@ -366,26 +485,11 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 					res.Touch()
 				}
 			}
-			refresh()
-			done := make(chan struct{})
-			exited := make(chan struct{})
-			go func() {
-				defer close(exited)
-				ticker := time.NewTicker(uploadHeartbeatInterval)
-				defer ticker.Stop()
-				for {
-					select {
-					case <-done:
-						return
-					case <-ticker.C:
-						refresh()
-					}
-				}
-			}()
-			fn()
-			close(done)
-			<-exited
-			refresh()
+			(&lazyUploadHeartbeat{
+				interval: uploadHeartbeatInterval,
+				state:    heartbeatState,
+				refresh:  refresh,
+			}).run(fn)
 		}
 
 		// Client disconnect => drop the temp file (mirrors req.on('aborted')).
@@ -407,6 +511,22 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 		declaredBytes := r.ContentLength // -1 when chunked/unknown
 		perFileLimit := cfg.MaxUploadBytes()
+
+		// Validate the multipart envelope BEFORE account
+		// selection (round 10): an invalid Content-Type/boundary
+		// previously still probed quota — and on the chunked
+		// fresh-quota retry invalidated the whole pool's quota
+		// cache — for a request that could never upload. Account
+		// selection itself is deferred to the file part below
+		// (selectInitialTarget), so a body with no file, bad
+		// fields, or an invalid folder_id also never touches
+		// quota accounting.
+		mr, err := r.MultipartReader()
+		if err != nil {
+			w.Header().Set("Connection", "close")
+			fail(http.StatusBadRequest, "Failed to read upload.")
+			return
+		}
 
 		// Disk check always, before receiving the body. The check is
 		// a reservation, not a bare statfs snapshot: concurrent
@@ -448,6 +568,11 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 		tried := map[string]bool{}
 		pickTarget := func(needFor func(email string, free int64) int64) bool {
 			for len(tried) < pool.Size() {
+				if ctx.Err() != nil {
+					// Client gone: do not probe or reserve
+					// quota for a dead upload (round 10).
+					return false
+				}
 				email, free, err := pool.BestUploadAccountExcluding(ctx, tried)
 				if err != nil {
 					return false
@@ -480,52 +605,6 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 			return reserveChunkBytes
 		}
-		if pool.Size() == 0 {
-			if !pool.ReloadDirty() || !pool.ReloadThrottled(ctx) || pool.Size() == 0 {
-				fail(http.StatusServiceUnavailable, "No Google Drive account is connected.")
-				return
-			}
-		}
-		if !pickTarget(initialNeed) {
-			// Chunked uploads get one fresh-quota retry: the cached
-			// quota snapshot may be stale (space freed outside the
-			// panel, or a probe error cached briefly), and accounts
-			// already in the tried set must be reconsidered against
-			// fresh numbers before declaring the pool full (M7).
-			// Declared uploads keep the cached accounting: the cache
-			// carries ReleaseAndAdjustQuota deductions for uploads
-			// Google's quota may not reflect yet, and invalidating
-			// it would let the next declared upload overcommit.
-			picked := false
-			if declaredBytes <= 0 {
-				// Invalidate only the accounts actually tried:
-				// dropping every account's cache also dropped
-				// completed-upload deductions pool-wide (now
-				// preserved by pending deductions, but there is
-				// still no reason to force re-probes of accounts
-				// this upload never considered).
-				// The scanned set is every pooled account:
-				// BestUploadAccountExcluding considered all of
-				// them (cached-full accounts error before ever
-				// entering `tried`), so invalidating only
-				// `tried` — empty in the common case, and empty
-				// is now a no-op — would never refresh the
-				// stale-full snapshot this retry exists for.
-				pool.InvalidateQuota(pool.Emails()...)
-				tried = map[string]bool{}
-				picked = pickTarget(initialNeed)
-			}
-			if !picked {
-				if poolUnavailableForUpload(pool) {
-					fail(http.StatusServiceUnavailable,
-						"No storage account is currently available. Reconnect an account or try again shortly.")
-				} else {
-					fail(http.StatusRequestEntityTooLarge,
-						"Not enough storage left, or it is fully reserved by uploads already in progress. Try again shortly.")
-				}
-				return
-			}
-		}
 		// Effective byte limit for the staged file; recomputed on switch.
 		limitFor := func(free int64) int64 {
 			limit := free
@@ -534,11 +613,70 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 			return limit
 		}
-		if declaredBytes > middleware.SaturatingAdd(limitFor(target.free), multipartOverheadAllowance) {
-			fail(http.StatusRequestEntityTooLarge, fmt.Sprintf(
-				"Not enough storage left. The per-account cap of %s is reached; %s remains.",
-				formatBytes(cfg.AccountStorageCapBytes()), formatBytes(target.free)))
-			return
+
+		// selectInitialTarget picks the upload account and claims
+		// the initial reservation. Deferred until the file part
+		// is seen and its folder validated (round 10, see the
+		// MultipartReader note above): invalid multipart, a
+		// missing file, or a bad folder_id must not probe or
+		// invalidate quota. Returns the failure status/detail.
+		selectInitialTarget := func() (int, string, bool) {
+			if pool.Size() == 0 {
+				if !pool.ReloadDirty() || !pool.ReloadThrottled(ctx) || pool.Size() == 0 {
+					return http.StatusServiceUnavailable, "No Google Drive account is connected.", false
+				}
+			}
+			if !pickTarget(initialNeed) {
+				// Chunked uploads get one fresh-quota retry: the cached
+				// quota snapshot may be stale (space freed outside the
+				// panel, or a probe error cached briefly), and accounts
+				// already in the tried set must be reconsidered against
+				// fresh numbers before declaring the pool full (M7).
+				// Declared uploads keep the cached accounting: the cache
+				// carries ReleaseAndAdjustQuota deductions for uploads
+				// Google's quota may not reflect yet, and invalidating
+				// it would let the next declared upload overcommit.
+				picked := false
+				// A disconnected client must not trigger the
+				// pool-wide quota invalidation below (round 10):
+				// the retry exists for a live upload facing a
+				// stale snapshot, not as a cache-flush lever.
+				if declaredBytes <= 0 && ctx.Err() == nil {
+					// Invalidate only the accounts actually tried:
+					// dropping every account's cache also dropped
+					// completed-upload deductions pool-wide (now
+					// preserved by pending deductions, but there is
+					// still no reason to force re-probes of accounts
+					// this upload never considered).
+					// The scanned set is every pooled account:
+					// BestUploadAccountExcluding considered all of
+					// them (cached-full accounts error before ever
+					// entering `tried`), so invalidating only
+					// `tried` — empty in the common case, and empty
+					// is now a no-op — would never refresh the
+					// stale-full snapshot this retry exists for.
+					pool.InvalidateQuota(pool.Emails()...)
+					tried = map[string]bool{}
+					picked = pickTarget(initialNeed)
+				}
+				if !picked {
+					if poolUnavailableForUpload(pool) {
+						return http.StatusServiceUnavailable,
+							"No storage account is currently available. Reconnect an account or try again shortly.", false
+					}
+					return http.StatusRequestEntityTooLarge,
+						"Not enough storage left, or it is fully reserved by uploads already in progress. Try again shortly.", false
+				}
+			}
+			if declaredBytes > middleware.SaturatingAdd(limitFor(target.free), multipartOverheadAllowance) {
+				detail := fmt.Sprintf(
+					"Not enough storage left. The per-account cap of %s is reached; %s remains.",
+					formatBytes(cfg.AccountStorageCapBytes()), formatBytes(target.free))
+				target.reservation.Release()
+				target = nil
+				return http.StatusRequestEntityTooLarge, detail, false
+			}
+			return 0, "", true
 		}
 
 		// desiredReservation is the reservation target for staged
@@ -572,6 +710,11 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 		switches := 0
 		const maxAccountSwitches = 8
 		switchAccount := func(targetBytes int64) bool {
+			if ctx.Err() != nil {
+				// Disconnected: no quota invalidation or
+				// re-probe for a dead upload (round 10).
+				return false
+			}
 			if switches >= maxAccountSwitches {
 				return false
 			}
@@ -612,6 +755,9 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 					target.free = desired
 				}
 				return targetBytes <= limitFor(target.free)
+			}
+			if ctx.Err() != nil {
+				return false // disconnected: do not invalidate quota (round 10)
 			}
 			pool.InvalidateQuota(target.email)
 			if target.reservation.Grow(ctx, desired-target.reservation.Bytes()) {
@@ -683,7 +829,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				delta := rounded - target.reservation.Bytes()
 				if !target.reservation.Grow(ctx, delta) {
 					grown := false
-					if declaredBytes <= 0 {
+					if declaredBytes <= 0 && ctx.Err() == nil {
 						// Stale cached quota may be why the grow
 						// failed: invalidate and retry once against
 						// a fresh probe before switching (M7).
@@ -734,16 +880,20 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return nil
 		}
 		ensure := func(targetBytes int64) (err error) {
+			// Fast path (round 10): within the free-space
+			// snapshot, the existing reservation, and the disk
+			// promise, ensureInner is pure bookkeeping — no
+			// network, no statfs — so skip the heartbeat
+			// entirely instead of arming it per 256KiB flush.
+			if target != nil && targetBytes <= limitFor(target.free) &&
+				roundedReservationNeed(targetBytes, limitFor(target.free), declaredBytes > 0) <= target.reservation.Bytes() &&
+				targetBytes <= diskRes.promisedBytes() {
+				return ensureInner(targetBytes)
+			}
 			withUploadHeartbeat(func() { err = ensureInner(targetBytes) })
 			return err
 		}
 
-		mr, err := r.MultipartReader()
-		if err != nil {
-			w.Header().Set("Connection", "close")
-			fail(http.StatusBadRequest, "Failed to read upload.")
-			return
-		}
 		// failPart answers promptly for a part that will not be
 		// (fully) read, then bounded-drains it and any trailing
 		// parts. The part is never Close()d / advanced past
@@ -855,6 +1005,23 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				// Abandon the unread part (never Close it:
 				// unbounded drain, H4); returning lets the
 				// server close the connection.
+				return
+			}
+			// Account selection, deferred until the file part
+			// and folder are validated (round 10). The
+			// heartbeat keeps the read deadline fresh while
+			// quota probes run and the client is mid-send.
+			var selStatus int
+			var selDetail string
+			var selOK bool
+			withUploadHeartbeat(func() {
+				selStatus, selDetail, selOK = selectInitialTarget()
+			})
+			if !selOK {
+				if ctx.Err() != nil {
+					return // client gone; nothing to answer
+				}
+				reject(selStatus, selDetail)
 				return
 			}
 			svc, stamp := pool.ClientByEmailStamped(target.email)
@@ -1053,6 +1220,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				}
 			}
 		}()
+		driveLegStart := time.Now()
 		uploaded, uerr := resumeUpload(uploadCtx, svc, gdrive.File{
 			Name:    filename,
 			Parents: []string{uploadFolder},
@@ -1061,15 +1229,39 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 		uploadCancel()
 		src.Close()
 		if uerr != nil {
-			if isQuotaExceeded(uerr) {
+			ambiguous := isAmbiguousDriveUploadError(uerr)
+			if ambiguous || isQuotaExceeded(uerr) {
+				// The file may have landed despite the error
+				// (round 10): the cached quota can no longer
+				// be trusted either way, so force a re-probe
+				// instead of advertising pre-upload free
+				// space to the next upload.
 				pool.InvalidateQuota(target.email)
 			}
 			pool.HandleAuthError(target.stamp, uerr)
-			removeTmp()
-			// Never relay Google's error verbatim (paths/quota internals).
-			log.Printf("[Upload] Google Drive upload failed: %v", uerr)
-			fail(http.StatusBadGateway, "Failed to upload the file to Google Drive.")
-			return
+			if ambiguous {
+				// Detect a landed upload (parent+name+size,
+				// created during this Drive leg) and report
+				// it as the success it is, instead of a 502
+				// that invites a duplicate retry. The lookup
+				// runs detached from the client context: even
+				// if the client disconnected, accounting the
+				// landed bytes matters. Bounded inside.
+				if landed := lookupLandedUpload(context.WithoutCancel(ctx), svc,
+					uploadFolder, filename, stagedSize,
+					driveLegStart.Add(-landedUploadClockSkew)); landed != nil {
+					log.Printf("[Upload] Drive leg errored (%v) but '%s' landed as %s; treating as success",
+						uerr, filename, landed.Id)
+					uploaded = landed
+				}
+			}
+			if uploaded == nil {
+				removeTmp()
+				// Never relay Google's error verbatim (paths/quota internals).
+				log.Printf("[Upload] Google Drive upload failed: %v", uerr)
+				fail(http.StatusBadGateway, "Failed to upload the file to Google Drive.")
+				return
+			}
 		}
 
 		// Account the uploaded bytes against the cached quota now, so
@@ -1156,6 +1348,111 @@ func isQuotaExceeded(err error) bool {
 		return strings.Contains(gerr.Message, "storageQuotaExceeded")
 	}
 	return strings.Contains(err.Error(), "storageQuotaExceeded")
+}
+
+// isAmbiguousDriveUploadError reports whether a Drive-leg error
+// leaves it unknown whether the file landed (round 10): network
+// failures, context cancellation (watchdog stall / client
+// disconnect after the final chunk), 408/429, and 5xx. A
+// definitive 4xx rejection (bad request, auth, quota, not
+// found) means Google refused the upload and nothing landed.
+func isAmbiguousDriveUploadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var gerr *googleapi.Error
+	if errors.As(err, &gerr) && gerr.Code != 0 {
+		return gerr.Code == http.StatusRequestTimeout ||
+			gerr.Code == http.StatusTooManyRequests ||
+			gerr.Code >= 500
+	}
+	return true
+}
+
+// landedUploadClockSkew is how far before the Drive leg start a
+// createdTime may fall and still count as this upload's file
+// (server clock vs Google's). Pre-existing same-name files are
+// normally far older than the leg, so a small skew is safe.
+const landedUploadClockSkew = 2 * time.Minute
+
+// landedUploadLookupDelay separates the two landed-upload list
+// attempts (Drive list visibility can lag creation briefly). A
+// var so tests can shrink it.
+var landedUploadLookupDelay = 750 * time.Millisecond
+
+// landedUploadLookupTimeout bounds the whole landed-upload
+// lookup (both attempts), so a dead Drive leg does not stack a
+// second long hang on the error path.
+const landedUploadLookupTimeout = 15 * time.Second
+
+// pickLandedUpload returns the single file matching parent +
+// exact name + exact size created at/after notBefore, or nil
+// when there is no match or more than one (ambiguous: claiming
+// either could report the wrong file id). Trashed files and
+// folders never match; an unparseable/missing createdTime never
+// matches, so a pre-existing twin cannot be claimed.
+func pickLandedUpload(files []*gdrive.File, parent, name string, size int64, notBefore time.Time) *gdrive.File {
+	var match *gdrive.File
+	for _, f := range files {
+		if f == nil || f.Id == "" || f.Trashed ||
+			f.Name != name || f.Size != size ||
+			f.MimeType == drive.FolderMimeType {
+			continue
+		}
+		inParent := false
+		for _, p := range f.Parents {
+			if p == parent {
+				inParent = true
+				break
+			}
+		}
+		if !inParent {
+			continue
+		}
+		created, err := time.Parse(time.RFC3339Nano, f.CreatedTime)
+		if err != nil || created.Before(notBefore) {
+			continue
+		}
+		if match != nil {
+			return nil // two candidates: ambiguous, claim neither
+		}
+		match = f
+	}
+	return match
+}
+
+// lookupLandedUpload searches the destination folder for the
+// file this upload may have landed despite the Drive-leg error.
+// Two attempts separated by landedUploadLookupDelay cover
+// list-visibility lag; the whole lookup is bounded by
+// landedUploadLookupTimeout. Nil means "not proven landed" —
+// the caller keeps the original error.
+func lookupLandedUpload(ctx context.Context, svc *gdrive.Service, parent, name string, size int64, notBefore time.Time) *gdrive.File {
+	ctx, cancel := context.WithTimeout(ctx, landedUploadLookupTimeout)
+	defer cancel()
+	query := "'" + escapeDriveQueryValue(parent) + "' in parents" +
+		" and name = '" + escapeDriveQueryValue(name) + "'" +
+		" and trashed = false"
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-time.After(landedUploadLookupDelay):
+			case <-ctx.Done():
+				return nil
+			}
+		}
+		list, err := svc.Files.List().Q(query).PageSize(10).
+			Fields("files(id, name, size, webContentLink, parents, trashed, mimeType, createdTime)").
+			Context(ctx).Do()
+		if err != nil {
+			log.Printf("[Upload] landed-upload lookup failed: %v", err)
+			return nil
+		}
+		if landed := pickLandedUpload(list.Files, parent, name, size, notBefore); landed != nil {
+			return landed
+		}
+	}
+	return nil
 }
 
 // baseName mirrors path.basename(): strips both / and \ components.

@@ -256,7 +256,7 @@ func TestEpochGuardsStaleCompletionsFrontendWiring(t *testing.T) {
 		t.Error("openSettingsModal can clear a newer session on a stale 401")
 	}
 
-	del := jsFunctionSlice(t, js, "async function deleteItem(fileId, filename) {")
+	del := jsFunctionSlice(t, js, "async function deleteItem(fileId, filename, isFolder = false) {")
 	wantAll22(t, "deleteItem", del,
 		"const epoch = authEpoch;",
 		"if (!ok || !authEpochCurrent(epoch)) return;",

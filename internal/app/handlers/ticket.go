@@ -19,9 +19,8 @@ import (
 // The ticket also carries the issuing session's version (sv) and
 // jti, so it dies with that session: logout denylists the jti,
 // and revoke-sessions / password change / TOTP changes bump sv.
-// RequireDownloadAuth enforces both. (crypto.SignDownloadTicket
-// has no sv/jti parameters, so the ticket is signed here with the
-// same HS256 shape crypto.Verify accepts.)
+// RequireDownloadAuth enforces both. The ticket is signed here
+// with the same HS256 shape crypto.Verify accepts.
 func DownloadTicket(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fileID := r.PathValue("file_id")

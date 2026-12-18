@@ -174,7 +174,7 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			call := client.Files.List().
 				Q(query).
 				PageSize(1000).
-				Fields("nextPageToken, files(id, name, mimeType, size, modifiedTime, owners)").
+				Fields("nextPageToken, files(id, name, mimeType, size, modifiedTime, owners(emailAddress))").
 				OrderBy("folder, name")
 			if pageToken != "" {
 				call = call.PageToken(pageToken)
@@ -185,6 +185,16 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			if err != nil {
 				if budgetExhausted() {
 					log.Printf("Listing folder %s: budget exhausted after %d page(s), returning %d entries truncated", target, pagesFetched, len(items))
+					truncated = true
+					break
+				}
+				if pagesFetched > 0 && r.Context().Err() == nil {
+					// Mid-pagination upstream error (round 10):
+					// return what was fetched as a truncated
+					// listing instead of discarding thousands
+					// of entries and forcing a full refetch.
+					pool.HandleAuthError(stamp, err)
+					log.Printf("Listing folder %s: error after %d page(s), returning %d entries truncated: %v", target, pagesFetched, len(items), err)
 					truncated = true
 					break
 				}

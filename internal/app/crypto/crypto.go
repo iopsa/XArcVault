@@ -53,20 +53,6 @@ func SignAdmin(secret string, ttl time.Duration, sessionVersion int64) (string, 
 	return token.SignedString([]byte(secret))
 }
 
-// SignDownloadTicket mirrors the 60s single-file download ticket JWT
-// ({sub:'admin', scope:'download', fileId}).
-func SignDownloadTicket(secret, fileID string, ttl time.Duration) (string, error) {
-	now := time.Now()
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"sub":    "admin",
-		"scope":  "download",
-		"fileId": fileID,
-		"iat":    now.Unix(),
-		"exp":    now.Add(ttl).Unix(),
-	})
-	return token.SignedString([]byte(secret))
-}
-
 // Verify parses and validates an HS256 token strictly. Claim typing is
 // fail-closed: a claim that is present with the wrong JSON type (sub as a
 // number, sv as a string or a fractional float, ...) invalidates the token

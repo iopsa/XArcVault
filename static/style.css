@@ -114,11 +114,14 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
 /* Breadcrumb path, same as the XArchive viewer: mono, accent links,
    muted separators. Replaces the old "Index of /" heading. */
 .crumbs{font:13px ui-monospace,Menlo,monospace;margin:4px 0 0}
-.crumbs button{background:none;border:0;color:var(--accent);cursor:pointer;font:inherit;padding:0}
+.crumbs button{background:none;border:0;color:var(--accent);cursor:pointer;font:inherit;padding:0;max-width:min(220px,60vw);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
 .crumbs button:hover{text-decoration:underline}
 .crumbs button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .crumbs button[aria-current="page"]{color:var(--ink);cursor:default;text-decoration:none}
 .crumbs span{color:var(--muted);margin:0 6px}
+.crumbs-busy{opacity:.55}
+.crumbs-busy button{cursor:default}
+.crumbs-busy button:hover{text-decoration:none}
 .section-note{display:flex;gap:14px;font:12px ui-monospace,Menlo,monospace;letter-spacing:.1em;color:var(--muted)}
 .heading-description{color:var(--muted);max-width:30em;margin:0}
 
@@ -162,6 +165,7 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
 .directory-head{font:11px ui-monospace,Menlo,monospace;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);padding:14px 8px 8px}
 .directory-head span:last-child{text-align:left;padding-left:11px}
 .directory-row{padding:11px 8px;border-top:1px solid var(--line);content-visibility:auto;contain-intrinsic-size:auto 54px}
+.directory-row.has-preview{contain-intrinsic-size:auto 88px}
 .directory-list[aria-busy="true"] .directory-row{opacity:.65;pointer-events:none}
 .directory-list[aria-busy="true"] .show-more-row{pointer-events:none}
 .directory-cell{min-width:0}
@@ -258,6 +262,8 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
   .date-cell,.size-cell,.owner-cell{font-size:14px}
   .file-icon svg{width:23px;height:23px}
   .directory-row{padding:15px 10px;contain-intrinsic-size:auto 65px}
+  .directory-row.has-preview{contain-intrinsic-size:auto 102px}
+  .directory-head{padding-left:10px;padding-right:10px}
   .directory-head,.directory-row{grid-template-columns:40px minmax(0,1fr) 112px 84px 150px 210px}
   .row-action-btn,.btn-delete{font-size:11.5px;padding:6px 10px;height:32px}
 }
@@ -276,6 +282,7 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
   .directory-head,.directory-row{grid-template-columns:30px minmax(0,1fr) 56px auto;column-gap:6px}
   .directory-head{font-size:10px;letter-spacing:.08em;padding:12px 4px 7px}
   .directory-row{padding:10px 4px;contain-intrinsic-size:auto 78px}
+  .directory-row.has-preview{contain-intrinsic-size:auto 78px}
   .name-cell{font-size:14.5px}
   .size-cell{font-size:12px}
   .row-action-btn,.btn-delete{height:26px;padding:4px 9px;font-size:10px}

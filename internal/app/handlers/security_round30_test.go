@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -72,38 +71,29 @@ func TestMustChangePasswordGateAndSettings(t *testing.T) {
 	}
 }
 
-// Clear log requires BOTH step-up factors when TOTP is enabled and
-// records audit_cleared as the fresh log's first entry.
-func TestClearAuditTrailStepUpBothAndEntry(t *testing.T) {
+// Clear log needs login + panel confirm only (user decision
+// 2026-12-19: no step-up password/TOTP, even with TOTP enabled);
+// unauthenticated requests still get 401 from the route auth, and
+// audit_cleared is the fresh log's first entry.
+func TestClearAuditTrailNoStepUpAndEntry(t *testing.T) {
 	resetAuthLimitersForTest()
 	defer resetAuthLimitersForTest()
 	cfg := strongTestConfig(t)
-	secret := enableTOTPForTest(t, cfg)
+	_ = enableTOTPForTest(t, cfg)
 	auditLog(cfg, "login", "admin")
-	clear := func(headers map[string]string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest("DELETE", "/api/admin/audit", nil)
-		for k, v := range headers {
-			req.Header.Set(k, v)
-		}
-		rec := httptest.NewRecorder()
-		ClearAuditTrail(cfg).ServeHTTP(rec, req)
-		return rec
+	// Unauthenticated: the route auth wrapper rejects before the
+	// handler runs, and the log is untouched.
+	rec := httptest.NewRecorder()
+	middleware.RequireAuth(cfg)(ClearAuditTrail(cfg)).ServeHTTP(rec,
+		httptest.NewRequest("DELETE", "/api/admin/audit", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("clear unauthenticated: got %d (%s), want 401", rec.Code, rec.Body.String())
 	}
-	b64 := base64.StdEncoding.EncodeToString([]byte(testAdminPassword))
-	if rec := clear(nil); rec.Code != http.StatusForbidden {
-		t.Fatalf("clear without proof: got %d (%s)", rec.Code, rec.Body.String())
-	}
-	if rec := clear(map[string]string{"X-Step-Up-Password-B64": b64}); rec.Code != http.StatusForbidden {
-		t.Fatalf("clear with password only (TOTP on): got %d (%s)", rec.Code, rec.Body.String())
-	}
-	code, err := crypto.TOTPCode(secret, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rec := clear(map[string]string{
-		"X-Step-Up-Password-B64": b64, "X-Step-Up-Totp": code,
-	}); rec.Code != http.StatusOK {
-		t.Fatalf("clear with both factors: got %d (%s)", rec.Code, rec.Body.String())
+	// Authenticated handler with no step-up proof at all succeeds.
+	rec = httptest.NewRecorder()
+	ClearAuditTrail(cfg).ServeHTTP(rec, httptest.NewRequest("DELETE", "/api/admin/audit", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear without step-up: got %d (%s)", rec.Code, rec.Body.String())
 	}
 	raw, err := os.ReadFile(filepath.Join(cfg.CredentialsDir(), "audit.log"))
 	if err != nil {

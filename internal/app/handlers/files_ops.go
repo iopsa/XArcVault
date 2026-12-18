@@ -5,7 +5,9 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"xarcvault/internal/app/config"
@@ -71,7 +73,7 @@ func checkDestFolderMode(ctx context.Context, cfg *config.Config, pool *drive.Po
 	return 0, "", true
 }
 
-// driveCallTimeout bounds one Drive mutation call (trash/restore/rename)
+// driveCallTimeout bounds one Drive mutation call (delete/restore/rename)
 // so a hung Google request cannot pin the handler indefinitely.
 const driveCallTimeout = 30 * time.Second
 
@@ -93,12 +95,21 @@ func driveErrorStatus(err error) int {
 	return http.StatusBadGateway
 }
 
-// folderCreateMu serializes find-or-create so two parallel upload queues
-// ensuring the same directory cannot both miss the search and create
-// duplicates. It is a 1-slot channel so acquisition can time out: one
-// hung Drive call must not block every later folder creation forever
-// (the holder's own calls are separately time-bounded below).
-var folderCreateMu = make(chan struct{}, 1)
+// folderCreateLocks serializes find-or-create per (parent, name) so two
+// parallel upload queues ensuring the same directory cannot both miss
+// the search and create duplicates, while unrelated folders proceed in
+// parallel (round 10: the old single global slot made different trees
+// queue behind each other). Each key is a 1-slot channel so acquisition
+// can time out; entries are refcounted and removed when idle.
+var folderCreateLocks = struct {
+	sync.Mutex
+	byKey map[string]*folderCreateLock
+}{byKey: map[string]*folderCreateLock{}}
+
+type folderCreateLock struct {
+	slot chan struct{}
+	refs int
+}
 
 // folderCreateWaitTimeout bounds waiting for the find-or-create slot;
 // folderCreateCallTimeout is the SINGLE deadline for the recheck +
@@ -110,17 +121,36 @@ var (
 	folderCreateCallTimeout = 30 * time.Second
 )
 
-// acquireFolderCreate takes the find-or-create slot or gives up on
-// timeout / caller cancellation. Returns the release function.
-func acquireFolderCreate(ctx context.Context) (func(), bool) {
+// acquireFolderCreate takes the (parent, name) find-or-create slot or
+// gives up on timeout / caller cancellation. Returns the release func.
+func acquireFolderCreate(ctx context.Context, parentID, name string) (func(), bool) {
+	key := parentID + "\x00" + name
+	folderCreateLocks.Lock()
+	lk, ok := folderCreateLocks.byKey[key]
+	if !ok {
+		lk = &folderCreateLock{slot: make(chan struct{}, 1)}
+		folderCreateLocks.byKey[key] = lk
+	}
+	lk.refs++
+	folderCreateLocks.Unlock()
+	releaseRef := func() {
+		folderCreateLocks.Lock()
+		lk.refs--
+		if lk.refs == 0 {
+			delete(folderCreateLocks.byKey, key)
+		}
+		folderCreateLocks.Unlock()
+	}
 	timer := time.NewTimer(folderCreateWaitTimeout)
 	defer timer.Stop()
 	select {
-	case folderCreateMu <- struct{}{}:
-		return func() { <-folderCreateMu }, true
+	case lk.slot <- struct{}{}:
+		return func() { <-lk.slot; releaseRef() }, true
 	case <-timer.C:
+		releaseRef()
 		return nil, false
 	case <-ctx.Done():
+		releaseRef()
 		return nil, false
 	}
 }
@@ -184,7 +214,7 @@ func CreateFolder(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		releaseFolderCreate, ok := acquireFolderCreate(r.Context())
+		releaseFolderCreate, ok := acquireFolderCreate(r.Context(), target, name)
 		if !ok {
 			// Distinct code + Retry-After so the panel retries this
 			// transient busy state (find-or-create is idempotent)
@@ -283,11 +313,15 @@ func trim(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// DeleteFile handles DELETE /api/files/:file_id: owner-scoped move to the
-// Drive trash (recoverable via RestoreFile / Google Drive trash) with
-// pool-refresh fallback (throttled). Nothing is permanently destroyed here.
+// DeleteFile handles DELETE /api/files/:file_id: PERMANENT delete
+// (user decision 2026-12-18 — quota freed immediately, no trash, no
+// undo; login + confirm dialog only, no step-up). Folders are emptied
+// first: every descendant is deleted via its OWNER account, because
+// Google only permanently deletes descendants owned by the deleting
+// account and moves other owners' files to their My Drive root
+// (round 10 H1 — quota leak + files lost from the archive).
 // The archive root and already-trashed items (or items under a trashed
-// ancestor) are rejected; restore is the way back for those.
+// ancestor) are rejected.
 func DeleteFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fileID := r.PathValue("file_id")
@@ -323,7 +357,7 @@ func DeleteFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 		// Only files inside the archive subtree may be deleted.
 		// Fresh (uncached) ancestry: a cached verdict must not let a
-		// file moved out of the archive since be trashed (TOCTOU).
+		// file moved out of the archive since be deleted (TOCTOU).
 		verdict := pool.CheckWithinArchiveRootFresh(r.Context(), found.Service, fileID, found.Stamp)
 		if verdict.Trashed {
 			writeErr(w, http.StatusGone, "File is in the trash.")
@@ -338,11 +372,13 @@ func DeleteFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		// Permanent delete (user decision 2026-12-18): quota is
-		// freed immediately instead of after the 30-day trash
-		// retention. No undo — the confirm dialog says so.
+		isFolder := found.File != nil && found.File.MimeType == drive.FolderMimeType
+		if isFolder {
+			deleteFolderTree(cfg, pool, w, r, fileID, found)
+			return
+		}
 		delCtx, delCancel := context.WithTimeout(r.Context(), driveCallTimeout)
-		err := found.Service.Files.Delete(fileID).Context(delCtx).Do()
+		err := found.Service.Files.Delete(fileID).SupportsAllDrives(true).Context(delCtx).Do()
 		delCancel()
 		if err != nil {
 			pool.HandleAuthError(found.Stamp, err)
@@ -351,20 +387,236 @@ func DeleteFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 				return
 			}
 			log.Printf("Failed to delete %s: %v", fileID, err)
+			// A 404 means it is already gone: drop stale caches
+			// so listings/lookups stop resurrecting it.
+			if driveErrorStatus(err) == http.StatusNotFound {
+				pool.AncestryDelete(fileID)
+				pool.MetaDelete(fileID)
+				drive.FindCacheDelete(fileID)
+			}
 			writeErr(w, driveErrorStatus(err), "Failed to delete the file.")
 			return
 		}
-
 		pool.AncestryDelete(fileID)
 		pool.MetaDelete(fileID)
 		drive.FindCacheDelete(fileID)
+		pool.InvalidateQuota(found.Email)
 		log.Printf("Permanently deleted %s on account %s", fileID, found.Email)
-		auditLog(cfg, "delete", fileID+" via "+found.Email)
+		auditLogReq(cfg, r, "delete", fileID+" via "+found.Email)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"status":  "success",
 			"account": found.Email,
 			"message": "Deleted permanently. Storage quota freed.",
 		})
+	})
+}
+
+// Bounds for recursive folder delete. Enumeration beyond the cap is
+// refused BEFORE anything is deleted (honest failure, no partial
+// orphaning); the overall deadline is generous because thousands of
+// per-owner deletes legitimately take minutes, and it runs detached
+// from client disconnect so a closed tab cannot strand a half-emptied
+// folder. Vars so tests can shrink them.
+var (
+	maxDeleteDescendants = 10000
+	folderDeleteTimeout  = 5 * time.Minute
+	deleteParallelism    = 8
+)
+
+type deleteNode struct {
+	id    string
+	owner string // normalized; "" = unknown (shared drive) -> folder owner's service
+	depth int
+}
+
+// enumerateDescendants BFS-lists every descendant of folderID
+// (including trashed ones — permanent delete must free their quota
+// too) via svc. Shortcuts are leaves: deleting a shortcut must not
+// traverse into its target. Cycles/multi-parent duplicates are
+// visited once.
+func enumerateDescendants(ctx context.Context, svc *gdrive.Service, folderID string) ([]deleteNode, error) {
+	var nodes []deleteNode
+	visited := map[string]bool{folderID: true}
+	type queueItem struct {
+		id    string
+		depth int
+	}
+	queue := []queueItem{{folderID, 0}}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		pageToken := ""
+		for {
+			call := svc.Files.List().
+				Q("'" + escapeDriveQueryValue(cur.id) + "' in parents").
+				PageSize(1000).
+				Fields("nextPageToken, files(id, mimeType, owners(emailAddress))").
+				SupportsAllDrives(true).
+				IncludeItemsFromAllDrives(true)
+			if pageToken != "" {
+				call = call.PageToken(pageToken)
+			}
+			pageCtx, cancel := context.WithTimeout(ctx, driveCallTimeout)
+			res, err := call.Context(pageCtx).Do()
+			cancel()
+			if err != nil {
+				return nil, err
+			}
+			for _, f := range res.Files {
+				if f == nil || f.Id == "" || visited[f.Id] {
+					continue
+				}
+				visited[f.Id] = true
+				owner := ""
+				for _, o := range f.Owners {
+					if o != nil && drive.NormalizeAccountEmail(o.EmailAddress) != "" {
+						owner = drive.NormalizeAccountEmail(o.EmailAddress)
+						break
+					}
+				}
+				nodes = append(nodes, deleteNode{id: f.Id, owner: owner, depth: cur.depth + 1})
+				if len(nodes) > maxDeleteDescendants {
+					return nil, errTooManyDescendants
+				}
+				if f.MimeType == drive.FolderMimeType {
+					queue = append(queue, queueItem{f.Id, cur.depth + 1})
+				}
+			}
+			if res.NextPageToken == "" {
+				break
+			}
+			pageToken = res.NextPageToken
+		}
+	}
+	return nodes, nil
+}
+
+var errTooManyDescendants = errors.New("too many descendants")
+
+// deleteFolderTree permanently deletes a folder and all descendants,
+// each via its owner account's service, deepest first. Partial
+// failures are reported honestly: the folder itself is only deleted
+// when every descendant is gone, so remaining cross-owner files are
+// never orphaned out of the archive.
+func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWriter, r *http.Request, folderID string, found *drive.Found) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), folderDeleteTimeout)
+	defer cancel()
+	nodes, err := enumerateDescendants(ctx, found.Service, folderID)
+	if err != nil {
+		pool.HandleAuthError(found.Stamp, err)
+		if errors.Is(err, errTooManyDescendants) {
+			writeErr(w, http.StatusBadRequest, "Folder contains too many items to delete at once. Delete some contents first.")
+			return
+		}
+		log.Printf("Failed to enumerate folder %s for delete: %v", folderID, err)
+		writeErr(w, http.StatusBadGateway, "Failed to list the folder contents. Nothing was deleted.")
+		return
+	}
+	// Resolve owner services up front: a descendant owned outside
+	// the pool cannot be permanently deleted here, and deleting
+	// the folder around it would orphan it — refuse before
+	// deleting anything.
+	services := map[string]*gdrive.Service{}
+	stamps := map[string]drive.HealthStamp{}
+	affected := map[string]bool{found.Email: true}
+	for _, n := range nodes {
+		if n.owner == "" {
+			continue
+		}
+		affected[n.owner] = true
+		if _, ok := services[n.owner]; ok {
+			continue
+		}
+		svc, stamp := pool.ClientByEmailStamped(n.owner)
+		if svc == nil {
+			writeErr(w, http.StatusForbidden, "This folder contains files owned by an account outside the storage pool, so it cannot be deleted here.")
+			return
+		}
+		services[n.owner] = svc
+		stamps[n.owner] = stamp
+	}
+	// Deepest first, parallel within one depth level.
+	sort.Slice(nodes, func(i, j int) bool { return nodes[i].depth > nodes[j].depth })
+	deleted := 0
+	var failures int
+	var firstErr error
+	for i := 0; i < len(nodes); {
+		j := i
+		for j < len(nodes) && nodes[j].depth == nodes[i].depth {
+			j++
+		}
+		level := nodes[i:j]
+		sem := make(chan struct{}, deleteParallelism)
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		for _, n := range level {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(n deleteNode) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				svc, stamp := found.Service, found.Stamp
+				if n.owner != "" {
+					svc, stamp = services[n.owner], stamps[n.owner]
+				}
+				callCtx, callCancel := context.WithTimeout(ctx, driveCallTimeout)
+				err := svc.Files.Delete(n.id).SupportsAllDrives(true).Context(callCtx).Do()
+				callCancel()
+				if err != nil && driveErrorStatus(err) != http.StatusNotFound {
+					pool.HandleAuthError(stamp, err)
+					mu.Lock()
+					failures++
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					return
+				}
+				pool.AncestryDelete(n.id)
+				pool.MetaDelete(n.id)
+				drive.FindCacheDelete(n.id)
+				mu.Lock()
+				deleted++
+				mu.Unlock()
+			}(n)
+		}
+		wg.Wait()
+		i = j
+	}
+	quotaEmails := make([]string, 0, len(affected))
+	for e := range affected {
+		quotaEmails = append(quotaEmails, e)
+	}
+	pool.InvalidateQuota(quotaEmails...)
+	if failures > 0 {
+		log.Printf("Folder %s delete partial: %d deleted, %d failed (first: %v); folder kept", folderID, deleted, failures, firstErr)
+		auditLogReq(cfg, r, "delete_partial", folderID+" via "+found.Email)
+		writeJSON(w, http.StatusBadGateway, map[string]interface{}{
+			"detail":  "Some items in the folder could not be deleted. The folder was kept; try again.",
+			"deleted": deleted,
+			"failed":  failures,
+		})
+		return
+	}
+	delCtx, delCancel := context.WithTimeout(ctx, driveCallTimeout)
+	err = found.Service.Files.Delete(folderID).SupportsAllDrives(true).Context(delCtx).Do()
+	delCancel()
+	if err != nil && driveErrorStatus(err) != http.StatusNotFound {
+		pool.HandleAuthError(found.Stamp, err)
+		log.Printf("Failed to delete emptied folder %s: %v", folderID, err)
+		writeErr(w, driveErrorStatus(err), "Folder contents were deleted, but the folder itself could not be deleted. Try again.")
+		return
+	}
+	pool.AncestryDelete(folderID)
+	pool.MetaDelete(folderID)
+	drive.FindCacheDelete(folderID)
+	log.Printf("Permanently deleted folder %s (%d descendants) via %s", folderID, deleted, found.Email)
+	auditLogReq(cfg, r, "delete", folderID+" via "+found.Email)
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"status":  "success",
+		"account": found.Email,
+		"deleted": deleted + 1,
+		"message": "Deleted permanently. Storage quota freed.",
 	})
 }
 
@@ -439,7 +691,7 @@ func RestoreFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		untrash := &gdrive.File{Trashed: false}
 		untrash.ForceSendFields = []string{"Trashed"}
 		untrashCtx, untrashCancel := context.WithTimeout(r.Context(), driveCallTimeout)
-		_, err := found.Service.Files.Update(fileID, untrash).Context(untrashCtx).Do()
+		_, err := found.Service.Files.Update(fileID, untrash).SupportsAllDrives(true).Context(untrashCtx).Do()
 		untrashCancel()
 		if err != nil {
 			pool.HandleAuthError(found.Stamp, err)
@@ -456,7 +708,7 @@ func RestoreFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		pool.AncestryDelete(fileID)
 		pool.MetaDelete(fileID)
 		drive.FindCacheDelete(fileID)
-		auditLog(cfg, "restore", fileID+" via "+found.Email)
+		auditLogReq(cfg, r, "restore", fileID+" via "+found.Email)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"status":  "success",
 			"account": found.Email,

@@ -533,9 +533,28 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 	h.Set("ETag", etag)
 	h.Set("Cache-Control", cacheControl)
 	h.Add("Vary", "Accept-Encoding")
+	h.Set("Last-Modified", info.ModTime().UTC().Format(http.TimeFormat))
 	if ifNoneMatch(r, etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
+	}
+	// If-Modified-Since (round 10): the gzip path previously
+	// ignored it (only the plain ServeContent path honoured
+	// it), so a date-only revalidation of a gzip variant paid
+	// a full 200. Answered here, before compressing, with the
+	// same second-precision rule ServeContent uses. Ignored
+	// when If-None-Match is present (RFC 9110: the ETag
+	// validator takes precedence) — that case was decided
+	// above; a non-matching INM must not fall through to IMS.
+	if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+		r.Header.Get("If-None-Match") == "" {
+		if ims := r.Header.Get("If-Modified-Since"); ims != "" {
+			if t, err := http.ParseTime(ims); err == nil &&
+				info.ModTime().Before(t.Add(time.Second)) {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
 	}
 	gzipped := false
 	var gzData []byte

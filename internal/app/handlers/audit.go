@@ -275,33 +275,26 @@ func AuditTrail(cfg *config.Config) http.Handler {
 }
 
 // ClearAuditTrail empties the audit log (both generations) at the
-// admin's request from Settings. Requires step-up proof (BOTH
-// factors when TOTP is enabled, like backup) so a stolen session
-// cannot erase its own trail, and the clear itself is recorded as
-// the first entry of the fresh log, with the client IP.
+// admin's request from Settings. Login + a yes/no confirm in the
+// panel are enough (user decision 2026-12-19: no step-up password/
+// TOTP for clearing the log, same as file delete). Auth, the
+// must-change gate, and the write rate limiter still apply at the
+// route, and the clear itself is recorded as the first entry of
+// the fresh log, with the client IP.
 func ClearAuditTrail(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if journalPendingBlock(cfg, w) {
-			return
-		}
-		body, ok := parseOptionalTextBody(cfg, w, r)
-		if !ok {
-			return
-		}
-		// Snapshot proof before the lock; confirm under it
-		// rechecks journal-pending (an import holding the lock
-		// can mark it while this queues — clearing after that
-		// would erase the trail of a state recovery is about
-		// to roll back) and consumes the TOTP counter there.
-		proof, ok := verifyStepUpDeferred(cfg, w, r, body, stepUpBoth)
-		if !ok {
 			return
 		}
 		unlockWrites := cfg.LockWrites()
 		var releaseOnce sync.Once
 		releaseWrites := func() { releaseOnce.Do(unlockWrites) }
 		defer releaseWrites()
-		if !proof.confirmLocked(cfg, w, r) {
+		// Recheck under the lock: an import holding it can mark
+		// journal-pending while this queues — clearing after that
+		// would erase the trail of a state recovery is about to
+		// roll back.
+		if journalPendingBlock(cfg, w) {
 			return
 		}
 		auditMu.Lock()

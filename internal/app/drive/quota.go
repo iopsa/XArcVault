@@ -129,6 +129,49 @@ type pendingQuotaDeduction struct {
 
 const pendingQuotaDeductionTTL = 3 * time.Minute
 
+// pendingDeductionPruneInterval throttles the cross-account
+// pending-deduction prune on upload append (see
+// adjustQuotaAfterUploadLocked).
+const pendingDeductionPruneInterval = 30 * time.Second
+
+// prunePendingAccountLocked drops acct's expired deduction
+// prefix. Appends are chronological with a constant TTL, so
+// expired entries form a prefix and each is scanned once;
+// applyPendingDeductionsLocked still filters the whole list on
+// probe, so a (seeded/clock-skewed) unsorted list can only
+// retain expired entries longer, never deduct them. Caller
+// holds quotaMu.
+func (p *Pool) prunePendingAccountLocked(acct string, now time.Time) {
+	list := p.pendingDeductions[acct]
+	i := 0
+	for i < len(list) && !now.Before(list[i].expires) {
+		i++
+	}
+	if i == 0 {
+		return
+	}
+	if i == len(list) {
+		delete(p.pendingDeductions, acct)
+		return
+	}
+	kept := list[i:]
+	if i > 1024 && i*2 >= len(list) {
+		// Compact so the backing array stays proportional to
+		// live entries instead of the burst peak.
+		kept = append([]pendingQuotaDeduction(nil), kept...)
+	}
+	p.pendingDeductions[acct] = kept
+}
+
+// prunePendingDeductionsLocked prunes every account's expired
+// deductions and stamps the throttle. Caller holds quotaMu.
+func (p *Pool) prunePendingDeductionsLocked(now time.Time) {
+	for acct := range p.pendingDeductions {
+		p.prunePendingAccountLocked(acct, now)
+	}
+	p.pendingPruneAt = now
+}
+
 // applyPendingDeductionsLocked subtracts unexpired pending
 // deductions from a freshly probed quota. Caller holds quotaMu.
 func (p *Pool) applyPendingDeductionsLocked(email string, val AccountQuota) AccountQuota {
@@ -284,6 +327,14 @@ func (p *Pool) bumpQuotaAcctGenLocked(email string) {
 	if p.quotaAcctGen == nil {
 		p.quotaAcctGen = map[string]uint64{}
 	}
+	// Bound growth from removed/renamed accounts (the map was
+	// only reset by pool-wide clears): evicting an entry drops
+	// that account's in-flight probe store (generation
+	// mismatch), never resurrects a stale one in practice —
+	// the detached probe is also superseded/cancelled below,
+	// and its sequence check still gates the store. Same
+	// tradeoff as quotaBackoffClearGen's trim.
+	trimMapSample(p.quotaAcctGen, quotaProbeSeqMax)
 	p.quotaAcctGen[email]++
 	for key, call := range p.quotaCalls {
 		if key.email == email {
@@ -1179,23 +1230,21 @@ func (p *Pool) adjustQuotaAfterUploadLocked(email string, bytes int64) {
 	if p.pendingDeductions == nil {
 		p.pendingDeductions = map[string][]pendingQuotaDeduction{}
 	}
-	// Prune expired deductions on append, across accounts:
-	// entries for removed accounts otherwise accumulate forever
-	// (applyPendingDeductionsLocked only runs on a fresh probe of
-	// that same account, which a removed account never gets).
+	// Prune expired deductions on append, amortized: this
+	// account's expired prefix drops every time (each entry is
+	// scanned once as it expires), while the cross-account
+	// prune (for removed accounts, which never get a fresh
+	// probe to prune themselves) is throttled to once per
+	// pendingDeductionPruneInterval — scanning every account's
+	// deductions on every upload made a burst of n uploads
+	// O(n^2) under quotaMu. Past account scale the full prune
+	// runs regardless of the throttle.
 	now := time.Now()
-	for acct, list := range p.pendingDeductions {
-		kept := list[:0]
-		for _, d := range list {
-			if now.Before(d.expires) {
-				kept = append(kept, d)
-			}
-		}
-		if len(kept) == 0 {
-			delete(p.pendingDeductions, acct)
-		} else {
-			p.pendingDeductions[acct] = kept
-		}
+	if len(p.pendingDeductions) > quotaProbeSeqMax ||
+		now.Sub(p.pendingPruneAt) >= pendingDeductionPruneInterval {
+		p.prunePendingDeductionsLocked(now)
+	} else {
+		p.prunePendingAccountLocked(email, now)
 	}
 	p.pendingDeductions[email] = append(p.pendingDeductions[email],
 		pendingQuotaDeduction{bytes: bytes, expires: time.Now().Add(pendingQuotaDeductionTTL)})

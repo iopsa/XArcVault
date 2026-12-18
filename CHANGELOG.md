@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Changed
+- Clear audit log now needs only login + confirmation (no step-up
+  password/TOTP), same as file/folder delete.
+
+### Fixed
+- Audit round 10: folder permanent delete enumerates descendants
+  and deletes each via its owner account (cross-owner files no
+  longer orphaned with quota held; foreign-owned descendant
+  refuses the delete; partial failure reported honestly, folder
+  kept); quota invalidated after delete; folder-delete confirm
+  names the contents; preview-row scroll jump; desktop header
+  2px offset; "Syncing" sentence case; breadcrumb Root flash,
+  busy state, current-crumb focus, long-name ellipsis; upload
+  heartbeat/quota-invalidation/ambiguous-error handling; shortcut
+  download resolution cache; CreateFolder keyed lock; rename/move
+  lock scope; ListFiles partial results; bounded singleflight;
+  OAuth account cap; negative ancestry TTL 30s; revoked-account
+  rescan backoff; audit delete/restore record client IP.
+
 ## v1.5.3 — 2026-12-19
 
 ### Changed

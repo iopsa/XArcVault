@@ -403,11 +403,17 @@ func (p *Pool) trimAncestryLocked(key accountNodeKey) {
 // storeAncestryLocked writes the entry, proof chain included
 // (see ancestryGetProof). Caller holds ancestryMu, has already
 // validated gen/seq/root, and trimmed via trimAncestryLocked.
+// Negative verdicts expire after ancestryNegativeTTL, not the
+// positive ancestryTTL (see pool.go).
 func (p *Pool) storeAncestryLocked(key accountNodeKey, allowed bool, root string, proof proofSet) {
 	if p.ancestry == nil {
 		p.ancestry = make(map[accountNodeKey]ancestryEntry)
 	}
-	p.ancestry[key] = ancestryEntry{allowed: allowed, root: root, expires: time.Now().Add(ancestryTTL),
+	ttl := ancestryTTL
+	if !allowed {
+		ttl = ancestryNegativeTTL
+	}
+	p.ancestry[key] = ancestryEntry{allowed: allowed, root: root, expires: time.Now().Add(ttl),
 		deleteSeq: p.ancestryDeletes.counter, proof: proof}
 }
 
@@ -986,20 +992,40 @@ func (p *Pool) detachAllNodeCalls() {
 	p.nodeCallMu.Unlock()
 }
 
-// Fresh concurrency bounds: fresh walks/fetches never
-// singleflight-join, so a burst of fresh checks used to spawn
-// unbounded detached goroutines (each walk up to
-// ancestryWalkTimeout, each node fetch lookupTimeout), all
+// Concurrency bounds for detached Drive work. Fresh
+// walks/fetches never singleflight-join, and shared
+// (non-fresh) walks/fetches/find scans join only per key, so
+// a burst of fresh checks — or of distinct shared keys — used
+// to spawn unbounded detached goroutines (each walk up to
+// ancestryWalkTimeout, each node fetch lookupTimeout, each
+// find scan scanTimeout fanning out to every account), all
 // hammering Drive and lingering past caller cancellation.
 // Pool semaphores bound how many run at once; queueing is
 // ctx-aware and happens in the CALLER before any goroutine is
-// spawned, so a caller cancelled while queued leaves nothing
-// behind, and a caller cancelled after spawning leaves at
-// most its semaphore-bounded, timeout-bounded walk. Vars so
-// tests can shrink them (read at lazy init, per pool).
+// spawned or singleflight call registered, so a caller
+// cancelled while queued leaves nothing behind, and a caller
+// cancelled after spawning leaves at most its
+// semaphore-bounded, timeout-bounded work. Waiters joining an
+// already-registered call take no slot (the leader's slot
+// covers the shared work) and stay ctx-aware on call.done.
+//
+// Fresh and shared work use separate semaphores: a shared
+// burst must not starve fresh pre-mutation checks. No
+// deadlock cycle exists in either family: a walk holds a walk
+// slot while its nodes take node slots one at a time, but a
+// node fetch never takes a walk (or find) slot, and find
+// scans take no walk/node slot — slot holders always make
+// progress bounded by their fetch/scan timeouts, and node
+// capacity is 2x walk capacity so walks alone cannot fill it.
+// Vars so tests can shrink them (read at lazy init, per pool).
 var (
-	freshWalkLimit = parallelScanLimit
-	freshNodeLimit = 2 * parallelScanLimit
+	freshWalkLimit  = parallelScanLimit
+	freshNodeLimit  = 2 * parallelScanLimit
+	sharedWalkLimit = parallelScanLimit
+	sharedNodeLimit = 2 * parallelScanLimit
+	// Each find scan fans out to parallelScanLimit account
+	// probes internally, so fewer concurrent scans.
+	findScanLimit = parallelScanLimit / 2
 )
 
 // errStaleHealthStamp: a verdict/node fetched under a grant
@@ -1021,9 +1047,26 @@ func (p *Pool) freshSemaphores() (walk, node chan struct{}) {
 	return p.freshWalkSem, p.freshNodeSem
 }
 
-// acquireFreshSlot takes a semaphore slot or gives up when ctx
+// sharedSemaphores is freshSemaphores for the non-fresh
+// singleflight families (ancestry walk, node fetch, find scan).
+func (p *Pool) sharedSemaphores() (walk, node, find chan struct{}) {
+	p.freshSemMu.Lock()
+	defer p.freshSemMu.Unlock()
+	if p.sharedWalkSem == nil {
+		p.sharedWalkSem = make(chan struct{}, sharedWalkLimit)
+	}
+	if p.sharedNodeSem == nil {
+		p.sharedNodeSem = make(chan struct{}, sharedNodeLimit)
+	}
+	if p.findScanSem == nil {
+		p.findScanSem = make(chan struct{}, findScanLimit)
+	}
+	return p.sharedWalkSem, p.sharedNodeSem, p.findScanSem
+}
+
+// acquireSlot takes a semaphore slot or gives up when ctx
 // ends. The returned release must be called exactly once.
-func acquireFreshSlot(ctx context.Context, sem chan struct{}) (func(), bool) {
+func acquireSlot(ctx context.Context, sem chan struct{}) (func(), bool) {
 	select {
 	case sem <- struct{}{}:
 		return func() { <-sem }, true
@@ -1059,7 +1102,7 @@ func (p *Pool) cachedNodeMode(ctx context.Context, svc *gdrive.Service, id strin
 		// Concurrency is semaphore-bounded with a ctx-aware
 		// queue in the caller (see freshWalkLimit).
 		_, nodeSem := p.freshSemaphores()
-		release, ok := acquireFreshSlot(ctx, nodeSem)
+		release, ok := acquireSlot(ctx, nodeSem)
 		if !ok {
 			return nodeMeta{}, ctx.Err()
 		}
@@ -1086,21 +1129,44 @@ func (p *Pool) cachedNodeMode(ctx context.Context, svc *gdrive.Service, id strin
 	// caller. The fetch runs detached with its own lookupTimeout
 	// budget; leader/waiters return promptly on their own
 	// cancellation without poisoning the shared fetch.
+	// Distinct-key fetches are semaphore-bounded (see
+	// sharedNodeLimit): a would-be leader queues ctx-aware in
+	// the caller BEFORE registering, so a cancelled queued
+	// leader spawns/registers nothing; a duplicate that queued
+	// behind its own key's leader releases its slot and joins
+	// instead of fetching twice.
 	key := nodeCallKey{email: stamp.Email, id: id, fresh: fresh, epoch: stamp.epoch, gen: stamp.gen, svc: svc}
 	p.nodeCallMu.Lock()
 	if p.nodeCalls == nil {
 		p.nodeCalls = map[nodeCallKey]*nodeCall{}
 	}
 	call, flying := p.nodeCalls[key]
-	if !flying {
-		call = &nodeCall{done: make(chan struct{})}
-		p.nodeCalls[key] = call
-		// Generation snapshots at registration, not inside the
-		// goroutine: a clear/delete landing before the goroutine
-		// runs must still drop this fetch's stores.
-		go p.runNodeFetch(ctx, key, call, svc, id, stamp, p.metaGeneration(), nodeMetaGeneration(p), lookupTimeout)
-	}
 	p.nodeCallMu.Unlock()
+	if !flying {
+		_, nodeSem, _ := p.sharedSemaphores()
+		release, ok := acquireSlot(ctx, nodeSem)
+		if !ok {
+			return nodeMeta{}, ctx.Err()
+		}
+		p.nodeCallMu.Lock()
+		if existing, flying := p.nodeCalls[key]; flying {
+			p.nodeCallMu.Unlock()
+			release()
+			call = existing
+		} else {
+			call = &nodeCall{done: make(chan struct{})}
+			p.nodeCalls[key] = call
+			// Generation snapshots at registration, not inside
+			// the goroutine: a clear/delete landing before the
+			// goroutine runs must still drop this fetch's stores.
+			metaGen, nodeGen := p.metaGeneration(), nodeMetaGeneration(p)
+			p.nodeCallMu.Unlock()
+			go func() {
+				defer release()
+				p.runNodeFetch(ctx, key, call, svc, id, stamp, metaGen, nodeGen, lookupTimeout)
+			}()
+		}
+	}
 	select {
 	case <-call.done:
 		if call.err == nil && !p.stampCurrent(stamp) {
@@ -1302,7 +1368,7 @@ func (p *Pool) checkWithin(ctx context.Context, svc *gdrive.Service, id string, 
 		return ArchiveVerdict{}
 	}
 	// Certain-negative verdicts are read back from the ancestry
-	// cache (ancestryTTL): repeated probes of an outside file
+	// cache (ancestryNegativeTTL): repeated probes of an outside file
 	// must not re-walk Drive every time. Positive verdicts are
 	// deliberately NOT short-circuited — the walk (nodeMeta-
 	// cached, nodeMetaTTL) is what catches a trashed/moved-out
@@ -1339,7 +1405,7 @@ func (p *Pool) checkWithin(ctx context.Context, svc *gdrive.Service, id string, 
 		// cancelled while queued spawns nothing (see
 		// freshWalkLimit).
 		walkSem, _ := p.freshSemaphores()
-		release, ok := acquireFreshSlot(ctx, walkSem)
+		release, ok := acquireSlot(ctx, walkSem)
 		if !ok {
 			return ArchiveVerdict{Uncertain: true}
 		}
@@ -1361,7 +1427,14 @@ func (p *Pool) checkWithin(ctx context.Context, svc *gdrive.Service, id string, 
 	// (it must not join a trash-blocking walk). The walk runs
 	// detached with its own ancestryWalkTimeout budget;
 	// leader/waiters return Uncertain promptly on their own
-	// cancellation.
+	// cancellation. Distinct-key walks are semaphore-bounded
+	// (see sharedWalkLimit) with the same caller-side ctx-aware
+	// admission as node fetches: a cancelled queued leader
+	// registers/spawns nothing, and a duplicate that queued
+	// behind its own key's leader releases its slot and joins.
+	// The walk's node fetches take sharedNodeSem slots (never
+	// the reverse), so holding a walk slot while queueing for
+	// a node slot cannot deadlock (see sharedWalkLimit).
 	key := ancestryCallKey{email: stamp.Email, id: id, root: root,
 		allowTrashed: allowTrashed, fresh: fresh, epoch: stamp.epoch, gen: stamp.gen, svc: svc}
 	p.ancestryMu.Lock()
@@ -1369,17 +1442,34 @@ func (p *Pool) checkWithin(ctx context.Context, svc *gdrive.Service, id string, 
 		p.ancestryCalls = map[ancestryCallKey]*ancestryCall{}
 	}
 	call, flying := p.ancestryCalls[key]
-	if !flying {
-		call = &ancestryCall{done: make(chan struct{})}
-		p.ancestryCalls[key] = call
-		// Generation snapshot under ancestryMu at registration,
-		// not inside the goroutine: a clear/delete landing
-		// before the goroutine runs must still invalidate this
-		// walk's verdict and stores.
-		walkGen := ancestryGenSnapshot{clear: p.ancestryGen, deletes: p.ancestryDeletes.counter}
-		go p.runAncestryWalk(ctx, key, call, svc, id, stamp, root, allowTrashed, fresh, walkGen, ancestryWalkTimeout, ancestryMaxNodes)
-	}
 	p.ancestryMu.Unlock()
+	if !flying {
+		walkSem, _, _ := p.sharedSemaphores()
+		release, ok := acquireSlot(ctx, walkSem)
+		if !ok {
+			return ArchiveVerdict{Uncertain: true}
+		}
+		p.ancestryMu.Lock()
+		if existing, flying := p.ancestryCalls[key]; flying {
+			p.ancestryMu.Unlock()
+			release()
+			call = existing
+		} else {
+			call = &ancestryCall{done: make(chan struct{})}
+			p.ancestryCalls[key] = call
+			// Generation snapshot under ancestryMu at
+			// registration, not inside the goroutine: a
+			// clear/delete landing before the goroutine runs
+			// must still invalidate this walk's verdict and
+			// stores.
+			walkGen := ancestryGenSnapshot{clear: p.ancestryGen, deletes: p.ancestryDeletes.counter}
+			p.ancestryMu.Unlock()
+			go func() {
+				defer release()
+				p.runAncestryWalk(ctx, key, call, svc, id, stamp, root, allowTrashed, fresh, walkGen, ancestryWalkTimeout, ancestryMaxNodes)
+			}()
+		}
+	}
 	select {
 	case <-call.done:
 		return call.verdict

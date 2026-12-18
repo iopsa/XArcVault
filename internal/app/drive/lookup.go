@@ -65,23 +65,45 @@ func (p *Pool) FindFile(ctx context.Context, fileID string) *Found {
 		// one pool scan instead of each fanning out to every
 		// account. The scan runs detached (scanPool bounds it
 		// with scanTimeout); leader/waiters return nil promptly
-		// on their own cancellation.
+		// on their own cancellation. Distinct-file scans are
+		// semaphore-bounded (see findScanLimit) with caller-side
+		// ctx-aware admission, like the ancestry/node families: a
+		// cancelled queued leader registers/spawns nothing, and
+		// a duplicate that queued behind its own file's leader
+		// releases its slot and joins. Scans take no walk/node
+		// slot, so they cannot deadlock those families.
 		key := findCallKey{pool: p, fileID: fileID}
 		findCacheMu.Lock()
 		if findCalls == nil {
 			findCalls = map[findCallKey]*findCall{}
 		}
 		call, flying := findCalls[key]
-		if !flying {
-			call = &findCall{done: make(chan struct{})}
-			findCalls[key] = call
-			// Generation snapshot at registration (see
-			// runAncestryWalk): a clear/delete before the
-			// goroutine runs must drop this scan's store.
-			scanGen := findGenSnapshot{clear: findCacheGen, deletes: findDeletes.counter}
-			go p.runFindScan(ctx, key, call, fileID, scanGen, scanTimeout)
-		}
 		findCacheMu.Unlock()
+		if !flying {
+			_, _, findSem := p.sharedSemaphores()
+			release, ok := acquireSlot(ctx, findSem)
+			if !ok {
+				return nil
+			}
+			findCacheMu.Lock()
+			if existing, flying := findCalls[key]; flying {
+				findCacheMu.Unlock()
+				release()
+				call = existing
+			} else {
+				call = &findCall{done: make(chan struct{})}
+				findCalls[key] = call
+				// Generation snapshot at registration (see
+				// runAncestryWalk): a clear/delete before the
+				// goroutine runs must drop this scan's store.
+				scanGen := findGenSnapshot{clear: findCacheGen, deletes: findDeletes.counter}
+				findCacheMu.Unlock()
+				go func() {
+					defer release()
+					p.runFindScan(ctx, key, call, fileID, scanGen, scanTimeout)
+				}()
+			}
+		}
 		select {
 		case <-call.done:
 			if call.found != nil && !p.stampCurrent(call.found.Stamp) {
@@ -171,6 +193,16 @@ func (p *Pool) findFileOwnerOnce(ctx context.Context, fileID string) *Found {
 		return nil
 	}
 	snap := p.snapshot()
+	// Skip accounts inside their revoked rescan backoff (see
+	// auth.go): probing a grant Google already rejected only
+	// re-fails slowly on every delete/restore/rename.
+	kept := snap.emails[:0]
+	for _, email := range snap.emails {
+		if !p.revokedBackoffActive(snap.stamps[email]) {
+			kept = append(kept, email)
+		}
+	}
+	snap.emails = kept
 	ctx, cancel := context.WithTimeout(ctx, scanTimeout)
 	defer cancel()
 	type result struct {
@@ -395,6 +427,23 @@ func (p *Pool) scanPool(ctx context.Context, snap poolSnapshot, fields googleapi
 	if snap.primary != "" && len(snap.emails) > 1 {
 		primaryEmail = snap.emails[0]
 		rest = snap.emails[1:]
+	}
+	// Skip rest accounts inside their revoked rescan backoff
+	// (see auth.go), like the reconnect-required primary
+	// above: re-probing a dead grant on every lookup only
+	// re-fails slowly and re-reports the same revoked error.
+	// The miss is then not definitive, so nothing is
+	// negative-cached on the dead account's behalf.
+	{
+		kept := make([]string, 0, len(rest))
+		for _, email := range rest {
+			if p.revokedBackoffActive(snap.stamps[email]) {
+				primaryDefinitive = false
+				continue
+			}
+			kept = append(kept, email)
+		}
+		rest = kept
 	}
 
 	type outcome struct {

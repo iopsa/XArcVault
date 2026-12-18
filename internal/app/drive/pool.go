@@ -34,9 +34,16 @@ import (
 
 const (
 	// Mirror the original Node version ANCESTRY_TTL_MS etc.
-	ancestryTTL      = 10 * time.Minute
-	ancestryMaxDepth = 25
-	ancestryMaxSize  = 5000
+	ancestryTTL = 10 * time.Minute
+	// ancestryNegativeTTL bounds a certain-negative verdict
+	// (outside the archive): a file moved INTO the archive
+	// outside the panel (no tombstone) must not keep answering
+	// "outside" for the full positive TTL. Positive verdicts
+	// keep ancestryTTL (they are not short-circuited anyway;
+	// the walk re-checks trashed/moved ancestors via nodeMeta).
+	ancestryNegativeTTL = 30 * time.Second
+	ancestryMaxDepth    = 25
+	ancestryMaxSize     = 5000
 	// Improvements: metadata + quota caches (not in the original Node version).
 	metaTTL     = 2 * time.Minute
 	metaMaxSize = 10000
@@ -55,6 +62,17 @@ const (
 // skipped as degraded so the operator sees it. A var so tests
 // can shrink it.
 var maxCredentialsFiles = 512
+
+// maxOAuthAccounts caps how many OAuth accounts one Load pools,
+// mirroring maxCredentialsFiles for service accounts: a token
+// store stuffed with thousands of records (planted, corrupted
+// import, runaway connect loop) must not turn every reload into
+// unbounded client builds or every pool scan into thousands of
+// probes. Accounts past the cap (sorted-email order,
+// deterministic) are skipped as degraded so the operator sees
+// it; their records stay on disk untouched. A var so tests can
+// shrink it.
+var maxOAuthAccounts = 512
 
 // maxCredentialsScanEntries bounds how many directory entries
 // one Load scans looking for service-account candidates: the
@@ -575,6 +593,10 @@ type Pool struct {
 	// them subtracted until they expire, so invalidating the quota
 	// cache can never re-claim bytes a just-finished upload used.
 	pendingDeductions map[string][]pendingQuotaDeduction
+	// pendingPruneAt is the last cross-account pending-deduction
+	// prune (see adjustQuotaAfterUploadLocked): the full scan is
+	// throttled so upload bursts stay amortized O(1) per append.
+	pendingPruneAt time.Time
 
 	tokenMu sync.Mutex // serializes oauth_tokens.json mutations
 	// journalRotationLogAt throttles the journal-pending rotation
@@ -618,17 +640,29 @@ type Pool struct {
 	health      map[string]accountHealth // last known per-account health
 	healthGen   map[string]uint64        // per-account health generation (see HealthStamp)
 	healthEpoch uint64                   // pool-wide health epoch, bumped by ClearAllHealth
+	// revokedBackoff records, per account, the grant identity
+	// and deadline of the last HandleAuthError handling (see
+	// auth.go): repeat revoked errors for the same grant inside
+	// the window neither re-log/re-invalidate nor get rescanned
+	// by pool lookups. Guarded by healthMu.
+	revokedBackoff map[string]revokedBackoffMark
 
-	// Fresh-walk/node concurrency bounds (see cache.go):
-	// fresh checks never singleflight-join, so without a
-	// semaphore every caller spawned its own detached walk
-	// (and every node its own fetch) — unbounded goroutines
-	// and Drive calls under a burst, lingering past caller
-	// cancellation. Lazily initialized (test pools are built
-	// as struct literals) under freshSemMu.
-	freshSemMu   sync.Mutex
-	freshWalkSem chan struct{}
-	freshNodeSem chan struct{}
+	// Fresh/shared walk/node/find concurrency bounds (see
+	// cache.go): fresh checks never singleflight-join, and
+	// shared (non-fresh) checks join only per key, so without
+	// semaphores a burst of distinct keys spawned unbounded
+	// detached walks/fetches/scans — unbounded goroutines and
+	// Drive calls lingering past caller cancellation. Fresh
+	// and shared work use SEPARATE semaphores so a shared
+	// burst can neither starve nor deadlock the fresh
+	// (pre-mutation) checks. Lazily initialized (test pools
+	// are built as struct literals) under freshSemMu.
+	freshSemMu    sync.Mutex
+	freshWalkSem  chan struct{}
+	freshNodeSem  chan struct{}
+	sharedWalkSem chan struct{}
+	sharedNodeSem chan struct{}
+	findScanSem   chan struct{}
 }
 
 // NewPool creates an empty pool.
@@ -1016,7 +1050,16 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 		// loudly by normalizedTokenAccounts; they are not a
 		// degraded load (no pooled account was lost, and the
 		// dirty flag would never clear until hand-edited).
-		for _, acct := range normalizedTokenAccounts(tokens) {
+		oauthAccounts := normalizedTokenAccounts(tokens)
+		if len(oauthAccounts) > maxOAuthAccounts {
+			// Deterministic sorted-email prefix pools; the rest
+			// are skipped as degraded (records stay on disk),
+			// mirroring the service-account file cap above.
+			log.Printf("Token store has %d OAuth accounts, more than the %d cap; pooling the first %d in sorted order and ignoring the rest — remove stray accounts from oauth_tokens.json", len(oauthAccounts), maxOAuthAccounts, maxOAuthAccounts)
+			partial = append(partial, fmt.Sprintf("more than %d OAuth accounts in token store; extras ignored", maxOAuthAccounts))
+			oauthAccounts = oauthAccounts[:maxOAuthAccounts]
+		}
+		for _, acct := range oauthAccounts {
 			if err := ctx.Err(); err != nil {
 				cancel()
 				return err
