@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.5.0 — 2026-12-18
+
 ### Added
 - Audit log in Settings collapses to the newest 5 entries with a
   See more / Show less toggle and a Clear log button; auth events
