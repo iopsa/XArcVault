@@ -9,12 +9,23 @@ It ships as a single lightweight Go binary (about 10–20 MB of RAM) with a
 vanilla HTML/CSS/JS frontend. No database, no build step for the frontend.
 
 Every page requires the admin login; there is no public or viewer mode.
+Opening the panel shows a plain, centered login page first — the
+dashboard (file manager and storage pool) appears only after signing in.
+The interface uses a quiet dossier style (serif headline, mono labels,
+pill controls) with a light/dark theme slider whose choice is remembered;
+the first visit follows your system preference. Everything is served
+locally — no CDN, no external fonts.
 
 ## Screenshots
 
-**Home**
+**Login** — a plain, centered sign-in page; nothing else is reachable
+before authentication
 
-![XArcVault home](docs/screenshot.jpg)
+![XArcVault login](docs/screenshot-login.jpg)
+
+**Dashboard** — upload, organize, and connect accounts
+
+![XArcVault dashboard](docs/screenshot.jpg)
 
 **File manager** — preview, rename, move, delete with undo
 
@@ -43,6 +54,9 @@ Every page requires the admin login; there is no public or viewer mode.
 - **Connect accounts with Google OAuth** — guided setup wizard, PKCE, and
   grant revocation when an account is disconnected. Files on a disconnected
   account are not deleted.
+- **Light/dark theme** — a slider in the header switches themes; the
+  choice is remembered across visits and the first visit follows the
+  system preference, with no flash of the wrong theme.
 - **Settings panel** — root folder, quota cap, admin credentials, and OAuth
   credentials can be changed live, without a restart.
 - **Hardened by default** — bcrypt passwords, HttpOnly-cookie JWT sessions
@@ -514,7 +528,8 @@ accounts you control.
   settings, OAuth wizard)
 - `internal/app/middleware` — exact-origin CORS, security headers, host
   check, auth, rate limiting
-- `static/` — the single-page frontend (`index.html`, `app.js`, `style.css`)
+- `static/` — the single-page frontend (`index.html`, `app.js`, `style.css`,
+  `theme-init.js`, and the bundled Ubuntu font under `static/fonts/`)
 
 Uploads are staged on local disk, then sent to Drive with a resumable
 upload. Downloads are streamed through the server with range support.
