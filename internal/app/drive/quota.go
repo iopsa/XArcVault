@@ -444,7 +444,6 @@ func (p *Pool) storageStatusProbe(ctx context.Context) []AccountQuota {
 	emails := p.Emails()
 	removable := p.ObservableRemovable()
 	results := make([]AccountQuota, len(emails))
-	gen := p.quotaGeneration()
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, parallelScanLimit)
 	for i, email := range emails {
@@ -466,16 +465,21 @@ func (p *Pool) storageStatusProbe(ctx context.Context) []AccountQuota {
 				return
 			}
 			// Per-account timeout: one hung account gets an error row,
-			// the rest of the round proceeds.
+			// the rest of the round proceeds. quotaFor serves the
+			// 60s quota cache when fresh: StorageStatus used to
+			// bypass it and re-probe every account on every panel
+			// poll (12 About.Get per click, two clicks = 24),
+			// while BestUploadAccount already trusted the cache.
+			// Uploads/completion invalidate or adjust the cache,
+			// so a cached row is at most quotaTTL old.
 			pctx, cancel := context.WithTimeout(ctx, quotaProbeTimeout)
-			seq := p.beginQuotaProbe(email)
-			q := p.CheckAccountQuota(pctx, stamp, svc)
+			q := p.quotaFor(pctx, stamp, svc)
 			cancel()
-			// Feed the upload quota cache so BestUploadAccount does
-			// not immediately re-probe what the panel just learned —
-			// unless an invalidate/adjust raced this probe, or a
-			// newer probe of this account superseded it.
-			q = p.storeQuotaProbe(email, q, gen, seq)
+			// A cached row's health may predate a reconnect mark
+			// recorded after the probe; overlay current health.
+			if status, message := p.AccountHealth(email); status == HealthReconnectRequired {
+				q.Health, q.HealthMessage = status, message
+			}
 			q.Removable = removable[email]
 			results[i] = q
 		}(i, email)

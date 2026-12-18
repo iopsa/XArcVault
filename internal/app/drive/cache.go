@@ -427,8 +427,21 @@ func (p *Pool) cachedNodeMode(ctx context.Context, svc *gdrive.Service, id strin
 }
 
 // cachedParents fetches & caches the parents of a file via one account.
+// Parents-only callers read the meta cache (metaTTL) directly: it
+// outlives the nodeMeta side cache (nodeMetaTTL, which also carries
+// the fast-moving trashed flag), so a parents-only walk stays off
+// Drive for the full designed TTL instead of refetching at 30s.
 func (p *Pool) cachedParents(ctx context.Context, svc *gdrive.Service, id string, stamp HealthStamp) ([]string, error) {
-	m, err := p.cachedNode(ctx, svc, id, stamp)
+	return p.cachedParentsMode(ctx, svc, id, stamp, false)
+}
+
+func (p *Pool) cachedParentsMode(ctx context.Context, svc *gdrive.Service, id string, stamp HealthStamp, fresh bool) ([]string, error) {
+	if !fresh {
+		if parents, ok := p.metaGet(id); ok {
+			return parents, nil
+		}
+	}
+	m, err := p.cachedNodeMode(ctx, svc, id, stamp, fresh)
 	if err != nil {
 		return nil, err
 	}
@@ -517,7 +530,15 @@ func (p *Pool) IsWithinArchiveRootFresh(ctx context.Context, svc *gdrive.Service
 // IsWithinArchiveRootAllowTrashed is the restore path: membership in the
 // subtree is required, but a trashed node/ancestor does not block it.
 func (p *Pool) IsWithinArchiveRootAllowTrashed(ctx context.Context, svc *gdrive.Service, id string, stamp HealthStamp) bool {
-	return p.checkWithin(ctx, svc, id, stamp, true, false).Allowed
+	return p.CheckWithinArchiveRootAllowTrashed(ctx, svc, id, stamp).Allowed
+}
+
+// CheckWithinArchiveRootAllowTrashed is the verdict form of
+// IsWithinArchiveRootAllowTrashed (restore): Uncertain separates
+// "Drive could not prove membership" (503) from a certain
+// outside-the-archive (403).
+func (p *Pool) CheckWithinArchiveRootAllowTrashed(ctx context.Context, svc *gdrive.Service, id string, stamp HealthStamp) ArchiveVerdict {
+	return p.checkWithin(ctx, svc, id, stamp, true, false)
 }
 
 // ancestryWalkTimeout bounds one whole ancestry walk: per-node lookups
@@ -551,22 +572,53 @@ func (p *Pool) checkWithin(ctx context.Context, svc *gdrive.Service, id string, 
 	if root == "" || !isValidDriveIDLocal(id) {
 		return ArchiveVerdict{}
 	}
+	// Certain-negative verdicts are read back from the ancestry
+	// cache (ancestryTTL): repeated probes of an outside file
+	// must not re-walk Drive every time. Positive verdicts are
+	// deliberately NOT short-circuited — the walk (nodeMeta-
+	// cached, nodeMetaTTL) is what catches a trashed/moved-out
+	// ancestor within seconds instead of ancestryTTL. Fresh and
+	// allow-trashed checks always walk.
+	if !fresh && !allowTrashed && id != root {
+		if allowed, ok := p.ancestryGet(id); ok && !allowed {
+			return ArchiveVerdict{}
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, ancestryWalkTimeout)
 	defer cancel()
 	gen := p.ancestryGeneration()
 	budget := &ancestryBudget{remaining: ancestryMaxNodes}
-	return p.withinRoot(ctx, svc, id, stamp, root, 0, map[string]bool{}, map[string]withinResult{}, allowTrashed, gen, fresh, budget)
+	verdict := p.withinRoot(ctx, svc, id, stamp, root, 0, map[string]bool{}, map[string]withinResult{}, allowTrashed, gen, fresh, budget)
+	// The generation/root the walk ran against may have moved
+	// under it (root change, ClearCaches, delete): the cache
+	// stores are generation-guarded, but the RETURNED verdict
+	// was not — an Allowed computed against the old root must
+	// not authorize a download/delete/rename under the new one.
+	if p.ancestryGeneration() != gen || p.cfg.RootFolderID() != root {
+		return ArchiveVerdict{Uncertain: true}
+	}
+	return verdict
 }
 
 type withinResult struct {
 	allowed bool
 	certain bool // definitive enough to cache as an ancestry verdict
 	trashed bool
+	// trashedCertain: trash is PROVEN (the node itself, or every
+	// parent chain resolved certain with a trashed one among
+	// them). A trashed parent beside an uncertain parent proves
+	// nothing — membership may hold via the uncertain chain —
+	// so that verdict is Uncertain (503), not Trashed (410).
+	trashedCertain bool
 }
 
 func (p *Pool) withinRoot(ctx context.Context, svc *gdrive.Service, id string, stamp HealthStamp, root string, depth int, visiting map[string]bool, memo map[string]withinResult, allowTrashed bool, gen uint64, fresh bool, budget *ancestryBudget) ArchiveVerdict {
 	res := p.withinRootInner(ctx, svc, id, stamp, root, depth, visiting, memo, allowTrashed, gen, fresh, budget)
-	return ArchiveVerdict{Allowed: res.allowed, Trashed: res.trashed, Uncertain: !res.allowed && !res.certain}
+	return ArchiveVerdict{
+		Allowed:   res.allowed,
+		Trashed:   res.trashed && (res.certain || res.trashedCertain),
+		Uncertain: !res.allowed && !res.certain && !res.trashedCertain,
+	}
 }
 
 // withinRootInner walks parents up to the root. Trashed nodes short-circuit
@@ -609,7 +661,7 @@ func (p *Pool) withinRootInner(ctx context.Context, svc *gdrive.Service, id stri
 		return withinResult{}
 	}
 	if node.trashed && !allowTrashed {
-		res := withinResult{trashed: true}
+		res := withinResult{trashed: true, trashedCertain: true}
 		memo[id] = res
 		return res
 	}
@@ -628,6 +680,10 @@ func (p *Pool) withinRootInner(ctx context.Context, svc *gdrive.Service, id stri
 	}
 	certain := true
 	trashed := false
+	// proofCertain: every parent chain resolved definitively
+	// (certain, or proven-trashed). Trash is only proven when
+	// no chain is left uncertain.
+	proofCertain := true
 	for _, parent := range node.parents {
 		res := p.withinRootInner(ctx, svc, parent, stamp, root, depth+1, visiting, memo, allowTrashed, gen, fresh, budget)
 		if res.allowed {
@@ -648,12 +704,15 @@ func (p *Pool) withinRootInner(ctx context.Context, svc *gdrive.Service, id stri
 		}
 		if !res.certain {
 			certain = false
+			if !res.trashedCertain {
+				proofCertain = false
+			}
 		}
 	}
 	if certain && !allowTrashed {
 		p.ancestrySetSeq(id, false, gen, seq)
 	}
-	out := withinResult{certain: certain, trashed: trashed}
+	out := withinResult{certain: certain, trashed: trashed, trashedCertain: trashed && proofCertain}
 	if certain {
 		memo[id] = out
 	}
@@ -715,22 +774,22 @@ func (p *Pool) isDescendantOrSelf(ctx context.Context, svc *gdrive.Service, ance
 			return false, errAncestryTooLarge
 		}
 		visited[cur.id] = true
-		node, err := p.cachedNodeMode(ctx, svc, cur.id, stamp, fresh)
+		parents, err := p.cachedParentsMode(ctx, svc, cur.id, stamp, fresh)
 		if err != nil {
 			return false, err
 		}
-		if cur.depth >= ancestryMaxDepth && len(node.parents) > 0 {
+		if cur.depth >= ancestryMaxDepth && len(parents) > 0 {
 			// Unexplored parents beyond the cap could still lead to
 			// ancestorID: fail closed rather than answer false.
 			return false, errAncestryTooDeep
 		}
-		if len(node.parents) > ancestryMaxNodes {
+		if len(parents) > ancestryMaxNodes {
 			// One node claiming more parents than the whole walk
 			// budget: pushing them all would grow the stack
 			// without bound before the budget could fire.
 			return false, errAncestryTooLarge
 		}
-		for _, parent := range node.parents {
+		for _, parent := range parents {
 			stack = append(stack, frame{parent, cur.depth + 1})
 		}
 	}

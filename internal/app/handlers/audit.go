@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
 	"log"
@@ -121,6 +120,52 @@ func rotateAuditIfNeeded(cfg *config.Config, nextBytes int64) {
 	_ = os.Chmod(rotated, 0o600)
 }
 
+// auditTailEntries returns the last `want` valid entries of one
+// audit file, reading backwards from EOF in growing windows
+// instead of scanning the whole (up to 5MiB) generation to show
+// 100 rows. The window quadruples until it holds enough valid
+// entries or reaches BOF, so sparse/corrupt lines still resolve
+// correctly — just with more reads.
+func auditTailEntries(f *os.File, want int) []auditEntry {
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return nil
+	}
+	size := info.Size()
+	window := int64(256 << 10)
+	for {
+		start := size - window
+		if start < 0 {
+			start = 0
+		}
+		buf := make([]byte, size-start)
+		if _, err := f.ReadAt(buf, start); err != nil {
+			return nil
+		}
+		lines := strings.Split(string(buf), "\n")
+		if start > 0 && len(lines) > 0 {
+			lines = lines[1:] // partial first line
+		}
+		var entries []auditEntry
+		for _, line := range lines {
+			if line == "" {
+				continue
+			}
+			var e auditEntry
+			if json.Unmarshal([]byte(line), &e) == nil {
+				entries = append(entries, e)
+			}
+		}
+		if len(entries) >= want || start == 0 {
+			if len(entries) > want {
+				entries = entries[len(entries)-want:]
+			}
+			return entries
+		}
+		window *= 4
+	}
+}
+
 // AuditTrail returns the most recent audit entries, newest first.
 func AuditTrail(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -139,26 +184,18 @@ func AuditTrail(cfg *config.Config) http.Handler {
 		}
 		auditMu.Unlock()
 
-		entries := []auditEntry{}
-		// Rotated generation first so a fresh audit.log still fills the
-		// 100-entry window with the entries just before rotation.
+		// Newest generation first: only fall back to the rotated
+		// file for the shortfall, tail-reading each.
+		var entries []auditEntry
+		for i := len(files) - 1; i >= 0 && len(entries) < 100; i-- {
+			tail := auditTailEntries(files[i], 100-len(entries))
+			entries = append(tail, entries...)
+		}
 		for _, f := range files {
-			scanner := bufio.NewScanner(f)
-			scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-			for scanner.Scan() {
-				var e auditEntry
-				if json.Unmarshal(scanner.Bytes(), &e) == nil {
-					entries = append(entries, e)
-					// Keep only the tail window in memory.
-					if len(entries) > 200 {
-						entries = append([]auditEntry(nil), entries[len(entries)-100:]...)
-					}
-				}
-			}
 			f.Close()
 		}
-		if len(entries) > 100 {
-			entries = entries[len(entries)-100:]
+		if entries == nil {
+			entries = []auditEntry{}
 		}
 		for i, j := 0, len(entries)-1; i < j; i, j = i+1, j-1 {
 			entries[i], entries[j] = entries[j], entries[i]
@@ -181,16 +218,18 @@ func ClearAuditTrail(cfg *config.Config) http.Handler {
 		if !ok {
 			return
 		}
-		// Hold the config write lock across re-check + step-up +
-		// clear: an import holding it can mark journal-pending
-		// while this queues, and clearing after that would erase
-		// the trail of a state recovery is about to roll back.
-		unlockWrites := cfg.LockWrites()
-		defer unlockWrites()
-		if journalPendingBlock(cfg, w) {
+		// Snapshot proof before the lock; confirm under it
+		// rechecks journal-pending (an import holding the lock
+		// can mark it while this queues — clearing after that
+		// would erase the trail of a state recovery is about
+		// to roll back) and consumes the TOTP counter there.
+		proof, ok := verifyStepUpDeferred(cfg, w, r, body, stepUpBoth)
+		if !ok {
 			return
 		}
-		if _, _, _, ok := verifyStepUpModeLocked(cfg, w, r, body, stepUpBoth, false); !ok {
+		unlockWrites := cfg.LockWrites()
+		defer unlockWrites()
+		if !proof.confirmLocked(cfg, w, r) {
 			return
 		}
 		auditMu.Lock()

@@ -44,42 +44,59 @@ func (p *Pool) ReadTokens() map[string]TokenRecord {
 func (p *Pool) ReadTokensErr() (map[string]TokenRecord, error) {
 	p.tokenMu.Lock()
 	defer p.tokenMu.Unlock()
-	return p.readTokensLocked()
+	out, _, err := p.readTokensLockedEx()
+	return out, err
+}
+
+// readTokensWithSkipped is ReadTokensErr plus the count of
+// individually undecryptable records skipped, so Load can surface
+// a degraded pool instead of silently dropping accounts.
+func (p *Pool) readTokensWithSkipped() (map[string]TokenRecord, int, error) {
+	p.tokenMu.Lock()
+	defer p.tokenMu.Unlock()
+	return p.readTokensLockedEx()
 }
 
 // readTokensLocked assumes tokenMu is held.
 func (p *Pool) readTokensLocked() (map[string]TokenRecord, error) {
+	out, _, err := p.readTokensLockedEx()
+	return out, err
+}
+
+func (p *Pool) readTokensLockedEx() (map[string]TokenRecord, int, error) {
 	out := map[string]TokenRecord{}
 	data, err := os.ReadFile(p.tokensPath())
 	if err != nil {
 		if os.IsNotExist(err) {
-			return out, nil
+			return out, 0, nil
 		}
-		return nil, fmt.Errorf("reading oauth_tokens.json: %w", err)
+		return nil, 0, fmt.Errorf("reading oauth_tokens.json: %w", err)
 	}
 	if err := checkTokenStoreTopLevelKeys(data); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, fmt.Errorf("oauth_tokens.json is corrupt: %w", err)
+		return nil, 0, fmt.Errorf("oauth_tokens.json is corrupt: %w", err)
 	}
 	if out == nil {
-		return nil, fmt.Errorf("oauth_tokens.json is corrupt: top level is not an object")
+		return nil, 0, fmt.Errorf("oauth_tokens.json is corrupt: top level is not an object")
 	}
 	aead, err := p.tokenAEAD()
 	if err != nil {
-		return nil, fmt.Errorf("token encryption key unavailable: %w", err)
+		return nil, 0, fmt.Errorf("token encryption key unavailable: %w", err)
 	}
+	skipped := 0
 	for email, rec := range out {
 		dec, derr := decryptRecord(aead, email, rec)
 		if derr != nil {
+			skipped++
 			logErr("Skipping account "+safeKeyForLog(email)+" (token cannot be decrypted):", derr)
 			delete(out, email)
 			continue
 		}
 		out[email] = dec
 	}
-	return out, nil
+	return out, skipped, nil
 }
 
 // SnapshotTokensRaw returns the token store's raw bytes under tokenMu
@@ -101,6 +118,13 @@ func (p *Pool) RemoveTokensFile() error {
 	}
 	unlock := p.cfg.LockTokens()
 	defer unlock()
+	// Recheck under the lock: an import holding LockTokens can
+	// latch journal-pending while this queues; the pre-lock check
+	// alone let the write land after the latch and be rolled
+	// back at recovery.
+	if p.cfg.JournalPending() {
+		return config.ErrJournalPending
+	}
 	p.tokenMu.Lock()
 	defer p.tokenMu.Unlock()
 	err := os.Remove(p.tokensPath())
@@ -277,6 +301,12 @@ func (p *Pool) mutateTokensEx(mutator func(map[string]TokenRecord, map[string]bo
 	// mutation must never interleave with a backup snapshot/replace.
 	unlock := p.cfg.LockTokens()
 	defer unlock()
+	// Recheck under the lock (see RemoveTokensFile): rotation
+	// queued behind an import must not persist after the import
+	// latches journal-pending and releases LockTokens.
+	if p.cfg.JournalPending() {
+		return config.ErrJournalPending
+	}
 	p.tokenMu.Lock()
 	defer p.tokenMu.Unlock()
 	return p.mutateTokensLockedEx(mutator)
@@ -315,7 +345,16 @@ func (p *Pool) ensureTokensEncrypted(ctx context.Context) error {
 		}
 		defer unlock()
 	}
-	p.tokenMu.Lock()
+	if p.cfg.JournalPending() {
+		return nil
+	}
+	// Try-lock tokenMu: reseal is opportunistic and Load holds
+	// loadMu here; blocking on a token-store writer (whose own
+	// wait is unbounded) would stall the detached reload past
+	// its budget. Skipping is safe — next Load retries.
+	if !p.tokenMu.TryLock() {
+		return nil
+	}
 	defer p.tokenMu.Unlock()
 	path := p.tokensPath()
 	data, err := os.ReadFile(path)
@@ -754,6 +793,9 @@ func (p *Pool) ReplaceTokensRaw(data []byte) error {
 	}
 	unlock := p.cfg.LockTokens()
 	defer unlock()
+	if p.cfg.JournalPending() {
+		return config.ErrJournalPending
+	}
 	p.tokenMu.Lock()
 	defer p.tokenMu.Unlock()
 	if err := checkTokenStoreTopLevelKeys(data); err != nil {

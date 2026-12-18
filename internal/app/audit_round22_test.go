@@ -224,7 +224,7 @@ func TestEpochGuardsStaleCompletionsFrontendWiring(t *testing.T) {
 		"if (!authEpochCurrent(epoch)) return;",
 		"if (authEpochCurrent(epoch) || sessionExpired) {",
 		`toast(err.message || "Failed to remove account.", "error");`,
-		"loadStoragePoolQuota();",
+		"loadStoragePoolQuota(true);",
 	)
 	// The epoch is captured before the confirm and checked
 	// before the 401 may clear the session.

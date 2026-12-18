@@ -130,6 +130,19 @@ func Login(cfg *config.Config) http.Handler {
 		}
 
 		if credentialsOk {
+			// Rehash-on-login: a stored hash above cost 12
+			// (hand-edited/imported config) makes every login
+			// and step-up burn seconds of bcrypt. The password
+			// just verified, so replace it with a cost-10 hash
+			// of the same password — once, best-effort, no
+			// session bump (the password did not change).
+			if cost, ok := crypto.BcryptCost(snap.AdminPasswordHash); ok && cost > 12 {
+				if nh, herr := crypto.HashPassword(password); herr == nil {
+					if rerr := cfg.RehashAdminPassword(snap.AdminPasswordHash, nh); rerr != nil {
+						log.Printf("rehashing admin password to cost 10: %v", rerr)
+					}
+				}
+			}
 			// Final gate recheck immediately before signing: the
 			// domain-only setting may have been enabled while the
 			// password/TOTP proofs were being verified.
@@ -389,16 +402,22 @@ func Logout(cfg *config.Config) http.Handler {
 		}
 		revoked := false
 		var revokeErr error
+		entries := map[string]int64{}
 		for _, token := range tokens {
 			claims, err := crypto.Verify(cfg.SecretKey(), token)
 			if err != nil || claims.Scope != "" || claims.Sub != "admin" || claims.JTI == "" {
 				continue
 			}
-			if err := cfg.RevokeJTI(claims.JTI, claims.Exp); err != nil {
+			entries[claims.JTI] = claims.Exp
+		}
+		if len(entries) > 0 {
+			// One persist for the whole batch (Bearer + both
+			// cookie variants), not one config rewrite each.
+			if err := cfg.RevokeJTIs(entries); err != nil {
 				revokeErr = err
-				continue
+			} else {
+				revoked = true
 			}
-			revoked = true
 		}
 		// Always clear the cookie, even when persisting the
 		// revocation failed.
@@ -441,12 +460,20 @@ func RevokeSessions(cfg *config.Config) http.Handler {
 			return
 		}
 		// Step-up proof (BOTH factors when TOTP is enabled, like
-		// backup) inside the write lock, so a
-		// stolen session alone cannot lock the admin out by
-		// revoking every session, and the proof cannot be separated
-		// from the bump by a concurrent credential change.
+		// backup) verified against a snapshot BEFORE the write
+		// lock (bcrypt must not stall every config writer), then
+		// confirmed under the lock: journal state, credential
+		// generation and session validity are rechecked there,
+		// and the TOTP counter is consumed only then — so a
+		// stolen session alone cannot lock the admin out, and
+		// the proof cannot be separated from the bump by a
+		// concurrent credential change.
+		proof, ok := verifyStepUpDeferred(cfg, w, r, body, stepUpBoth)
+		if !ok {
+			return
+		}
 		unlockWrites := cfg.LockWrites()
-		if _, _, _, ok := verifyStepUpModeLocked(cfg, w, r, body, stepUpBoth, false); !ok {
+		if !proof.confirmLocked(cfg, w, r) {
 			unlockWrites()
 			return
 		}
@@ -869,9 +896,115 @@ func consumeDeferredStepUp(cfg *config.Config, w http.ResponseWriter, r *http.Re
 	}
 }
 
+// stepUpProof is a step-up verification done against one
+// AuthSnapshot, with TOTP consumption deferred. The pattern for
+// mutating handlers (perf + race safety): verifyStepUpDeferred
+// BEFORE LockWrites — the bcrypt compare must not hold the
+// write lock and stall every config writer/reader — then
+// proof.confirmLocked under LockWrites, which rechecks the
+// journal state, that the credential generation the proof was
+// verified against is still live (password hash + TOTP secret
+// hash unchanged, both-factors still satisfied), and only then
+// consumes the TOTP counter. A credential rotation between
+// proof and confirm therefore fails closed instead of letting
+// a proof against the old password authorize a mutation under
+// the new one.
+type stepUpProof struct {
+	counter      int64
+	consume      bool
+	secretHash   string
+	passwordHash string
+	mode         stepUpMode
+	totpEnabled  bool
+}
+
+// verifyStepUpDeferred verifies the proof now, consuming nothing.
+func verifyStepUpDeferred(cfg *config.Config, w http.ResponseWriter, r *http.Request, body map[string]string, mode stepUpMode) (stepUpProof, bool) {
+	proof, ok := verifyStepUpModeImpl(cfg, w, r, body, mode, true, false)
+	return proof, ok
+}
+
+// confirmLocked revalidates a deferred proof under LockWrites
+// and consumes its TOTP counter. Journal-pending answers 503
+// (distinct, limiter-neutral), a stale credential generation
+// answers step_up_failed.
+func (proof stepUpProof) confirmLocked(cfg *config.Config, w http.ResponseWriter, r *http.Request) bool {
+	if !proof.checkGenerationLocked(cfg, w, r) {
+		return false
+	}
+	return consumeDeferredStepUp(cfg, w, r, proof.counter, proof.consume, proof.secretHash)
+}
+
+// checkGenerationLocked is confirmLocked without TOTP
+// consumption, for callers whose apply consumes the counter
+// atomically itself (settings CAS: a conflict must not burn
+// the code). Caller holds LockWrites.
+func (proof stepUpProof) checkGenerationLocked(cfg *config.Config, w http.ResponseWriter, r *http.Request) bool {
+	if journalPendingBlock(cfg, w) {
+		return false
+	}
+	snap := cfg.AuthSnapshot()
+	stale := snap.AdminPasswordHash != proof.passwordHash ||
+		(proof.consume && snap.TOTPSecretHash != proof.secretHash) ||
+		(proof.mode == stepUpBoth && snap.TOTPSecret != "" && !proof.consume) ||
+		(proof.totpEnabled && snap.TOTPSecret == "" && proof.consume)
+	if stale {
+		auditLogReq(cfg, r, "step_up_failed", cfg.AdminUsername())
+		writeStepUpErr(w, r, http.StatusForbidden, "step_up_failed",
+			"Step-up authentication failed: the password or two-factor code is incorrect.")
+		return false
+	}
+	return true
+}
+
+// sessionStillValid re-verifies the presented admin session
+// (signature, expiry, session version, jti denylist) at call
+// time. Long unlocked phases (backup decrypt/argon2) must
+// recheck it under the write lock before applying: a session
+// revoked/expired mid-decrypt must not install a backup.
+func sessionStillValid(cfg *config.Config, r *http.Request) bool {
+	_, ok := adminSessionToken(cfg, r)
+	return ok
+}
+
+// requireSessionStillValid is sessionStillValid plus the
+// must-change gate, writing the refusal. Caller holds
+// LockWrites when the check must be atomic with the apply.
+// sessionPresented reports whether the request carries a
+// session token at all (Bearer or session cookie).
+func sessionPresented(r *http.Request) bool {
+	if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+		return true
+	}
+	_, ok := middleware.SessionCookieValue(r)
+	return ok
+}
+
+func requireSessionStillValid(cfg *config.Config, w http.ResponseWriter, r *http.Request) bool {
+	// Enforced when a session token is presented: behind
+	// RequireAuth one always is, and this recheck catches its
+	// revocation/expiry during the unlocked phase. A request
+	// with no token at all never passed RequireAuth (direct
+	// handler tests); the step-up proof remains its gate.
+	if sessionPresented(r) && !sessionStillValid(cfg, r) {
+		writeErr(w, http.StatusUnauthorized, "Session revoked. Sign in again.")
+		return false
+	}
+	if mustChangeEffective(cfg) {
+		writeJSON(w, http.StatusForbidden, map[string]interface{}{
+			"detail":               "The default password must be changed before using the panel. Change it in Settings.",
+			"code":                 "must_change_password",
+			"must_change_password": true,
+		})
+		return false
+	}
+	return true
+}
+
 // verifyStepUpModeLocked is verifyStepUpMode under LockWrites.
 func verifyStepUpModeLocked(cfg *config.Config, w http.ResponseWriter, r *http.Request, body map[string]string, mode stepUpMode, deferTOTP bool) (counter int64, consume bool, secretHash string, ok bool) {
-	return verifyStepUpModeImpl(cfg, w, r, body, mode, deferTOTP, true)
+	proof, ok := verifyStepUpModeImpl(cfg, w, r, body, mode, deferTOTP, true)
+	return proof.counter, proof.consume, proof.secretHash, ok
 }
 
 // verifyStepUpMode is verifyStepUp with an explicit mode. With
@@ -881,7 +1014,8 @@ func verifyStepUpModeLocked(cfg *config.Config, w http.ResponseWriter, r *http.R
 // consume reports whether the caller still owes that consumption
 // (false when the password alone satisfied an either-mode check).
 func verifyStepUpMode(cfg *config.Config, w http.ResponseWriter, r *http.Request, body map[string]string, mode stepUpMode, deferTOTP bool) (counter int64, consume bool, secretHash string, ok bool) {
-	return verifyStepUpModeImpl(cfg, w, r, body, mode, deferTOTP, false)
+	proof, ok := verifyStepUpModeImpl(cfg, w, r, body, mode, deferTOTP, false)
+	return proof.counter, proof.consume, proof.secretHash, ok
 }
 
 // stepUpPasswordFromHeaders returns the password proof carried in
@@ -917,7 +1051,7 @@ func stepUpPasswordFromHeaders(r *http.Request) string {
 // proof itself is verified against one atomic AuthSnapshot, so the
 // password hash and TOTP secret it checks always belong to the same
 // credential generation.
-func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Request, body map[string]string, mode stepUpMode, deferTOTP, writesLocked bool) (counter int64, consume bool, secretHash string, ok bool) {
+func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Request, body map[string]string, mode stepUpMode, deferTOTP, writesLocked bool) (stepUpProof, bool) {
 	snap := cfg.AuthSnapshot()
 	consumeCounter := cfg.ConsumeTOTPCounterResult
 	if writesLocked {
@@ -954,14 +1088,14 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 		}
 		detail += " to confirm this action."
 		writeStepUpErr(w, r, http.StatusForbidden, "step_up_required", detail)
-		return 0, false, "", false
+		return stepUpProof{}, false
 	}
 	ip := middleware.ClientIP(r)
 	ipSlot, ipOK := globalStepUpLimiter.reserve(ip)
 	if !ipOK {
 		writeStepUpErr(w, r, http.StatusTooManyRequests, "step_up_rate_limited",
 			"Too many failed step-up attempts. Try again in 15 minutes.")
-		return 0, false, "", false
+		return stepUpProof{}, false
 	}
 	globalSlot, globalOK := globalAuthBudget.reserve(ip)
 	if !globalOK {
@@ -969,9 +1103,9 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 		auditLogReq(cfg, r, "step_up_rate_limited", "global failure budget exhausted")
 		writeStepUpErr(w, r, http.StatusTooManyRequests, "step_up_rate_limited",
 			"Too many failed authentication attempts. Try again in 15 minutes.")
-		return 0, false, "", false
+		return stepUpProof{}, false
 	}
-	journalPending := func() (int64, bool, string, bool) {
+	journalPending := func() (stepUpProof, bool) {
 		// Correct proof, unusable server state: release both
 		// failure slots and answer distinctly instead of
 		// step_up_failed (which would burn budget and mislead).
@@ -981,14 +1115,14 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 		auditLogReq(cfg, r, "step_up_journal_pending", cfg.AdminUsername())
 		writeStepUpErr(w, r, http.StatusServiceUnavailable, "import_journal_pending",
 			"A backup import journal is pending recovery, so this action is blocked. Restart the server to run journal recovery, then try again.")
-		return 0, false, "", false
+		return stepUpProof{}, false
 	}
-	fail := func() (int64, bool, string, bool) {
+	fail := func() (stepUpProof, bool) {
 		// Reserved slots stay as recorded failures.
 		auditLogReq(cfg, r, "step_up_failed", cfg.AdminUsername())
 		writeStepUpErr(w, r, http.StatusForbidden, "step_up_failed",
 			"Step-up authentication failed: the password or two-factor code is incorrect.")
-		return 0, false, "", false
+		return stepUpProof{}, false
 	}
 	// A step-up proof under the public default password (the
 	// forced-change save itself) must not earn the success-IP
@@ -1010,7 +1144,7 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 			globalStepUpLimiter.release(ip, ipSlot)
 			globalAuthBudget.release(globalSlot)
 			recordSuccess()
-			return 0, false, "", true
+			return stepUpProof{passwordHash: snap.AdminPasswordHash, mode: mode, totpEnabled: totpEnabled}, true
 		}
 		// Both factors: password proven, now the TOTP code. A wrong
 		// password above never reaches here, so it cannot burn codes.
@@ -1021,7 +1155,7 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 		if deferTOTP {
 			globalStepUpLimiter.release(ip, ipSlot)
 			globalAuthBudget.release(globalSlot)
-			return ctr, true, snap.TOTPSecretHash, true
+			return stepUpProof{counter: ctr, consume: true, secretHash: snap.TOTPSecretHash, passwordHash: snap.AdminPasswordHash, mode: mode, totpEnabled: totpEnabled}, true
 		}
 		switch consumeCounter(ctr, snap.TOTPSecretHash) {
 		case config.TOTPConsumed:
@@ -1033,27 +1167,27 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 		globalStepUpLimiter.release(ip, ipSlot)
 		globalAuthBudget.release(globalSlot)
 		recordSuccess()
-		return 0, false, "", true
+		return stepUpProof{passwordHash: snap.AdminPasswordHash, mode: mode, totpEnabled: totpEnabled}, true
 	}
 	// Either factor, TOTP enabled.
 	if passwordOK {
 		globalStepUpLimiter.release(ip, ipSlot)
 		globalAuthBudget.release(globalSlot)
 		recordSuccess()
-		return 0, false, "", true
+		return stepUpProof{passwordHash: snap.AdminPasswordHash, mode: mode, totpEnabled: totpEnabled}, true
 	}
 	if code != "" {
 		if ctr, valid := crypto.VerifyTOTPCounter(snap.TOTPSecret, code, time.Now()); valid {
 			if deferTOTP {
 				globalStepUpLimiter.release(ip, ipSlot)
 				globalAuthBudget.release(globalSlot)
-				return ctr, true, snap.TOTPSecretHash, true
+				return stepUpProof{counter: ctr, consume: true, secretHash: snap.TOTPSecretHash, passwordHash: snap.AdminPasswordHash, mode: mode, totpEnabled: totpEnabled}, true
 			}
 			switch consumeCounter(ctr, snap.TOTPSecretHash) {
 			case config.TOTPConsumed:
 				globalStepUpLimiter.release(ip, ipSlot)
 				globalAuthBudget.release(globalSlot)
-				return 0, false, "", true
+				return stepUpProof{passwordHash: snap.AdminPasswordHash, mode: mode, totpEnabled: totpEnabled}, true
 			case config.TOTPJournalPending:
 				return journalPending()
 			}

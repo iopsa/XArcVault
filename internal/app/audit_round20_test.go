@@ -39,7 +39,7 @@ func TestInitialAuthMeEpochGuardFrontendWiring(t *testing.T) {
 		// The initial sync/loads still run, against current state.
 		"checkAuthStatus();",
 		"loadDirectory(history.state.currentFolderId || null);",
-		"if (isAuthenticated) loadStoragePoolQuota();",
+		"if (isAuthenticated) refreshAccountHealthOrQuota(true);",
 	)
 
 	// Both epochs are captured before the fetch is sent, and the

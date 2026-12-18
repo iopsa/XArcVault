@@ -4,6 +4,7 @@ package drive
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -88,8 +89,10 @@ func TestPoolLoadSkipsFIFOCandidate(t *testing.T) {
 	go func() { done <- p.Load(context.Background()) }()
 	select {
 	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
+		// Round-5: skipped candidates surface as degraded;
+		// the snapshot still installs without blocking.
+		if !errors.Is(err, ErrPoolLoadDegraded) {
+			t.Fatalf("Load err = %v, want ErrPoolLoadDegraded", err)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("pool Load blocked >10s on FIFO/device candidate")

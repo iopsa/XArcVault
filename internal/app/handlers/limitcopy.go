@@ -1,11 +1,13 @@
 package handlers
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -93,24 +95,36 @@ func (s *stagingSink) Write(p []byte) (int, error) {
 	return wn, err
 }
 
-// copyStaging streams src into dst through a stagingSink. onProgress fires
-// after every chunk read (the caller resets the connection read deadline
-// there, giving an idle-progress deadline rather than a total one).
+// copyStaging streams src into dst through a stagingSink. Reads
+// from a multipart part arrive in ~4KiB chunks; writing each one
+// straight to disk (with ensure/statfs/deadline work per chunk)
+// capped staging at a few hundred MiB/s. A 256KiB bufio layer in
+// front of the sink coalesces them: the sink (and its ensure
+// quota/disk accounting) runs once per flush, still BEFORE the
+// bytes it covers reach disk. onProgress (the read-deadline reset)
+// is throttled by time — the idle deadline is minutes, resetting
+// it per 4KiB chunk is pure syscall churn.
 func copyStaging(dst io.Writer, src io.Reader, limit int64, ensure func(target int64) error, onProgress func()) (int64, error) {
 	sink := &stagingSink{dst: dst, limit: limit, ensure: ensure}
+	buffered := bufio.NewWriterSize(sink, 256<<10)
 	buf := make([]byte, 256<<10)
+	var lastProgress time.Time
 	for {
 		n, rerr := src.Read(buf)
 		if n > 0 {
-			if onProgress != nil {
+			if onProgress != nil && time.Since(lastProgress) >= 5*time.Second {
+				lastProgress = time.Now()
 				onProgress()
 			}
-			if _, werr := sink.Write(buf[:n]); werr != nil {
+			if _, werr := buffered.Write(buf[:n]); werr != nil {
 				return sink.written, werr
 			}
 		}
 		if rerr != nil {
 			if rerr == io.EOF {
+				if ferr := buffered.Flush(); ferr != nil {
+					return sink.written, ferr
+				}
 				return sink.written, nil
 			}
 			return sink.written, rerr
@@ -139,9 +153,20 @@ var errShortBody = errors.New("upstream body shorter than promised content lengt
 // io.Closer is closed on return so a blocked Read wakes up. Callers that
 // wrap the real body (LimitReader/NopCloser) must still close/cancel the
 // underlying body themselves, as Download does.
+// downloadBufPool recycles the 256KiB copy buffers: allocating a
+// fresh one per Read meant ~16x the download size in allocations
+// when upstream chunks are TLS-record sized (16KiB).
+var downloadBufPool = sync.Pool{
+	New: func() interface{} {
+		buf := make([]byte, 256<<10)
+		return &buf
+	},
+}
+
 func copyIdleProgress(dst io.Writer, src io.Reader, idle time.Duration, onProgress func()) (int64, error) {
 	type chunk struct {
-		buf []byte
+		buf *[]byte
+		n   int
 		err error
 	}
 	ch := make(chan chunk, 1)
@@ -152,11 +177,12 @@ func copyIdleProgress(dst io.Writer, src io.Reader, idle time.Duration, onProgre
 	}
 	go func() {
 		for {
-			buf := make([]byte, 256<<10)
-			n, err := src.Read(buf)
+			buf := downloadBufPool.Get().(*[]byte)
+			n, err := src.Read(*buf)
 			select {
-			case ch <- chunk{buf: buf[:n], err: err}:
+			case ch <- chunk{buf: buf, n: n, err: err}:
 			case <-done:
+				downloadBufPool.Put(buf)
 				return
 			}
 			if err != nil {
@@ -170,18 +196,22 @@ func copyIdleProgress(dst io.Writer, src io.Reader, idle time.Duration, onProgre
 	for {
 		select {
 		case c := <-ch:
-			if len(c.buf) > 0 {
+			data := (*c.buf)[:c.n]
+			if len(data) > 0 {
 				if onProgress != nil {
 					onProgress()
 				}
-				n, err := dst.Write(c.buf)
+				n, err := dst.Write(data)
 				written += int64(n)
+				downloadBufPool.Put(c.buf)
 				if err != nil {
 					return written, err
 				}
-				if n != len(c.buf) {
+				if n != len(data) {
 					return written, io.ErrShortWrite
 				}
+			} else {
+				downloadBufPool.Put(c.buf)
 			}
 			if c.err != nil {
 				if c.err == io.EOF {

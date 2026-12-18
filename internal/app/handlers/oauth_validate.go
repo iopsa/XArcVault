@@ -47,6 +47,12 @@ func ValidateOAuth(cfg *config.Config) http.Handler {
 		if _, _, _, ok := verifyStepUpMode(cfg, w, r, body, stepUpBoth, false); !ok {
 			return
 		}
+		// Journal recheck after step-up: an import marking
+		// pending during the bcrypt compare must not let the
+		// credential oracle probe run.
+		if journalPendingBlock(cfg, w) {
+			return
+		}
 
 		clientID := config.TrimIdentifier(body["client_id"])
 		clientSecret := body["client_secret"]

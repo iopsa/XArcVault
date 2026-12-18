@@ -367,14 +367,14 @@ func TestConnectGoogleDriveEpochGuardFrontendWiring(t *testing.T) {
 	wantAll23(t, "connectGoogleDrive poll", connect,
 		"const poll = setInterval(() => {",
 		"clearInterval(poll);",
-		"loadStoragePoolQuota();",
+		"refreshAccountHealthOrQuota(true);",
 	)
 	if strings.Contains(connect, "if (isAuthenticated) loadStoragePoolQuota();") {
 		t.Error("connectGoogleDrive poll still refreshes quota for any authenticated session")
 	}
 	poll := connect[strings.Index(connect, "const poll = setInterval"):]
 	if strings.Index(poll, "if (!authEpochCurrent(epoch)) {") >
-		strings.Index(poll, "loadStoragePoolQuota();") {
+		strings.Index(poll, "refreshAccountHealthOrQuota(true);") {
 		t.Error("connectGoogleDrive poll refreshes quota before the epoch check")
 	}
 }

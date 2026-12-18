@@ -141,6 +141,9 @@ func OAuthLogin(cfg *config.Config, pool *drive.Pool) http.Handler {
 		if _, _, _, ok := verifyStepUpMode(cfg, w, r, nil, stepUpBoth, false); !ok {
 			return
 		}
+		if journalPendingBlock(cfg, w) {
+			return
+		}
 		state, err := randomHex(24)
 		if err != nil {
 			log.Printf("generating OAuth state: %v", err)

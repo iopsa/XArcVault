@@ -48,11 +48,15 @@ func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		// Write lock across snapshot, step-up proof and apply: the
-		// changed-field audit, the proof and the stored credentials
-		// all describe one moment — a concurrent credential/password
-		// change cannot be silently overwritten by a proof checked
-		// against the previous state.
+		// Snapshot proof before the write lock (bcrypt outside
+		// it), confirmed under the lock; the changed-field audit
+		// and apply still describe one locked moment, and a
+		// concurrent credential/password change invalidates the
+		// proof instead of being overwritten by it.
+		proof, ok := verifyStepUpDeferred(cfg, w, r, body, stepUpBoth)
+		if !ok {
+			return
+		}
 		unlockWrites := cfg.LockWrites()
 		locked := true
 		defer func() {
@@ -71,7 +75,7 @@ func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 		if redirectURI != prev.RedirectURI {
 			changed = append(changed, "redirect_uri")
 		}
-		if _, _, _, ok := verifyStepUpModeLocked(cfg, w, r, body, stepUpBoth, false); !ok {
+		if !proof.confirmLocked(cfg, w, r) || !requireSessionStillValid(cfg, w, r) {
 			return
 		}
 		if err := cfg.ApplyOAuthCredentialsLocked(clientID, clientSecret, redirectURI); err != nil {
@@ -116,7 +120,9 @@ func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// tell the admin to reconnect them.
 		reconnect := []string{}
 		reconnectUnknown := false
-		if pool != nil {
+		// Only when credentials changed or a dirty reload was
+		// retried: the check decrypts the whole token store.
+		if pool != nil && needsReload {
 			if list, err := pool.ReconnectRequiredAccounts(); err != nil {
 				// Surface it: an empty list here reads as "no
 				// account needs reconnect" — false assurance.

@@ -3,6 +3,7 @@ package drive
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -304,8 +305,10 @@ func TestPoolLoadSkipsHugeServiceAccountCandidate(t *testing.T) {
 	if err := os.WriteFile(tokensPath, []byte(store), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Load(context.Background()); err != nil {
-		t.Fatal(err)
+	// Round-5: the skipped candidate surfaces as degraded
+	// (snapshot still installs, dirty stays for retry).
+	if err := p.Load(context.Background()); !errors.Is(err, ErrPoolLoadDegraded) {
+		t.Fatalf("Load err = %v, want ErrPoolLoadDegraded", err)
 	}
 	if p.ClientByEmail("a@example.com") == nil || p.Size() != 1 {
 		t.Fatalf("pool = %v, want only a@example.com", p.Emails())

@@ -838,9 +838,17 @@ func loadCommon(cfgPath string, strictTrial, recovery bool) (*Config, error) {
 		// sharing the credentials directory (different config)
 		// holding that lock makes recovery refuse instead of
 		// clobbering its live token/SA state.
-		if err := recoverPendingImportUnderCredentialsLock(cfg.path, cfg.credentialsDir); err != nil {
+		recovery, err := recoverPendingImportUnderCredentialsLock(cfg.path, cfg.credentialsDir)
+		if err != nil {
 			return nil, err
 		}
+		// Startup cleanup failure is not log-only: surface it
+		// through health/settings (journal_cleanup_pending /
+		// journal_pending) so a secret-bearing journal left
+		// behind is visible in the panel, and a non-durable
+		// marker blocks mutations like any prepared journal.
+		cfg.journalCleanupPending = recovery.cleanupPending
+		cfg.journalPending = recovery.pending
 	}
 	if err := cfg.loadConfigFile(); err != nil {
 		return nil, err
@@ -2219,6 +2227,34 @@ func (c *Config) ensureSecrets() error {
 	// token key. Already-bound values are left untouched so a
 	// normal startup does not rewrite the config.
 	var resealedFields []string
+	// Numeric/boolean spellings of the non-encrypted secret
+	// fields (secret_key, token_encryption_key,
+	// admin_password_hash) migrate to their string form in the
+	// same best-effort persist: left as-is they stay in the file
+	// in a shape other tools (and backup validation) reject,
+	// and the migration warning would linger. The values
+	// themselves are unchanged — these fields are stored
+	// plaintext by design (they are the keys / the hash).
+	for _, field := range []struct {
+		key   string
+		plain string
+		skip  bool
+	}{
+		{"secret_key", c.secretKey, mintedSecret},
+		{"token_encryption_key", c.fileTokenKey, c.envTokenKey || mintedToken || migratedToken},
+		{"admin_password_hash", c.adminPasswordHash, false},
+	} {
+		if field.skip || field.plain == "" {
+			continue
+		}
+		if _, isString := raw[field.key].(string); !isString {
+			if _, present := raw[field.key]; present {
+				raw[field.key] = field.plain
+				resealedFields = append(resealedFields, field.key)
+				bestEffortChanged = true
+			}
+		}
+	}
 	for _, field := range []struct {
 		key     string
 		binding string
@@ -2230,7 +2266,30 @@ func (c *Config) ensureSecrets() error {
 		if field.plain == "" {
 			continue
 		}
-		stored, _ := raw[field.key].(string)
+		stored, storedIsString := raw[field.key].(string)
+		if !storedIsString {
+			// Numeric/boolean stored form: the in-memory value
+			// is the migrated string, but the file still holds
+			// the secret in plaintext non-string form.
+			// SecretNeedsReseal("") is false, so without this
+			// the plaintext would stay until an unrelated
+			// persist. Force the reseal below.
+			stored = ""
+			if _, present := raw[field.key]; present {
+				aead, aerr := crypto.NewSecretAEAD(c.secretKeyForEncryption())
+				if aerr != nil {
+					return aerr
+				}
+				enc, eerr := crypto.EncryptSecretBound(aead, field.plain, field.binding)
+				if eerr != nil {
+					return eerr
+				}
+				raw[field.key] = enc
+				resealedFields = append(resealedFields, field.key)
+				bestEffortChanged = true
+				continue
+			}
+		}
 		aead, aerr := crypto.NewSecretAEAD(c.secretKeyForEncryption())
 		if aerr != nil {
 			return aerr
@@ -2830,6 +2889,17 @@ func (c *Config) ApplySettingsCASVersionedLocked(prev, next Settings, bumpSessio
 
 // applySettingsLocked assumes writeMu is held.
 func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool, expectedVersion string, totpCounter int64, consumeTOTP bool, totpSecretHash string) (int64, error) {
+	// The default-password check is a bcrypt compare; run it
+	// before c.mu so a password change does not stall every
+	// config reader (auth is per-request) for ~100ms. writeMu
+	// is held, so the current hash cannot change between this
+	// read and the apply; the changed-hash judgement below
+	// reuses this result.
+	c.mu.RLock()
+	curHashForDefaultCheck := c.adminPasswordHash
+	c.mu.RUnlock()
+	nextIsDefault := next.AdminPasswordHash != curHashForDefaultCheck &&
+		IsDefaultAdminPasswordHash(next.AdminPasswordHash)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	cur := c.settingsLocked()
@@ -2852,9 +2922,24 @@ func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool, e
 	// current hash (password field left blank) is not setting it,
 	// and must not brick unrelated saves while the must-change
 	// gate is up — the gate itself stays until a real change.
-	if next.AdminPasswordHash != cur.AdminPasswordHash &&
-		IsDefaultAdminPasswordHash(next.AdminPasswordHash) {
+	if next.AdminPasswordHash != cur.AdminPasswordHash && nextIsDefault {
 		return c.sessionVersion, ErrDefaultAdminPassword
+	}
+	// No-op save: nothing changes, no session bump, no TOTP
+	// consumption owed — skip the persist entirely (5 fsyncs
+	// for a save that changes nothing). The must-change state
+	// is unchanged by construction when next == cur.
+	if next == cur && !bump && !consumeTOTP {
+		// Still surface journal-pending and external-change
+		// refusals a persist would have raised; only the
+		// rewrite is skipped.
+		if c.journalPending {
+			return c.sessionVersion, ErrJournalPending
+		}
+		if _, err := c.externalChangeLocked(); err != nil {
+			return c.sessionVersion, err
+		}
+		return c.sessionVersion, nil
 	}
 	prevSV, prevSecret, prevCounter := c.sessionVersion, c.secretKey, c.totpLastCounter
 	prevMustChange, prevMustChangeOverride := c.mustChangePassword, c.mustChangePasswordOverride
@@ -2938,7 +3023,7 @@ func (c *Config) bumpSVLocked() error {
 // written back: for env-overridden keys the file's previous value (if
 // any) is preserved untouched. Must be called with c.mu held.
 func (c *Config) persistLocked() error {
-	return c.persistLockedMode(true)
+	return c.persistLockedMode(persistBakRequired)
 }
 
 // persistLockedBestEffortBak is persistLocked for TOTP state: a .bak
@@ -2947,10 +3032,27 @@ func (c *Config) persistLocked() error {
 // consumed code could be replayed after a restart and 2FA changes
 // would fail for an unrelated reason. The failure is logged loudly.
 func (c *Config) persistLockedBestEffortBak() error {
-	return c.persistLockedMode(false)
+	return c.persistLockedMode(persistBakBestEffort)
 }
 
-func (c *Config) persistLockedMode(requireBak bool) error {
+// persistLockedNoBak skips the .bak copy entirely: for the TOTP
+// replay-counter consume, which runs on every login/step-up and
+// whose whole value is the counter itself — the atomic rename +
+// fsyncs of the main file are the durability that matters, and
+// the .bak write/verify/remove cycle tripled its fsync count.
+func (c *Config) persistLockedNoBak() error {
+	return c.persistLockedMode(persistBakNone)
+}
+
+type persistBakMode int
+
+const (
+	persistBakRequired persistBakMode = iota
+	persistBakBestEffort
+	persistBakNone
+)
+
+func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 	if c.journalPending {
 		// A prepared import journal may still be on disk (its
 		// Clear failed after a rollback): the next restart
@@ -2990,22 +3092,10 @@ func (c *Config) persistLockedMode(requireBak bool) error {
 			return fmt.Errorf("reading the existing oauth_config.json: %w", perr)
 		}
 		raw = parsed
-		// Backup of the pre-change file. Settings writes require it
-		// (failure is reported rather than silently proceeding
-		// without a recovery copy); TOTP persists treat it as
-		// best-effort (see persistLockedBestEffortBak).
-		if berr := writeFileAtomicSync(c.path+".bak", data); berr != nil {
-			if requireBak {
-				return fmt.Errorf("writing oauth_config.json.bak: %w", berr)
-			}
-			log.Printf("WARNING: could not write oauth_config.json.bak (%v); continuing so TOTP state still persists", berr)
-		} else {
-			bakWritten = true
-		}
 	}
 	// data == nil: fresh file; secret_key/token key are written below.
 
-	encSecret, err := c.encryptedSecretLocked(c.clientSecret, ConfigClientSecretBinding)
+	encSecret, err := c.encryptedSecretReuseLocked(c.clientSecret, ConfigClientSecretBinding, raw["client_secret"])
 	if err != nil {
 		return fmt.Errorf("encrypting client_secret: %w", err)
 	}
@@ -3047,7 +3137,7 @@ func (c *Config) persistLockedMode(requireBak bool) error {
 		raw["auth_url"] = c.authURL
 	}
 	raw["session_version"] = c.sessionVersion
-	encTOTP, err := c.encryptedSecretLocked(c.totpSecret, ConfigTOTPSecretBinding)
+	encTOTP, err := c.encryptedSecretReuseLocked(c.totpSecret, ConfigTOTPSecretBinding, raw["totp_secret"])
 	if err != nil {
 		return fmt.Errorf("encrypting totp_secret: %w", err)
 	}
@@ -3073,6 +3163,35 @@ func (c *Config) persistLockedMode(requireBak bool) error {
 		delete(raw, "revoked_jtis")
 	}
 
+	// No-op persist: the rebuilt file is canonically identical
+	// to what is on disk (unchanged secrets reuse their stored
+	// ciphertext above, so this actually fires). Skip the .bak
+	// cycle and the rewrite — repeated TOTP consumes / no-op
+	// saves / double-persist callers cost one read instead of
+	// five fsyncs. The journal-pending gate above still ran.
+	if data != nil && c.fileCanonical != "" &&
+		canonicalJSONValue(raw) == c.fileCanonical {
+		if c.mustChangePasswordOverride {
+			c.mustChangePassword = true
+		}
+		return nil
+	}
+	// Backup of the pre-change file, written only once the new
+	// content is known to differ. Settings writes require it
+	// (failure is reported rather than silently proceeding
+	// without a recovery copy); TOTP persists treat it as
+	// best-effort or skip it (see persistLockedBestEffortBak /
+	// persistLockedNoBak).
+	if data != nil && bakMode != persistBakNone {
+		if berr := writeFileAtomicSync(c.path+".bak", data); berr != nil {
+			if bakMode == persistBakRequired {
+				return fmt.Errorf("writing oauth_config.json.bak: %w", berr)
+			}
+			log.Printf("WARNING: could not write oauth_config.json.bak (%v); continuing so TOTP state still persists", berr)
+		} else {
+			bakWritten = true
+		}
+	}
 	out, err := json.MarshalIndent(raw, "", "  ")
 	if err != nil {
 		return err
@@ -3126,6 +3245,28 @@ func (c *Config) encryptedSecretLocked(plain, binding string) (string, error) {
 	return crypto.EncryptSecretBound(aead, plain, binding)
 }
 
+// encryptedSecretReuseLocked is encryptedSecretLocked with
+// ciphertext reuse: when the stored value already opens, bound
+// to this field, to exactly the in-memory plaintext, it is kept
+// verbatim instead of re-sealing with a fresh nonce. That makes
+// an unchanged persist canonically identical to the file (the
+// no-op skip in persistLockedMode) and stops ciphertext churn
+// on every TOTP consume. A stored value in any other form
+// (plaintext, legacy, transplanted, non-string) is re-sealed.
+func (c *Config) encryptedSecretReuseLocked(plain, binding string, storedRaw interface{}) (string, error) {
+	if plain == "" {
+		return "", nil
+	}
+	if stored, ok := storedRaw.(string); ok && stored != "" {
+		if aead, err := crypto.NewSecretAEAD(c.secretKeyForEncryption()); err == nil {
+			if dec, derr := crypto.DecryptSecretAAD(aead, stored, binding); derr == nil && dec == plain {
+				return stored, nil
+			}
+		}
+	}
+	return c.encryptedSecretLocked(plain, binding)
+}
+
 // ApplyOAuthCredentials updates only the Google OAuth client settings and
 // persists them. The setup wizard uses it so saving credentials cannot disturb
 // any other setting. An empty clientSecret keeps the stored secret.
@@ -3150,6 +3291,14 @@ func (c *Config) ApplyOAuthCredentialsLocked(clientID, clientSecret, redirectURI
 	}
 	if clientSecret == "" {
 		clientSecret = c.clientSecret
+	}
+	if clientID == c.clientID && clientSecret == c.clientSecret &&
+		redirectURI == c.redirectURI {
+		if c.journalPending {
+			return ErrJournalPending
+		}
+		_, err := c.externalChangeLocked()
+		return err // no-op save: skip the persist rewrite
 	}
 	c.clientID = clientID
 	c.clientSecret = clientSecret
@@ -3224,7 +3373,21 @@ func (c *Config) IsTokenRevoked(jti string) bool {
 // the denylist is full, every session is revoked instead (version
 // bump) rather than evicting a live entry.
 func (c *Config) RevokeJTI(jti string, exp int64) error {
-	if jti == "" || exp <= time.Now().Unix() {
+	return c.RevokeJTIs(map[string]int64{jti: exp})
+}
+
+// RevokeJTIs is RevokeJTI for several tokens at once (logout
+// presents Bearer + both cookie variants): one persist for the
+// batch instead of one full config rewrite per token.
+func (c *Config) RevokeJTIs(entries map[string]int64) error {
+	now0 := time.Now().Unix()
+	live := map[string]int64{}
+	for jti, exp := range entries {
+		if jti != "" && exp > now0 {
+			live[jti] = exp
+		}
+	}
+	if len(live) == 0 {
 		return nil
 	}
 	c.writeMu.Lock()
@@ -3241,9 +3404,11 @@ func (c *Config) RevokeJTI(jti string, exp int64) error {
 		}
 	}
 	// The in-memory overlay is recorded first and unconditionally:
-	// logout kills the token in this process even when the
+	// logout kills the tokens in this process even when the
 	// persisted denylist cannot be written.
-	c.memoryRevokedJTIs[jti] = exp
+	for jti, exp := range live {
+		c.memoryRevokedJTIs[jti] = exp
+	}
 	if c.journalPending {
 		// Prepared-journal pending: persisting the denylist would
 		// be rolled back at restart, but refusing logout would
@@ -3272,14 +3437,72 @@ func (c *Config) RevokeJTI(jti string, exp int64) error {
 		}
 		return nil
 	}
-	prev, had := c.revokedJTIs[jti]
-	c.revokedJTIs[jti] = exp
+	type prevEntry struct {
+		exp int64
+		had bool
+	}
+	prev := map[string]prevEntry{}
+	for jti, exp := range live {
+		old, had := c.revokedJTIs[jti]
+		prev[jti] = prevEntry{old, had}
+		c.revokedJTIs[jti] = exp
+	}
 	if err := c.persistLocked(); err != nil {
-		if had {
-			c.revokedJTIs[jti] = prev
-		} else {
-			delete(c.revokedJTIs, jti)
+		for jti, pe := range prev {
+			if pe.had {
+				c.revokedJTIs[jti] = pe.exp
+			} else {
+				delete(c.revokedJTIs, jti)
+			}
 		}
+		return err
+	}
+	return nil
+}
+
+// RehashAdminPassword replaces the stored bcrypt hash with a
+// fresh hash of the SAME password (login rehash when the stored
+// cost is excessive), only if the stored hash is still oldHash.
+// No session bump: the password did not change. Best-effort
+// caller semantics: an error leaves the old hash in place.
+func (c *Config) RehashAdminPassword(oldHash, newHash string) error {
+	if oldHash == "" || newHash == "" || oldHash == newHash {
+		return nil
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.adminPasswordHash != oldHash {
+		return nil // rotated since verification; do not clobber
+	}
+	c.adminPasswordHash = newHash
+	if err := c.persistLocked(); err != nil {
+		c.adminPasswordHash = oldHash
+		return err
+	}
+	return nil
+}
+
+// RaiseTOTPCounterLocked raises the replay counter to at least
+// counter (persisting) when the live secret still matches
+// secretHash. Backup-import rollback uses it so a step-up code
+// consumed for the import cannot be replayed after the rollback
+// restores the pre-consume counter snapshot. Caller holds
+// LockWrites. A secret mismatch is a no-op (the counter belongs
+// to a different enrollment).
+func (c *Config) RaiseTOTPCounterLocked(counter int64, secretHash string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.totpSecret == "" || secretHash == "" ||
+		TOTPSecretHash(c.totpSecret) != secretHash ||
+		counter <= c.totpLastCounter {
+		return nil
+	}
+	prev := c.totpLastCounter
+	c.totpLastCounter = counter
+	if err := c.persistLockedNoBak(); err != nil {
+		c.totpLastCounter = prev
 		return err
 	}
 	return nil
@@ -3550,7 +3773,7 @@ func (c *Config) ConsumeTOTPCounterLockedResult(counter int64, expectedSecretHas
 	}
 	prev := c.totpLastCounter
 	c.totpLastCounter = counter
-	if err := c.persistLockedBestEffortBak(); err != nil {
+	if err := c.persistLockedNoBak(); err != nil {
 		c.totpLastCounter = prev
 		if errors.Is(err, ErrJournalPending) {
 			return TOTPJournalPending

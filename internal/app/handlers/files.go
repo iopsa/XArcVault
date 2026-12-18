@@ -104,7 +104,7 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			call := client.Files.List().
 				Q(query).
 				PageSize(1000).
-				Fields("nextPageToken, files(id, name, mimeType, size, modifiedTime, webContentLink, owners)").
+				Fields("nextPageToken, files(id, name, mimeType, size, modifiedTime, owners)").
 				OrderBy("folder, name")
 			if pageToken != "" {
 				call = call.PageToken(pageToken)

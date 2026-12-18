@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -50,6 +51,13 @@ var (
 	ErrNoAccounts  = fmt.Errorf("No Google Drive account is connected. Connect one in the admin panel.")
 	ErrPoolEmpty   = fmt.Errorf("The storage pool is empty. Connect a Google Drive account first.")
 	ErrStorageFull = fmt.Errorf("All storage is full or unreachable.")
+	// ErrPoolLoadDegraded: Load installed a snapshot but some
+	// accounts/files were skipped (undecryptable record, broken
+	// service-account file, reseal failure). The snapshot is
+	// live; reloadDirty stays set so a later save retries.
+	// Callers whose own mutation is already pooled (connect,
+	// delete) treat it as success-with-warning, not failure.
+	ErrPoolLoadDegraded = errors.New("pool load degraded")
 )
 
 // TokenRecord is one OAuth2 account entry of oauth_tokens.json.
@@ -453,17 +461,45 @@ func NewPool(cfg *config.Config) *Pool {
 func (p *Pool) ReloadDirty() bool { return p.reloadDirty.Load() }
 
 func (p *Pool) Load(ctx context.Context) error {
+	// Bounded lock wait: the detached reload budget (90s) must
+	// bound the whole call, including queueing behind a stuck
+	// loadMu/tokenMu holder (fsync stall), not just construction.
+	if err := lockMutexCtx(ctx, &p.loadMu); err != nil {
+		p.reloadDirty.Store(true)
+		return err
+	}
 	// reloadDirty is stored while loadMu is still held: storing it
 	// after load() released the lock let a concurrent Load finish
 	// and store its own verdict first, so the flag could end up
 	// describing whichever goroutine was scheduled last instead of
 	// the snapshot actually installed (false-clean defeated the
 	// credential re-save retry).
-	p.loadMu.Lock()
 	err := p.loadLocked(ctx)
 	p.reloadDirty.Store(err != nil)
 	p.loadMu.Unlock()
 	return err
+}
+
+// lockMutexCtx acquires mu, giving up when ctx ends. A context
+// without a deadline takes the plain blocking path (startup), so
+// no polling loop runs there; bounded callers poll TryLock —
+// sync.Mutex has no context-aware wait, and the poll interval is
+// far below any holder's critical section that matters here.
+func lockMutexCtx(ctx context.Context, mu *sync.Mutex) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		mu.Lock()
+		return nil
+	}
+	for {
+		if mu.TryLock() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
 }
 
 // loadLocked is Load's body; caller holds loadMu.
@@ -479,14 +515,25 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 	// snapshot stays installed and the caller sees the error.
 	const maxLoadAttempts = 10
 	backoff := 10 * time.Millisecond
+	// partial collects per-account/file failures of the attempt
+	// that swaps: the snapshot still installs (a broken account
+	// must not freeze the pool on stale clients), but Load
+	// returns ErrPoolLoadDegraded and reloadDirty stays set, so
+	// the failure surfaces and a later save retries instead of
+	// reporting plain success while an account vanished.
+	var partial []string
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		partial = nil
 		storeGen := p.tokenStoreGen.Load()
-		tokens, err := p.ReadTokensErr()
+		tokens, undecryptable, err := p.readTokensWithSkipped()
 		if err != nil {
 			return err
+		}
+		if undecryptable > 0 {
+			partial = append(partial, fmt.Sprintf("%d undecryptable token record(s) skipped", undecryptable))
 		}
 		if loadAfterTokensReadHook != nil {
 			loadAfterTokensReadHook()
@@ -516,7 +563,10 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 				if entry.IsDir() || !IsServiceAccountCandidateFilename(name) {
 					continue
 				}
-				svc, email, saFP := p.loadServiceAccount(constructCtx, filepath.Join(dir, name))
+				svc, email, saFP, saFailed := p.loadServiceAccountEx(constructCtx, filepath.Join(dir, name))
+				if saFailed {
+					partial = append(partial, "service account file "+safeKeyForLog(name)+" failed to load")
+				}
 				if svc != nil {
 					email = NormalizeAccountEmail(email)
 					if kept, dup := saSource[email]; dup {
@@ -532,7 +582,12 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 				}
 			}
 		} else if !os.IsNotExist(err) {
-			log.Printf("Failed to read the credentials directory: %v", err)
+			// Unreadable credentials dir: abort without swapping.
+			// Installing the snapshot built here would silently
+			// drop every service account; the previous pool and
+			// the dirty flag are the honest state.
+			cancel()
+			return fmt.Errorf("reading credentials directory: %w", err)
 		}
 
 		// Token keys are normalized (trimmed + lowercased, like
@@ -549,7 +604,12 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 		// delete and backup export refuses, so it never reaches
 		// clients/emails/oauthSet — primary selection, quota and
 		// health therefore never see it. Its record stays on disk.
+		// Unusable-key records are preserved on disk and logged
+		// loudly by normalizedTokenAccounts; they are not a
+		// degraded load (no pooled account was lost, and the
+		// dirty flag would never clear until hand-edited).
 		for _, acct := range normalizedTokenAccounts(tokens) {
+			built := false
 			for _, rec := range acct.records {
 				svc := p.loadOAuthClient(constructCtx, acct.email, rec)
 				if svc == nil {
@@ -562,7 +622,11 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 				oauthSet[acct.email] = true
 				tokenFP[acct.email] = oauthTokenFingerprint(rec)
 				grantFP[acct.email] = p.oauthGrantFingerprint(rec)
+				built = true
 				break
+			}
+			if !built {
+				partial = append(partial, "OAuth account "+acct.email+" failed to build a client")
 			}
 		}
 		cancel()
@@ -582,7 +646,9 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		p.tokenMu.Lock()
+		if err := lockMutexCtx(ctx, &p.tokenMu); err != nil {
+			return err
+		}
 		if p.tokenStoreGen.Load() != storeGen {
 			p.tokenMu.Unlock()
 			if attempt >= maxLoadAttempts {
@@ -685,6 +751,10 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 	// Migrate a legacy plaintext token store in place (no-op once encrypted).
 	if err := p.ensureTokensEncrypted(ctx); err != nil {
 		logErr("Failed to encrypt OAuth tokens:", err)
+		partial = append(partial, "token reseal failed: "+err.Error())
+	}
+	if len(partial) > 0 {
+		return fmt.Errorf("%w: %s", ErrPoolLoadDegraded, strings.Join(partial, "; "))
 	}
 	return nil
 }
@@ -731,6 +801,13 @@ type tokenAccountCandidates struct {
 // canonical spelling is what the connect callback writes, so it
 // is the freshest grant when variants disagree.
 func normalizedTokenAccounts(tokens map[string]TokenRecord) []tokenAccountCandidates {
+	out, _ := normalizedTokenAccountsEx(tokens)
+	return out
+}
+
+// normalizedTokenAccountsEx also reports how many records were
+// skipped for an unusable key, for Load's degraded surfacing.
+func normalizedTokenAccountsEx(tokens map[string]TokenRecord) ([]tokenAccountCandidates, int) {
 	type variant struct {
 		raw string
 		rec TokenRecord
@@ -773,7 +850,7 @@ func normalizedTokenAccounts(tokens map[string]TokenRecord) []tokenAccountCandid
 		}
 		out = append(out, acct)
 	}
-	return out
+	return out, len(skipped)
 }
 
 // loadServiceAccount loads one service account JSON; nil on skip/failure.
@@ -781,10 +858,20 @@ func normalizedTokenAccounts(tokens map[string]TokenRecord) []tokenAccountCandid
 // device or huge .json planted in credentials/ is logged and skipped
 // instead of blocking pool load forever or exhausting memory.
 func (p *Pool) loadServiceAccount(ctx context.Context, path string) (*gdrive.Service, string, string) {
+	svc, email, fp, _ := p.loadServiceAccountEx(ctx, path)
+	return svc, email, fp
+}
+
+// loadServiceAccountEx additionally reports failed=true for a real
+// failure (unreadable/corrupt/unusable credential) as opposed to
+// an intentional skip (non-service-account JSON, template file),
+// so Load can surface a degraded pool without crying wolf over
+// the template files operators keep in credentials/.
+func (p *Pool) loadServiceAccountEx(ctx context.Context, path string) (*gdrive.Service, string, string, bool) {
 	data, err := ReadServiceAccountCandidate(path)
 	if err != nil {
 		log.Printf("Failed to load the service account from %s: %v", safeKeyForLog(filepath.Base(path)), err)
-		return nil, "", ""
+		return nil, "", "", true
 	}
 	var creds struct {
 		Type         string `json:"type"`
@@ -794,14 +881,14 @@ func (p *Pool) loadServiceAccount(ctx context.Context, path string) (*gdrive.Ser
 	}
 	if err := json.Unmarshal(data, &creds); err != nil {
 		log.Printf("Failed to load the service account from %s: %v", safeKeyForLog(filepath.Base(path)), err)
-		return nil, "", ""
+		return nil, "", "", true
 	}
 	if creds.Type != "service_account" {
-		return nil, "", ""
+		return nil, "", "", false
 	}
 	if creds.PrivateKey == "" || strings.Contains(creds.PrivateKey, "YOUR_PRIVATE_KEY") {
 		log.Printf("Skipping template/empty service account: %s", safeKeyForLog(creds.ClientEmail))
-		return nil, "", ""
+		return nil, "", "", false
 	}
 	// A hand-edited client_email with padding/U+FEFF or uppercase
 	// letters must not reach Google verbatim as the JWT issuer
@@ -816,7 +903,7 @@ func (p *Pool) loadServiceAccount(ctx context.Context, path string) (*gdrive.Ser
 	canonData, email, ok := canonicalServiceAccountJSON(data, creds.ClientEmail)
 	if !ok {
 		log.Printf("Skipping service account in %s: client_email %s is not a usable email address", safeKeyForLog(filepath.Base(path)), safeKeyForLog(creds.ClientEmail))
-		return nil, "", ""
+		return nil, "", "", true
 	}
 	if email != creds.ClientEmail {
 		log.Printf("Service account in %s has a non-canonical client_email; using %s (fix the file to silence this and to allow backup export)", safeKeyForLog(filepath.Base(path)), email)
@@ -828,19 +915,19 @@ func (p *Pool) loadServiceAccount(ctx context.Context, path string) (*gdrive.Ser
 	googleCreds, err := google.CredentialsFromJSON(OAuthHTTPContext(), data, gdrive.DriveScope)
 	if err != nil {
 		log.Printf("Failed to build an auth client from the service account: %v", err)
-		return nil, "", ""
+		return nil, "", "", true
 	}
 	svc, err := gdrive.NewService(ctx, option.WithTokenSource(googleCreds.TokenSource))
 	if err != nil {
 		log.Printf("Failed to build an auth client from the service account: %v", err)
-		return nil, "", ""
+		return nil, "", "", true
 	}
 	log.Printf("Loaded service account: %s", email)
 	// Grant identity: key material hash (never the key itself),
 	// so rotating the SA key file for the same email is a new
 	// grant for health purposes.
 	sum := sha256.Sum256([]byte("sa\x00" + email + "\x00" + creds.PrivateKeyID + "\x00" + creds.PrivateKey))
-	return svc, email, hex.EncodeToString(sum[:])
+	return svc, email, hex.EncodeToString(sum[:]), false
 }
 
 // canonicalServiceAccountJSON returns the credential JSON with

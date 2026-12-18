@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"crypto/subtle"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -208,10 +209,13 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// The eventual successful Load (dirty retry) clears the
 		// sticky mark itself via the grant-identity change.
 		loadErr := reloadPoolAfterMutation(r.Context(), pool)
-		if loadErr == nil {
+		if loadErr == nil || errors.Is(loadErr, drive.ErrPoolLoadDegraded) {
+			// Degraded still swapped the snapshot in (some OTHER
+			// account/file is broken; reloadDirty stays set for
+			// the retry), so this grant is pooled.
 			pool.ClearHealth(email)
 		}
-		if loadErr != nil {
+		if loadErr != nil && !errors.Is(loadErr, drive.ErrPoolLoadDegraded) {
 			auditLog(cfg, "account_connected", email+" (pool reload failed)")
 			renderOauthPage(w, false, escapeHTML(loadErr.Error()))
 			return

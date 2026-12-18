@@ -108,36 +108,61 @@ func TestBackupEnvelopeNFC(t *testing.T) {
 	}
 }
 
-// Round 4 M5: per-session cap of one derivation, other sessions
-// unaffected, release idempotent.
+// Round 4 M5 / round 5 M2: per-session cap of one derivation,
+// keyed on the VERIFIED session jti — the same token presented
+// as Bearer vs cookie (plus dummy session cookies) is one
+// session; other sessions unaffected; release idempotent.
 func TestBackupArgon2PerSessionCapAndIdempotentRelease(t *testing.T) {
-	mk := func(token string) *http.Request {
+	cfg := strongTestConfig(t)
+	mkToken := func() string {
+		token, err := crypto.SignAdmin(cfg.SecretKey(), time.Hour, cfg.SessionVersion())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+	bearer := func(token string) *http.Request {
 		r := httptest.NewRequest("GET", "/api/admin/backup", nil)
 		r.Header.Set("Authorization", "Bearer "+token)
 		return r
 	}
-	releaseA, ok := acquireBackupArgon2Wait(mk("session-a"), 0)
+	tokenA, tokenB, tokenC, tokenD := mkToken(), mkToken(), mkToken(), mkToken()
+	releaseA, ok := acquireBackupArgon2Wait(cfg, bearer(tokenA), 64<<10, 0)
 	if !ok {
 		t.Fatal("first acquire failed")
 	}
-	if _, ok := acquireBackupArgon2Wait(mk("session-a"), 0); ok {
-		t.Fatal("same session acquired a second slot")
+	// Same session, cookie presentation + dummy session cookie:
+	// still the same verified jti, still capped.
+	cookieReq := httptest.NewRequest("GET", "/api/admin/backup", nil)
+	cookieReq.AddCookie(&http.Cookie{Name: "__Host-xarcvault_session", Value: tokenA})
+	cookieReq.AddCookie(&http.Cookie{Name: "dummy_session", Value: "attacker-controlled"})
+	if _, ok := acquireBackupArgon2Wait(cfg, cookieReq, 64<<10, 0); ok {
+		t.Fatal("same session (cookie presentation) acquired a second slot")
 	}
-	releaseB, ok := acquireBackupArgon2Wait(mk("session-b"), 0)
+	releaseB, ok := acquireBackupArgon2Wait(cfg, bearer(tokenB), 64<<10, 0)
 	if !ok {
 		t.Fatal("other session blocked by per-session cap")
 	}
 	releaseA()
 	releaseA() // idempotent: must not steal B's slot or block
-	releaseC, ok := acquireBackupArgon2Wait(mk("session-c"), 0)
+	releaseC, ok := acquireBackupArgon2Wait(cfg, bearer(tokenC), 64<<10, 0)
 	if !ok {
 		t.Fatal("slot not freed by release")
 	}
-	if _, ok := acquireBackupArgon2Wait(mk("session-d"), 0); ok {
+	if _, ok := acquireBackupArgon2Wait(cfg, bearer(tokenD), 64<<10, 0); ok {
 		t.Fatal("global cap exceeded after double release")
 	}
 	releaseB()
 	releaseC()
+	// A >64MiB derivation claims both global slots.
+	releaseBig, ok := acquireBackupArgon2Wait(cfg, bearer(tokenA), 256<<10, 0)
+	if !ok {
+		t.Fatal("big-memory acquire failed")
+	}
+	if _, ok := acquireBackupArgon2Wait(cfg, bearer(tokenB), 64<<10, 0); ok {
+		t.Fatal("second derivation ran beside a 256MiB derivation")
+	}
+	releaseBig()
 }
 
 // Round 4 M1/M4: prepared journal-pending blocks export, import,

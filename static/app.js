@@ -314,6 +314,18 @@ let logoutInFlight = false;
 let loginEpoch = 0;
 let directorySeq = 0;
 let storageSeq = 0;
+// Full quota load coalescing: concurrent callers share one
+// in-flight probe; a caller that knows state changed during it
+// (refresh=true) queues exactly one rerun instead of probing in
+// parallel. Epoch-tagged so a dead session's load never satisfies
+// a newer session.
+let storageQuotaInFlight = null; // {epoch, promise}
+let storageQuotaRefreshQueued = false;
+// Last reconnect banner rendered, so the cheap health poll can
+// update the count without clobbering the detailed (email) banner
+// a quota load produced for the same count.
+let accountHealthBannerCount = null;
+let accountHealthBannerDetailed = false;
 let moveSeq = 0;
 let previewSeq = 0;
 let settingsSeq = 0;
@@ -519,6 +531,10 @@ function resetAuthedUi() {
   try { sessionStorage.removeItem(POOL_WARNINGS_STORAGE_KEY); } catch (error) {}
   directorySeq++;
   storageSeq++;
+  storageQuotaInFlight = null;
+  storageQuotaRefreshQueued = false;
+  accountHealthBannerCount = null;
+  accountHealthBannerDetailed = false;
   moveSeq++;
   previewSeq++;
   settingsSeq++;
@@ -1330,6 +1346,13 @@ function bindUiHandlers() {
   bindEnterToSecurityAction("totp-disable-password", handleTOTPDisable);
   bindEnterToSecurityAction("totp-disable-code", handleTOTPDisable);
 
+  // One delegated listener for every directory row action
+  // (open/download/preview/rename/move/delete/back/show-more):
+  // rows carry data-action/data-id/data-index instead of ~5
+  // listeners each, so a 5,000-item folder costs one listener.
+  // Buttons stay native <button>s, so Enter/Space keyboard
+  // activation fires the same click path.
+  document.getElementById("directory-list")?.addEventListener("click", handleDirectoryListClick);
   document.getElementById("upload-form")?.addEventListener("submit", handleUpload);
   document.getElementById("upload-cancel-btn")?.addEventListener("click", () => {
     // Cancels the in-flight file only; the queue moves on to the
@@ -1400,7 +1423,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (now - lastOAuthCompleteAt < 2000) return; // duplicate postMessage
     lastOAuthCompleteAt = now;
     toast("Google Drive account connected.");
-    if (isAuthenticated) loadStoragePoolQuota();
+    if (isAuthenticated) refreshAccountHealthOrQuota(true);
   });
   bindGlassModalChrome();
   bindUiHandlers();
@@ -1437,16 +1460,22 @@ document.addEventListener("DOMContentLoaded", async () => {
     promptMustChangePassword();
   } else {
     loadDirectory(history.state.currentFolderId || null);
-    if (isAuthenticated) loadStoragePoolQuota();
+    // Full quota (a Google probe per account) is deferred until
+    // the Storage tab opens; checkAuthStatus already kicked the
+    // health poll that renders the reconnect banner from
+    // accounts_needing_reconnect.
   }
 });
 
 // RAM pill (bottom-left, mirroring the XArcVault label bottom-right):
 // the server process RSS from the authenticated health endpoint,
-// refreshed every 10s while signed in and the tab is visible.
+// refreshed every 30s while signed in and the tab is visible. The
+// same poll carries accounts_needing_reconnect, which drives the
+// reconnect banner without a full per-account quota probe.
 let ramPillInFlight = false;
 let ramPillOwnerEpoch = null; // session that owns the in-flight fetch
-async function updateRamPill() {
+let ramPillRefreshQueued = false; // explicit refresh during a poll
+async function updateRamPill(forceRefresh = false) {
   const pill = document.getElementById("ram-pill");
   if (!pill || !isAuthenticated) return;
   // Health detail is gated during must-change; polling it only
@@ -1454,7 +1483,13 @@ async function updateRamPill() {
   if (mustChangePassword) { pill.classList.add("hidden"); return; }
   // A fetch left over from a dead session must not block (or, in
   // its finally, unblock) this session's poll.
-  if (ramPillInFlight && ramPillOwnerEpoch === authEpoch) return;
+  if (ramPillInFlight && ramPillOwnerEpoch === authEpoch) {
+    // A caller that knows pool state just changed (OAuth
+    // complete, settings save) must not be satisfied by a poll
+    // that started before the change: queue one rerun.
+    if (forceRefresh) ramPillRefreshQueued = true;
+    return;
+  }
   const epoch = authEpoch;
   ramPillInFlight = true;
   ramPillOwnerEpoch = epoch;
@@ -1465,6 +1500,9 @@ async function updateRamPill() {
     if (!res.ok || !authEpochCurrent(epoch)) return;
     const data = await res.json().catch(() => ({}));
     if (!authEpochCurrent(epoch)) return;
+    if (data.accounts_needing_reconnect !== undefined) {
+      renderAccountHealthBannerFromHealth(data.accounts_needing_reconnect);
+    }
     const bytes = Number(data.memory_bytes);
     if (!Number.isFinite(bytes) || bytes <= 0) return;
     const mb = bytes / (1024 * 1024);
@@ -1476,12 +1514,21 @@ async function updateRamPill() {
     if (ramPillOwnerEpoch === epoch) {
       ramPillInFlight = false;
       ramPillOwnerEpoch = null;
+      if (ramPillRefreshQueued) {
+        ramPillRefreshQueued = false;
+        if (isAuthenticated && !mustChangePassword && authEpochCurrent(epoch)) {
+          updateRamPill();
+        }
+      }
     }
   }
 }
 setInterval(() => {
   if (isAuthenticated && !mustChangePassword && !document.hidden) updateRamPill();
-}, 10000);
+}, 30000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && isAuthenticated && !mustChangePassword) updateRamPill();
+});
 
 // Forced default-password change: the API blocks everything except
 // settings until the password changes; surface that immediately.
@@ -1548,6 +1595,8 @@ function checkAuthStatus() {
     document.getElementById("dashboard")?.classList.add("hidden");
     document.getElementById("login-page")?.classList.remove("hidden");
     document.getElementById("ram-pill")?.classList.add("hidden");
+    accountHealthBannerCount = null;
+    accountHealthBannerDetailed = false;
     const banner = document.getElementById("account-health-banner");
     if (banner) { banner.replaceChildren(); banner.classList.add("hidden"); }
     const summary = document.getElementById("pool-summary");
@@ -1670,7 +1719,8 @@ async function handleLogin(event) {
     try { history.replaceState({ folderHistory: [], currentFolderId: null }, ""); } catch (error) {}
     if (!mustChangePassword) {
       loadDirectory(null);
-      loadStoragePoolQuota();
+      // Quota deferred to the Storage tab; checkAuthStatus above
+      // already started the health poll for the reconnect banner.
     }
   } catch (err) {
     clearFieldValue("login-totp");
@@ -1990,13 +2040,6 @@ function showPoolReloadWarningToasts(warnings) {
   Object.values(POOL_WARNING_TOAST_IDS).forEach((id) => {
     if (!shown.has(id)) dismissToastById(id);
   });
-  if (journalCleanupPending) {
-    const item = document.createElement("li");
-    item.textContent = "A completed backup import left journal cleanup " +
-      "unfinished. The panel keeps working; restart it when convenient " +
-      "so cleanup can finish.";
-    list.appendChild(item);
-  }
   warnings.forEach((warning) => {
     toast(warning.message, "error", 0,
       { persist: true, id: warning.id, items: warning.items });
@@ -2167,7 +2210,6 @@ async function handleSaveSettings(event) {
     // to the old tree.
     archiveFolderCache.clear();
 
-    const wasMustChangePassword = mustChangePassword;
     closeSettingsModal(true);
     mustChangePassword = false;
     dismissToastById("must-change-password-toast");
@@ -2211,9 +2253,12 @@ async function handleSaveSettings(event) {
     displayedFolderHistory = [];
     history.replaceState({ folderHistory: [], currentFolderId: null }, "");
     loadDirectory(null);
-    if (wasMustChangePassword ||
-        !document.getElementById("storage-pool-pane")?.classList.contains("hidden")) {
-      loadStoragePoolQuota();
+    if (!document.getElementById("storage-pool-pane")?.classList.contains("hidden")) {
+      loadStoragePoolQuota(true);
+    } else {
+      // Includes the forced-change save: the banner/RAM pill
+      // refresh from health, full quota waits for the Storage tab.
+      updateRamPill(true);
     }
   } catch (err) {
     // No error toast into a signed-out/newer panel; the expiry
@@ -2387,7 +2432,11 @@ async function downloadAdminFile(file) {
   }
 }
 
-function createAdminDirectoryRow(file) {
+// Rows carry data-action/data-id/data-index and one delegated
+// listener on #directory-list dispatches them (see
+// handleDirectoryListClick): no per-row listeners to build or
+// garbage-collect in large folders.
+function createAdminDirectoryRow(file, index) {
   const row = document.createElement("article");
   row.className = "directory-row";
   row.setAttribute("role", "row");
@@ -2403,11 +2452,9 @@ function createAdminDirectoryRow(file) {
     button.textContent = file.name;
     button.title = file.name;
     button.setAttribute("aria-label", "Open folder " + file.name);
-    button.addEventListener("click", () => {
-      folderHistory.push({ id: navigationFolderId(), name: file.name });
-      history.pushState({ folderHistory: folderHistory.map((entry) => ({ ...entry })), currentFolderId: file.id }, "");
-      loadDirectory(file.id);
-    });
+    button.dataset.action = "open-folder";
+    button.dataset.id = file.id;
+    button.dataset.index = String(index);
     nameCell.appendChild(button);
   } else {
     const button = document.createElement("button");
@@ -2416,7 +2463,9 @@ function createAdminDirectoryRow(file) {
     button.textContent = file.name;
     button.title = file.name;
     button.setAttribute("aria-label", "Download " + file.name);
-    button.addEventListener("click", () => downloadAdminFile(file));
+    button.dataset.action = "download";
+    button.dataset.id = file.id;
+    button.dataset.index = String(index);
     nameCell.appendChild(button);
   }
 
@@ -2440,7 +2489,9 @@ function createAdminDirectoryRow(file) {
       previewButton.type = "button";
       previewButton.textContent = "Preview";
       previewButton.setAttribute("aria-label", "Preview " + file.name);
-      previewButton.addEventListener("click", () => previewFile(file));
+      previewButton.dataset.action = "preview";
+      previewButton.dataset.id = file.id;
+      previewButton.dataset.index = String(index);
       actionGroup.appendChild(previewButton);
     }
 
@@ -2449,7 +2500,9 @@ function createAdminDirectoryRow(file) {
     renameButton.type = "button";
     renameButton.textContent = "Rename";
     renameButton.setAttribute("aria-label", "Rename " + file.name);
-    renameButton.addEventListener("click", () => showRenameModal(file));
+    renameButton.dataset.action = "rename";
+    renameButton.dataset.id = file.id;
+    renameButton.dataset.index = String(index);
     actionGroup.appendChild(renameButton);
 
     const moveButton = document.createElement("button");
@@ -2457,7 +2510,9 @@ function createAdminDirectoryRow(file) {
     moveButton.type = "button";
     moveButton.textContent = "Move";
     moveButton.setAttribute("aria-label", "Move " + file.name);
-    moveButton.addEventListener("click", () => showMoveModal(file));
+    moveButton.dataset.action = "move";
+    moveButton.dataset.id = file.id;
+    moveButton.dataset.index = String(index);
     actionGroup.appendChild(moveButton);
 
     const deleteButton = document.createElement("button");
@@ -2465,7 +2520,9 @@ function createAdminDirectoryRow(file) {
     deleteButton.type = "button";
     deleteButton.textContent = "Delete";
     deleteButton.setAttribute("aria-label", "Delete " + file.name);
-    deleteButton.addEventListener("click", () => deleteItem(file.id, file.name));
+    deleteButton.dataset.action = "delete";
+    deleteButton.dataset.id = file.id;
+    deleteButton.dataset.index = String(index);
     actionGroup.appendChild(deleteButton);
 
     actionCell.appendChild(actionGroup);
@@ -2486,7 +2543,7 @@ function createAdminParentRow() {
   button.type = "button";
   button.textContent = "\u2190 Back";
   button.setAttribute("aria-label", "Back to parent folder");
-  button.addEventListener("click", handleParentNavigation);
+  button.dataset.action = "parent";
   nameCell.appendChild(button);
   const dateCell = createArchiveCell("date-cell");
   dateCell.textContent = "";
@@ -2506,15 +2563,17 @@ const DIRECTORY_RENDER_PAGE = 200;
 
 function appendDirectoryChunk() {
   const directoryList = document.getElementById("directory-list");
-  if (!directoryList || !currentListing) return;
+  if (!directoryList || !currentListing) return null;
   directoryList.querySelector(".show-more-row")?.remove();
   directoryList.querySelector(".truncated-row")?.remove();
   const start = currentListing.rendered || 0;
   const chunk = currentListing.files.slice(start, start + DIRECTORY_RENDER_PAGE);
-  const mixed = currentListing.files.some((f) => f.is_folder) &&
-    currentListing.files.some((f) => !f.is_folder);
-  chunk.forEach((file) => {
-    if (mixed) {
+  // Build the whole chunk off-DOM and append once: per-row
+  // appendChild into the live list churned layout 200x per chunk.
+  const fragment = document.createDocumentFragment();
+  let firstNewRow = null;
+  chunk.forEach((file, offset) => {
+    if (currentListing.mixed) {
       const section = file.is_folder ? "Folders" : "Files";
       if (currentListing.section !== section) {
         currentListing.section = section;
@@ -2522,10 +2581,12 @@ function appendDirectoryChunk() {
         sec.className = "sec-row";
         sec.setAttribute("role", "row");
         sec.textContent = section;
-        directoryList.appendChild(sec);
+        fragment.appendChild(sec);
       }
     }
-    directoryList.appendChild(createAdminDirectoryRow(file));
+    const row = createAdminDirectoryRow(file, start + offset);
+    if (!firstNewRow) firstNewRow = row;
+    fragment.appendChild(row);
   });
   currentListing.rendered = start + chunk.length;
   const remaining = currentListing.files.length - currentListing.rendered;
@@ -2537,15 +2598,61 @@ function appendDirectoryChunk() {
     btn.type = "button";
     btn.className = "btn btn-compact";
     btn.textContent = "Show more (" + remaining + " remaining)";
-    btn.addEventListener("click", appendDirectoryChunk);
+    btn.dataset.action = "show-more";
     row.appendChild(btn);
-    directoryList.appendChild(row);
+    fragment.appendChild(row);
   } else if (currentListing.truncated) {
     const note = createArchiveState(
       "Showing the first " + currentListing.files.length +
-      " items — this folder has more. Split it into subfolders to see the rest.");
+      " items \u2014 this folder has more. Split it into subfolders to see the rest.");
     note.classList.add("truncated-row");
-    directoryList.appendChild(note);
+    fragment.appendChild(note);
+  }
+  directoryList.appendChild(fragment);
+  return firstNewRow;
+}
+
+// Delegated directory actions. The file object is recovered by
+// index into currentListing and verified against data-id, so a
+// stale row kept on screen during a reload (aria-busy) can never
+// act on a different item than the one it labels.
+function handleDirectoryListClick(event) {
+  const button = event.target.closest?.("button[data-action]");
+  const directoryList = document.getElementById("directory-list");
+  if (!button || !directoryList?.contains(button)) return;
+  const action = button.dataset.action;
+  if (action === "parent") {
+    handleParentNavigation();
+    return;
+  }
+  if (action === "show-more") {
+    const firstNewRow = appendDirectoryChunk();
+    // Keyboard activation (detail 0): the clicked button was
+    // just replaced, so move focus to the next Show more (or
+    // the first new row) instead of dropping it to <body>.
+    if (event.detail === 0) {
+      const next = directoryList.querySelector(".show-more-row button") ||
+        firstNewRow?.querySelector("button");
+      next?.focus({ preventScroll: true });
+    }
+    return;
+  }
+  const file = currentListing?.files?.[Number(button.dataset.index)];
+  if (!file || String(file.id) !== button.dataset.id) return;
+  if (action === "open-folder") {
+    folderHistory.push({ id: navigationFolderId(), name: file.name });
+    history.pushState({ folderHistory: folderHistory.map((entry) => ({ ...entry })), currentFolderId: file.id }, "");
+    loadDirectory(file.id);
+  } else if (action === "download") {
+    downloadAdminFile(file);
+  } else if (action === "preview") {
+    previewFile(file);
+  } else if (action === "rename") {
+    showRenameModal(file);
+  } else if (action === "move") {
+    showMoveModal(file);
+  } else if (action === "delete") {
+    deleteItem(file.id, file.name);
   }
 }
 
@@ -2560,6 +2667,9 @@ function renderDirectory() {
   }
   currentListing.rendered = 0;
   currentListing.section = null;
+  // Computed once per listing, not per chunk.
+  currentListing.mixed = currentListing.files.some((f) => f.is_folder) &&
+    currentListing.files.some((f) => !f.is_folder);
   appendDirectoryChunk();
 }
 
@@ -2590,7 +2700,13 @@ async function loadDirectory(folderId = null) {
   directoryLoadFailed = false;
   const directoryList = document.getElementById("directory-list");
   const itemCount = document.getElementById("item-count");
-  directoryList.replaceChildren(createArchiveState("Reading archive index"));
+  // Keep the previous listing on screen (aria-busy) while the
+  // reload runs: replacing it with a placeholder flickered and
+  // lost scroll position/focus on every post-operation reload.
+  // Only a list with no real rows yet gets the placeholder.
+  if (!directoryList.querySelector(".directory-row")) {
+    directoryList.replaceChildren(createArchiveState("Reading archive index"));
+  }
   directoryList.setAttribute("aria-busy", "true");
   itemCount.textContent = "SYNCING";
 
@@ -3180,18 +3296,21 @@ function uploadSingleArchiveFile(file, folderId) {
         lastProgressAt = Date.now();
       }
     });
-    xhr.upload.addEventListener("progress", (e) => {
-      if (e.loaded !== lastLoaded) {
-        lastLoaded = e.loaded;
-        lastProgressAt = Date.now();
-      }
-      if (!e.lengthComputable) return;
-      const percentage = Math.round((e.loaded / e.total) * 100);
+    // Progress DOM writes are throttled to one render per 100ms
+    // (and only when the rounded percent moved): progress events
+    // can fire far more often than the eye or layout needs, and
+    // each render wrote width/text/aria. A trailing timer lands
+    // the latest suppressed value; 100% renders immediately.
+    // Stall tracking above stays per-event.
+    let lastProgressRenderAt = 0;
+    let lastRenderedPercent = -1;
+    let pendingProgress = null;
+    let progressRenderTimer = null;
+    const renderUploadProgress = (percentage, loaded) => {
+      lastProgressRenderAt = Date.now();
+      lastRenderedPercent = percentage;
+      pendingProgress = null;
       if (percentage === 100) {
-        if (!bodySent) {
-          bodySent = true;
-          lastProgressAt = Date.now();
-        }
         progressFill.style.width = "100%";
         progressPercent.textContent = "Processing...";
         progressBar?.setAttribute("aria-valuenow", "100");
@@ -3204,10 +3323,41 @@ function uploadSingleArchiveFile(file, folderId) {
         progressBar?.setAttribute("aria-valuenow", String(percentage));
         const elapsedSeconds = (Date.now() - startTime) / 1000;
         if (elapsedSeconds > 0) {
-          const speedMB = (e.loaded / (1024 * 1024)) / elapsedSeconds;
+          const speedMB = (loaded / (1024 * 1024)) / elapsedSeconds;
           progressSpeed.textContent = speedMB.toFixed(1) + " MB/s";
         }
         progressTarget.textContent = "Uploading to VPS server...";
+      }
+    };
+    xhr.upload.addEventListener("progress", (e) => {
+      if (e.loaded !== lastLoaded) {
+        lastLoaded = e.loaded;
+        lastProgressAt = Date.now();
+      }
+      if (!e.lengthComputable) return;
+      const percentage = Math.round((e.loaded / e.total) * 100);
+      if (percentage === 100 && !bodySent) {
+        bodySent = true;
+        lastProgressAt = Date.now();
+      }
+      if (percentage === lastRenderedPercent) return;
+      const waitMs = 100 - (Date.now() - lastProgressRenderAt);
+      if (percentage === 100 || waitMs <= 0) {
+        if (progressRenderTimer) {
+          clearTimeout(progressRenderTimer);
+          progressRenderTimer = null;
+        }
+        renderUploadProgress(percentage, e.loaded);
+        return;
+      }
+      pendingProgress = { percentage, loaded: e.loaded };
+      if (!progressRenderTimer) {
+        progressRenderTimer = setTimeout(() => {
+          progressRenderTimer = null;
+          if (pendingProgress) {
+            renderUploadProgress(pendingProgress.percentage, pendingProgress.loaded);
+          }
+        }, waitMs);
       }
     });
 
@@ -3216,6 +3366,8 @@ function uploadSingleArchiveFile(file, folderId) {
       if (settled) return;
       settled = true;
       clearInterval(stallTimer);
+      if (progressRenderTimer) clearTimeout(progressRenderTimer);
+      pendingProgress = null;
       // Null the active transfer BEFORE syncing the buttons:
       // sync reads activeUploadXhr to enable/disable single
       // Cancel, so syncing first left it enabled through the
@@ -3804,7 +3956,7 @@ async function connectGoogleDriveOnce(loginHint) {
       }
       if (!popup || popup.closed || Date.now() - startedAt > 10 * 60 * 1000) {
         clearInterval(poll);
-        loadStoragePoolQuota();
+        refreshAccountHealthOrQuota(true);
       }
     }, 1000);
   };
@@ -4279,7 +4431,7 @@ async function removeStorageAccount(email, button) {
     if (!res.ok) throw new Error(data.detail || "Failed to remove account.");
     archiveFolderCache.clear(); // pool composition changed under the cache
     toast("Account removed from the storage pool.");
-    loadStoragePoolQuota();
+    loadStoragePoolQuota(true);
   } catch (err) {
     if (authEpochCurrent(epoch) || sessionExpired) {
       toast(err.message || "Failed to remove account.", "error");
@@ -4326,6 +4478,8 @@ function renderAccountHealthBanner(data) {
   const banner = document.getElementById("account-health-banner");
   if (!banner) return;
   const dead = (Array.isArray(data) ? data : []).filter((q) => q.health === "reconnect_required");
+  accountHealthBannerCount = dead.length;
+  accountHealthBannerDetailed = dead.length > 0;
   banner.replaceChildren();
   if (dead.length === 0 || !isAuthenticated) {
     banner.classList.add("hidden");
@@ -4341,6 +4495,48 @@ function renderAccountHealthBanner(data) {
   btn.addEventListener("click", () => connectGoogleDrive(dead.length === 1 ? dead[0].email : null));
   banner.append(text, btn);
   banner.classList.remove("hidden");
+}
+
+// Banner from the health poll's accounts_needing_reconnect count:
+// no emails are available without a quota probe, so the action
+// opens the Storage tab, whose load renders the detailed banner
+// with per-account Reconnect buttons. A detailed banner for the
+// same count is kept as-is.
+function renderAccountHealthBannerFromHealth(count) {
+  const banner = document.getElementById("account-health-banner");
+  if (!banner || !isAuthenticated || mustChangePassword) return;
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  if (n === accountHealthBannerCount && (n === 0 || accountHealthBannerDetailed)) return;
+  accountHealthBannerCount = n;
+  accountHealthBannerDetailed = false;
+  banner.replaceChildren();
+  if (n === 0) {
+    banner.classList.add("hidden");
+    return;
+  }
+  const text = document.createElement("span");
+  text.textContent = "Reconnect required: " + n + " account" + (n === 1 ? "" : "s") +
+    " \u2014 Google rejected the stored grant, so " +
+    (n === 1 ? "it" : "they") + " cannot serve files until reconnected.";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn btn-compact";
+  btn.textContent = "Review";
+  btn.addEventListener("click", () => switchMainTab("storage"));
+  banner.append(text, btn);
+  banner.classList.remove("hidden");
+}
+
+// Pool state changed somewhere that may not be looking at the
+// Storage tab: refresh the full quota only when it is visible,
+// otherwise the cheap health poll updates banner + RAM pill and
+// the quota load stays deferred until the tab opens.
+function refreshAccountHealthOrQuota(refresh = false) {
+  if (!document.getElementById("storage-pool-pane")?.classList.contains("hidden")) {
+    loadStoragePoolQuota(refresh);
+  } else {
+    updateRamPill(true);
+  }
 }
 
 function renderPoolSummary(data) {
@@ -4373,21 +4569,59 @@ function renderPoolSummary(data) {
   summary.classList.remove("hidden");
 }
 
-async function loadStoragePoolQuota() {
+// Coalescing wrapper: concurrent callers share one in-flight
+// per-account Google probe instead of firing parallel ones whose
+// results the seq guard then discards. refresh=true (pool state
+// changed during the load) queues exactly one rerun.
+function loadStoragePoolQuota(refresh = false) {
   const quotaContainer = document.getElementById("app-quota-container");
   if (isAuthenticated && mustChangePassword) {
     // Storage status is gated until the password changes (tab
     // switch, OAuth-complete message, reconnect poll): show the
-    // state instead of firing a doomed fetch + error.
+    // state instead of firing a doomed fetch + error. Drop the
+    // in-flight reference too, or the first post-change load
+    // would coalesce into this invalidated one and never run.
     storageSeq++;
+    storageQuotaInFlight = null;
+    storageQuotaRefreshQueued = false;
     renderAccountHealthBanner([]);
     renderPoolSummary([]);
     quotaContainer?.replaceChildren(createArchiveState(
       "Set a new admin password in Settings to continue."));
-    return;
+    return Promise.resolve();
   }
+  if (storageQuotaInFlight && storageQuotaInFlight.epoch === authEpoch) {
+    if (refresh) storageQuotaRefreshQueued = true;
+    return storageQuotaInFlight.promise;
+  }
+  const epoch = authEpoch;
+  const promise = (async () => {
+    try {
+      do {
+        storageQuotaRefreshQueued = false;
+        await loadStoragePoolQuotaOnce();
+      } while (storageQuotaRefreshQueued && authEpochCurrent(epoch) && isAuthenticated);
+    } finally {
+      if (storageQuotaInFlight?.promise === promise) {
+        storageQuotaInFlight = null;
+        storageQuotaRefreshQueued = false;
+      }
+    }
+  })();
+  storageQuotaInFlight = { epoch, promise };
+  return promise;
+}
+
+async function loadStoragePoolQuotaOnce() {
+  const quotaContainer = document.getElementById("app-quota-container");
   const seq = ++storageSeq;
-  quotaContainer.replaceChildren(createArchiveState("Reading storage pool capacity"));
+  // No loading churn when cards are already on screen: keep them
+  // (aria-busy) until the fresh probe lands.
+  const hasCards = !!quotaContainer?.querySelector(".quota-card");
+  if (!hasCards) {
+    quotaContainer.replaceChildren(createArchiveState("Reading storage pool capacity"));
+  }
+  quotaContainer?.setAttribute("aria-busy", "true");
   try {
     // Requires an admin token — the endpoint is no longer gated by Host alone.
     const res = await apiFetch(AUTH_URL + "/api/storage/status", {
@@ -4406,6 +4640,7 @@ async function loadStoragePoolQuota() {
     renderPoolSummary(rows);
     if (rows.length === 0) { quotaContainer.appendChild(createArchiveState("No active storage pool")); return; }
 
+    const cardsFragment = document.createDocumentFragment();
     rows.forEach(quota => {
       const usage = finiteNumber(quota.usage);
       const limit = finiteNumber(quota.limit);
@@ -4482,12 +4717,21 @@ async function loadStoragePoolQuota() {
       const removeButton = card.querySelector(".quota-remove-btn");
       removeButton?.setAttribute("aria-label", "Remove " + quota.email + " from storage pool");
       removeButton?.addEventListener("click", () => removeStorageAccount(quota.email, removeButton));
-      quotaContainer.appendChild(card);
+      cardsFragment.appendChild(card);
     });
+    quotaContainer.appendChild(cardsFragment);
   } catch (err) {
     if (seq === storageSeq) {
-      quotaContainer.replaceChildren(createArchiveState("Failed to fetch storage status: " + err.message, true));
+      if (hasCards) {
+        // Keep the stale cards rather than blanking the pane on
+        // a transient probe failure; say so in a toast.
+        toast("Failed to fetch storage status: " + err.message, "error");
+      } else {
+        quotaContainer.replaceChildren(createArchiveState("Failed to fetch storage status: " + err.message, true));
+      }
     }
+  } finally {
+    if (seq === storageSeq) quotaContainer?.setAttribute("aria-busy", "false");
   }
 }
 
@@ -5062,19 +5306,32 @@ function resolveBackupPassphrase(value) {
 }
 
 // backupPassphraseWeak mirrors the backend rule EXACTLY
-// (handlers/backup.go backupPassphraseWeak + helpers): NFC first,
-// all metrics rune-based (code points). Weak means any of:
-// exact/case-folded repetition of a shorter unit; a common
-// pattern after leet/separator folding at any length (waived only
-// >= 28 runes, cover <= 30%, >= 20 folded runes outside it);
-// too few character classes for its length (<16: 3+; 16-23: 2+;
-// >=24: 2+ or 4+ words); a sequence/keyboard run large for its
-// length (limits 4/6/8); < 6 distinct runes; < 40 bits per-rune
-// Shannon entropy. Checked here so the admin learns before
-// burning a both-factors step-up on a doomed export.
+// (handlers/backup.go backupPassphraseWeak + helpers, same order):
+// NFC, invisible/padding, exact + near repetition (unit >= 4,
+// mismatches <= max(1, n/10)), common list on the NFKC +
+// homoglyph + leet/separator-folded form including reversed
+// words and <=2-insertion subsequences with the >=28-rune waiver,
+// length-scaled classes, sequence (step 1-3) + keyboard
+// row/column runs at limits 4/6/8, distinct >= 6, entropy >= 40.
+// All metrics rune-based (code points). Checked here so the
+// admin learns before burning a both-factors step-up on a
+// doomed export. Import never weak-checks.
+const HOMOGLYPH_FOLD = {
+  "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+  "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u043a": "k",
+  "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
+  "\u0455": "s", "\u0456": "i", "\u0458": "j", "\u0501": "d",
+  "\u0261": "g", "\u217c": "l", "\u03bf": "o", "\u03b1": "a",
+  "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+  "\u03ba": "k", "\u03bd": "v", "\u03b9": "i",
+};
+
 function foldPassphraseForCommonCheck(passphrase) {
   let out = "";
-  for (const r of passphrase.toLowerCase()) {
+  // NFKC first: fullwidth/compatibility forms fold to ASCII.
+  // Then homoglyphs NFKC leaves alone map to the Latin letter.
+  for (let r of passphrase.normalize("NFKC").toLowerCase()) {
+    if (HOMOGLYPH_FOLD[r]) r = HOMOGLYPH_FOLD[r];
     switch (r) {
       case "@": case "4": out += "a"; break;
       case "0": out += "o"; break;
@@ -5096,7 +5353,7 @@ function longestSequenceRun(folded) {
   let best = 1, run = 1, step = 0;
   for (let i = 1; i < folded.length; i++) {
     const d = folded[i].codePointAt(0) - folded[i - 1].codePointAt(0);
-    if (d !== 0 && d >= -2 && d <= 2) {
+    if (d !== 0 && d >= -3 && d <= 3) {
       if (d === step) run++; else { run = 2; step = d; }
       if (run > best) best = run;
     } else { run = 1; step = 0; }
@@ -5105,23 +5362,43 @@ function longestSequenceRun(folded) {
 }
 
 function longestKeyboardRun(folded) {
-  const rows = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"];
-  const pos = new Map();
-  rows.forEach((row, ri) => {
-    [...row].forEach((r, ci) => pos.set(r, [ri, ci]));
-  });
-  let best = 0, run = 0, dir = 0, prevRow = -1, prevCol = -1;
-  for (const r of folded) {
-    const p = pos.get(r);
-    if (!p) { run = 0; dir = 0; prevRow = -1; prevCol = -1; continue; }
-    if (p[0] === prevRow && (p[1] - prevCol === 1 || p[1] - prevCol === -1)) {
-      const d = p[1] - prevCol;
-      if (d === dir) run++; else { run = 2; dir = d; }
-    } else { run = 1; dir = 0; }
-    prevRow = p[0]; prevCol = p[1];
-    if (run > best) best = run;
+  const rows = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm",
+    "1qaz", "2wsx", "3edc", "4rfv", "5tgb", "6yhn", "7ujm", "8ik",
+    "9ol", "0p"];
+  let best = 0;
+  for (const row of rows) {
+    const pos = new Map();
+    [...row].forEach((r, ci) => pos.set(r, ci));
+    let run = 0, dir = 0, prev = -2;
+    for (const r of folded) {
+      const col = pos.get(r);
+      if (col === undefined) { run = 0; dir = 0; prev = -2; continue; }
+      if (col - prev === 1 || col - prev === -1) {
+        const d = col - prev;
+        if (d === dir) run++; else { run = 2; dir = d; }
+      } else { run = 1; dir = 0; }
+      prev = col;
+      if (run > best) best = run;
+    }
   }
   return best;
+}
+
+// containsWithInsertions: needle as a subsequence of haystack
+// spanning at most needle.length + maxExtra runes.
+function containsWithInsertions(haystack, needle, maxExtra) {
+  const h = [...haystack], n = [...needle];
+  if (!n.length || h.length < n.length) return false;
+  for (let start = 0; start < h.length; start++) {
+    if (h[start] !== n[0]) continue;
+    let matched = 1, extra = 0;
+    for (let i = start + 1; i < h.length && matched < n.length; i++) {
+      if (h[i] === n[matched]) matched++;
+      else if (++extra > maxExtra) break;
+    }
+    if (matched === n.length) return true;
+  }
+  return false;
 }
 
 function backupPassphraseWeak(passphrase) {
@@ -5129,6 +5406,17 @@ function backupPassphraseWeak(passphrase) {
   const runes = [...passphrase];
   const n = runes.length;
   if (n === 0) return true;
+  // Invisible padding: format characters, variation selectors,
+  // soft hyphens, line/paragraph separators, and leading/
+  // trailing whitespace inflate length without guesswork.
+  if (passphrase.trim() !== passphrase) return true;
+  for (const r of runes) {
+    const cp = r.codePointAt(0);
+    if (/\p{Cf}/u.test(r) || (cp >= 0xfe00 && cp <= 0xfe0f) ||
+        cp === 0x00ad || cp === 0x2028 || cp === 0x2029) {
+      return true;
+    }
+  }
   // Repetition of a shorter unit, exact or case-folded.
   const folded = [...passphrase.toLowerCase()];
   for (let unit = 1; unit * 2 <= n; unit++) {
@@ -5139,7 +5427,18 @@ function backupPassphraseWeak(passphrase) {
     }
     if (repeats) return true;
   }
-  // Common patterns on the leet/separator-folded form.
+  // Near-repetition: unit >= 4 repeated with a few characters
+  // changed, mismatch budget max(1, n/10).
+  for (let unit = 4; unit * 2 <= n; unit++) {
+    let mismatches = 0;
+    for (let i = unit; i < n; i++) {
+      if (folded[i] !== folded[i % unit]) mismatches++;
+    }
+    if (mismatches <= Math.max(1, Math.floor(n / 10))) return true;
+  }
+  // Common patterns on the NFKC + homoglyph + leet/separator-
+  // folded form, including reversed words and words with up to
+  // two inserted characters.
   const normalized = foldPassphraseForCommonCheck(passphrase);
   const normalizedRunes = [...normalized].length;
   const common = ["password", "passwd", "qwerty", "letmein", "welcome",
@@ -5150,7 +5449,13 @@ function backupPassphraseWeak(passphrase) {
     "indonesia", "superman", "batman", "princess", "qwertyuiop",
     "asdfghjkl", "zxcvbnm", "abcdef", "fedcba"];
   for (const word of common) {
-    if (!normalized.includes(word)) continue;
+    if (!normalized.includes(word)) {
+      const reversed = [...word].reverse().join("");
+      if (!normalized.includes(reversed) &&
+          !containsWithInsertions(normalized, word, 2)) {
+        continue;
+      }
+    }
     const cover = word.length / normalizedRunes;
     if (n >= 28 && cover <= 0.30 && normalizedRunes - word.length >= 20) {
       continue;

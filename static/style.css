@@ -135,6 +135,7 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
 .directory-head,.directory-row{display:grid;grid-template-columns:40px minmax(0,1fr) 112px 76px minmax(110px,190px) auto;align-items:center;column-gap:10px}
 .directory-head{font:11px ui-monospace,Menlo,monospace;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);padding:14px 8px 8px}
 .directory-row{padding:11px 8px;border-top:1px solid var(--line)}
+.directory-list[aria-busy="true"] .directory-row{opacity:.65}
 .directory-cell{min-width:0}
 .file-icon{display:inline-flex;color:var(--accent)}
 .file-icon svg{width:19px;height:19px}

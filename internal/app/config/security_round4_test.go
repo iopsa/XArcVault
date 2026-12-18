@@ -26,8 +26,11 @@ func TestConfigWarningsRedactSecretsAndURLs(t *testing.T) {
 			t.Errorf("warnings leak %q:\n%s", leaked, joined)
 		}
 	}
-	if !strings.Contains(joined, "value redacted") {
-		t.Errorf("expected redacted numeric-migration warning, got:\n%s", joined)
+	// Round 5 M4: the numeric fields are resealed/migrated on
+	// load, so their migration warnings clear once repaired.
+	if strings.Contains(joined, "secret_key is a number") ||
+		strings.Contains(joined, "client_secret") {
+		t.Errorf("repaired numeric-field warnings not cleared:\n%s", joined)
 	}
 }
 

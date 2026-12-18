@@ -30,16 +30,26 @@ func TOTPSetup(cfg *config.Config) http.Handler {
 		if !ok {
 			return
 		}
-		// Write lock across the enabled-check and step-up proof:
-		// the racy pre-check outside the lock could issue a
-		// candidate (and burn a proof) after 2FA was just enabled.
+		if cfg.TOTPSecret() != "" {
+			writeErr(w, http.StatusConflict, "Two-factor authentication is already enabled.")
+			return
+		}
+		// Snapshot proof before the write lock (bcrypt outside
+		// it), confirmed under the lock with the enabled-check
+		// repeated there: a candidate is never issued after 2FA
+		// was just enabled, and the proof is bound to the
+		// credential generation it was checked against.
+		proof, ok := verifyStepUpDeferred(cfg, w, r, body, stepUpPasswordOnly)
+		if !ok {
+			return
+		}
 		unlockWrites := cfg.LockWrites()
 		defer unlockWrites()
 		if cfg.TOTPSecret() != "" {
 			writeErr(w, http.StatusConflict, "Two-factor authentication is already enabled.")
 			return
 		}
-		if !verifyStepUpLocked(cfg, w, r, body, false) {
+		if !proof.confirmLocked(cfg, w, r) {
 			return
 		}
 		secret, err := crypto.GenerateTOTPSecret()
@@ -74,18 +84,26 @@ func TOTPEnable(cfg *config.Config) http.Handler {
 		if !ok {
 			return
 		}
-		// Hold the config write lock across step-up verification and
-		// enrollment: the password proof and the state it authorizes
-		// are one moment, so a concurrent password change / session
-		// revocation / backup import cannot slip between them and
-		// leave enrollment authorized by stale credentials.
+		if cfg.TOTPSecret() != "" {
+			writeErr(w, http.StatusConflict, "Two-factor authentication is already enabled.")
+			return
+		}
+		// Snapshot proof before the write lock, confirmed under
+		// it (journal + credential generation + session), so a
+		// concurrent password change / revocation / import
+		// cannot leave enrollment authorized by stale proof,
+		// while bcrypt never holds the lock.
+		proof, ok := verifyStepUpDeferred(cfg, w, r, body, stepUpPasswordOnly)
+		if !ok {
+			return
+		}
 		unlockWrites := cfg.LockWrites()
 		defer unlockWrites()
 		if cfg.TOTPSecret() != "" {
 			writeErr(w, http.StatusConflict, "Two-factor authentication is already enabled.")
 			return
 		}
-		if !verifyStepUpLocked(cfg, w, r, body, false) {
+		if !proof.confirmLocked(cfg, w, r) || !requireSessionStillValid(cfg, w, r) {
 			return
 		}
 		secret := strings.TrimSpace(body["secret"])
@@ -144,11 +162,6 @@ func TOTPDisable(cfg *config.Config) http.Handler {
 		if !ok {
 			return
 		}
-		// As with enrollment: write lock across proof + apply, so
-		// both factors are checked against the exact credential
-		// generation that gets disabled.
-		unlockWrites := cfg.LockWrites()
-		defer unlockWrites()
 		if cfg.TOTPSecret() == "" {
 			writeErr(w, http.StatusConflict, "Two-factor authentication is not enabled.")
 			return
@@ -159,7 +172,20 @@ func TOTPDisable(cfg *config.Config) http.Handler {
 		if body["step_up_totp"] == "" && body["code"] != "" {
 			body["step_up_totp"] = body["code"]
 		}
-		if _, _, _, ok := verifyStepUpModeLocked(cfg, w, r, body, stepUpBoth, false); !ok {
+		// Snapshot proof (both factors) before the lock,
+		// confirmed under it against the exact credential
+		// generation that gets disabled; TOTP consumed there.
+		proof, ok := verifyStepUpDeferred(cfg, w, r, body, stepUpBoth)
+		if !ok {
+			return
+		}
+		unlockWrites := cfg.LockWrites()
+		defer unlockWrites()
+		if cfg.TOTPSecret() == "" {
+			writeErr(w, http.StatusConflict, "Two-factor authentication is not enabled.")
+			return
+		}
+		if !proof.confirmLocked(cfg, w, r) || !requireSessionStillValid(cfg, w, r) {
 			return
 		}
 		sv, err := cfg.DisableTOTPLocked()

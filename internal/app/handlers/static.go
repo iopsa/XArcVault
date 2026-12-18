@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"xarcvault/internal/app/config"
@@ -85,11 +88,60 @@ func panelGate(cfg *config.Config, w http.ResponseWriter, r *http.Request) bool 
 	return true
 }
 
+// gzipCache holds precompressed static assets keyed by
+// path+size+mtime: app.js is ~229KB raw, ~62KB gzipped, and the
+// origin served it uncompressed (Cloudflare may compress at the
+// edge, direct/LAN access paid full size on every cold load).
+var gzipCache sync.Map // string -> []byte
+
+func gzippedStatic(path string, info os.FileInfo) ([]byte, bool) {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".js", ".css", ".html", ".svg":
+	default:
+		return nil, false
+	}
+	key := fmt.Sprintf("%s|%d|%d", path, info.Size(), info.ModTime().UnixNano())
+	if hit, ok := gzipCache.Load(key); ok {
+		return hit.([]byte), true
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err != nil {
+		return nil, false
+	}
+	if _, err := zw.Write(data); err != nil {
+		return nil, false
+	}
+	if err := zw.Close(); err != nil {
+		return nil, false
+	}
+	if buf.Len() >= len(data) {
+		return nil, false
+	}
+	gzipCache.Store(key, buf.Bytes())
+	return buf.Bytes(), true
+}
+
+func acceptsGzip(r *http.Request) bool {
+	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
+		part = strings.TrimSpace(part)
+		if part == "gzip" || strings.HasPrefix(part, "gzip;") {
+			return !strings.Contains(part, "q=0")
+		}
+	}
+	return false
+}
+
 // serveStaticFile serves one file from the static directory with an ETag
 // and the given Cache-Control, honouring If-None-Match / If-Modified-Since
 // (via http.ServeContent) so repeat panel loads revalidate cheaply instead
 // of re-downloading app.js/style.css — or, worse, running a stale cached
-// script against a newer API.
+// script against a newer API. Text assets are gzip-encoded when the
+// client accepts it (Range requests keep the plain ServeContent path).
 func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl string) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -102,10 +154,19 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 		http.NotFound(w, r)
 		return
 	}
+	gzipped := false
+	var gzData []byte
+	if r.Header.Get("Range") == "" && acceptsGzip(r) {
+		gzData, gzipped = gzippedStatic(path, info)
+	}
 	etag := fmt.Sprintf("\"%x-%x\"", info.Size(), info.ModTime().UnixNano())
+	if gzipped {
+		etag = fmt.Sprintf("\"%x-%x-gzip\"", info.Size(), info.ModTime().UnixNano())
+	}
 	h := w.Header()
 	h.Set("ETag", etag)
 	h.Set("Cache-Control", cacheControl)
+	h.Add("Vary", "Accept-Encoding")
 	if match := r.Header.Get("If-None-Match"); match != "" {
 		for _, candidate := range strings.Split(match, ",") {
 			candidate = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(candidate), "W/"))
@@ -119,6 +180,25 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 	// write deadline is safe here (unlike downloads) and stops a
 	// stalled client pinning the connection forever.
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(60 * time.Second))
+	if gzipped {
+		h.Set("Content-Encoding", "gzip")
+		h.Set("Content-Length", strconv.Itoa(len(gzData)))
+		// Content-Type from extension, matching ServeContent.
+		switch strings.ToLower(filepath.Ext(path)) {
+		case ".js":
+			h.Set("Content-Type", "text/javascript; charset=utf-8")
+		case ".css":
+			h.Set("Content-Type", "text/css; charset=utf-8")
+		case ".html":
+			h.Set("Content-Type", "text/html; charset=utf-8")
+		case ".svg":
+			h.Set("Content-Type", "image/svg+xml")
+		}
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(gzData)
+		}
+		return
+	}
 	// ServeContent sets Content-Type from the extension, handles
 	// If-Modified-Since and range requests, and streams the file.
 	http.ServeContent(w, r, filepath.Base(path), info.ModTime(), f)

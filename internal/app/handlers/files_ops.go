@@ -31,9 +31,11 @@ func checkDestFolderFresh(ctx context.Context, cfg *config.Config, pool *drive.P
 }
 
 func checkDestFolderMode(ctx context.Context, cfg *config.Config, pool *drive.Pool, svc *gdrive.Service, id string, stamp drive.HealthStamp, fresh bool) (int, string, bool) {
-	verdict := pool.CheckWithinArchiveRoot(ctx, svc, id, stamp)
+	var verdict drive.ArchiveVerdict
 	if fresh {
 		verdict = pool.CheckWithinArchiveRootFresh(ctx, svc, id, stamp)
+	} else {
+		verdict = pool.CheckWithinArchiveRoot(ctx, svc, id, stamp)
 	}
 	if verdict.Trashed {
 		return http.StatusGone, "Destination folder is in the trash.", false
@@ -45,9 +47,12 @@ func checkDestFolderMode(ctx context.Context, cfg *config.Config, pool *drive.Po
 		return http.StatusForbidden, "Destination folder is outside the archive.", false
 	}
 	if id != cfg.RootFolderID() {
-		info, err := pool.NodeInfo(ctx, svc, id, stamp)
+		var info drive.NodeInfo
+		var err error
 		if fresh {
 			info, err = pool.NodeInfoFresh(ctx, svc, id, stamp)
+		} else {
+			info, err = pool.NodeInfo(ctx, svc, id, stamp)
 		}
 		if err != nil {
 			log.Printf("Failed to verify destination folder %s: %v", id, err)
@@ -312,6 +317,10 @@ func DeleteFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			writeErr(w, http.StatusGone, "File is in the trash.")
 			return
 		}
+		if verdict.Uncertain {
+			writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
+			return
+		}
 		if !verdict.Allowed {
 			writeErr(w, http.StatusForbidden, "File is outside the archive.")
 			return
@@ -405,7 +414,12 @@ func RestoreFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			writeErr(w, http.StatusNotFound, "File not found in the storage pool.")
 			return
 		}
-		if !pool.IsWithinArchiveRootAllowTrashed(r.Context(), found.Service, fileID, found.Stamp) {
+		verdict := pool.CheckWithinArchiveRootAllowTrashed(r.Context(), found.Service, fileID, found.Stamp)
+		if verdict.Uncertain {
+			writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
+			return
+		}
+		if !verdict.Allowed {
 			writeErr(w, http.StatusForbidden, "File is outside the archive.")
 			return
 		}

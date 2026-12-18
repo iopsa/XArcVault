@@ -444,6 +444,8 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		var totpCounter int64
 		consumeTOTP := false
 		totpSecretHash := ""
+		var proof stepUpProof
+		haveProof := false
 
 		if len(changed) > 0 {
 			// Both factors for routing/credential fields; a
@@ -455,11 +457,12 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 					break
 				}
 			}
-			counter, consume, secretHash, ok := verifyStepUpMode(cfg, w, r, body, mode, true)
+			p, ok := verifyStepUpDeferred(cfg, w, r, body, mode)
 			if !ok {
 				return
 			}
-			totpCounter, consumeTOTP, totpSecretHash = counter, consume, secretHash
+			proof, haveProof = p, true
+			totpCounter, consumeTOTP, totpSecretHash = p.counter, p.consume, p.secretHash
 		}
 		if password != "" {
 			hash, herr := crypto.HashPassword(password)
@@ -481,6 +484,26 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// cookie, or the caller could be handed a cookie signed
 		// with a secret/version pair that was never theirs.
 		unlockWrites := cfg.LockWrites()
+		// Journal + session + proof-generation recheck under
+		// the lock: an import marking journal-pending, a
+		// revocation, or a credential rotation while this save
+		// queued/verified must refuse here (503/401/403), not
+		// apply over the new state or fail as a generic 500
+		// from the persist gate. Must-change is not rechecked
+		// as a block: this route is the forced-change exit.
+		if journalPendingBlock(cfg, w) {
+			unlockWrites()
+			return
+		}
+		if sessionPresented(r) && !sessionStillValid(cfg, r) {
+			unlockWrites()
+			writeErr(w, http.StatusUnauthorized, "Session revoked. Sign in again.")
+			return
+		}
+		if haveProof && !proof.checkGenerationLocked(cfg, w, r) {
+			unlockWrites()
+			return
+		}
 		sv, err := cfg.ApplySettingsCASVersionedLocked(prev, next, credentialChange, version, totpCounter, consumeTOTP, totpSecretHash)
 		if errors.Is(err, config.ErrSettingsConflict) {
 			unlockWrites()
@@ -494,6 +517,11 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			unlockWrites()
 			writeStepUpErr(w, r, http.StatusForbidden, "step_up_failed",
 				"Step-up authentication failed: the two-factor code was already used.")
+			return
+		}
+		if errors.Is(err, config.ErrJournalPending) {
+			unlockWrites()
+			journalPendingBlock(cfg, w)
 			return
 		}
 		if err != nil {
@@ -554,13 +582,19 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 					poolReloadFailed = true
 				}
 			}
-			if list, err := pool.ReconnectRequiredAccounts(); err != nil {
-				// Surface it: an empty list here reads as "no
-				// account needs reconnect" — false assurance.
-				log.Printf("listing reconnect-required accounts: %v", err)
-				reconnectUnknown = true
-			} else {
-				reconnect = list
+			// Only on credential change / dirty-retry reload:
+			// ReconnectRequiredAccounts decrypts the whole token
+			// store, and an unrelated save (cap, root) must not
+			// pay it or re-toast the same warning.
+			if needsReload {
+				if list, err := pool.ReconnectRequiredAccounts(); err != nil {
+					// Surface it: an empty list here reads as "no
+					// account needs reconnect" — false assurance.
+					log.Printf("listing reconnect-required accounts: %v", err)
+					reconnectUnknown = true
+				} else {
+					reconnect = list
+				}
 			}
 		}
 		if sessionsRevoked {

@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -215,15 +216,21 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 		revokeWG.Wait()
 		unlockWrites()
 
-		if err := reloadPoolAfterMutation(r.Context(), pool); err != nil {
+		if err := reloadPoolAfterMutation(r.Context(), pool); err != nil && !errors.Is(err, drive.ErrPoolLoadDegraded) {
 			// Credentials are gone from disk and the grant is
 			// revoked, but the in-memory pool may still hold the
 			// client (for a service account, its private key).
-			// Never report success in that state.
+			// Never report success in that state. A DEGRADED load
+			// did swap the snapshot (the deleted client is gone;
+			// some other account is broken and reloadDirty stays
+			// set), so it is success-with-warning, logged below.
 			log.Printf("Google Storage pool reload after account removal FAILED: %v", err)
 			auditLog(cfg, "account_removed_reload_failed", email)
 			writeErr(w, http.StatusInternalServerError, "Account credentials were removed, but the storage pool failed to reload; restart the panel to finish removal.")
 			return
+		}
+		if pool.ReloadDirty() {
+			log.Printf("Google Storage pool reload after account removal degraded; retry pending")
 		}
 		if len(staged) > 0 {
 			auditLog(cfg, "account_removed", email+" (including service account)")

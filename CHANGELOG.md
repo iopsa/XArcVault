@@ -3,6 +3,24 @@
 ## Unreleased
 
 ### Fixed
+- Audit round 5 bugs: pool-warning toast ReferenceError removed;
+  journal gate rechecked after token lock; journal marker must be
+  durable-verified before cleanup-only classification; legacy
+  decomposed passphrases restore again; session rechecked under
+  lock after backup decrypt; TOTP counter survives import
+  rollback; ancestry uncertainty and partial pool-load failures
+  surface honestly.
+
+### Performance
+- Upload staging buffered (256 KiB), download buffers pooled
+  (allocations per download ~zero), StorageStatus served from
+  quota cache, ancestry double-walk removed, static assets
+  gzip-compressed, full quota load deferred until the Storage
+  tab opens, directory rendering via fragment + event
+  delegation, step-up bcrypt verified outside the write lock,
+  no-op config persists skipped, audit log tail-read.
+
+### Fixed
 - Audit round 4: config warnings never quote secret or URL
   values; journal-pending gate enforced at the token-store layer
   (refresh-token rotation included) and rechecked under the write
