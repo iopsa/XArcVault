@@ -74,7 +74,9 @@ h1 em{color:var(--accent)}
 .form-group label{display:block;font:11px ui-monospace,Menlo,monospace;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);margin-bottom:7px}
 .form-group input[type="text"],.form-group input[type="password"],.form-group input[type="email"],.form-group input[type="url"],.form-group input[type="number"]{width:100%;background:var(--bg);border:1px solid var(--line);color:var(--ink);border-radius:999px;padding:11px 18px;font:14px ui-monospace,Menlo,monospace}
 .form-group input:focus{border-color:var(--accent);outline:none}
-.form-group input[type="file"]{font:13px ui-monospace,Menlo,monospace;color:var(--muted)}
+.form-group input[type="file"]{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:999px;padding:6px;font:13px ui-monospace,Menlo,monospace;color:var(--muted);cursor:pointer}
+.form-group input[type="file"]::file-selector-button{background:transparent;border:1px solid var(--line);color:var(--accent);border-radius:999px;padding:8px 16px;margin-right:12px;cursor:pointer;font:600 11px ui-monospace,Menlo,monospace;letter-spacing:.12em;text-transform:uppercase}
+.form-group input[type="file"]::file-selector-button:hover{border-color:var(--accent)}
 .field-hint{display:block;color:var(--muted);font-size:13.5px;margin-top:7px}
 .checkbox-row{display:flex!important;align-items:center;gap:10px;font-family:'Ubuntu',system-ui,sans-serif!important;font-size:15px!important;letter-spacing:0!important;text-transform:none!important;color:var(--ink)!important;cursor:pointer}
 .checkbox-row input{width:17px;height:17px;accent-color:var(--accent)}
