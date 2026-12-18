@@ -47,13 +47,16 @@ func checkDestFolderMode(ctx context.Context, cfg *config.Config, pool *drive.Po
 		return http.StatusForbidden, "Destination folder is outside the archive.", false
 	}
 	if id != cfg.RootFolderID() {
-		var info drive.NodeInfo
-		var err error
-		if fresh {
-			info, err = pool.NodeInfoFresh(ctx, svc, id, stamp)
-		} else {
-			info, err = pool.NodeInfo(ctx, svc, id, stamp)
-		}
+		// NodeInfo (cached) even in fresh mode: the verdict
+		// walk above just re-read this very node fresh and
+		// refreshed the metadata cache with it, so a second
+		// fresh Get of the same node was a duplicate Drive
+		// call on every rename/move/CreateFolder/upload
+		// recheck. A cache miss (evicted/cleared between the
+		// two) still fetches, and a newer entry written by a
+		// concurrent walk is fresher, never staler, than the
+		// verdict's own read.
+		info, err := pool.NodeInfo(ctx, svc, id, stamp)
 		if err != nil {
 			log.Printf("Failed to verify destination folder %s: %v", id, err)
 			return http.StatusInternalServerError, "Failed to verify the destination folder.", false

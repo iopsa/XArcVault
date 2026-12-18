@@ -123,16 +123,18 @@ func rotateAuditIfNeeded(cfg *config.Config, nextBytes int64) {
 // auditTailEntries returns the last `want` valid entries of one
 // audit file, reading backwards from EOF in growing windows
 // instead of scanning the whole (up to 5MiB) generation to show
-// 100 rows. The window quadruples until it holds enough valid
-// entries or reaches BOF, so sparse/corrupt lines still resolve
-// correctly — just with more reads.
+// 100 rows. The window starts at 64KiB — a typical entry is a
+// few hundred bytes, so 100 rows usually fit in the first read
+// instead of always pulling 256KiB — and quadruples until it
+// holds enough valid entries or reaches BOF, so sparse/corrupt
+// lines still resolve correctly, just with more reads.
 func auditTailEntries(f *os.File, want int) []auditEntry {
 	info, err := f.Stat()
 	if err != nil || info.Size() == 0 {
 		return nil
 	}
 	size := info.Size()
-	window := int64(256 << 10)
+	window := int64(64 << 10)
 	for {
 		start := size - window
 		if start < 0 {

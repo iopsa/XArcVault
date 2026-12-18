@@ -21,30 +21,30 @@ func TestCacheGenerationsDropStaleStores(t *testing.T) {
 
 	ancGen := p.ancestryGeneration()
 	p.AncestryDelete("file1")
-	p.ancestrySetGen("file1", true, ancGen)
-	if _, ok := p.ancestryGet("file1"); ok {
+	p.ancestrySetGen("a@example.com", "file1", true, ancGen, "abc")
+	if _, ok := p.ancestryGet("a@example.com", "file1", "abc"); ok {
 		t.Fatal("stale ancestry store after delete must be dropped")
 	}
-	p.ancestrySetGen("file1", true, p.ancestryGeneration())
-	if v, ok := p.ancestryGet("file1"); !ok || !v {
+	p.ancestrySetGen("a@example.com", "file1", true, p.ancestryGeneration(), "abc")
+	if v, ok := p.ancestryGet("a@example.com", "file1", "abc"); !ok || !v {
 		t.Fatal("current-generation ancestry store must land")
 	}
 
 	metaGen := p.metaGeneration()
 	p.MetaDelete("file1")
-	p.metaSetGen("file1", []string{"abc"}, metaGen)
-	if _, ok := p.metaGet("file1"); ok {
+	p.metaSetGen("a@example.com", "file1", []string{"abc"}, metaGen)
+	if _, ok := p.metaGet("a@example.com", "file1"); ok {
 		t.Fatal("stale meta store after delete must be dropped")
 	}
 
 	nodeGen := nodeMetaGeneration(p)
 	nodeMetaDelete(p, "file1")
-	nodeMetaSetGen(p, "file1", nodeMeta{parents: []string{"abc"}}, nodeGen)
-	if _, ok := nodeMetaGet(p, "file1"); ok {
+	nodeMetaSetGen(p, "a@example.com", "file1", nodeMeta{parents: []string{"abc"}}, nodeGen)
+	if _, ok := nodeMetaGet(p, "a@example.com", "file1"); ok {
 		t.Fatal("stale nodeMeta store after delete must be dropped")
 	}
 
-	quotaGen := p.quotaGeneration()
+	quotaGen := p.quotaGenerationFor("a@example.com")
 	p.InvalidateQuota("a@example.com")
 	p.storeQuotaGen("a@example.com", AccountQuota{Email: "a@example.com", Free: 100}, quotaGen)
 	p.quotaMu.Lock()
@@ -55,19 +55,19 @@ func TestCacheGenerationsDropStaleStores(t *testing.T) {
 	}
 
 	// ClearCaches bumps every generation at once.
-	ancGen, metaGen, nodeGen, quotaGen = p.ancestryGeneration(), p.metaGeneration(), nodeMetaGeneration(p), p.quotaGeneration()
+	ancGen, metaGen, nodeGen, quotaGen = p.ancestryGeneration(), p.metaGeneration(), nodeMetaGeneration(p), p.quotaGenerationFor("a@example.com")
 	p.ClearCaches()
-	p.ancestrySetGen("f", true, ancGen)
-	p.metaSetGen("f", []string{"abc"}, metaGen)
-	nodeMetaSetGen(p, "f", nodeMeta{}, nodeGen)
+	p.ancestrySetGen("a@example.com", "f", true, ancGen, "abc")
+	p.metaSetGen("a@example.com", "f", []string{"abc"}, metaGen)
+	nodeMetaSetGen(p, "a@example.com", "f", nodeMeta{}, nodeGen)
 	p.storeQuotaGen("a@example.com", AccountQuota{Free: 1}, quotaGen)
-	if _, ok := p.ancestryGet("f"); ok {
+	if _, ok := p.ancestryGet("a@example.com", "f", "abc"); ok {
 		t.Fatal("ancestry store across ClearCaches must be dropped")
 	}
-	if _, ok := p.metaGet("f"); ok {
+	if _, ok := p.metaGet("a@example.com", "f"); ok {
 		t.Fatal("meta store across ClearCaches must be dropped")
 	}
-	if _, ok := nodeMetaGet(p, "f"); ok {
+	if _, ok := nodeMetaGet(p, "a@example.com", "f"); ok {
 		t.Fatal("nodeMeta store across ClearCaches must be dropped")
 	}
 	p.quotaMu.Lock()
@@ -158,7 +158,7 @@ func TestAdjustQuotaAfterUpload(t *testing.T) {
 	p.quota["a@example.com"] = e
 	p.quotaMu.Unlock()
 
-	genBefore := p.quotaGeneration()
+	genBefore := p.quotaGenerationFor("a@example.com")
 	p.AdjustQuotaAfterUpload("a@example.com", 30)
 	p.quotaMu.Lock()
 	hit := p.quota["a@example.com"]

@@ -1,9 +1,15 @@
 package handlers
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/json"
+	"io"
 	"log"
 	"net/http"
+	"strconv"
+	"sync"
 	"time"
 
 	"xarcvault/internal/app/config"
@@ -50,7 +56,7 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			target = cfg.RootFolderID()
 		}
 		if target == rootPlaceholder || target == "" {
-			writeJSON(w, http.StatusOK, rootUnconfiguredResponse{
+			writeFilesJSON(w, r, rootUnconfiguredResponse{
 				CurrentFolder: target,
 				IsRoot:        true,
 				Files:         []fileItem{},
@@ -64,6 +70,20 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
+		if pool.Size() == 0 && pool.ReloadDirty() {
+			// A failed reload can leave the pool empty while
+			// accounts exist on disk: retry it (throttled,
+			// dirty-aware) before declaring none connected,
+			// like Download/Upload. The boolean is not the
+			// verdict: a degraded reload installs a usable
+			// snapshot yet reports failure, so fall through
+			// to PrimaryClientStamped either way. A dirty but
+			// non-empty pool is NOT reloaded here — its
+			// snapshot serves reads, and listing must not
+			// trigger a Load on every request while one
+			// unrelated account stays broken.
+			pool.ReloadThrottled(r.Context())
+		}
 		client, stamp, err := pool.PrimaryClientStamped()
 		if err != nil {
 			// IsRoot follows the requested folder, as on the
@@ -74,7 +94,7 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// subfolder with only the no-account message. The
 			// placeholder branch above stays IsRoot:true — the
 			// placeholder is not a real folder with a parent.
-			writeJSON(w, http.StatusOK, rootUnconfiguredResponse{
+			writeFilesJSON(w, r, rootUnconfiguredResponse{
 				CurrentFolder: target,
 				IsRoot:        target == cfg.RootFolderID(),
 				Files:         []fileItem{},
@@ -130,13 +150,64 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 		current := target
-		writeJSON(w, http.StatusOK, filesListResponse{
+		writeFilesJSON(w, r, filesListResponse{
 			CurrentFolder: current,
 			IsRoot:        current == cfg.RootFolderID(),
 			Files:         items,
 			Truncated:     truncated,
 		})
 	})
+}
+
+// filesJSONGzipMinBytes is the smallest listing worth gzipping:
+// below it the gzip framing/CPU costs more than the bytes saved.
+const filesJSONGzipMinBytes = 1024
+
+var filesGzipWriterPool = sync.Pool{
+	New: func() interface{} {
+		zw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return zw
+	},
+}
+
+// writeFilesJSON writes a ListFiles success envelope, gzip-encoded
+// when the client accepts it and the payload is large enough (a
+// 10k-entry listing is ~1-2MB of highly repetitive JSON; the panel
+// re-lists on every folder navigation). Safe here: the body holds
+// file metadata only — no secret shares the response with
+// attacker-reflected input, so there is no compression-oracle
+// surface — and the route is authenticated. Vary is set on both
+// variants so a cache never serves one encoding to a client that
+// asked for the other.
+func writeFilesJSON(w http.ResponseWriter, r *http.Request, payload interface{}) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		writeJSON(w, http.StatusOK, payload)
+		return
+	}
+	data = append(data, '\n')
+	h := w.Header()
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	h.Add("Vary", "Accept-Encoding")
+	if len(data) >= filesJSONGzipMinBytes && acceptsGzip(r) {
+		var buf bytes.Buffer
+		buf.Grow(len(data) / 4)
+		zw := filesGzipWriterPool.Get().(*gzip.Writer)
+		zw.Reset(&buf)
+		_, werr := zw.Write(data)
+		cerr := zw.Close()
+		filesGzipWriterPool.Put(zw)
+		if werr == nil && cerr == nil && buf.Len() < len(data) {
+			h.Set("Content-Encoding", "gzip")
+			h.Set("Content-Length", strconv.Itoa(buf.Len()))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(buf.Bytes())
+			return
+		}
+	}
+	h.Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 // toFileItem mirrors the map in the original implementation.

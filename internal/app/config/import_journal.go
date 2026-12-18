@@ -82,15 +82,17 @@ const (
 var ErrImportJournalExists = errors.New("a backup import journal already exists; restart the server to run journal recovery (or inspect and remove the journal manually) before importing again")
 
 // ErrImportJournalCommitAmbiguous reports that MarkCommitted
-// failed AND the committed marker could not be removed again, so
-// the import may already be committed as far as startup recovery
-// is concerned. The caller must NOT roll back in this case
-// (recovery would treat the rolled-back state as a completed
-// import); it should report the import as committed-but-unverified
-// and let the next startup clean up. This is distinct from a
-// plain MarkCommitted error, which guarantees the marker is
-// absent and rollback is safe.
-var ErrImportJournalCommitAmbiguous = errors.New("backup import journal commit state is ambiguous (committed marker could not be removed); do not roll back")
+// failed AND the committed marker could not be durably removed
+// again (removal or its directory fsync failed, or an existing
+// marker could not be classified/confirmed), so the import may
+// already be committed as far as startup recovery is concerned.
+// The caller must NOT roll back in this case (recovery would
+// treat the rolled-back state as a completed import); it should
+// report the import as committed-but-unverified and let the
+// next startup clean up. This is distinct from a plain
+// MarkCommitted error, which guarantees the marker is absent,
+// its absence is durable, and rollback is safe.
+var ErrImportJournalCommitAmbiguous = errors.New("backup import journal commit state is ambiguous (committed marker could not be durably removed); do not roll back")
 
 // ImportJournal is the pre-import snapshot. []byte fields marshal
 // as base64 in the journal file.
@@ -386,43 +388,61 @@ func (j *ImportJournal) write() error {
 	return writeFileAtomicSync(ImportJournalPath(j.ConfigPath), append(data, '\n'))
 }
 
+// committedMarkerSyncDir fsyncs the marker's directory. A var
+// only so tests can inject the fsync failures the ambiguous-
+// commit contract is defined by; production never reassigns it.
+var committedMarkerSyncDir = syncDir
+
 // createCommittedMarker durably creates the committed marker
 // (O_EXCL, fsync, directory fsync). An already-existing regular
 // marker is success (idempotent commit/clear). On failure after
 // the marker was created it tries to remove the marker again
-// (un-commit) so the caller may safely roll back; if that also
-// fails the error wraps ErrImportJournalCommitAmbiguous.
+// (un-commit) and fsync that removal, so the caller may safely
+// roll back; if the removal or its fsync also fails — any doubt
+// that the marker is durably absent, since a crash could
+// resurrect it over a rolled-back import — the error wraps
+// ErrImportJournalCommitAmbiguous. A plain error therefore
+// guarantees the marker is absent and its absence is durable.
 func (j *ImportJournal) createCommittedMarker() error {
 	markerPath := ImportJournalCommittedMarkerPath(j.ConfigPath)
 	f, err := os.OpenFile(markerPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		if errors.Is(err, fs.ErrExist) {
-			info, serr := os.Lstat(markerPath)
-			if serr != nil {
-				return serr
-			}
-			if !info.Mode().IsRegular() {
-				return fmt.Errorf("committed import marker %s exists and is not a regular file (%s); refusing to guess the import state", markerPath, info.Mode().Type())
-			}
-			// Already committed; make sure the marker's
-			// existence is durable before relying on it. A
-			// sync failure here is AMBIGUOUS, not plain: the
+			// The marker exists; every failure to classify or
+			// durably confirm it is AMBIGUOUS, not plain: the
 			// marker is present, so startup recovery may
 			// already treat the import as committed and the
-			// caller must not roll back.
-			if serr := syncDir(filepath.Dir(j.ConfigPath)); serr != nil {
+			// caller must not roll back over it.
+			info, serr := os.Lstat(markerPath)
+			if serr != nil {
+				return fmt.Errorf("%w: committed marker already exists but checking it failed (%v)", ErrImportJournalCommitAmbiguous, serr)
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("%w: committed import marker %s exists and is not a regular file (%s); refusing to guess the import state", ErrImportJournalCommitAmbiguous, markerPath, info.Mode().Type())
+			}
+			// Already committed; make sure the marker's
+			// existence is durable before relying on it.
+			if serr := committedMarkerSyncDir(filepath.Dir(j.ConfigPath)); serr != nil {
 				return fmt.Errorf("%w: committed marker already exists but fsyncing its directory failed (%v)", ErrImportJournalCommitAmbiguous, serr)
 			}
 			return nil
 		}
 		return err
 	}
+	// fail un-commits after any failure past creation (write,
+	// file fsync, close, directory fsync): remove the marker
+	// AND fsync the removal. Only when both succeed is the
+	// plain cause returned (rollback safe); a removal or
+	// removal-fsync failure is ambiguous — the marker may
+	// survive or be resurrected by a crash, so the caller must
+	// not roll back. Closing f again here is harmless when the
+	// close itself was the failure.
 	fail := func(cause error) error {
 		_ = f.Close()
 		if rerr := os.Remove(markerPath); rerr != nil && !os.IsNotExist(rerr) {
 			return fmt.Errorf("%w: creating committed marker failed (%v) and removing it failed (%v)", ErrImportJournalCommitAmbiguous, cause, rerr)
 		}
-		if serr := syncDir(filepath.Dir(j.ConfigPath)); serr != nil {
+		if serr := committedMarkerSyncDir(filepath.Dir(j.ConfigPath)); serr != nil {
 			return fmt.Errorf("%w: creating committed marker failed (%v) and fsyncing its removal failed (%v)", ErrImportJournalCommitAmbiguous, cause, serr)
 		}
 		return cause
@@ -435,22 +455,18 @@ func (j *ImportJournal) createCommittedMarker() error {
 	}
 	if err := f.Close(); err != nil {
 		// Close after a successful Sync: the marker content is
-		// durable; treat a close error as the ambiguous case via
-		// the same un-commit attempt.
-		if rerr := os.Remove(markerPath); rerr != nil && !os.IsNotExist(rerr) {
-			return fmt.Errorf("%w: closing committed marker failed (%v) and removing it failed (%v)", ErrImportJournalCommitAmbiguous, err, rerr)
-		}
-		if serr := syncDir(filepath.Dir(j.ConfigPath)); serr != nil {
-			return fmt.Errorf("%w: closing committed marker failed (%v) and fsyncing its removal failed (%v)", ErrImportJournalCommitAmbiguous, err, serr)
-		}
-		return err
+		// durable, so only a durably-removed marker makes this
+		// a plain (rollback-safe) error.
+		return fail(err)
 	}
-	if err := syncDir(filepath.Dir(j.ConfigPath)); err != nil {
-		if rerr := os.Remove(markerPath); rerr != nil && !os.IsNotExist(rerr) {
-			return fmt.Errorf("%w: fsyncing committed marker failed (%v) and removing it failed (%v)", ErrImportJournalCommitAmbiguous, err, rerr)
-		}
-		_ = syncDir(filepath.Dir(j.ConfigPath))
-		return err
+	if err := committedMarkerSyncDir(filepath.Dir(j.ConfigPath)); err != nil {
+		// The marker was created and fsynced; only its
+		// directory entry's durability failed. Un-commit via
+		// fail, whose removal fsync decides plain vs
+		// ambiguous — ignoring that second fsync would report
+		// rollback-safe while a crash could resurrect the
+		// marker over the rolled-back state.
+		return fail(err)
 	}
 	return nil
 }
@@ -461,9 +477,10 @@ func (j *ImportJournal) createCommittedMarker() error {
 // rewritten best-effort for human inspection. Only after this
 // returns nil may the importer delete the journal/.bak copies
 // and report success. A plain error guarantees the marker is
-// absent, so rolling back is safe; an error wrapping
-// ErrImportJournalCommitAmbiguous means the marker may be
-// present and the caller must not roll back. Idempotent.
+// absent and its absence is durable, so rolling back is safe;
+// an error wrapping ErrImportJournalCommitAmbiguous means the
+// marker may be present (or resurrected by a crash) and the
+// caller must not roll back. Idempotent.
 func (j *ImportJournal) MarkCommitted() error {
 	if j.ConfigPath == "" {
 		return fmt.Errorf("journal has no config path")

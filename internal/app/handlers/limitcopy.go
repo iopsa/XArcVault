@@ -144,9 +144,11 @@ func listenCopy(dst io.Writer, src io.Reader, limit int64) (int64, error) {
 var errShortBody = errors.New("upstream body shorter than promised content length")
 
 // copyIdleProgress copies src to dst, failing with errIdleTimeout when no
-// chunk arrives for idle. onProgress fires before each write (the caller
-// resets the connection write deadline there). It returns the byte count
-// so the caller can detect a short body against the promised length.
+// chunk arrives for idle. onProgress fires before writes, throttled
+// (see below; the caller resets the connection write deadline
+// there, which needs refreshing far less often than every 16KiB
+// TLS record). It returns the byte count so the caller can detect
+// a short body against the promised length.
 //
 // Goroutine cleanup: the reader goroutine never blocks forever on send —
 // returning closes done, unblocking its select — and a src that is an
@@ -169,7 +171,12 @@ func copyIdleProgress(dst io.Writer, src io.Reader, idle time.Duration, onProgre
 		n   int
 		err error
 	}
-	ch := make(chan chunk, 1)
+	// Buffered so the reader can run a few chunks ahead instead
+	// of lock-stepping with the writer on every TLS record; the
+	// writer drains whatever is already queued as one batch
+	// (one progress/deadline update and one idle-timer reset
+	// per batch, not per chunk).
+	ch := make(chan chunk, 8)
 	done := make(chan struct{})
 	defer close(done)
 	if closer, ok := src.(io.Closer); ok {
@@ -192,41 +199,101 @@ func copyIdleProgress(dst io.Writer, src io.Reader, idle time.Duration, onProgre
 	}()
 	timer := time.NewTimer(idle)
 	defer timer.Stop()
+	// Progress/deadline updates are throttled: onProgress is a
+	// SetWriteDeadline syscall and the timer Stop/Reset is
+	// runtime churn, both previously paid per 16KiB chunk. The
+	// interval is capped at 1s (the caller's write deadline is
+	// a full idle window, so refreshing it once a second is
+	// ample) and scaled to idle/10 for short idle windows, so
+	// a stall is still detected within ~idle of the last chunk.
+	progressInterval := idle / 10
+	if progressInterval > time.Second {
+		progressInterval = time.Second
+	}
 	var written int64
+	var lastProgress time.Time
+	// lastActivity is the last chunk arrival / completed batch
+	// write: the timer-fire case compares against it so a
+	// throttled reset never turns into an early (or spurious,
+	// after a long write) idle timeout.
+	lastActivity := time.Now()
 	for {
 		select {
-		case c := <-ch:
-			data := (*c.buf)[:c.n]
-			if len(data) > 0 {
+		case first := <-ch:
+			// Coalesce: drain chunks the reader already
+			// queued (never block waiting for more — a slow
+			// stream must not be delayed) and write them as
+			// one batch under a single progress update.
+			batch := [8]chunk{first}
+			count := 1
+		drain:
+			for count < len(batch) && batch[count-1].err == nil {
+				select {
+				case batch[count] = <-ch:
+					count++
+				default:
+					break drain
+				}
+			}
+			now := time.Now()
+			lastActivity = now
+			refresh := lastProgress.IsZero() || now.Sub(lastProgress) >= progressInterval
+			if refresh {
+				lastProgress = now
 				if onProgress != nil {
 					onProgress()
 				}
-				n, err := dst.Write(data)
-				written += int64(n)
-				downloadBufPool.Put(c.buf)
-				if err != nil {
-					return written, err
-				}
-				if n != len(data) {
-					return written, io.ErrShortWrite
-				}
-			} else {
-				downloadBufPool.Put(c.buf)
 			}
-			if c.err != nil {
-				if c.err == io.EOF {
-					return written, nil
+			for i := 0; i < count; i++ {
+				c := batch[i]
+				data := (*c.buf)[:c.n]
+				if len(data) > 0 {
+					n, err := dst.Write(data)
+					written += int64(n)
+					downloadBufPool.Put(c.buf)
+					if err != nil || n != len(data) {
+						// Return the unwritten
+						// batch buffers to the pool.
+						for j := i + 1; j < count; j++ {
+							downloadBufPool.Put(batch[j].buf)
+						}
+						if err != nil {
+							return written, err
+						}
+						return written, io.ErrShortWrite
+					}
+				} else {
+					downloadBufPool.Put(c.buf)
 				}
-				return written, c.err
-			}
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
+				if c.err != nil {
+					if c.err == io.EOF {
+						return written, nil
+					}
+					return written, c.err
 				}
 			}
-			timer.Reset(idle)
+			lastActivity = time.Now()
+			// One idle-timer reset per batch, throttled with
+			// the progress update: with chunks arriving
+			// steadily the deadline still advances at least
+			// every progressInterval. A timer that fires
+			// between resets is re-armed for the remainder
+			// in the timer case below, so detection stays
+			// at ~idle after the last activity.
+			if refresh {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(idle)
+			}
 		case <-timer.C:
+			if remaining := idle - time.Since(lastActivity); remaining > 0 {
+				timer.Reset(remaining)
+				continue
+			}
 			return written, errIdleTimeout
 		}
 	}

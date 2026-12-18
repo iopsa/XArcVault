@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -119,7 +120,31 @@ const (
 	// accepts any non-empty passphrase (it either decrypts or
 	// it does not).
 	minBackupPassphraseRunes = 12
+	// maxBackupPassphraseRunes caps the passphrase (runes after
+	// NFC; at most 4KiB of UTF-8) on BOTH export and import,
+	// rejected before the weak check (whose repetition scans
+	// are O(n^2)) and before any argon2 derivation. The panel
+	// mirrors this cap (backupPassphraseWeak + the export
+	// form's 1024-character limit in app.js) — keep them in
+	// sync. No real passphrase approaches it; a longer one is
+	// a paste error or a work-amplification attempt.
+	maxBackupPassphraseRunes = 1024
 	backupPassphraseHeader   = "X-Backup-Passphrase-B64"
+	// Export KDF parameters. Import accepts a bounded range
+	// (see validateHeader) for compatibility, but an envelope
+	// weaker than these on either axis is warned about on
+	// import: it offers less offline-guessing resistance than
+	// a fresh export would.
+	backupKDFTime        = 3
+	backupKDFMemoryKiB   = 64 << 10
+	backupKDFParallelism = 4
+	// backupKDFWarningHeader is set on the import response
+	// (success or later failure) when a successfully decrypted
+	// envelope used weaker-than-export KDF parameters; the
+	// same warning is logged and, on success, included in the
+	// JSON warnings list.
+	backupKDFWarningHeader = "X-Backup-Kdf-Warning"
+	backupKDFWarningValue  = "weak-kdf-parameters"
 )
 
 type backupEnvelope struct {
@@ -178,13 +203,66 @@ func (e *backupEnvelope) validateHeader() (salt, nonce []byte, err error) {
 	return salt, nonce, nil
 }
 
+// weakKDFParams reports whether the envelope's KDF parameters
+// are weaker than a fresh export's on either cost axis.
+func (e *backupEnvelope) weakKDFParams() bool {
+	return e.KDF.Time < backupKDFTime || e.KDF.MemoryKiB < backupKDFMemoryKiB
+}
+
+// backupArgon2IDKey is the derivation primitive, a var so tests
+// can count/block derivations without paying real argon2 cost.
+var backupArgon2IDKey = argon2.IDKey
+
+// errBackupDerivationAbandoned marks a derivation the caller
+// stopped waiting for because the request context ended. The
+// argon2 work itself cannot be interrupted, so it finishes in
+// the background and THAT goroutine releases the semaphore slot
+// (see deriveKeyContext): the caller must not release it, or a
+// disconnect-and-retry loop could stack unbounded concurrent
+// derivations past the cap.
+var errBackupDerivationAbandoned = errors.New("backup key derivation abandoned")
+
 func (e *backupEnvelope) deriveKey(passphrase string) ([]byte, []byte, error) {
+	return e.deriveKeyContext(context.Background(), passphrase, nil)
+}
+
+// deriveKeyContext derives the envelope key, abandoning the
+// wait (not the work) when ctx ends — a disconnected client
+// must not pin the handler, and no further passphrase form may
+// be tried after disconnect. release is the caller's argon2
+// semaphore release: on normal completion the caller still owns
+// it; on abandonment ownership transfers to the background
+// goroutine, which releases only once the derivation actually
+// finishes, so the concurrency cap holds even for abandoned
+// work. A ctx already ended before the derivation starts
+// returns ctx.Err() unwrapped and ownership stays with the
+// caller (nothing was started).
+func (e *backupEnvelope) deriveKeyContext(ctx context.Context, passphrase string, release func()) ([]byte, []byte, error) {
 	salt, nonce, err := e.validateHeader()
 	if err != nil {
 		return nil, nil, err
 	}
-	key := argon2.IDKey([]byte(passphrase), salt, e.KDF.Time, e.KDF.MemoryKiB, e.KDF.Parallelism, 32)
-	return key, nonce, nil
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	type result struct{ key []byte }
+	done := make(chan result, 1)
+	go func() {
+		done <- result{backupArgon2IDKey([]byte(passphrase), salt,
+			e.KDF.Time, e.KDF.MemoryKiB, e.KDF.Parallelism, 32)}
+	}()
+	select {
+	case res := <-done:
+		return res.key, nonce, nil
+	case <-ctx.Done():
+		go func() {
+			<-done
+			if release != nil {
+				release()
+			}
+		}()
+		return nil, nil, fmt.Errorf("%w: %w", errBackupDerivationAbandoned, ctx.Err())
+	}
 }
 
 // parseBackupEnvelopeHeader decodes an envelope and validates its
@@ -234,24 +312,92 @@ var backupArgon2Sessions = struct {
 // a var so tests can shorten it.
 var backupArgon2Wait = 5 * time.Second
 
+// backupPresentedSessionToken extracts the session token
+// exactly as middleware.RequireAuth does (sessionToken there):
+// a NON-EMPTY Bearer token wins, and an empty one ("Bearer "
+// with nothing after it) falls back to the session cookie.
+// adminSessionToken (oauth.go) does not replicate that fallback
+// — its else-if treats a present-but-empty Bearer header as
+// authoritative and never consults the cookie — so backup must
+// not use it for the argon2 per-session cap or the export
+// session recheck: one session presented cookie-only keyed on
+// its jti while the same session with an empty Bearer header
+// keyed on the client IP, letting it occupy both global slots.
+// Implemented locally because oauth.go/login.go are outside
+// this change's scope; if adminSessionToken is fixed to match
+// the middleware, this helper can collapse into it.
+func backupPresentedSessionToken(r *http.Request) string {
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+		if token := h[len("Bearer "):]; token != "" {
+			return token
+		}
+	}
+	if v, ok := middleware.SessionCookieValue(r); ok {
+		return v
+	}
+	return ""
+}
+
+// backupAdminSessionClaims verifies the presented token (per
+// backupPresentedSessionToken) as a full, unrevoked admin
+// session at call time.
+func backupAdminSessionClaims(cfg *config.Config, r *http.Request) (*crypto.Claims, bool) {
+	if cfg == nil {
+		return nil, false
+	}
+	token := backupPresentedSessionToken(r)
+	if token == "" {
+		return nil, false
+	}
+	claims, err := crypto.Verify(cfg.SecretKey(), token)
+	if err != nil || claims.Scope != "" || claims.Sub != "admin" ||
+		claims.SessionVersion != cfg.SessionVersion() || cfg.IsTokenRevoked(claims.JTI) {
+		return nil, false
+	}
+	return claims, true
+}
+
+// requireBackupSessionStillValid is the backup-local session
+// recheck (middleware-matching extraction, unlike
+// requireSessionStillValid via adminSessionToken): a presented
+// session that no longer verifies — revoked, expired, session
+// version bumped — is refused, as is the must-change gate. A
+// request presenting no token at all never passed RequireAuth
+// (direct handler tests); the step-up proof remains its gate,
+// matching requireSessionStillValid's convention.
+func requireBackupSessionStillValid(cfg *config.Config, w http.ResponseWriter, r *http.Request) bool {
+	if backupPresentedSessionToken(r) != "" {
+		if _, ok := backupAdminSessionClaims(cfg, r); !ok {
+			writeErr(w, http.StatusUnauthorized, "Session revoked. Sign in again.")
+			return false
+		}
+	}
+	if mustChangeEffective(cfg) {
+		writeJSON(w, http.StatusForbidden, map[string]interface{}{
+			"detail":               "The default password must be changed before using the panel. Change it in Settings.",
+			"code":                 "must_change_password",
+			"must_change_password": true,
+		})
+		return false
+	}
+	return true
+}
+
 // backupArgon2SessionKey identifies the caller's VERIFIED
 // session for the per-session cap: the jti of the admin token
-// that actually authenticates (Bearer-preferred, exactly as
-// RequireAuth reads it), hashed so the token itself is never
-// retained. Keying on raw presented headers/cookies let one
-// stolen session occupy both global slots by varying dummy
-// session cookies or switching Bearer-vs-cookie presentation;
-// the verified jti is the same however the token is presented.
-// Unverifiable/absent credentials fall back to the client IP
-// (those requests fail auth/step-up before deriving anyway).
+// that actually authenticates (extracted exactly as
+// RequireAuth reads it, empty-Bearer cookie fallback included),
+// hashed so the token itself is never retained. Keying on raw
+// presented headers/cookies let one stolen session occupy both
+// global slots by varying dummy session cookies or switching
+// Bearer-vs-cookie presentation; the verified jti is the same
+// however the token is presented. Unverifiable/absent
+// credentials fall back to the client IP (those requests fail
+// auth/step-up before deriving anyway).
 func backupArgon2SessionKey(cfg *config.Config, r *http.Request) string {
-	if cfg != nil {
-		if token, ok := adminSessionToken(cfg, r); ok {
-			if claims, err := crypto.Verify(cfg.SecretKey(), token); err == nil && claims.JTI != "" {
-				sum := sha256.Sum256([]byte(claims.Sub + "\x00" + claims.JTI))
-				return "jti:" + hex.EncodeToString(sum[:])
-			}
-		}
+	if claims, ok := backupAdminSessionClaims(cfg, r); ok && claims.JTI != "" {
+		sum := sha256.Sum256([]byte(claims.Sub + "\x00" + claims.JTI))
+		return "jti:" + hex.EncodeToString(sum[:])
 	}
 	return "ip:" + middleware.ClientIP(r)
 }
@@ -352,10 +498,20 @@ func writeBackupBusy(w http.ResponseWriter) {
 // same typed passphrase derives the same key regardless of the
 // keyboard/OS composition form (composed vs decomposed accents).
 // Export and import both pass through here (via the header
-// reader); import additionally falls back to the raw form for
-// envelopes created before normalization existed.
+// reader); import additionally tries the NFD form for envelopes
+// created before normalization existed (see
+// decryptParsedBackupEnvelopeContext for the exact fallback
+// cap and its mixed-composition limitation).
 func normalizeBackupPassphrase(passphrase string) string {
 	return norm.NFC.String(passphrase)
+}
+
+// backupPassphraseTooLong reports whether the (NFC-normalized)
+// passphrase exceeds maxBackupPassphraseRunes. Checked before
+// the weak check and before any argon2 derivation, on export
+// and import alike.
+func backupPassphraseTooLong(passphrase string) bool {
+	return utf8.RuneCountInString(passphrase) > maxBackupPassphraseRunes
 }
 
 // backupPassphraseWeak reports whether an export passphrase meets
@@ -368,52 +524,138 @@ func normalizeBackupPassphrase(passphrase string) string {
 //
 //   - a common-password pattern after leet/separator
 //     normalization ("P@ssw0rd", "pass-word", "Ch@ng3Me" all
-//     fold to the common word), at ANY length — waived only for
-//     a genuinely long passphrase (>= 28 runes) where the common
-//     word is a small part of a non-repeating whole;
+//     fold to the common word), including reversed spellings,
+//     up to two inserted characters (either direction), and —
+//     for alphabetic words of 6+ letters — one substitution or
+//     deletion (either direction), at ANY length — waived only
+//     for a genuinely long passphrase (>= 28 runes) where the
+//     common word is a small part of a non-repeating whole;
 //   - exact repetition of a shorter unit ("Password123!" twice,
-//     "abcabcabcabc");
+//     "abcabcabcabc"), near-repetition with a few characters
+//     changed, or a core followed by its own reverse
+//     ("Xk9!mQ2#zP7&" + "&7Pz#2Qm!9kX");
 //   - too few distinct runes, or under ~40 bits of per-rune
-//     Shannon entropy;
+//     Shannon entropy (36 for a 12-rune four-class passphrase,
+//     whose sample entropy ceiling is ~43 bits even when every
+//     rune is distinct, so 40 false-rejects ordinary random
+//     12-rune passwords with a repeated pair or two);
 //   - too few character classes for its length (<16 runes: 3+
 //     classes; 16-23: 2+; >=24: 2+ or 4+ words);
-//   - a sequence run (alphabet/digit/keyboard rows AND
-//     columns, either direction, constant-step patterns up to
-//     step 3 like "acegikmo"/"adgjmps") whose length is large
-//     for the passphrase length;
+//   - a sequence run (constant codepoint step of magnitude
+//     1-4, either direction: "abcd", "acegikmo", "aeimquy"),
+//     a keyboard row/column run, or a longer keyboard walk
+//     (adjacent keys on the main or numpad layout, including
+//     column-to-column jumps: "1qaz2wsx3edc...", numpad
+//     "147258369", "789456123") whose length is large for the
+//     passphrase length;
 //   - invisible padding (format characters, variation
-//     selectors, soft hyphens, leading/trailing whitespace)
-//     inflating the length without adding guesswork;
-//   - near-repetition of a unit with a few characters changed
-//     ("Password123!Password124!").
+//     selectors including U+E0100-U+E01EF, Hangul fillers,
+//     soft hyphens, leading/trailing whitespace) inflating the
+//     length without adding guesswork. ZWNJ/ZWJ between
+//     letters (Persian/Arabic/Indic orthography) is legitimate
+//     text, not padding, and is allowed there.
 //
-// Frontend mirror spec: the panel's backupPassphraseWeak must
-// apply the same checks in the same order — NFC, invisible/
-// padding, exact + near repetition (unit >= 4, mismatches
-// <= max(1, n/10)), common list on the NFKC + homoglyph +
-// leet/separator-folded form including reversed words and
-// one-insertion subsequences with the >=28-rune waiver,
-// length-scaled classes, sequence (step 1-3) + keyboard
-// row/column runs at limits 4/6/8, distinct >= 6, entropy
-// >= 40. Import never weak-checks.
+// Frontend mirror spec (the panel's backupPassphraseWeak must
+// apply exactly these checks in exactly this order; n is the
+// rune count after NFC, "folded" is the lowercased passphrase,
+// "normalized" is defined in step 4):
+//
+//  1. NFC-normalize. Weak if n == 0, n > 1024
+//     (maxBackupPassphraseRunes, before the O(n^2) scans in
+//     step 3), or trimming whitespace changes the string.
+//  2. Invisible padding: weak if any rune is in Unicode
+//     category Cf, in U+FE00-U+FE0F, in U+E0100-U+E01EF, or
+//     is U+00AD, U+2028, U+2029, U+115F, U+1160, U+3164 or
+//     U+FFA0 — except U+200C/U+200D, which are allowed iff the
+//     previous rune is a letter or mark (categories L*/M*) and
+//     the next rune is a letter (L*); at either end or next to
+//     digits/symbols/spaces they are padding and weak.
+//  3. Repetition on folded: weak if folded is an exact repeat
+//     of a shorter unit (any unit with 2*unit <= n dividing n),
+//     or a near-repeat: some unit >= 4 with 2*unit <= n where
+//     folded[i] != folded[i mod unit] for at most
+//     max(1, floor(n/10)) positions i >= unit.
+//  4. Normalized form: NFKC, lowercase, map every rune through
+//     homoglyphFold (copy that table exactly, small-capital
+//     entries included), then leet-fold @/4->a, 0->o, 1/!/|->i,
+//     3->e, 5/$->s, 7->t, 8->b, keeping only letters and digits
+//     and dropping everything else.
+//  5. Common patterns: for each word in the common list below
+//     (copy it exactly), weak if normalized contains the word,
+//     its reverse, either as a subsequence with at most 2 extra
+//     runes inserted inside the span, or — only for all-letter
+//     words of length >= 6 — a same-length window differing
+//     from the word or its reverse in exactly 1 position
+//     (substitution), or the word/reverse with one letter
+//     deleted as a substring (deletion). Waiver per word: not
+//     weak for that word if n >= 28 AND len(word) <= 30% of
+//     the normalized rune count AND at least 20 normalized
+//     runes lie outside the word (normalized count minus
+//     len(word) >= 20), whichever variant matched.
+//  6. Core+reverse: weak if normalized, after trimming a
+//     total of at most 4 runes from its two ends combined, is
+//     a palindrome of length >= 12 (a core of 6+ runes followed
+//     by its reverse, optionally with one middle rune).
+//  7. Classes (lower/upper/digit/other by Unicode category of
+//     the NFC runes) and word count (whitespace-separated
+//     fields): weak if (n < 16 and classes < 3) or (n < 24 and
+//     classes < 2) or (n >= 24 and classes < 2 and words < 4).
+//  8. Sequences/walks on folded, limit L = 4 if n < 20, 6 if
+//     20 <= n < 32, 8 if n >= 32: weak if the longest constant-
+//     step run (step magnitude 1-4, either direction) >= L, or
+//     the longest straight run along any row/column string in
+//     longestKeyboardRun (either direction) >= L, or the
+//     longest keyboard walk (longestKeyboardWalk: adjacent-key
+//     steps on the main/numpad layouts after shift-folding,
+//     plus the column/row jump transitions listed there, same
+//     key twice breaks the walk) >= 6 if n < 20 else >= 8.
+//     The walk limit deliberately does NOT scale like L: a
+//     keyboard column is at most 4 keys, so scaling L to 6/8
+//     made long column/numpad patterns ("1qaz2wsx..." at
+//     n >= 20) invisible to the straight-run check.
+//  9. Distinct runes (of the NFC passphrase, case-sensitive)
+//     < 6 is weak; total per-rune Shannon entropy
+//     (-sum(c*log2(c/n)) over rune counts) < 40 is weak,
+//     except the floor is 36 when n == 12 and classes == 4.
+//
+// Import never weak-checks.
 func backupPassphraseWeak(passphrase string) bool {
 	passphrase = normalizeBackupPassphrase(passphrase)
 	runes := []rune(passphrase)
 	n := len(runes)
-	if n == 0 {
+	if n == 0 || n > maxBackupPassphraseRunes {
+		// Length cap before the O(n^2) repetition scans
+		// below (frontend mirror: same check, same place).
 		return true
 	}
 	// Invisible padding: format characters (zero-width, bidi
-	// controls, BOM), variation selectors, soft hyphens and
-	// line/paragraph separators add runes an attacker does not
-	// have to guess; leading/trailing whitespace is padding
+	// controls, BOM), variation selectors (both the U+FE00
+	// block and the U+E0100 supplement), Hangul fillers
+	// (U+115F/U+1160/U+3164/U+FFA0 render blank), soft hyphens
+	// and line/paragraph separators add runes an attacker does
+	// not have to guess; leading/trailing whitespace is padding
 	// the same way. Interior spaces (passphrases) are fine.
+	// The one exception is ZWNJ/ZWJ in legitimate orthographic
+	// position — between letters (a mark may precede, as in
+	// Indic consonant+virama+ZWJ+consonant): Persian/Arabic/
+	// Indic passphrases use them as real text. At an end or
+	// next to digits/symbols/spaces they are padding again.
 	if strings.TrimSpace(passphrase) != passphrase {
 		return true
 	}
-	for _, r := range runes {
+	for i, r := range runes {
+		if r == 0x200C || r == 0x200D {
+			if i > 0 && i < n-1 &&
+				(unicode.IsLetter(runes[i-1]) || unicode.IsMark(runes[i-1])) &&
+				unicode.IsLetter(runes[i+1]) {
+				continue
+			}
+			return true
+		}
 		if unicode.In(r, unicode.Cf) || (r >= 0xFE00 && r <= 0xFE0F) ||
-			r == 0x00AD || r == 0x2028 || r == 0x2029 {
+			(r >= 0xE0100 && r <= 0xE01EF) ||
+			r == 0x00AD || r == 0x2028 || r == 0x2029 ||
+			r == 0x115F || r == 0x1160 || r == 0x3164 || r == 0xFFA0 {
 			return true
 		}
 	}
@@ -460,20 +702,33 @@ func backupPassphraseWeak(passphrase string) bool {
 		"indonesia", "superman", "batman", "princess", "qwertyuiop",
 		"asdfghjkl", "zxcvbnm", "abcdef", "fedcba",
 	} {
-		idx := strings.Index(normalized, common)
-		if idx == -1 {
-			// Reversed common word ("drowssap") and the word
-			// with up to two inserted characters
-			// ("passxword", "pa55word" after leet fold) are
-			// the same dictionary guess.
-			rev := []rune(common)
-			for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
-				rev[i], rev[j] = rev[j], rev[i]
-			}
-			if !strings.Contains(normalized, string(rev)) &&
-				!containsWithInsertions(normalized, common, 2) {
-				continue
-			}
+		revRunes := []rune(common)
+		for i, j := 0, len(revRunes)-1; i < j; i, j = i+1, j-1 {
+			revRunes[i], revRunes[j] = revRunes[j], revRunes[i]
+		}
+		reversed := string(revRunes)
+		// The word itself, its reverse ("drowssap"), and either
+		// with up to two inserted characters ("passxword",
+		// "drowxssap", "pa55word" after leet fold) are the same
+		// dictionary guess.
+		matched := strings.Contains(normalized, common) ||
+			strings.Contains(normalized, reversed) ||
+			containsWithInsertions(normalized, common, 2) ||
+			containsWithInsertions(normalized, reversed, 2)
+		if !matched && len(common) >= 6 && isAllLetters(common) {
+			// One substitution ("passwprd") or one deletion
+			// ("pasword"), either direction, is edit distance
+			// 1 from the dictionary word. Restricted to
+			// alphabetic words of 6+ letters: edit-1 windows
+			// of short or numeric entries ("admin", "123456")
+			// match ordinary text/dates too readily.
+			matched = containsSubstitution(normalized, common) ||
+				containsSubstitution(normalized, reversed) ||
+				containsDeletion(normalized, common) ||
+				containsDeletion(normalized, reversed)
+		}
+		if !matched {
+			continue
 		}
 		// Waiver: a long passphrase merely containing a common
 		// word, where the word covers at most 30% of the
@@ -485,6 +740,16 @@ func backupPassphraseWeak(passphrase string) bool {
 		if n >= 28 && cover <= 0.30 && len([]rune(normalized))-len(common) >= 20 {
 			continue
 		}
+		return true
+	}
+	// Core+reverse: a random-looking core followed by its own
+	// reverse doubles the length (and the sample entropy) with
+	// no extra guesswork. On the normalized form, so separators
+	// between core and reverse and leet substitutions do not
+	// hide it; up to 4 runes of end padding are trimmed. A core
+	// of 6+ runes is required, so ordinary palindromic words
+	// ("racecar", "madam") do not trip it.
+	if isCorePlusReverse(normalized) {
 		return true
 	}
 	// Character classes, length-scaled.
@@ -532,6 +797,20 @@ func backupPassphraseWeak(passphrase string) bool {
 	if longestKeyboardRun(folded) >= seqLimit {
 		return true
 	}
+	// Keyboard walk (adjacent keys, column/numpad patterns):
+	// the limit does not scale with n the way seqLimit does —
+	// a column is at most 4 keys, so at n >= 20 the scaled
+	// limit of 6/8 could never see "1qaz2wsx3edc..." or a
+	// numpad pattern, however long. A walk of 6 (short
+	// passphrase) or 8 (longer) adjacent-key steps is a
+	// keyboard pattern, not text.
+	walkLimit := 6
+	if n >= 20 {
+		walkLimit = 8
+	}
+	if longestKeyboardWalk(folded) >= walkLimit {
+		return true
+	}
 	// Distinct runes + per-rune Shannon entropy.
 	counts := map[rune]int{}
 	for _, r := range runes {
@@ -545,7 +824,17 @@ func backupPassphraseWeak(passphrase string) bool {
 		p := float64(c) / float64(n)
 		entropyPerRune -= p * math.Log2(p)
 	}
-	return entropyPerRune*float64(n) < 40
+	// A 12-rune passphrase's sample entropy tops out at
+	// 12*log2(12) ~= 43 bits (all runes distinct), so the
+	// 40-bit floor false-rejects a genuinely random 12-rune
+	// four-class password with two repeated pairs (~39 bits).
+	// Its true entropy over a four-class alphabet is far
+	// higher; relax the floor to 36 for exactly that shape.
+	entropyFloor := 40.0
+	if n == 12 && classes == 4 {
+		entropyFloor = 36
+	}
+	return entropyPerRune*float64(n) < entropyFloor
 }
 
 // foldPassphraseForCommonCheck lowercases, maps common leet
@@ -588,13 +877,22 @@ func foldPassphraseForCommonCheck(passphrase string) string {
 }
 
 // homoglyphFold maps common Cyrillic/Greek lookalike letters
-// to the Latin letters they imitate in dictionary words.
+// and Latin small-capital letters (which NFKC leaves alone:
+// "ᴘᴀꜱꜱᴡᴏʀᴅ" is "password" to a reader) to the Latin
+// letters they imitate in dictionary words.
 var homoglyphFold = map[rune]rune{
 	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'у': 'y',
 	'х': 'x', 'к': 'k', 'м': 'm', 'н': 'h', 'т': 't', 'в': 'b',
 	'ѕ': 's', 'і': 'i', 'ј': 'j', 'ԁ': 'd', 'ɡ': 'g', 'ⅼ': 'l',
 	'ο': 'o', 'α': 'a', 'ρ': 'p', 'τ': 't', 'υ': 'u',
 	'χ': 'x', 'κ': 'k', 'ν': 'v', 'ι': 'i',
+	// Small capitals (no small-capital X exists; U+02E3
+	// modifier small x NFKC-folds to x already).
+	'ᴀ': 'a', 'ʙ': 'b', 'ᴄ': 'c', 'ᴅ': 'd', 'ᴇ': 'e', 'ꜰ': 'f',
+	'ɢ': 'g', 'ʜ': 'h', 'ɪ': 'i', 'ᴊ': 'j', 'ᴋ': 'k', 'ʟ': 'l',
+	'ᴍ': 'm', 'ɴ': 'n', 'ᴏ': 'o', 'ᴘ': 'p', 'ꞯ': 'q', 'ʀ': 'r',
+	'ꜱ': 's', 'ᴛ': 't', 'ᴜ': 'u', 'ᴠ': 'v', 'ᴡ': 'w', 'ʏ': 'y',
+	'ᴢ': 'z',
 }
 
 // containsWithInsertions reports whether needle appears in
@@ -627,9 +925,94 @@ func containsWithInsertions(haystack, needle string, maxExtra int) bool {
 	return false
 }
 
+func isAllLetters(s string) bool {
+	for _, r := range s {
+		if !unicode.IsLetter(r) {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+// containsSubstitution reports whether haystack has a window
+// the same length as needle differing in exactly one position
+// ("passwprd" for "password"). Exact matches are the caller's
+// plain Contains check.
+func containsSubstitution(haystack, needle string) bool {
+	h, n := []rune(haystack), []rune(needle)
+	if len(n) == 0 || len(h) < len(n) {
+		return false
+	}
+	for start := 0; start+len(n) <= len(h); start++ {
+		// A one-substitution window must match at the first or
+		// the second position; skip the rest cheaply.
+		if h[start] != n[0] && h[start+1] != n[1] {
+			continue
+		}
+		mismatches := 0
+		for i := range n {
+			if h[start+i] != n[i] {
+				mismatches++
+				if mismatches > 1 {
+					break
+				}
+			}
+		}
+		if mismatches == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// containsDeletion reports whether haystack contains needle
+// with exactly one rune deleted ("pasword" for "password").
+func containsDeletion(haystack, needle string) bool {
+	n := []rune(needle)
+	for i := range n {
+		variant := string(n[:i]) + string(n[i+1:])
+		if strings.Contains(haystack, variant) {
+			return true
+		}
+	}
+	return false
+}
+
+// isCorePlusReverse reports whether the normalized passphrase
+// is a core of 6+ runes followed by its reverse (optionally
+// with one middle rune and up to 4 runes of padding trimmed
+// from the two ends combined) — i.e. a palindrome of length
+// >= 12 after that trim.
+func isCorePlusReverse(normalized string) bool {
+	runes := []rune(normalized)
+	if len(runes) < 12 {
+		return false
+	}
+	for trimLeft := 0; trimLeft <= 4; trimLeft++ {
+		for trimRight := 0; trimLeft+trimRight <= 4; trimRight++ {
+			s := runes[trimLeft : len(runes)-trimRight]
+			if len(s) < 12 {
+				continue
+			}
+			palindrome := true
+			for i, j := 0, len(s)-1; i < j; i, j = i+1, j-1 {
+				if s[i] != s[j] {
+					palindrome = false
+					break
+				}
+			}
+			if palindrome {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // longestSequenceRun returns the longest run of runes advancing
-// by a constant non-zero step of magnitude 1 to 3 ("abcd",
-// "9876", "acegikmo", "adgjmps"). Case is folded by the caller.
+// by a constant non-zero step of magnitude 1 to 4 ("abcd",
+// "9876", "acegikmo", "adgjmps", "aeimquy"). Case is folded by
+// the caller.
 func longestSequenceRun(folded []rune) int {
 	if len(folded) == 0 {
 		return 0
@@ -637,7 +1020,7 @@ func longestSequenceRun(folded []rune) int {
 	best, run, step := 1, 1, 0
 	for i := 1; i < len(folded); i++ {
 		d := int(folded[i]) - int(folded[i-1])
-		if d != 0 && d >= -3 && d <= 3 {
+		if d != 0 && d >= -4 && d <= 4 {
 			if d == step {
 				run++
 			} else {
@@ -691,8 +1074,134 @@ func longestKeyboardRun(folded []rune) int {
 	return best
 }
 
+// keyboardShiftFold maps shifted main-layout symbols to the
+// unshifted key, so "!QAZ" walks the same column as "1qaz".
+var keyboardShiftFold = map[rune]rune{
+	'~': '`', '!': '1', '@': '2', '#': '3', '$': '4', '%': '5',
+	'^': '6', '&': '7', '*': '8', '(': '9', ')': '0', '_': '-',
+	'+': '=', '{': '[', '}': ']', '|': '\\', ':': ';', '"': '\'',
+	'<': ',', '>': '.', '?': '/',
+}
+
+// keyboardLayouts are key grids (row strings, x = index in the
+// row, y = row index) for adjacency: the main QWERTY block and
+// the numpad. Digits appear in both, so a digit step counts as
+// adjacent if it is adjacent on either layout.
+var keyboardLayouts = [][]string{
+	{"`1234567890-=", "qwertyuiop[]\\", "asdfghjkl;'", "zxcvbnm,./"},
+	{"789", "456", "123", "0."},
+}
+
+// keyboardJumpSegments are ordered key segments whose
+// end-to-start transitions continue a keyboard pattern even
+// though the keys are not adjacent: main-layout columns
+// (with and without the number row, both directions) and
+// numpad columns/rows (both directions). Walking "1qaz" then
+// jumping z->2 into "2wsx", or numpad "147" jumping 7->2 into
+// "258", is one pattern, not two coincidences.
+var keyboardJumpSegments = [][]string{
+	{"1qaz", "2wsx", "3edc", "4rfv", "5tgb", "6yhn", "7ujm", "8ik", "9ol", "0p"},
+	{"zaq1", "xsw2", "cde3", "vfr4", "bgt5", "nhy6", "mju7", "ki8", "lo9", "p0"},
+	{"qaz", "wsx", "edc", "rfv", "tgb", "yhn", "ujm", "ik", "ol", "p"},
+	{"zaq", "xsw", "cde", "vfr", "bgt", "nhy", "mju", "ki", "lo", "p"},
+	{"147", "258", "369"},
+	{"741", "852", "963"},
+	{"789", "456", "123"},
+	{"987", "654", "321"},
+}
+
+// longestKeyboardWalk returns the longest substring of folded
+// (case-folded by the caller) that walks the keyboard: every
+// step moves to an adjacent key (Chebyshev distance 1 on
+// either layout, after shift-folding) or takes a
+// keyboardJumpSegments end-to-start transition. Repeating the
+// same key breaks the walk, as does any rune not on a layout
+// (spaces included, so ordinary multi-word passphrases reset
+// at every word boundary). This catches the patterns the
+// straight row/column run cannot: concatenated columns
+// ("1qaz2wsx3edc..."), diagonals, and numpad patterns
+// ("147258369", "789456123", snakes like "123654789").
+func longestKeyboardWalk(folded []rune) int {
+	// Adjacency set, built per call: the layouts are tiny and
+	// this runs once per export attempt.
+	adjacent := map[[2]rune]bool{}
+	for _, layout := range keyboardLayouts {
+		pos := map[rune][2]int{}
+		for y, row := range layout {
+			for x, r := range row {
+				pos[r] = [2]int{x, y}
+			}
+		}
+		for a, pa := range pos {
+			for b, pb := range pos {
+				if a == b {
+					continue
+				}
+				dx, dy := pa[0]-pb[0], pa[1]-pb[1]
+				if dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1 {
+					adjacent[[2]rune{a, b}] = true
+				}
+			}
+		}
+	}
+	for _, segments := range keyboardJumpSegments {
+		for i := 0; i+1 < len(segments); i++ {
+			from := []rune(segments[i])
+			to := []rune(segments[i+1])
+			adjacent[[2]rune{from[len(from)-1], to[0]}] = true
+		}
+	}
+	key := func(r rune) rune {
+		if base, ok := keyboardShiftFold[r]; ok {
+			return base
+		}
+		return r
+	}
+	best, run := 0, 0
+	var prev rune
+	for _, r := range folded {
+		k := key(r)
+		if run > 0 && k != prev && adjacent[[2]rune{prev, k}] {
+			run++
+		} else if isKeyboardKey(k) {
+			run = 1
+		} else {
+			run = 0
+		}
+		prev = k
+		if run > best {
+			best = run
+		}
+	}
+	return best
+}
+
+// isKeyboardKey reports whether r (already shift-folded) sits
+// on either layout.
+func isKeyboardKey(r rune) bool {
+	for _, layout := range keyboardLayouts {
+		for _, row := range layout {
+			if strings.ContainsRune(row, r) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // encryptBackupEnvelope seals plaintext backup JSON under passphrase.
 func encryptBackupEnvelope(plaintext []byte, passphrase string) ([]byte, error) {
+	return encryptBackupEnvelopeContext(context.Background(), plaintext, passphrase, nil)
+}
+
+// encryptBackupEnvelopeContext is encryptBackupEnvelope with
+// request-context abandonment of the derivation wait; release
+// ownership follows deriveKeyContext (transferred to the
+// background goroutine iff errBackupDerivationAbandoned).
+func encryptBackupEnvelopeContext(ctx context.Context, plaintext []byte, passphrase string, release func()) ([]byte, error) {
+	if backupPassphraseTooLong(normalizeBackupPassphrase(passphrase)) {
+		return nil, fmt.Errorf("backup passphrase exceeds %d characters", maxBackupPassphraseRunes)
+	}
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
 		return nil, err
@@ -705,13 +1214,13 @@ func encryptBackupEnvelope(plaintext []byte, passphrase string) ([]byte, error) 
 	env.Format = backupEnvelopeFormat
 	env.Version = backupEnvelopeVersion
 	env.KDF.Name = "argon2id"
-	env.KDF.Time = 3
-	env.KDF.MemoryKiB = 64 << 10
-	env.KDF.Parallelism = 4
+	env.KDF.Time = backupKDFTime
+	env.KDF.MemoryKiB = backupKDFMemoryKiB
+	env.KDF.Parallelism = backupKDFParallelism
 	env.KDF.Salt = base64.StdEncoding.EncodeToString(salt)
 	env.Cipher.Name = "aes-256-gcm"
 	env.Cipher.Nonce = base64.StdEncoding.EncodeToString(nonce)
-	key, _, err := env.deriveKey(normalizeBackupPassphrase(passphrase))
+	key, _, err := env.deriveKeyContext(ctx, normalizeBackupPassphrase(passphrase), release)
 	if err != nil {
 		return nil, err
 	}
@@ -747,44 +1256,86 @@ func decryptBackupEnvelope(data []byte, passphrase string) ([]byte, error) {
 	return decryptParsedBackupEnvelope(env, passphrase)
 }
 
-// decryptParsedBackupEnvelope tries the NFC form first, then
-// the legacy composition forms an envelope created before NFC
-// normalization may have been sealed with: the raw bytes as
-// sent, and the fully decomposed (NFD) form. The NFD attempt
-// is what makes the fallback reachable in the real path — the
-// panel and the header reader both NFC-normalize before this
-// point, so a raw-vs-NFC comparison here could never differ,
-// while NFD(NFC(x)) reproduces the decomposed spelling the
-// legacy envelope was sealed with. Each extra form costs one
-// more derivation, bounded by the argon2 semaphore the caller
-// holds across the whole decrypt.
+// decryptParsedBackupEnvelope is decryptParsedBackupEnvelopeContext
+// with no request context (tests/direct callers).
 func decryptParsedBackupEnvelope(env *backupEnvelope, passphrase string) ([]byte, error) {
-	forms := []string{normalizeBackupPassphrase(passphrase)}
-	for _, form := range []string{passphrase, norm.NFD.String(passphrase)} {
-		seen := false
-		for _, f := range forms {
-			if f == form {
-				seen = true
-			}
-		}
-		if !seen {
-			forms = append(forms, form)
-		}
-	}
-	var err error
-	for _, form := range forms {
-		var plaintext []byte
-		plaintext, err = decryptBackupEnvelopeOnce(env, form)
-		if err == nil {
-			return plaintext, nil
-		}
-	}
-	return nil, err
+	return decryptParsedBackupEnvelopeContext(context.Background(), env, passphrase, nil)
 }
 
-func decryptBackupEnvelopeOnce(env *backupEnvelope, passphrase string) ([]byte, error) {
-	key, nonce, err := env.deriveKey(passphrase)
+// decryptParsedBackupEnvelopeContext tries at most TWO
+// derivations total: the NFC form first, then — only when it
+// can differ and is worth its cost — the fully decomposed
+// (NFD) form an envelope created before NFC normalization may
+// have been sealed with. The NFD attempt is what makes the
+// legacy fallback reachable in the real path: the panel and
+// the header reader both NFC-normalize before this point, so
+// the raw spelling as sent can never differ from NFC here,
+// while NFD(NFC(x)) reproduces a fully decomposed legacy
+// spelling. The raw form is therefore not tried as a third
+// derivation.
+//
+// Known limitation, by design: a legacy envelope sealed with a
+// MIXED-composition passphrase (some accents composed, some
+// decomposed in the original spelling) cannot be opened —
+// neither canonical form reproduces that spelling, and the
+// header reader's NFC normalization has already discarded it
+// before decrypt runs. Such a backup must be re-exported from
+// an install that still has the data (or decrypted with a tool
+// that derives from the exact original bytes). Fully composed
+// and fully decomposed legacy spellings both work.
+//
+// The NFD fallback is skipped when:
+//   - the passphrase has no decomposable runes (NFD == NFC, so
+//     it could only repeat the first derivation), or
+//   - the envelope's KDF cost (time * memory) exceeds twice a
+//     fresh export's: a wrong decomposable passphrase must not
+//     double an already-maximal derivation. Legacy envelopes
+//     from this app used export-grade parameters, so the gate
+//     does not affect them; only a crafted or foreign
+//     high-cost envelope loses the fallback.
+//
+// ctx is checked before each derivation and abandoning a
+// derivation wait returns errBackupDerivationAbandoned (see
+// deriveKeyContext for release ownership); a disconnect never
+// starts the second derivation. Other failures are
+// errBackupDecryption, indistinguishable by design.
+func decryptParsedBackupEnvelopeContext(ctx context.Context, env *backupEnvelope, passphrase string, release func()) ([]byte, error) {
+	if backupPassphraseTooLong(normalizeBackupPassphrase(passphrase)) {
+		// Same clean failure as a wrong passphrase, before
+		// any argon2 derivation.
+		return nil, errBackupDecryption
+	}
+	nfc := normalizeBackupPassphrase(passphrase)
+	forms := []string{nfc}
+	if nfd := norm.NFD.String(nfc); nfd != nfc &&
+		uint64(env.KDF.Time)*uint64(env.KDF.MemoryKiB) <=
+			2*uint64(backupKDFTime)*uint64(backupKDFMemoryKiB) {
+		forms = append(forms, nfd)
+	}
+	for _, form := range forms {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		plaintext, err := decryptBackupEnvelopeOnceContext(ctx, env, form, release)
+		if err == nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return plaintext, nil
+		}
+		if errors.Is(err, errBackupDerivationAbandoned) || ctx.Err() != nil {
+			return nil, err
+		}
+	}
+	return nil, errBackupDecryption
+}
+
+func decryptBackupEnvelopeOnceContext(ctx context.Context, env *backupEnvelope, passphrase string, release func()) ([]byte, error) {
+	key, nonce, err := env.deriveKeyContext(ctx, passphrase, release)
 	if err != nil {
+		if errors.Is(err, errBackupDerivationAbandoned) || ctx.Err() != nil {
+			return nil, err
+		}
 		return nil, errBackupDecryption
 	}
 	ciphertext := env.ciphertext
@@ -2183,6 +2734,13 @@ func ExportBackup(cfg *config.Config) http.Handler {
 			})
 			return
 		}
+		if backupPassphraseTooLong(passphrase) {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+				"detail": fmt.Sprintf("Backup passphrase is too long (maximum %d characters). Nothing was exported.", maxBackupPassphraseRunes),
+				"code":   "backup_passphrase_too_long",
+			})
+			return
+		}
 		if passphrase != "" && utf8.RuneCountInString(passphrase) < minBackupPassphraseRunes {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{
 				"detail": fmt.Sprintf("Backup passphrase is too short (minimum %d characters). Nothing was exported.", minBackupPassphraseRunes),
@@ -2234,7 +2792,7 @@ func ExportBackup(cfg *config.Config) http.Handler {
 		// TOTP consumption stays deferred until the snapshot
 		// validates and the argon2 slot is held.
 		if !proof.checkGenerationLocked(cfg, w, r) ||
-			!requireSessionStillValid(cfg, w, r) {
+			!requireBackupSessionStillValid(cfg, w, r) {
 			return
 		}
 		totpCounter, consumeTOTP, totpSecretHash := proof.counter, proof.consume, proof.secretHash
@@ -2382,6 +2940,10 @@ func ExportBackup(cfg *config.Config) http.Handler {
 		encrypted := passphrase != ""
 		accountCount, saCount := len(tokensRaw), len(saRaw)
 		var releaseArgon2 func()
+		// argonReleaseTransferred: on derivation abandonment
+		// (client disconnect) the background goroutine owns the
+		// release; the handler must not also release.
+		argonReleaseTransferred := false
 		if encrypted {
 			// Claim the slot only now — snapshot validated, locks
 			// still held but the wait is a short try so a busy
@@ -2393,7 +2955,11 @@ func ExportBackup(cfg *config.Config) http.Handler {
 				return
 			}
 			releaseArgon2 = release
-			defer releaseArgon2()
+			defer func() {
+				if !argonReleaseTransferred {
+					releaseArgon2()
+				}
+			}()
 		}
 		if !consumeDeferredStepUp(cfg, w, r, totpCounter, consumeTOTP, totpSecretHash) {
 			return
@@ -2404,12 +2970,22 @@ func ExportBackup(cfg *config.Config) http.Handler {
 		// settings/token mutations.
 		unlockAll()
 		if encrypted {
-			envelope, eerr := encryptBackupEnvelope(data, passphrase)
+			envelope, eerr := encryptBackupEnvelopeContext(r.Context(), data, passphrase, releaseArgon2)
+			if errors.Is(eerr, errBackupDerivationAbandoned) {
+				// Client disconnected mid-derivation; the
+				// background goroutine releases the slot when
+				// the work actually finishes. Nothing to write.
+				argonReleaseTransferred = true
+				return
+			}
 			// Derivation done: free the slot before the size check,
 			// audit and client write. Release is idempotent, so
 			// the deferred call above stays as a safety net.
 			releaseArgon2()
 			if eerr != nil {
+				if r.Context().Err() != nil {
+					return
+				}
 				writeBackup500(w, "encrypting backup for export", eerr)
 				return
 			}
@@ -2423,6 +2999,17 @@ func ExportBackup(cfg *config.Config) http.Handler {
 				return
 			}
 			data = envelope
+		}
+		// Session recheck after the unlocked encryption phase,
+		// before the envelope (or plaintext) is written: a
+		// session revoked/expired while argon2 ran must not
+		// receive the backup. The under-lock check above is too
+		// early to cover the derivation window.
+		if r.Context().Err() != nil {
+			return
+		}
+		if !requireBackupSessionStillValid(cfg, w, r) {
+			return
 		}
 		auditLog(cfg, "backup_exported", fmt.Sprintf("%d account(s), %d service account(s), encrypted=%v", accountCount, saCount, encrypted))
 		filename := "xarcvault-backup-" + time.Now().Format("20060102") + ".json"
@@ -3120,6 +3707,7 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		var proof stepUpProof
 		haveProof := false
+		weakEnvelopeKDF := false
 		if encrypted {
 			passphrase, passphrasePresent, passphraseValid := backupPassphraseFromHeader(r)
 			if passphrasePresent && !passphraseValid {
@@ -3133,6 +3721,13 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 				writeJSON(w, http.StatusBadRequest, map[string]interface{}{
 					"detail": "This backup is passphrase-encrypted. Provide the backup passphrase and import again. Nothing was changed.",
 					"code":   "backup_passphrase_required",
+				})
+				return
+			}
+			if backupPassphraseTooLong(passphrase) {
+				writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+					"detail": fmt.Sprintf("Backup passphrase is too long (maximum %d characters). Nothing was changed.", maxBackupPassphraseRunes),
+					"code":   "backup_passphrase_too_long",
 				})
 				return
 			}
@@ -3186,14 +3781,37 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 				writeBackupBusy(w)
 				return
 			}
-			plaintext, derr := decryptParsedBackupEnvelope(parsedEnvelope, envelopePassphrase)
+			plaintext, derr := decryptParsedBackupEnvelopeContext(r.Context(), parsedEnvelope, envelopePassphrase, release)
+			if errors.Is(derr, errBackupDerivationAbandoned) {
+				// Client disconnected mid-derivation; the
+				// background goroutine releases the slot when
+				// the work actually finishes, and no second
+				// passphrase form was started.
+				return
+			}
 			release()
+			if derr != nil && r.Context().Err() != nil {
+				return
+			}
 			if derr != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]interface{}{
 					"detail": "Could not decrypt this backup: wrong passphrase or corrupted file. Nothing was changed.",
 					"code":   "backup_decryption_failed",
 				})
 				return
+			}
+			if parsedEnvelope.weakKDFParams() {
+				// The envelope decrypted, but its KDF parameters
+				// are weaker than a fresh export's: it offered
+				// less offline-guessing resistance while it
+				// existed. Warn in the log, on the response
+				// header, and in the success warnings; the
+				// import itself proceeds.
+				weakEnvelopeKDF = true
+				log.Printf("backup: imported encrypted backup uses weak KDF parameters (argon2id time=%d memory_kib=%d parallelism=%d; fresh exports use time=%d memory_kib=%d parallelism=%d) — re-export with a strong passphrase and destroy the old file",
+					parsedEnvelope.KDF.Time, parsedEnvelope.KDF.MemoryKiB, parsedEnvelope.KDF.Parallelism,
+					backupKDFTime, backupKDFMemoryKiB, backupKDFParallelism)
+				w.Header().Set(backupKDFWarningHeader, backupKDFWarningValue)
 			}
 			if !decodeBackup(plaintext) {
 				return
@@ -3252,7 +3870,7 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// validation, env preflight, trial load) has passed and
 		// the journal is about to be written.
 		if !proof.checkGenerationLocked(cfg, w, r) ||
-			!requireSessionStillValid(cfg, w, r) {
+			!requireBackupSessionStillValid(cfg, w, r) {
 			return
 		}
 		totpCounter, consumeTOTP, totpSecretHash := proof.counter, proof.consume, proof.secretHash
@@ -3325,6 +3943,9 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 		warnings := append([]string{}, backup.Warnings...)
+		if weakEnvelopeKDF {
+			warnings = append(warnings, "this backup was encrypted with weaker-than-current KDF parameters, so it offered less protection against passphrase guessing while it existed; re-export a fresh encrypted backup and destroy the old file")
+		}
 		if locked := cfg.EnvLockedKeys(); len(locked) > 0 {
 			warnings = append(warnings, "settings overridden by environment variables keep their effective environment values after the restore (the backup's values for them do not take effect until the variables are unset): "+strings.Join(locked, ", "))
 		}

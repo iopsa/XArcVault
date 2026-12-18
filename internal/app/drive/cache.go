@@ -14,25 +14,33 @@ const FolderMimeType = "application/vnd.google-apps.folder"
 
 // --- ancestry cache (implements lines 469-487) ---
 
-func (p *Pool) ancestryGet(id string) (bool, bool) {
+// ancestryGet returns the cached verdict for (email, id) only
+// if it was computed against root: a verdict from a previous
+// archive root must never answer under a new one.
+func (p *Pool) ancestryGet(email, id, root string) (bool, bool) {
 	p.ancestryMu.Lock()
 	defer p.ancestryMu.Unlock()
-	hit, ok := p.ancestry[id]
+	key := accountNodeKey{email, id}
+	hit, ok := p.ancestry[key]
 	if !ok {
 		return false, false
 	}
-	if time.Now().After(hit.expires) {
-		delete(p.ancestry, id)
+	if time.Now().After(hit.expires) || hit.root != root {
+		delete(p.ancestry, key)
 		return false, false
 	}
 	return hit.allowed, true
 }
 
-func (p *Pool) ancestrySet(id string, allowed bool) {
+func (p *Pool) ancestrySet(email, id string, allowed bool) {
+	root := ""
+	if p.cfg != nil {
+		root = p.cfg.RootFolderID()
+	}
 	p.ancestryMu.Lock()
 	gen := p.ancestryGen
 	p.ancestryMu.Unlock()
-	p.ancestrySetGen(id, allowed, gen)
+	p.ancestrySetGen(email, id, allowed, gen, root)
 }
 
 // ancestryGeneration snapshots the ancestry cache generation.
@@ -42,105 +50,143 @@ func (p *Pool) ancestryGeneration() uint64 {
 	return p.ancestryGen
 }
 
-// beginAncestryFetch registers a walk touching id and returns its
-// per-key sequence number. Overlapping walks of the same id are
-// sequenced by start: only the latest-started walk may store its
-// verdict, so a slow older walk finishing last cannot overwrite
-// the fresher verdict or reset its TTL. (The cache-wide generation
-// alone cannot order two walks that both started after the last
-// clear/delete.)
-func (p *Pool) beginAncestryFetch(id string) uint64 {
+// beginAncestryFetch registers a walk touching (email, id) and
+// returns its per-key sequence number. Overlapping walks of the
+// same key are sequenced by start: only the latest-started walk
+// may store its verdict, so a slow older walk finishing last
+// cannot overwrite the fresher verdict or reset its TTL. (The
+// cache-wide generation alone cannot order two walks that both
+// started after the last clear/delete.)
+func (p *Pool) beginAncestryFetch(email, id string) uint64 {
 	p.ancestryMu.Lock()
 	defer p.ancestryMu.Unlock()
-	return p.nextAncestrySeqLocked(id)
+	return p.nextAncestrySeqLocked(accountNodeKey{email, id})
 }
 
-// nextAncestrySeqLocked issues the next sequence for id and records
-// it as the latest. Caller holds ancestryMu.
-func (p *Pool) nextAncestrySeqLocked(id string) uint64 {
+// nextAncestrySeqLocked issues the next sequence for key and
+// records it as the latest. Caller holds ancestryMu.
+func (p *Pool) nextAncestrySeqLocked(key accountNodeKey) uint64 {
 	if p.ancestrySeq == nil {
-		p.ancestrySeq = map[string]uint64{}
+		p.ancestrySeq = map[accountNodeKey]uint64{}
 	}
 	if len(p.ancestrySeq) > ancestryMaxSize {
 		// Bound growth from random IDs. Dropping the map only
 		// invalidates in-flight stores (their sequence no
 		// longer matches), never resurrects a stale one:
 		// sequence numbers come from the monotonic counter.
-		p.ancestrySeq = map[string]uint64{}
+		p.ancestrySeq = map[accountNodeKey]uint64{}
 	}
 	p.ancestrySeqCounter++
-	p.ancestrySeq[id] = p.ancestrySeqCounter
+	p.ancestrySeq[key] = p.ancestrySeqCounter
 	return p.ancestrySeqCounter
 }
 
-// ancestrySetGen stores a verdict only if no clear/delete raced the walk
-// that computed it (generation unchanged since the walk started).
-// A direct store supersedes any in-flight walk of the same id.
-func (p *Pool) ancestrySetGen(id string, allowed bool, gen uint64) {
+// ancestryRootCurrent reports whether root is still the
+// configured archive root at store time. A walk that computed
+// its verdict against a root that has since changed must not
+// store it (the read side also checks the entry's root, and
+// ClearCaches bumps the generation, but the store-side recheck
+// closes the window where the config changed and the clear has
+// not landed yet).
+func (p *Pool) ancestryRootCurrent(root string) bool {
+	return p.cfg == nil || root == "" || p.cfg.RootFolderID() == root
+}
+
+// ancestrySetGen stores a verdict only if no clear/delete raced
+// the walk that computed it (generation unchanged since the walk
+// started) and the root is still current. A direct store
+// supersedes any in-flight walk of the same key.
+func (p *Pool) ancestrySetGen(email, id string, allowed bool, gen uint64, root string) {
+	if !p.ancestryRootCurrent(root) {
+		return
+	}
 	p.ancestryMu.Lock()
 	defer p.ancestryMu.Unlock()
 	if gen != p.ancestryGen {
 		return
 	}
-	p.nextAncestrySeqLocked(id)
-	p.storeAncestryLocked(id, allowed)
+	key := accountNodeKey{email, id}
+	p.nextAncestrySeqLocked(key)
+	p.storeAncestryLocked(key, allowed, root)
 }
 
-// ancestrySetSeq is ancestrySetGen plus the per-key sequence check:
-// a walk superseded by a newer walk of the same id must not store.
-func (p *Pool) ancestrySetSeq(id string, allowed bool, gen, seq uint64) {
-	p.ancestryMu.Lock()
-	defer p.ancestryMu.Unlock()
-	if gen != p.ancestryGen || seq != p.ancestrySeq[id] {
+// ancestrySetSeq is ancestrySetGen plus the per-key sequence
+// check: a walk superseded by a newer walk of the same key must
+// not store.
+func (p *Pool) ancestrySetSeq(email, id string, allowed bool, gen, seq uint64, root string) {
+	if !p.ancestryRootCurrent(root) {
 		return
 	}
-	p.storeAncestryLocked(id, allowed)
+	p.ancestryMu.Lock()
+	defer p.ancestryMu.Unlock()
+	key := accountNodeKey{email, id}
+	if gen != p.ancestryGen || seq != p.ancestrySeq[key] {
+		return
+	}
+	p.storeAncestryLocked(key, allowed, root)
 }
 
-// storeAncestryLocked writes the entry. Caller holds ancestryMu and
-// has already validated gen/seq.
-func (p *Pool) storeAncestryLocked(id string, allowed bool) {
+// storeAncestryLocked writes the entry. Caller holds ancestryMu
+// and has already validated gen/seq/root.
+func (p *Pool) storeAncestryLocked(key accountNodeKey, allowed bool, root string) {
 	if p.ancestry == nil {
-		p.ancestry = make(map[string]ancestryEntry)
+		p.ancestry = make(map[accountNodeKey]ancestryEntry)
 	}
 	// Random outside IDs must not balloon the cache (compatibility).
 	if len(p.ancestry) > ancestryMaxSize {
-		p.ancestry = make(map[string]ancestryEntry)
+		p.ancestry = make(map[accountNodeKey]ancestryEntry)
 	}
-	p.ancestry[id] = ancestryEntry{allowed: allowed, expires: time.Now().Add(ancestryTTL)}
+	p.ancestry[key] = ancestryEntry{allowed: allowed, root: root, expires: time.Now().Add(ancestryTTL)}
 }
 
-// AncestryDelete removes one cached verdict (used after delete) and bumps
-// the generation so an in-flight walk cannot resurrect it.
+// AncestryDelete removes every account's cached verdict for id
+// (used after delete) and bumps the generation so an in-flight
+// walk cannot resurrect it.
 func (p *Pool) AncestryDelete(id string) {
 	p.ancestryMu.Lock()
 	defer p.ancestryMu.Unlock()
-	delete(p.ancestry, id)
-	delete(p.ancestrySeq, id)
+	for key := range p.ancestry {
+		if key.id == id {
+			delete(p.ancestry, key)
+		}
+	}
+	for key := range p.ancestrySeq {
+		if key.id == id {
+			delete(p.ancestrySeq, key)
+		}
+	}
 	p.ancestryGen++
 }
 
 // MarkInArchive pre-seeds an uploaded file as inside the archive
-// (mirrors ancestryCacheSet(driveRes.data.id, true) on upload success).
+// (mirrors ancestryCacheSet(driveRes.data.id, true) on upload
+// success). The uploading account is not part of this API, so
+// the mark is stored under the empty account; positive verdicts
+// are never short-circuited by checkWithin (only certain
+// negatives are, keyed by the checking account), so this is a
+// compat record, not an authorization shortcut.
 func (p *Pool) MarkInArchive(id string) {
-	p.ancestrySet(id, true)
+	p.ancestrySet("", id, true)
 }
 
 // --- parents metadata cache ( Improvement over the original Node version: one files.get for
 // both ancestry walk and metadata reuse) ---
 
-func (p *Pool) metaGet(id string) ([]string, bool) {
+func (p *Pool) metaGet(email, id string) ([]string, bool) {
 	p.metaMu.Lock()
 	defer p.metaMu.Unlock()
-	hit, ok := p.meta[id]
+	key := accountNodeKey{email, id}
+	hit, ok := p.meta[key]
 	if !ok {
 		return nil, false
 	}
 	if time.Now().After(hit.expires) {
-		delete(p.meta, id)
+		delete(p.meta, key)
 		return nil, false
 	}
-	return hit.parents, true
+	// Copy: callers must not mutate the cached slice (or hold
+	// it across a later store) — parents are shared state.
+	return append([]string(nil), hit.parents...), true
 }
 
 func (p *Pool) metaGeneration() uint64 {
@@ -149,70 +195,84 @@ func (p *Pool) metaGeneration() uint64 {
 	return p.metaGen
 }
 
-// beginMetaFetch registers a parents fetch for id and returns its
-// per-key sequence number (see beginAncestryFetch): only the
-// latest-started fetch of an id may store, so a slow older fetch
-// cannot overwrite fresher parents or reset their TTL.
-func (p *Pool) beginMetaFetch(id string) uint64 {
+// beginMetaFetch registers a parents fetch for (email, id) and
+// returns its per-key sequence number (see beginAncestryFetch):
+// only the latest-started fetch of a key may store, so a slow
+// older fetch cannot overwrite fresher parents or reset their
+// TTL.
+func (p *Pool) beginMetaFetch(email, id string) uint64 {
 	p.metaMu.Lock()
 	defer p.metaMu.Unlock()
-	return p.nextMetaSeqLocked(id)
+	return p.nextMetaSeqLocked(accountNodeKey{email, id})
 }
 
-// nextMetaSeqLocked issues the next sequence for id. Caller holds metaMu.
-func (p *Pool) nextMetaSeqLocked(id string) uint64 {
+// nextMetaSeqLocked issues the next sequence for key. Caller
+// holds metaMu.
+func (p *Pool) nextMetaSeqLocked(key accountNodeKey) uint64 {
 	if p.metaSeq == nil {
-		p.metaSeq = map[string]uint64{}
+		p.metaSeq = map[accountNodeKey]uint64{}
 	}
 	if len(p.metaSeq) > metaMaxSize {
-		p.metaSeq = map[string]uint64{}
+		p.metaSeq = map[accountNodeKey]uint64{}
 	}
 	p.metaSeqCounter++
-	p.metaSeq[id] = p.metaSeqCounter
+	p.metaSeq[key] = p.metaSeqCounter
 	return p.metaSeqCounter
 }
 
-// metaSetGen stores parents only if the meta generation is unchanged
-// since the fetch started (no clear/delete raced it). A direct
-// store supersedes any in-flight fetch of the same id.
-func (p *Pool) metaSetGen(id string, parents []string, gen uint64) {
+// metaSetGen stores parents only if the meta generation is
+// unchanged since the fetch started (no clear/delete raced it).
+// A direct store supersedes any in-flight fetch of the same key.
+func (p *Pool) metaSetGen(email, id string, parents []string, gen uint64) {
 	p.metaMu.Lock()
 	defer p.metaMu.Unlock()
 	if gen != p.metaGen {
 		return
 	}
-	p.nextMetaSeqLocked(id)
-	p.storeMetaLocked(id, parents)
+	key := accountNodeKey{email, id}
+	p.nextMetaSeqLocked(key)
+	p.storeMetaLocked(key, parents)
 }
 
 // metaSetSeq is metaSetGen plus the per-key sequence check.
-func (p *Pool) metaSetSeq(id string, parents []string, gen, seq uint64) {
+func (p *Pool) metaSetSeq(email, id string, parents []string, gen, seq uint64) {
 	p.metaMu.Lock()
 	defer p.metaMu.Unlock()
-	if gen != p.metaGen || seq != p.metaSeq[id] {
+	key := accountNodeKey{email, id}
+	if gen != p.metaGen || seq != p.metaSeq[key] {
 		return
 	}
-	p.storeMetaLocked(id, parents)
+	p.storeMetaLocked(key, parents)
 }
 
-// storeMetaLocked writes the entry. Caller holds metaMu and has
-// already validated gen/seq.
-func (p *Pool) storeMetaLocked(id string, parents []string) {
+// storeMetaLocked writes the entry (copying parents: the
+// caller's slice is Drive-response state it may reuse/mutate).
+// Caller holds metaMu and has already validated gen/seq.
+func (p *Pool) storeMetaLocked(key accountNodeKey, parents []string) {
 	if p.meta == nil {
-		p.meta = make(map[string]metaEntry)
+		p.meta = make(map[accountNodeKey]metaEntry)
 	}
 	if len(p.meta) > metaMaxSize {
-		p.meta = make(map[string]metaEntry)
+		p.meta = make(map[accountNodeKey]metaEntry)
 	}
-	p.meta[id] = metaEntry{parents: parents, expires: time.Now().Add(metaTTL)}
+	p.meta[key] = metaEntry{parents: append([]string(nil), parents...), expires: time.Now().Add(metaTTL)}
 }
 
-// MetaDelete drops the cached parents of a deleted file and bumps the
-// generation so an in-flight fetch cannot resurrect them.
+// MetaDelete drops every account's cached parents of a deleted
+// file and bumps the generation so an in-flight fetch cannot
+// resurrect them.
 func (p *Pool) MetaDelete(id string) {
 	p.metaMu.Lock()
-	delete(p.meta, id)
-	delete(p.metaSeq, id)
+	for key := range p.meta {
+		if key.id == id {
+			delete(p.meta, key)
+		}
+	}
+	for key := range p.metaSeq {
+		if key.id == id {
+			delete(p.metaSeq, key)
+		}
+	}
 	p.metaGen++
 	p.metaMu.Unlock()
 	nodeMetaDelete(p, id)
@@ -227,20 +287,21 @@ func (p *Pool) MetaDelete(id string) {
 // survives it.
 func (p *Pool) ClearCaches() {
 	p.ancestryMu.Lock()
-	p.ancestry = make(map[string]ancestryEntry)
-	p.ancestrySeq = map[string]uint64{}
+	p.ancestry = make(map[accountNodeKey]ancestryEntry)
+	p.ancestrySeq = map[accountNodeKey]uint64{}
 	p.ancestryGen++
 	p.ancestryMu.Unlock()
 
 	p.metaMu.Lock()
-	p.meta = make(map[string]metaEntry)
-	p.metaSeq = map[string]uint64{}
+	p.meta = make(map[accountNodeKey]metaEntry)
+	p.metaSeq = map[accountNodeKey]uint64{}
 	p.metaGen++
 	p.metaMu.Unlock()
 
 	p.quotaMu.Lock()
 	p.quota = make(map[string]quotaEntry)
 	p.quotaGen++
+	p.quotaCalls = map[quotaCallKey]*quotaCall{}
 	p.quotaMu.Unlock()
 
 	nodeMetaClearPool(p)
@@ -275,8 +336,9 @@ type nodeMeta struct {
 }
 
 type nodeMetaKey struct {
-	pool *Pool
-	id   string
+	pool  *Pool
+	email string
+	id    string
 }
 
 var (
@@ -300,73 +362,85 @@ func nodeMetaGeneration(p *Pool) uint64 {
 	return nodeMetaGen[p]
 }
 
-func nodeMetaGet(p *Pool, id string) (nodeMeta, bool) {
+func nodeMetaGet(p *Pool, email, id string) (nodeMeta, bool) {
 	nodeMetaMu.Lock()
 	defer nodeMetaMu.Unlock()
-	hit, ok := nodeMetaCache[nodeMetaKey{p, id}]
+	key := nodeMetaKey{p, email, id}
+	hit, ok := nodeMetaCache[key]
 	if !ok || time.Now().After(hit.expires) {
-		delete(nodeMetaCache, nodeMetaKey{p, id})
+		delete(nodeMetaCache, key)
 		return nodeMeta{}, false
 	}
+	hit.parents = append([]string(nil), hit.parents...)
 	return hit, true
 }
 
 // beginNodeMetaFetch registers a node fetch and returns its
 // per-key sequence number (see beginAncestryFetch).
-func beginNodeMetaFetch(p *Pool, id string) uint64 {
+func beginNodeMetaFetch(p *Pool, email, id string) uint64 {
 	nodeMetaMu.Lock()
 	defer nodeMetaMu.Unlock()
-	return nextNodeMetaSeqLocked(p, id)
+	return nextNodeMetaSeqLocked(p, email, id)
 }
 
 // nextNodeMetaSeqLocked issues the next sequence for the key.
 // Caller holds nodeMetaMu.
-func nextNodeMetaSeqLocked(p *Pool, id string) uint64 {
+func nextNodeMetaSeqLocked(p *Pool, email, id string) uint64 {
 	if len(nodeMetaSeq) > metaMaxSize {
 		nodeMetaSeq = map[nodeMetaKey]uint64{}
 	}
 	nodeMetaSeqCounter++
-	nodeMetaSeq[nodeMetaKey{p, id}] = nodeMetaSeqCounter
+	nodeMetaSeq[nodeMetaKey{p, email, id}] = nodeMetaSeqCounter
 	return nodeMetaSeqCounter
 }
 
 // nodeMetaSetGen stores a node only if the pool's nodeMeta generation is
 // unchanged since the fetch started. A direct store supersedes any
 // in-flight fetch of the same node.
-func nodeMetaSetGen(p *Pool, id string, m nodeMeta, gen uint64) {
+func nodeMetaSetGen(p *Pool, email, id string, m nodeMeta, gen uint64) {
 	nodeMetaMu.Lock()
 	defer nodeMetaMu.Unlock()
 	if gen != nodeMetaGen[p] {
 		return
 	}
-	nextNodeMetaSeqLocked(p, id)
-	storeNodeMetaLocked(p, id, m)
+	nextNodeMetaSeqLocked(p, email, id)
+	storeNodeMetaLocked(p, email, id, m)
 }
 
 // nodeMetaSetSeq is nodeMetaSetGen plus the per-key sequence check.
-func nodeMetaSetSeq(p *Pool, id string, m nodeMeta, gen, seq uint64) {
+func nodeMetaSetSeq(p *Pool, email, id string, m nodeMeta, gen, seq uint64) {
 	nodeMetaMu.Lock()
 	defer nodeMetaMu.Unlock()
-	if gen != nodeMetaGen[p] || seq != nodeMetaSeq[nodeMetaKey{p, id}] {
+	if gen != nodeMetaGen[p] || seq != nodeMetaSeq[nodeMetaKey{p, email, id}] {
 		return
 	}
-	storeNodeMetaLocked(p, id, m)
+	storeNodeMetaLocked(p, email, id, m)
 }
 
 // storeNodeMetaLocked writes the entry. Caller holds nodeMetaMu and
 // has already validated gen/seq.
-func storeNodeMetaLocked(p *Pool, id string, m nodeMeta) {
+func storeNodeMetaLocked(p *Pool, email, id string, m nodeMeta) {
 	if len(nodeMetaCache) > metaMaxSize {
 		nodeMetaCache = map[nodeMetaKey]nodeMeta{}
 	}
+	m.parents = append([]string(nil), m.parents...)
 	m.expires = time.Now().Add(nodeMetaTTL)
-	nodeMetaCache[nodeMetaKey{p, id}] = m
+	nodeMetaCache[nodeMetaKey{p, email, id}] = m
 }
 
+// nodeMetaDelete drops every account's cached node for id.
 func nodeMetaDelete(p *Pool, id string) {
 	nodeMetaMu.Lock()
-	delete(nodeMetaCache, nodeMetaKey{p, id})
-	delete(nodeMetaSeq, nodeMetaKey{p, id})
+	for key := range nodeMetaCache {
+		if key.pool == p && key.id == id {
+			delete(nodeMetaCache, key)
+		}
+	}
+	for key := range nodeMetaSeq {
+		if key.pool == p && key.id == id {
+			delete(nodeMetaSeq, key)
+		}
+	}
 	nodeMetaGen[p]++
 	nodeMetaMu.Unlock()
 }
@@ -402,7 +476,7 @@ func (p *Pool) cachedNode(ctx context.Context, svc *gdrive.Service, id string, s
 // while queued.
 func (p *Pool) cachedNodeMode(ctx context.Context, svc *gdrive.Service, id string, stamp HealthStamp, fresh bool) (nodeMeta, error) {
 	if !fresh {
-		if hit, ok := nodeMetaGet(p, id); ok {
+		if hit, ok := nodeMetaGet(p, stamp.Email, id); ok {
 			return hit, nil
 		}
 	}
@@ -411,8 +485,8 @@ func (p *Pool) cachedNodeMode(ctx context.Context, svc *gdrive.Service, id strin
 	// Per-key sequencing: if a newer fetch of this node started
 	// while this one was in flight, this (older) result must not
 	// overwrite the newer entry or reset its TTL.
-	metaSeq := p.beginMetaFetch(id)
-	nodeSeq := beginNodeMetaFetch(p, id)
+	metaSeq := p.beginMetaFetch(stamp.Email, id)
+	nodeSeq := beginNodeMetaFetch(p, stamp.Email, id)
 	cctx, cancel := context.WithTimeout(ctx, lookupTimeout)
 	defer cancel()
 	f, err := svc.Files.Get(id).Fields("parents, trashed, mimeType").Context(cctx).Do()
@@ -420,9 +494,9 @@ func (p *Pool) cachedNodeMode(ctx context.Context, svc *gdrive.Service, id strin
 		p.HandleAuthError(stamp, err)
 		return nodeMeta{}, err
 	}
-	m := nodeMeta{parents: f.Parents, trashed: f.Trashed, mime: f.MimeType}
-	p.metaSetSeq(id, f.Parents, metaGen, metaSeq)
-	nodeMetaSetSeq(p, id, m, nodeGen, nodeSeq)
+	m := nodeMeta{parents: append([]string(nil), f.Parents...), trashed: f.Trashed, mime: f.MimeType}
+	p.metaSetSeq(stamp.Email, id, f.Parents, metaGen, metaSeq)
+	nodeMetaSetSeq(p, stamp.Email, id, m, nodeGen, nodeSeq)
 	return m, nil
 }
 
@@ -437,7 +511,7 @@ func (p *Pool) cachedParents(ctx context.Context, svc *gdrive.Service, id string
 
 func (p *Pool) cachedParentsMode(ctx context.Context, svc *gdrive.Service, id string, stamp HealthStamp, fresh bool) ([]string, error) {
 	if !fresh {
-		if parents, ok := p.metaGet(id); ok {
+		if parents, ok := p.metaGet(stamp.Email, id); ok {
 			return parents, nil
 		}
 	}
@@ -445,7 +519,7 @@ func (p *Pool) cachedParentsMode(ctx context.Context, svc *gdrive.Service, id st
 	if err != nil {
 		return nil, err
 	}
-	return m.parents, nil
+	return append([]string(nil), m.parents...), nil
 }
 
 // NodeInfo is the exported snapshot of one Drive node used by handlers for
@@ -473,7 +547,7 @@ func (p *Pool) nodeInfoMode(ctx context.Context, svc *gdrive.Service, id string,
 		return NodeInfo{}, err
 	}
 	return NodeInfo{
-		Parents:  m.parents,
+		Parents:  append([]string(nil), m.parents...),
 		Trashed:  m.trashed,
 		MimeType: m.mime,
 		IsFolder: m.mime == FolderMimeType,
@@ -578,15 +652,22 @@ func (p *Pool) checkWithin(ctx context.Context, svc *gdrive.Service, id string, 
 	// deliberately NOT short-circuited — the walk (nodeMeta-
 	// cached, nodeMetaTTL) is what catches a trashed/moved-out
 	// ancestor within seconds instead of ancestryTTL. Fresh and
-	// allow-trashed checks always walk.
+	// allow-trashed checks always walk. The entry is keyed by
+	// the checking account and the root it was computed
+	// against, and generation/root are rechecked after the
+	// read: a root change or clear landing during the read
+	// must not let a stale negative answer under the new state.
+	gen := p.ancestryGeneration()
 	if !fresh && !allowTrashed && id != root {
-		if allowed, ok := p.ancestryGet(id); ok && !allowed {
+		if allowed, ok := p.ancestryGet(stamp.Email, id, root); ok && !allowed {
+			if p.ancestryGeneration() != gen || p.cfg.RootFolderID() != root {
+				return ArchiveVerdict{Uncertain: true}
+			}
 			return ArchiveVerdict{}
 		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, ancestryWalkTimeout)
 	defer cancel()
-	gen := p.ancestryGeneration()
 	budget := &ancestryBudget{remaining: ancestryMaxNodes}
 	verdict := p.withinRoot(ctx, svc, id, stamp, root, 0, map[string]bool{}, map[string]withinResult{}, allowTrashed, gen, fresh, budget)
 	// The generation/root the walk ran against may have moved
@@ -638,26 +719,36 @@ func (p *Pool) withinRootInner(ctx context.Context, svc *gdrive.Service, id stri
 	if ctx.Err() != nil || !budget.take() {
 		return withinResult{}
 	}
-	if depth >= ancestryMaxDepth || visiting[id] {
+	if visiting[id] {
+		return withinResult{}
+	}
+	// The root check comes BEFORE the depth cap: a chain that
+	// reaches the root exactly at (or beyond) the cap has
+	// proven membership, and answering uncertain there made
+	// deep-but-valid folders unusable. Non-root nodes at the
+	// cap still stop (their parents are unexplored).
+	if depth >= ancestryMaxDepth && id != root {
 		return withinResult{}
 	}
 	if res, ok := memo[id]; ok {
 		return res
 	}
 	// Per-key sequencing for the ancestry verdict store below: a
-	// newer walk touching this id supersedes this walk's store.
-	seq := p.beginAncestryFetch(id)
+	// newer walk touching this (account, id) supersedes this
+	// walk's store.
+	seq := p.beginAncestryFetch(stamp.Email, id)
 	// The walk always runs (nodeMeta caches each node for nodeMetaTTL), so a
 	// trashed ancestor is caught even when an old ancestry verdict exists.
 	// The ancestry cache is still maintained for MarkInArchive/compat.
 	node, err := p.cachedNodeMode(ctx, svc, id, stamp, fresh)
 	if err != nil {
-		if id == root {
-			// Preserve the old root shortcut when this account cannot read
-			// the root node itself: reaching the root ID is membership, and
-			// its trashed state simply cannot be proven from here.
-			return withinResult{allowed: true}
-		}
+		// Unreadable node — including the root itself — is
+		// uncertain, never allowed: the old root shortcut
+		// authorized files under a root whose trashed state
+		// (or existence) this account could not prove. A
+		// parent pointer to the root ID proves the chain, not
+		// that the root is alive; fail closed (503) and let
+		// another parent chain or a later retry prove it.
 		return withinResult{}
 	}
 	if node.trashed && !allowTrashed {
@@ -672,8 +763,9 @@ func (p *Pool) withinRootInner(ctx context.Context, svc *gdrive.Service, id stri
 	}
 	visiting[id] = true
 	defer delete(visiting, id)
+	node.parents = dedupeStrings(node.parents)
 	if len(node.parents) == 0 {
-		p.ancestrySetSeq(id, false, gen, seq)
+		p.ancestrySetSeq(stamp.Email, id, false, gen, seq, root)
 		res := withinResult{certain: true}
 		memo[id] = res
 		return res
@@ -691,7 +783,7 @@ func (p *Pool) withinRootInner(ctx context.Context, svc *gdrive.Service, id stri
 			// the unreadable-root shortcut is not certain enough to
 			// cache as ancestry.
 			if res.certain && !allowTrashed {
-				p.ancestrySetSeq(id, true, gen, seq)
+				p.ancestrySetSeq(stamp.Email, id, true, gen, seq, root)
 			}
 			out := withinResult{allowed: true, certain: res.certain}
 			if out.certain {
@@ -710,7 +802,7 @@ func (p *Pool) withinRootInner(ctx context.Context, svc *gdrive.Service, id stri
 		}
 	}
 	if certain && !allowTrashed {
-		p.ancestrySetSeq(id, false, gen, seq)
+		p.ancestrySetSeq(stamp.Email, id, false, gen, seq, root)
 	}
 	out := withinResult{certain: certain, trashed: trashed, trashedCertain: trashed && proofCertain}
 	if certain {
@@ -778,6 +870,7 @@ func (p *Pool) isDescendantOrSelf(ctx context.Context, svc *gdrive.Service, ance
 		if err != nil {
 			return false, err
 		}
+		parents = dedupeStrings(parents)
 		if cur.depth >= ancestryMaxDepth && len(parents) > 0 {
 			// Unexplored parents beyond the cap could still lead to
 			// ancestorID: fail closed rather than answer false.
@@ -794,6 +887,27 @@ func (p *Pool) isDescendantOrSelf(ctx context.Context, svc *gdrive.Service, ance
 		}
 	}
 	return false, nil
+}
+
+// dedupeStrings removes duplicate parents preserving order: a
+// crafted/duplicated parents list must not multiply walk work
+// (uncertain results are deliberately not memoized, so each
+// duplicate would re-walk its subtree against the node budget).
+func dedupeStrings(in []string) []string {
+	if len(in) < 2 {
+		return in
+	}
+	seen := make(map[string]bool, len(in))
+	out := in[:0]
+	// in is a caller-owned copy (meta/node caches copy on
+	// read), so filtering in place is safe.
+	for _, v := range in {
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func isValidDriveIDLocal(id string) bool {

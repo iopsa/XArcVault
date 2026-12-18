@@ -126,14 +126,80 @@ func gzippedStatic(path string, info os.FileInfo) ([]byte, bool) {
 	return buf.Bytes(), true
 }
 
+// acceptsGzip parses Accept-Encoding properly: coding tokens are
+// case-insensitive, q-values decide acceptability (q=0, q=0.0 and
+// q=0.000 all refuse; the old substring check also refused
+// q=0.5), "*" matches gzip only when no explicit gzip/x-gzip
+// token is present (an explicit "gzip;q=0" beats "*;q=1"), and
+// repeated headers are combined. A token with an unparseable or
+// out-of-range q is treated as refused — never guess an encoding
+// the client may not decode.
 func acceptsGzip(r *http.Request) bool {
-	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
-		part = strings.TrimSpace(part)
-		if part == "gzip" || strings.HasPrefix(part, "gzip;") {
-			return !strings.Contains(part, "q=0")
+	var explicit, wildcard *float64
+	for _, header := range r.Header.Values("Accept-Encoding") {
+		for _, part := range strings.Split(header, ",") {
+			fields := strings.Split(part, ";")
+			token := strings.ToLower(strings.TrimSpace(fields[0]))
+			if token != "gzip" && token != "x-gzip" && token != "*" {
+				continue
+			}
+			q := 1.0
+			valid := true
+			for _, param := range fields[1:] {
+				name, value, found := strings.Cut(strings.TrimSpace(param), "=")
+				if !found || !strings.EqualFold(strings.TrimSpace(name), "q") {
+					continue
+				}
+				parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+				if err != nil || parsed < 0 || parsed > 1 {
+					valid = false
+					break
+				}
+				q = parsed
+			}
+			if !valid {
+				q = 0
+			}
+			if token == "*" {
+				if wildcard == nil {
+					wildcard = &q
+				}
+			} else if explicit == nil {
+				explicit = &q
+			}
 		}
 	}
-	return false
+	if explicit != nil {
+		return *explicit > 0
+	}
+	return wildcard != nil && *wildcard > 0
+}
+
+// assetCacheControl is the Cache-Control for app.js/style.css/
+// theme-init.js: a numeric ?v= cache-buster (the form index.html
+// emits, bumped on every deploy that changes the asset) makes the
+// URL content-addressed in practice, so it may be cached
+// immutably for a year and repeat panel loads skip even the ETag
+// revalidation. Private, not public: the v value is
+// client-chosen, and a shared cache must not let a pre-requested
+// future ?v= pin today's bytes under tomorrow's version URL for
+// everyone. Unversioned or non-numeric-v requests keep the short
+// revalidating lifetime.
+func assetCacheControl(r *http.Request) string {
+	v := r.URL.Query().Get("v")
+	if v != "" && len(v) <= 10 {
+		numeric := true
+		for i := 0; i < len(v); i++ {
+			if v[i] < '0' || v[i] > '9' {
+				numeric = false
+				break
+			}
+		}
+		if numeric {
+			return "private, max-age=31536000, immutable"
+		}
+	}
+	return "public, max-age=3600, must-revalidate"
 }
 
 // serveStaticFile serves one file from the static directory with an ETag
@@ -217,15 +283,15 @@ func PanelHTML(cfg *config.Config) http.Handler {
 }
 
 // AppJS serves the panel script from the same static directory as the page.
-// It is referenced with a ?v= cache-buster, so a short shared-cache
-// lifetime plus ETag revalidation is safe.
+// It is referenced with a ?v= cache-buster: versioned URLs are
+// immutable-cached, unversioned ones revalidate (assetCacheControl).
 func AppJS(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !panelGate(cfg, w, r) {
 			return
 		}
 		serveStaticFile(w, r, filepath.Join(cfg.StaticDir(), "app.js"),
-			"public, max-age="+strconv.Itoa(3600)+", must-revalidate")
+			assetCacheControl(r))
 	})
 }
 
@@ -317,11 +383,14 @@ func safePath(r *http.Request) string {
 	return p
 }
 
-// StaticFile serves the shared static assets (style.css, favicon.svg) with
-// ETag revalidation; style.css is referenced with a ?v= cache-buster.
+// StaticFile serves the shared static assets (style.css, favicon.svg,
+// theme-init.js, fonts) with ETag revalidation; style.css and
+// theme-init.js are referenced with a ?v= cache-buster and get
+// immutable caching when versioned (assetCacheControl). The HTML
+// shell (PanelHTML) stays no-cache so a version bump is picked up.
 func StaticFile(cfg *config.Config, name string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		serveStaticFile(w, r, filepath.Join(cfg.StaticDir(), name),
-			"public, max-age=3600, must-revalidate")
+			assetCacheControl(r))
 	})
 }

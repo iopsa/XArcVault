@@ -197,6 +197,9 @@ func acquireScanSlot(ctx context.Context, sem chan struct{}) bool {
 type poolSnapshot struct {
 	emails  []string
 	clients map[string]*gdrive.Service
+	// primary is the configured primary account when it is
+	// pooled (and therefore emails[0]); empty otherwise.
+	primary string
 	// stamps are the HealthStamps captured with the snapshot: every
 	// client in the scan is attributed to the grant state at
 	// acquisition, even if a reconnect/import lands mid-scan.
@@ -231,7 +234,11 @@ func (p *Pool) snapshot() poolSnapshot {
 		stamps[email] = p.CaptureHealthStamp(email)
 	}
 	p.mu.RUnlock()
-	return poolSnapshot{emails: emails, clients: clients, stamps: stamps}
+	snap := poolSnapshot{emails: emails, clients: clients, stamps: stamps}
+	if primary != "" && len(emails) > 0 && emails[0] == primary {
+		snap.primary = primary
+	}
+	return snap
 }
 
 // scanPool runs files.get against every account in parallel and returns the
@@ -247,14 +254,48 @@ func (p *Pool) snapshot() poolSnapshot {
 func (p *Pool) scanPool(ctx context.Context, snap poolSnapshot, fields googleapi.Field, fileID string) (*Found, bool) {
 	ctx, cancel := context.WithTimeout(ctx, scanTimeout)
 	defer cancel()
+	// Primary-first: the primary account owns most files, so
+	// probe it alone before fanning out. A primary hit costs
+	// one Drive call instead of one per pooled account (the
+	// parallel scan started every probe before the winner was
+	// determined). A primary miss/error falls through to the
+	// parallel scan of the rest; definitiveMissing still
+	// requires a definitive 404 from every account, primary
+	// included.
+	primaryDefinitive := true
+	rest := snap.emails
+	if snap.primary != "" && len(snap.emails) > 1 {
+		email := snap.emails[0]
+		svc, stamp := snap.clients[email], snap.stamps[email]
+		if svc == nil {
+			primaryDefinitive = false
+			rest = snap.emails[1:]
+		} else {
+			cctx, ccancel := context.WithTimeout(ctx, lookupTimeout)
+			f, err := svc.Files.Get(fileID).Fields(fields).Context(cctx).Do()
+			ccancel()
+			if err == nil && f != nil {
+				return &Found{Service: svc, Email: email, File: f, Stamp: stamp}, false
+			}
+			if err != nil {
+				if ctx.Err() == nil {
+					p.HandleAuthError(stamp, err)
+				}
+				primaryDefinitive = isDefinitiveNotFound(err)
+			} else {
+				primaryDefinitive = false
+			}
+			rest = snap.emails[1:]
+		}
+	}
 	type outcome struct {
 		idx        int
 		found      *Found
 		definitive bool
 	}
-	outcomes := make(chan outcome, len(snap.emails))
+	outcomes := make(chan outcome, len(rest))
 	sem := make(chan struct{}, parallelScanLimit)
-	for idx, email := range snap.emails {
+	for idx, email := range rest {
 		svc := snap.clients[email]
 		stamp := snap.stamps[email]
 		go func(idx int, email string, svc *gdrive.Service, stamp HealthStamp) {
@@ -264,6 +305,9 @@ func (p *Pool) scanPool(ctx context.Context, snap poolSnapshot, fields googleapi
 				return
 			}
 			defer func() { <-sem }()
+			if svc == nil {
+				return
+			}
 			cctx, ccancel := context.WithTimeout(ctx, lookupTimeout)
 			defer ccancel()
 			f, err := svc.Files.Get(fileID).Fields(fields).Context(cctx).Do()
@@ -280,10 +324,10 @@ func (p *Pool) scanPool(ctx context.Context, snap poolSnapshot, fields googleapi
 		}(idx, email, svc, stamp)
 	}
 
-	hits := make([]*Found, len(snap.emails))
-	definitive := make([]bool, len(snap.emails))
-	resolved := make([]bool, len(snap.emails))
-	remaining := len(snap.emails)
+	hits := make([]*Found, len(rest))
+	definitive := make([]bool, len(rest))
+	resolved := make([]bool, len(rest))
+	remaining := len(rest)
 	for remaining > 0 {
 		o := <-outcomes
 		remaining--
@@ -304,7 +348,7 @@ func (p *Pool) scanPool(ctx context.Context, snap poolSnapshot, fields googleapi
 			}
 		}
 	}
-	if len(snap.emails) == 0 {
+	if len(snap.emails) == 0 || !primaryDefinitive {
 		return nil, false
 	}
 	for _, d := range definitive {

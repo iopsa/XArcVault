@@ -152,15 +152,27 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 			// Moving a folder into itself is rejected above; into its own
 			// descendant would orphan the subtree, so reject that too.
-			descendant, derr := pool.IsDescendantOrSelfFresh(ctx, found.Service, fileID, parentID, found.Stamp)
-			if derr != nil {
-				log.Printf("Failed to verify move destination %s: %v", parentID, derr)
-				writeErr(w, http.StatusInternalServerError, "Failed to verify the destination folder.")
-				return
-			}
-			if descendant {
-				writeErr(w, http.StatusBadRequest, "A folder cannot be moved into itself or its own subfolder.")
-				return
+			// The fresh descendant walk is skipped where it
+			// cannot possibly hit: a non-folder has no
+			// descendants (a folder's ancestors are folders),
+			// and the archive root — already proven an
+			// ancestor of this item by the fresh verdict
+			// above, and not the item itself — cannot also
+			// sit below it. That drops a full fresh ancestry
+			// re-walk from the common file-move and
+			// move-to-root paths; folder-to-folder moves keep
+			// the fresh walk.
+			if (found.File == nil || found.File.MimeType == drive.FolderMimeType) && parentID != cfg.RootFolderID() {
+				descendant, derr := pool.IsDescendantOrSelfFresh(ctx, found.Service, fileID, parentID, found.Stamp)
+				if derr != nil {
+					log.Printf("Failed to verify move destination %s: %v", parentID, derr)
+					writeErr(w, http.StatusInternalServerError, "Failed to verify the destination folder.")
+					return
+				}
+				if descendant {
+					writeErr(w, http.StatusBadRequest, "A folder cannot be moved into itself or its own subfolder.")
+					return
+				}
 			}
 		}
 

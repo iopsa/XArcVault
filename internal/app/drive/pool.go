@@ -278,7 +278,20 @@ func WithOAuthHTTPClient(ctx context.Context) context.Context {
 
 type ancestryEntry struct {
 	allowed bool
+	// root is the archive root the verdict was computed against:
+	// a verdict for a previous root must never be served under a
+	// new one, even in the window before ClearCaches lands.
+	root    string
 	expires time.Time
+}
+
+// accountNodeKey keys the per-account node caches: parents and
+// trashed state are visibility-dependent, so a node fetched via
+// one account (which may not see the parent folder) must not
+// poison the same node's verdict for another account.
+type accountNodeKey struct {
+	email string
+	id    string
 }
 
 type metaEntry struct {
@@ -309,6 +322,16 @@ type Pool struct {
 	// failed load briefly (seconds), instead of burning the full
 	// success cooldown or retrying on every lookup miss.
 	lastRefreshFail time.Time
+	// lastDegradedRefresh / degradedStoreGen record the last
+	// Load that installed a degraded snapshot (ErrPoolLoadDegraded)
+	// and the token-store generation at that point. ReloadThrottled
+	// treats that snapshot as installed (success-with-warning) and
+	// suppresses repeat degraded loads for refreshCooldown unless
+	// the token store changed meanwhile (a mutation is the likely
+	// fix); an external service-account fix is picked up after the
+	// cooldown, exactly like a successful reload.
+	lastDegradedRefresh time.Time
+	degradedStoreGen    uint64
 	// reloadDirty is set when a Load fails and cleared by the
 	// next successful Load: credential saves consult it so a
 	// no-change re-save after a failed rotation reload retries
@@ -341,7 +364,7 @@ type Pool struct {
 	// its (now stale) verdict afterwards. This extends the find-cache
 	// generation pattern to every pool cache.
 	ancestryMu  sync.Mutex
-	ancestry    map[string]ancestryEntry
+	ancestry    map[accountNodeKey]ancestryEntry
 	ancestryGen uint64
 	// Per-key fetch sequencing (see cache.go): ancestrySeq[id] is
 	// the sequence of the latest-started walk touching id; a walk
@@ -349,20 +372,30 @@ type Pool struct {
 	// its TTL. Sequence numbers come from one monotonic counter,
 	// so resetting the map (size cap / clear) can only drop stale
 	// stores, never resurrect them.
-	ancestrySeq        map[string]uint64
+	ancestrySeq        map[accountNodeKey]uint64
 	ancestrySeqCounter uint64
 
 	metaMu  sync.Mutex
-	meta    map[string]metaEntry
+	meta    map[accountNodeKey]metaEntry
 	metaGen uint64
 	// Per-key fetch sequencing for the parents cache, same scheme
 	// as ancestrySeq.
-	metaSeq        map[string]uint64
+	metaSeq        map[accountNodeKey]uint64
 	metaSeqCounter uint64
 
 	quotaMu  sync.Mutex
 	quota    map[string]quotaEntry
 	quotaGen uint64
+	// quotaAcctGen is the per-account quota generation: an
+	// invalidation/adjustment for one account must not discard
+	// every other account's in-flight probe store (the global
+	// quotaGen alone did). quotaGen remains the pool-wide epoch
+	// bumped by ClearCaches/InvalidateQuotaAll.
+	quotaAcctGen map[string]uint64
+	// quotaCalls is the per-account quota-probe singleflight:
+	// concurrent quotaFor cache misses for one account share one
+	// Google probe instead of stampeding About.Get.
+	quotaCalls map[quotaCallKey]*quotaCall
 	// quotaInvalidateAt coalesces redundant per-account quota
 	// invalidations (concurrent chunked uploads invalidating the
 	// same scanned set): email -> last invalidation + probe seq.
@@ -416,11 +449,13 @@ func NewPool(cfg *config.Config) *Pool {
 		oauthTokenFP:      map[string]string{},
 		grantFP:           map[string]string{},
 		statusRoundSem:    make(chan struct{}, maxStorageStatusRounds),
-		ancestry:          map[string]ancestryEntry{},
-		ancestrySeq:       map[string]uint64{},
-		meta:              map[string]metaEntry{},
-		metaSeq:           map[string]uint64{},
+		ancestry:          map[accountNodeKey]ancestryEntry{},
+		ancestrySeq:       map[accountNodeKey]uint64{},
+		meta:              map[accountNodeKey]metaEntry{},
+		metaSeq:           map[accountNodeKey]uint64{},
 		quota:             map[string]quotaEntry{},
+		quotaAcctGen:      map[string]uint64{},
+		quotaCalls:        map[quotaCallKey]*quotaCall{},
 		quotaInvalidateAt: map[string]quotaInvalidateMark{},
 		refreshSem:        make(chan struct{}, 1),
 		reserved:          map[string]int64{},
@@ -466,6 +501,7 @@ func (p *Pool) Load(ctx context.Context) error {
 	// loadMu/tokenMu holder (fsync stall), not just construction.
 	if err := lockMutexCtx(ctx, &p.loadMu); err != nil {
 		p.reloadDirty.Store(true)
+		p.recordLoadOutcome(err)
 		return err
 	}
 	// reloadDirty is stored while loadMu is still held: storing it
@@ -476,28 +512,65 @@ func (p *Pool) Load(ctx context.Context) error {
 	// credential re-save retry).
 	err := p.loadLocked(ctx)
 	p.reloadDirty.Store(err != nil)
+	p.recordLoadOutcome(err)
 	p.loadMu.Unlock()
 	return err
 }
 
-// lockMutexCtx acquires mu, giving up when ctx ends. A context
-// without a deadline takes the plain blocking path (startup), so
-// no polling loop runs there; bounded callers poll TryLock —
-// sync.Mutex has no context-aware wait, and the poll interval is
-// far below any holder's critical section that matters here.
+// recordLoadOutcome tracks the degraded-snapshot state for
+// ReloadThrottled's anti-thrash cooldown: a degraded Load DID
+// install its snapshot, so repeat throttled reloads are
+// suppressed for refreshCooldown (unless the token store
+// changes); a clean or hard-failed Load clears the mark, so a
+// later dirty state is never suppressed by a stale degraded
+// verdict from a different failure.
+func (p *Pool) recordLoadOutcome(err error) {
+	p.refreshMu.Lock()
+	defer p.refreshMu.Unlock()
+	if errors.Is(err, ErrPoolLoadDegraded) {
+		p.lastDegradedRefresh = time.Now()
+		p.degradedStoreGen = p.tokenStoreGen.Load()
+	} else {
+		p.lastDegradedRefresh = time.Time{}
+	}
+}
+
+// lockMutexCtx acquires mu, giving up when ctx ends. A
+// cancellable context without a deadline is still honoured
+// (the old deadline-only check blocked past cancellation on a
+// plain WithCancel context); only a context that can never be
+// cancelled (Done() == nil, e.g. Background at startup) takes
+// the plain blocking path. Cancellation is re-checked after a
+// successful TryLock: a cancel landing between the failed
+// TryLock and the next poll must not hand the caller a lock it
+// no longer wants (it would proceed past its own deadline).
 func lockMutexCtx(ctx context.Context, mu *sync.Mutex) error {
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mu.TryLock() {
+		if err := ctx.Err(); err != nil {
+			mu.Unlock()
+			return err
+		}
+		return nil
+	}
+	if ctx.Done() == nil {
 		mu.Lock()
 		return nil
 	}
 	for {
-		if mu.TryLock() {
-			return nil
-		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(2 * time.Millisecond):
+		}
+		if mu.TryLock() {
+			if err := ctx.Err(); err != nil {
+				mu.Unlock()
+				return err
+			}
+			return nil
 		}
 	}
 }
@@ -522,13 +595,49 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 	// the failure surfaces and a later save retries instead of
 	// reporting plain success while an account vanished.
 	var partial []string
+	// resealNeeded is computed during the single token-store
+	// decrypt below, so ensureTokensEncrypted does not re-read
+	// and re-decrypt the whole store on every Load just to
+	// discover it is already bound-sealed.
+	resealNeeded := false
+	// snapshotIdentical: the swapped snapshot has the same
+	// accounts (order included), kinds and grant fingerprints
+	// as the previous one, so every cache keyed by account/file
+	// is still valid and ClearCaches would only force a
+	// pool-wide re-probe (the degraded-repeat thrash).
+	snapshotIdentical := false
+	// Previous snapshot for client reuse: an unchanged grant
+	// (same fingerprint, same kind) keeps its existing client,
+	// preserving its cached access token instead of rebuilding
+	// the token source (and forcing a refresh) on every Load.
+	p.mu.RLock()
+	prevClients := make(map[string]*gdrive.Service, len(p.clients))
+	for email, svc := range p.clients {
+		prevClients[email] = svc
+	}
+	prevGrantFP := make(map[string]string, len(p.grantFP))
+	for email, fp := range p.grantFP {
+		prevGrantFP[email] = fp
+	}
+	prevOAuth := make(map[string]bool, len(p.oauthSet))
+	for email, v := range p.oauthSet {
+		prevOAuth[email] = v
+	}
+	p.mu.RUnlock()
+	reuseClient := func(email, fp string, oauth bool) *gdrive.Service {
+		if fp != "" && prevGrantFP[email] == fp && prevOAuth[email] == oauth {
+			return prevClients[email]
+		}
+		return nil
+	}
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		partial = nil
 		storeGen := p.tokenStoreGen.Load()
-		tokens, undecryptable, err := p.readTokensWithSkipped()
+		tokens, undecryptable, reseal, err := p.readTokensWithSkipped(ctx)
+		resealNeeded = reseal
 		if err != nil {
 			return err
 		}
@@ -563,23 +672,37 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 				if entry.IsDir() || !IsServiceAccountCandidateFilename(name) {
 					continue
 				}
-				svc, email, saFP, saFailed := p.loadServiceAccountEx(constructCtx, filepath.Join(dir, name))
-				if saFailed {
+				cand := p.parseServiceAccountCandidate(filepath.Join(dir, name))
+				if cand.failed {
 					partial = append(partial, "service account file "+safeKeyForLog(name)+" failed to load")
 				}
-				if svc != nil {
-					email = NormalizeAccountEmail(email)
-					if kept, dup := saSource[email]; dup {
-						log.Printf("Duplicate service account %s: keeping %s, ignoring %s (delete or rename one of the files to silence this)", email, safeKeyForLog(kept), safeKeyForLog(name))
-						continue
-					}
-					saSource[email] = name
-					if _, dup := clients[email]; !dup {
-						emails = append(emails, email)
-					}
-					clients[email] = svc
-					grantFP[email] = saFP
+				if !cand.ok {
+					continue
 				}
+				email := cand.email
+				if kept, dup := saSource[email]; dup {
+					// A shadowed duplicate is degraded, not a
+					// silent skip: one of the operator's files
+					// is being ignored and the pooled key may
+					// not be the one they think it is.
+					log.Printf("Duplicate service account %s: keeping %s, ignoring %s (delete or rename one of the files to silence this)", email, safeKeyForLog(kept), safeKeyForLog(name))
+					partial = append(partial, "duplicate service account "+email+" in "+safeKeyForLog(name)+" shadowed by "+safeKeyForLog(kept))
+					continue
+				}
+				svc := reuseClient(email, cand.fp, false)
+				if svc == nil {
+					svc = p.buildServiceAccountClient(constructCtx, cand)
+				}
+				if svc == nil {
+					partial = append(partial, "service account file "+safeKeyForLog(name)+" failed to load")
+					continue
+				}
+				saSource[email] = name
+				if _, dup := clients[email]; !dup {
+					emails = append(emails, email)
+				}
+				clients[email] = svc
+				grantFP[email] = cand.fp
 			}
 		} else if !os.IsNotExist(err) {
 			// Unreadable credentials dir: abort without swapping.
@@ -610,8 +733,22 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 		// dirty flag would never clear until hand-edited).
 		for _, acct := range normalizedTokenAccounts(tokens) {
 			built := false
+			degenerate := false
 			for _, rec := range acct.records {
-				svc := p.loadOAuthClient(constructCtx, acct.email, rec)
+				if isDegenerateTokenRecord(rec) {
+					// No refresh token and no access token: the
+					// record can never authenticate. Pooling it
+					// showed a live account that only ever
+					// failed; skip it (a usable variant may
+					// still win) and surface the degradation.
+					degenerate = true
+					continue
+				}
+				fp := p.oauthGrantFingerprint(rec)
+				svc := reuseClient(acct.email, fp, true)
+				if svc == nil {
+					svc = p.loadOAuthClient(constructCtx, acct.email, rec)
+				}
 				if svc == nil {
 					continue
 				}
@@ -621,12 +758,16 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 				clients[acct.email] = svc
 				oauthSet[acct.email] = true
 				tokenFP[acct.email] = oauthTokenFingerprint(rec)
-				grantFP[acct.email] = p.oauthGrantFingerprint(rec)
+				grantFP[acct.email] = fp
 				built = true
 				break
 			}
 			if !built {
-				partial = append(partial, "OAuth account "+acct.email+" failed to build a client")
+				if degenerate {
+					partial = append(partial, "OAuth account "+acct.email+" has no refresh or access token (degenerate record); reconnect it")
+				} else {
+					partial = append(partial, "OAuth account "+acct.email+" failed to build a client")
+				}
 			}
 		}
 		cancel()
@@ -670,6 +811,7 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 		p.mu.Lock()
 		oldGrantFP := p.grantFP
 		oldClients := p.clients
+		snapshotIdentical = sameSnapshot(p.emails, p.oauthSet, oldGrantFP, emails, oauthSet, grantFP)
 		p.clients = clients
 		p.emails = emails
 		p.oauthSet = oauthSet
@@ -746,10 +888,17 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 	// Account set changed (connect/reconnect/remove): cached quotas,
 	// ancestry verdicts and lookups may reference dead or removed clients.
 	// ClearCaches also detaches any in-flight StorageStatus round.
-	p.ClearCaches()
+	// An identical snapshot (same emails/kinds/grant fingerprints —
+	// the common degraded repeat and no-change reload) keeps every
+	// cache: clearing forced a pool-wide quota re-probe and lookup
+	// re-scan for a snapshot that did not change.
+	if !snapshotIdentical {
+		p.ClearCaches()
+	}
 
-	// Migrate a legacy plaintext token store in place (no-op once encrypted).
-	if err := p.ensureTokensEncrypted(ctx); err != nil {
+	// Migrate a legacy plaintext token store in place (no-op once
+	// encrypted; resealNeeded came from the decrypt above).
+	if err := p.ensureTokensEncryptedKnown(ctx, resealNeeded); err != nil {
 		logErr("Failed to encrypt OAuth tokens:", err)
 		partial = append(partial, "token reseal failed: "+err.Error())
 	}
@@ -757,6 +906,23 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 		return fmt.Errorf("%w: %s", ErrPoolLoadDegraded, strings.Join(partial, "; "))
 	}
 	return nil
+}
+
+// sameSnapshot reports whether two pool snapshots are identical
+// for cache purposes: same emails in the same order, same
+// OAuth/service-account kind per account, same grant fingerprint
+// per account.
+func sameSnapshot(oldEmails []string, oldOAuth map[string]bool, oldFP map[string]string,
+	newEmails []string, newOAuth map[string]bool, newFP map[string]string) bool {
+	if len(oldEmails) != len(newEmails) || len(oldFP) != len(newFP) {
+		return false
+	}
+	for i, email := range oldEmails {
+		if newEmails[i] != email || oldOAuth[email] != newOAuth[email] || oldFP[email] != newFP[email] {
+			return false
+		}
+	}
+	return true
 }
 
 // loadAfterTokensReadHook, when set, runs inside Load right after
@@ -868,10 +1034,34 @@ func (p *Pool) loadServiceAccount(ctx context.Context, path string) (*gdrive.Ser
 // so Load can surface a degraded pool without crying wolf over
 // the template files operators keep in credentials/.
 func (p *Pool) loadServiceAccountEx(ctx context.Context, path string) (*gdrive.Service, string, string, bool) {
+	cand := p.parseServiceAccountCandidate(path)
+	if !cand.ok {
+		return nil, "", "", cand.failed
+	}
+	svc := p.buildServiceAccountClient(ctx, cand)
+	if svc == nil {
+		return nil, "", "", true
+	}
+	return svc, cand.email, cand.fp, false
+}
+
+// saCandidate is one parsed service-account file, before client
+// construction: Load parses first so a shadowed duplicate is
+// degraded without building (and discarding) its client, and an
+// unchanged grant reuses the pooled client.
+type saCandidate struct {
+	data   []byte // canonicalized credential JSON
+	email  string
+	fp     string
+	ok     bool // usable service account
+	failed bool // real failure (degraded), vs intentional skip
+}
+
+func (p *Pool) parseServiceAccountCandidate(path string) saCandidate {
 	data, err := ReadServiceAccountCandidate(path)
 	if err != nil {
 		log.Printf("Failed to load the service account from %s: %v", safeKeyForLog(filepath.Base(path)), err)
-		return nil, "", "", true
+		return saCandidate{failed: true}
 	}
 	var creds struct {
 		Type         string `json:"type"`
@@ -881,14 +1071,27 @@ func (p *Pool) loadServiceAccountEx(ctx context.Context, path string) (*gdrive.S
 	}
 	if err := json.Unmarshal(data, &creds); err != nil {
 		log.Printf("Failed to load the service account from %s: %v", safeKeyForLog(filepath.Base(path)), err)
-		return nil, "", "", true
+		return saCandidate{failed: true}
 	}
+	template := strings.Contains(creds.PrivateKey, "YOUR_PRIVATE_KEY")
 	if creds.Type != "service_account" {
-		return nil, "", "", false
+		// A service-account-shaped file (private_key and/or
+		// client_email present) whose type is not exactly
+		// "service_account" is almost certainly a typo'd or
+		// hand-edited service account the operator expects to
+		// pool: degraded, with the fix in the log. Genuinely
+		// unrelated JSON (authorized_user ADC files, app
+		// config) carries neither field and stays an
+		// intentional silent skip, as does a template file.
+		if !template && (creds.PrivateKey != "" || creds.ClientEmail != "") {
+			log.Printf("Skipping %s: type is %s, not \"service_account\", but the file carries service-account fields (private_key/client_email); fix the type to pool it", safeKeyForLog(filepath.Base(path)), safeKeyForLog(creds.Type))
+			return saCandidate{failed: true}
+		}
+		return saCandidate{}
 	}
-	if creds.PrivateKey == "" || strings.Contains(creds.PrivateKey, "YOUR_PRIVATE_KEY") {
+	if template || creds.PrivateKey == "" {
 		log.Printf("Skipping template/empty service account: %s", safeKeyForLog(creds.ClientEmail))
-		return nil, "", "", false
+		return saCandidate{}
 	}
 	// A hand-edited client_email with padding/U+FEFF or uppercase
 	// letters must not reach Google verbatim as the JWT issuer
@@ -903,31 +1106,41 @@ func (p *Pool) loadServiceAccountEx(ctx context.Context, path string) (*gdrive.S
 	canonData, email, ok := canonicalServiceAccountJSON(data, creds.ClientEmail)
 	if !ok {
 		log.Printf("Skipping service account in %s: client_email %s is not a usable email address", safeKeyForLog(filepath.Base(path)), safeKeyForLog(creds.ClientEmail))
-		return nil, "", "", true
+		return saCandidate{failed: true}
 	}
 	if email != creds.ClientEmail {
 		log.Printf("Service account in %s has a non-canonical client_email; using %s (fix the file to silence this and to allow backup export)", safeKeyForLog(filepath.Base(path)), email)
 		data = canonData
 	}
+	// Grant identity: hash of the canonical credential JSON
+	// (never the key itself), so rotating the SA key — or any
+	// other credential field the client is built from, e.g.
+	// token_uri — is a new grant for health and client-reuse
+	// purposes. Field order in the file does not matter for a
+	// Google-issued file; a hand-reordered file is a new
+	// identity once, which only bumps health generation.
+	sum := sha256.Sum256(append([]byte("sa\x00"+email+"\x00"), data...))
+	return saCandidate{data: data, email: email, fp: hex.EncodeToString(sum[:]), ok: true}
+}
+
+// buildServiceAccountClient constructs the Drive client for a
+// parsed candidate; nil on failure (logged).
+func (p *Pool) buildServiceAccountClient(ctx context.Context, cand saCandidate) *gdrive.Service {
 	// Background-lifetime, not the construction ctx: the
 	// credential's token source captures it for every future
 	// refresh. The HTTP client inside bounds each token request.
-	googleCreds, err := google.CredentialsFromJSON(OAuthHTTPContext(), data, gdrive.DriveScope)
+	googleCreds, err := google.CredentialsFromJSON(OAuthHTTPContext(), cand.data, gdrive.DriveScope)
 	if err != nil {
 		log.Printf("Failed to build an auth client from the service account: %v", err)
-		return nil, "", "", true
+		return nil
 	}
 	svc, err := gdrive.NewService(ctx, option.WithTokenSource(googleCreds.TokenSource))
 	if err != nil {
 		log.Printf("Failed to build an auth client from the service account: %v", err)
-		return nil, "", "", true
+		return nil
 	}
-	log.Printf("Loaded service account: %s", email)
-	// Grant identity: key material hash (never the key itself),
-	// so rotating the SA key file for the same email is a new
-	// grant for health purposes.
-	sum := sha256.Sum256([]byte("sa\x00" + email + "\x00" + creds.PrivateKeyID + "\x00" + creds.PrivateKey))
-	return svc, email, hex.EncodeToString(sum[:]), false
+	log.Printf("Loaded service account: %s", cand.email)
+	return svc
 }
 
 // canonicalServiceAccountJSON returns the credential JSON with
@@ -1059,9 +1272,24 @@ func (p *Pool) ReconnectRequiredAccounts() ([]string, error) {
 	return out, nil
 }
 
+// isDegenerateTokenRecord reports whether a record carries no
+// usable credential at all: neither a refresh token nor an
+// access token (whitespace-only counts as absent). Such a
+// record can never authenticate; Load skips it as degraded
+// instead of pooling a permanently failing account. A record
+// with only an access token is NOT degenerate (best-effort
+// until it expires, as before).
+func isDegenerateTokenRecord(rec TokenRecord) bool {
+	return strings.TrimSpace(rec.RefreshToken) == "" && strings.TrimSpace(rec.Token) == ""
+}
+
 // loadOAuthClient builds an auto-refreshing OAuth2 Drive client (parity with
 // oauth2Client.setCredentials({refresh_token, access_token})).
 func (p *Pool) loadOAuthClient(ctx context.Context, email string, rec TokenRecord) *gdrive.Service {
+	if isDegenerateTokenRecord(rec) {
+		log.Printf("Skipping OAuth account %s: record has no refresh or access token; reconnect it", email)
+		return nil
+	}
 	clientID := p.oauthClientID(rec)
 	clientSecret := p.oauthClientSecret(rec)
 	conf := &oauth2.Config{

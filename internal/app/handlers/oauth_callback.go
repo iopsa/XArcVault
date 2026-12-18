@@ -154,18 +154,25 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// client under the new client's identity. The session token
 		// must be the very one that started the callback, still at
 		// the current session version and not denylisted.
+		// accountGrantMu before LockWrites (same order as
+		// DeleteAccount): grant store serializes against
+		// delete capture+revoke without holding the write
+		// lock across the revoke network call.
+		accountGrantMu.Lock()
 		unlockWrites := cfg.LockWrites()
 		if cfg.JournalPending() {
 			// Marked while the exchange ran / this waited for
 			// the lock: storing the grant now would be rolled
 			// back by journal recovery at restart.
 			unlockWrites()
+			accountGrantMu.Unlock()
 			htmlError(w, http.StatusServiceUnavailable,
 				"A backup import journal is still pending recovery. Restart the server to run journal recovery, then connect the Drive account again. Nothing was saved.")
 			return
 		}
 		if mustChangeEffective(cfg) {
 			unlockWrites()
+			accountGrantMu.Unlock()
 			htmlError(w, http.StatusForbidden,
 				"The default password must be changed before connecting a Drive account. Nothing was saved.")
 			return
@@ -173,12 +180,14 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 		currentToken, sessionOK := adminSessionToken(cfg, r)
 		if !sessionOK || currentToken != sessionToken {
 			unlockWrites()
+			accountGrantMu.Unlock()
 			renderOauthPage(w, false, escapeHTML("Your admin session changed while connecting. Sign in again and reconnect the Drive account. Nothing was saved."))
 			return
 		}
 		if now := cfg.SettingsSnapshot(); now.ClientID != credSnap.ClientID ||
 			now.ClientSecret != credSnap.ClientSecret || now.RedirectURI != credSnap.RedirectURI {
 			unlockWrites()
+			accountGrantMu.Unlock()
 			renderOauthPage(w, false, escapeHTML("The OAuth credentials changed while connecting. Connect the Drive account again. Nothing was saved."))
 			return
 		}
@@ -196,6 +205,7 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return nil
 		})
 		unlockWrites()
+		accountGrantMu.Unlock()
 		if err != nil {
 			renderOauthPage(w, false, escapeHTML("Failed to save the OAuth token: "+err.Error()))
 			return

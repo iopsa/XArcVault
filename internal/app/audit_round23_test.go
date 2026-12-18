@@ -57,7 +57,7 @@ func TestFailedNavigationDisplayedStateFrontendWiring(t *testing.T) {
 	// The flag clears before the fetch and is set in the catch,
 	// not on the success path.
 	clear := strings.Index(load, "directoryLoadFailed = false;")
-	fetch := strings.Index(load, "await apiFetch(url)")
+	fetch := strings.Index(load, "await apiFetch(url, { signal: abortController.signal })")
 	if clear == -1 || fetch == -1 || clear > fetch {
 		t.Error("loadDirectory does not clear directoryLoadFailed before fetching")
 	}

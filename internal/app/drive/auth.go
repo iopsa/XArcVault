@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"xarcvault/internal/app/config"
+
 	"golang.org/x/oauth2"
 	"google.golang.org/api/googleapi"
 )
@@ -162,7 +164,17 @@ func (p *Pool) RemoveAccount(ctx context.Context, email string) error {
 	}
 	loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 	defer cancel()
-	return p.Load(loadCtx)
+	if err := p.Load(loadCtx); err != nil {
+		if errors.Is(err, ErrPoolLoadDegraded) {
+			// The removal is pooled; another account/file is
+			// degraded. Success-with-warning, not a failed
+			// removal the admin would retry pointlessly.
+			logErr("Removed account "+email+" but the pool reload is degraded:", err)
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // ClearHealth drops the recorded health of one account (fresh reconnect:
@@ -284,8 +296,10 @@ func (s *persistingTokenSource) Token() (*oauth2.Token, error) {
 	applied, merr := s.pool.persistRotatedRefreshToken(s.email, expected, refresh)
 	if merr != nil {
 		logErr("Failed to persist rotated refresh token for "+s.email+":", merr)
-		// s.current stays at expected, so a later refresh retries the
-		// same compare-and-swap instead of losing the rotation.
+		// s.current stays at expected, so a later Token() retries
+		// the same compare-and-swap instead of losing the
+		// rotation (including after a journal-pending block
+		// clears without a restart).
 		return tok, nil
 	}
 	// Whether applied or superseded by a newer grant, this source's
@@ -318,12 +332,15 @@ func (p *Pool) persistRotatedRefreshToken(email, expected, refresh string) (bool
 		// restore the pre-import (now rotated-away, dead)
 		// refresh token over this one either way, and writing
 		// now only makes the rollback resurrect a dead grant
-		// after a restart the admin was told to perform. The
-		// token source keeps the rotated token in memory
-		// (current advances in Token()), so Drive calls keep
-		// working until that restart.
+		// after a restart the admin was told to perform.
+		// Return the error (not false/nil) so the token source
+		// does NOT advance its persisted-token marker: the
+		// rotated token stays in memory for Drive calls, and
+		// the next Token() after the journal clears — restart
+		// or any in-process clear — retries the CAS instead of
+		// the rotation being silently forgotten.
 		log.Printf("Not persisting rotated refresh token for %s: backup import journal pending recovery; restart the server.", NormalizeAccountEmail(email))
-		return false, nil
+		return false, config.ErrJournalPending
 	}
 	email = NormalizeAccountEmail(email)
 	applied := false

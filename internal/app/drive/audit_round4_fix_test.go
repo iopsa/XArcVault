@@ -73,9 +73,12 @@ func TestJournalPendingGatesTokenStore(t *testing.T) {
 	if err := p.RemoveTokensFile(); !errors.Is(err, config.ErrJournalPending) {
 		t.Fatalf("RemoveTokensFile while pending: err = %v", err)
 	}
+	// Round-6 M3: rotation while pending returns the journal
+	// error (not false/nil) so the token source does not advance
+	// its persisted marker and retries after the journal clears.
 	applied, err := p.persistRotatedRefreshToken("a@example.com", "refresh-1", "refresh-rotated")
-	if err != nil || applied {
-		t.Fatalf("rotation while pending: applied=%v err=%v, want not applied, no error", applied, err)
+	if !errors.Is(err, config.ErrJournalPending) || applied {
+		t.Fatalf("rotation while pending: applied=%v err=%v, want not applied, ErrJournalPending", applied, err)
 	}
 	if err := p.EnsureTokensEncrypted(); err != nil {
 		t.Fatalf("EnsureTokensEncrypted while pending: %v", err)
@@ -239,10 +242,10 @@ func TestInvalidateQuotaCoalesces(t *testing.T) {
 		"a@example.com": {val: AccountQuota{Email: "a@example.com", Free: 1}, expires: time.Now().Add(time.Minute)},
 	}}
 	p.InvalidateQuota("a@example.com")
-	gen := p.quotaGeneration()
+	gen := p.quotaGenerationFor("a@example.com")
 	p.InvalidateQuota("a@example.com")
 	p.InvalidateQuota("a@example.com")
-	if p.quotaGeneration() != gen {
+	if p.quotaGenerationFor("a@example.com") != gen {
 		t.Fatal("redundant invalidations bumped generation")
 	}
 	// A re-probed (cached) entry invalidates normally again.

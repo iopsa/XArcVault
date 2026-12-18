@@ -243,9 +243,9 @@ func TestInvalidateQuotaEmptyIsNoOp(t *testing.T) {
 	p := &Pool{quota: map[string]quotaEntry{
 		"a@example.com": {val: AccountQuota{Email: "a@example.com", Free: 1}, expires: time.Now().Add(time.Minute)},
 	}}
-	gen := p.quotaGeneration()
+	gen := p.quotaGenerationFor("a@example.com")
 	p.InvalidateQuota()
-	if len(p.quota) != 1 || p.quotaGeneration() != gen {
+	if len(p.quota) != 1 || p.quotaGenerationFor("a@example.com") != gen {
 		t.Fatal("empty InvalidateQuota was not a no-op")
 	}
 	p.InvalidateQuota("a@example.com")

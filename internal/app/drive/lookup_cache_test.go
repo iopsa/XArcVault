@@ -57,8 +57,8 @@ func guardTestPool(t *testing.T) *Pool {
 	base, _ := testPool(t) // cfg root_folder_id = "abc"
 	return &Pool{
 		cfg:      base.cfg,
-		ancestry: map[string]ancestryEntry{},
-		meta:     map[string]metaEntry{},
+		ancestry: map[accountNodeKey]ancestryEntry{},
+		meta:     map[accountNodeKey]metaEntry{},
 		quota:    map[string]quotaEntry{},
 		reserved: map[string]int64{},
 		health:   map[string]accountHealth{},

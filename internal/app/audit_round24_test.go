@@ -33,7 +33,7 @@ func TestLoginAfterExpiredReloadFrontendWiring(t *testing.T) {
 
 	load := jsFunctionSlice(t, js, "async function loadDirectory(folderId = null) {")
 	unauthAt := strings.Index(load, "if (!isAuthenticated) {")
-	fetchAt := strings.Index(load, "const res = await apiFetch(url)")
+	fetchAt := strings.Index(load, "const res = await apiFetch(url, { signal: abortController.signal })")
 	if unauthAt == -1 || fetchAt == -1 || unauthAt > fetchAt {
 		t.Fatal("loadDirectory has no unauthenticated branch before the fetch")
 	}

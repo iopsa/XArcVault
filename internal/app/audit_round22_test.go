@@ -47,7 +47,7 @@ func TestNavigationPendingTargetFrontendWiring(t *testing.T) {
 	)
 	// The pending target is recorded before the fetch is sent.
 	record := strings.Index(load, "pendingFolderLoad = true;")
-	fetch := strings.Index(load, "await apiFetch(url)")
+	fetch := strings.Index(load, "await apiFetch(url, { signal: abortController.signal })")
 	if record == -1 || fetch == -1 || record > fetch {
 		t.Error("loadDirectory does not record the pending target before fetching")
 	}

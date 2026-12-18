@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -225,15 +226,15 @@ func TestPerKeyCacheSequencing(t *testing.T) {
 
 	// Node metadata.
 	nodeGen := nodeMetaGeneration(p)
-	oldSeq := beginNodeMetaFetch(p, "file1")
-	newSeq := beginNodeMetaFetch(p, "file1")
-	nodeMetaSetSeq(p, "file1", nodeMeta{parents: []string{"fresh"}}, nodeGen, newSeq)
-	freshNode, ok := nodeMetaGet(p, "file1")
+	oldSeq := beginNodeMetaFetch(p, "a@example.com", "file1")
+	newSeq := beginNodeMetaFetch(p, "a@example.com", "file1")
+	nodeMetaSetSeq(p, "a@example.com", "file1", nodeMeta{parents: []string{"fresh"}}, nodeGen, newSeq)
+	freshNode, ok := nodeMetaGet(p, "a@example.com", "file1")
 	if !ok {
 		t.Fatal("fresh nodeMeta store did not land")
 	}
-	nodeMetaSetSeq(p, "file1", nodeMeta{parents: []string{"stale"}}, nodeGen, oldSeq)
-	gotNode, ok := nodeMetaGet(p, "file1")
+	nodeMetaSetSeq(p, "a@example.com", "file1", nodeMeta{parents: []string{"stale"}}, nodeGen, oldSeq)
+	gotNode, ok := nodeMetaGet(p, "a@example.com", "file1")
 	if !ok || len(gotNode.parents) != 1 || gotNode.parents[0] != "fresh" {
 		t.Fatalf("stale nodeMeta overwrote fresh: %+v", gotNode)
 	}
@@ -241,28 +242,28 @@ func TestPerKeyCacheSequencing(t *testing.T) {
 		t.Fatal("stale nodeMeta store reset the TTL")
 	}
 	// A different key is unaffected by file1's sequencing.
-	otherSeq := beginNodeMetaFetch(p, "file2")
-	nodeMetaSetSeq(p, "file2", nodeMeta{parents: []string{"x"}}, nodeGen, otherSeq)
-	if _, ok := nodeMetaGet(p, "file2"); !ok {
+	otherSeq := beginNodeMetaFetch(p, "a@example.com", "file2")
+	nodeMetaSetSeq(p, "a@example.com", "file2", nodeMeta{parents: []string{"x"}}, nodeGen, otherSeq)
+	if _, ok := nodeMetaGet(p, "a@example.com", "file2"); !ok {
 		t.Fatal("nodeMeta store for another key was blocked")
 	}
 
 	// Parents metadata.
 	metaGen := p.metaGeneration()
-	oldSeq = p.beginMetaFetch("file1")
-	newSeq = p.beginMetaFetch("file1")
-	p.metaSetSeq("file1", []string{"fresh"}, metaGen, newSeq)
-	p.metaSetSeq("file1", []string{"stale"}, metaGen, oldSeq)
-	if parents, ok := p.metaGet("file1"); !ok || len(parents) != 1 || parents[0] != "fresh" {
+	oldSeq = p.beginMetaFetch("a@example.com", "file1")
+	newSeq = p.beginMetaFetch("a@example.com", "file1")
+	p.metaSetSeq("a@example.com", "file1", []string{"fresh"}, metaGen, newSeq)
+	p.metaSetSeq("a@example.com", "file1", []string{"stale"}, metaGen, oldSeq)
+	if parents, ok := p.metaGet("a@example.com", "file1"); !ok || len(parents) != 1 || parents[0] != "fresh" {
 		t.Fatalf("stale meta overwrote fresh: %v", parents)
 	}
 
 	// Ancestry verdicts.
-	oldSeq = p.beginAncestryFetch("file1")
-	newSeq = p.beginAncestryFetch("file1")
-	p.ancestrySetSeq("file1", true, gen, newSeq)
-	p.ancestrySetSeq("file1", false, gen, oldSeq)
-	if allowed, ok := p.ancestryGet("file1"); !ok || !allowed {
+	oldSeq = p.beginAncestryFetch("a@example.com", "file1")
+	newSeq = p.beginAncestryFetch("a@example.com", "file1")
+	p.ancestrySetSeq("a@example.com", "file1", true, gen, newSeq, "abc")
+	p.ancestrySetSeq("a@example.com", "file1", false, gen, oldSeq, "abc")
+	if allowed, ok := p.ancestryGet("a@example.com", "file1", "abc"); !ok || !allowed {
 		t.Fatalf("stale ancestry verdict overwrote fresh: allowed=%v ok=%v", allowed, ok)
 	}
 
@@ -321,7 +322,8 @@ func TestValidAccountEmailRejectsControlChars(t *testing.T) {
 
 // L19: duplicate service-account email files resolve
 // deterministically — first file in sorted order wins — with a
-// warning naming both files.
+// warning naming both files. Round-6 M6: the shadowed duplicate
+// also degrades the load (an operator file is being ignored).
 func TestDuplicateServiceAccountFirstFileWins(t *testing.T) {
 	p, _ := ownPool(t)
 	credsDir := p.cfg.CredentialsDir()
@@ -358,8 +360,8 @@ func TestDuplicateServiceAccountFirstFileWins(t *testing.T) {
 	log.SetOutput(&logBuf)
 	loadErr := p.Load(context.Background())
 	log.SetOutput(oldOut)
-	if loadErr != nil {
-		t.Fatal(loadErr)
+	if !errors.Is(loadErr, ErrPoolLoadDegraded) {
+		t.Fatalf("Load err = %v, want ErrPoolLoadDegraded (shadowed duplicate)", loadErr)
 	}
 	if emails := p.Emails(); len(emails) != 1 || emails[0] != "dup@example.com" {
 		t.Fatalf("Emails = %v, want exactly [dup@example.com]", emails)
@@ -423,7 +425,7 @@ func TestIsWithinArchiveRootFreshBypassesStaleCache(t *testing.T) {
 
 	// Poison the node cache: file1 supposedly has no parents
 	// (outside the archive). The cached check believes it.
-	nodeMetaSetGen(p, "file1", nodeMeta{parents: []string{}, mime: "text/plain"}, nodeMetaGeneration(p))
+	nodeMetaSetGen(p, "a@example.com", "file1", nodeMeta{parents: []string{}, mime: "text/plain"}, nodeMetaGeneration(p))
 	if p.IsWithinArchiveRoot(ctx, svc, "file1", stamp) {
 		t.Fatal("cached check should trust the poisoned cache for this test setup")
 	}
@@ -502,7 +504,7 @@ func TestPendingQuotaDeductionSurvivesInvalidation(t *testing.T) {
 	// Fresh probe still reports pre-upload free space.
 	got := p.storeQuotaGen("a@example.com",
 		AccountQuota{Email: "a@example.com", Free: 1000, Usage: 0, Health: HealthOK},
-		p.quotaGeneration())
+		p.quotaGenerationFor("a@example.com"))
 	if got.Free != 600 || got.Usage != 400 {
 		t.Fatalf("probe after invalidation = free %d usage %d, want 600/400", got.Free, got.Usage)
 	}

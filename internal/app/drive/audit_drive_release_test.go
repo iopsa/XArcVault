@@ -54,7 +54,7 @@ func TestSweepRecheckRespectsTouch(t *testing.T) {
 // probe's result.
 func TestQuotaProbeSequenceStaleDoesNotOverwrite(t *testing.T) {
 	p := reservationTestPool(0, time.Now().Add(-time.Minute))
-	gen := p.quotaGeneration()
+	gen := p.quotaGenerationFor("a@example.com")
 	older := p.beginQuotaProbe("a@example.com")
 	newer := p.beginQuotaProbe("a@example.com")
 	// Newer finishes first and stores.
@@ -73,7 +73,7 @@ func TestQuotaProbeSequenceStaleDoesNotOverwrite(t *testing.T) {
 	// account's sequence.
 	other := p.beginQuotaProbe("b@example.com")
 	p.storeQuotaProbe("b@example.com",
-		AccountQuota{Email: "b@example.com", Free: 5, Health: HealthOK}, gen, other)
+		AccountQuota{Email: "b@example.com", Free: 5, Health: HealthOK}, p.quotaGenerationFor("b@example.com"), other)
 	p.quotaMu.Lock()
 	gotOther := p.quota["b@example.com"].val.Free
 	p.quotaMu.Unlock()

@@ -796,7 +796,21 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 			log.Printf("[Upload] Receiving '%s', staging to disk...", filename)
 			resetReadIdle()
-			written, cerr := copyStaging(tmp, part, perFileLimit, ensure, resetReadIdle)
+			// onProgress is throttled to 5s inside copyStaging.
+			// Touch the reservation there too, not only in
+			// ensure: a slow trickle that has not yet filled
+			// the 256KiB staging buffer never calls ensure,
+			// so the reservation looked idle and could be
+			// swept mid-upload while bytes were still
+			// arriving (M1). target is read at call time, so
+			// an account switch touches the successor.
+			stagingProgress := func() {
+				resetReadIdle()
+				if target != nil && target.reservation != nil {
+					target.reservation.Touch()
+				}
+			}
+			written, cerr := copyStaging(tmp, part, perFileLimit, ensure, stagingProgress)
 			part.Close()
 			if cerr != nil {
 				tmp.Close()

@@ -2,6 +2,7 @@ package drive
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"sync"
 	"time"
@@ -169,10 +170,19 @@ func (p *Pool) orderedEmails() []string {
 // answered stale 404/503 for a full minute).
 const reloadFailCooldown = 5 * time.Second
 
+// reloadDegradedCooldown suppresses repeat throttled reloads
+// after a degraded Load installed its snapshot: the snapshot is
+// live (success-with-warning), and re-running a full Load on
+// every lookup miss (the old 5s fail cooldown, dirty bypassing
+// the success cooldown) thrashed caches and Google token
+// refreshes for a failure that only an operator fix or a token
+// mutation can clear. A token-store change bypasses it.
+const reloadDegradedCooldown = refreshCooldown
+
 // ReloadThrottled mirrors refreshDrivePoolThrottled() (60s
 // cooldown after a SUCCESSFUL reload). It reports whether a
-// reload actually succeeded, so callers only retry their lookup
-// against a fresh snapshot.
+// reload actually installed a snapshot (clean or degraded), so
+// callers only retry their lookup against a fresh snapshot.
 func (p *Pool) ReloadThrottled(ctx context.Context) bool {
 	// Cancellable wait for the reload slot: refreshMu held across
 	// Load blocked queued callers past their own cancellation
@@ -192,7 +202,19 @@ func (p *Pool) ReloadThrottled(ctx context.Context) bool {
 
 	p.refreshMu.Lock()
 	lastRefresh, lastFail := p.lastRefresh, p.lastRefreshFail
+	lastDegraded, degradedGen := p.lastDegradedRefresh, p.degradedStoreGen
 	p.refreshMu.Unlock()
+	// A degraded snapshot is installed and live: suppress repeat
+	// loads for reloadDegradedCooldown unless the token store
+	// changed since (connect/delete/rotation is the likely fix
+	// and must not wait out the cooldown). The caller already
+	// has the degraded snapshot to answer from, so a suppressed
+	// repeat reports false like a success-cooldown suppression.
+	if p.ReloadDirty() && !lastDegraded.IsZero() &&
+		time.Since(lastDegraded) < reloadDegradedCooldown &&
+		p.tokenStoreGen.Load() == degradedGen {
+		return false
+	}
 	// A dirty pool (last Load failed, snapshot stale or empty)
 	// bypasses the success cooldown: opportunistic retry on a
 	// lookup miss is the recovery path, and the success that set
@@ -211,14 +233,24 @@ func (p *Pool) ReloadThrottled(ctx context.Context) bool {
 	loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 	err := p.Load(loadCtx)
 	cancel()
+	degraded := errors.Is(err, ErrPoolLoadDegraded)
 	p.refreshMu.Lock()
-	if err != nil {
+	if err != nil && !degraded {
 		p.lastRefreshFail = time.Now()
 	} else {
+		// Clean or degraded: a snapshot was installed. The
+		// degraded repeat suppression lives in the gate above
+		// (recordLoadOutcome stamped it during Load); the
+		// success timestamp also stops a later clean state
+		// from immediately re-loading.
 		p.lastRefresh = time.Now()
 		p.lastRefreshFail = time.Time{}
 	}
 	p.refreshMu.Unlock()
+	if degraded {
+		logErr("Reloaded the Google Drive pool with warnings (degraded snapshot installed):", err)
+		return true
+	}
 	if err != nil {
 		logErr("Failed to reload the Google Drive pool:", err)
 		return false
@@ -363,8 +395,12 @@ func (r *UploadReservation) Grow(ctx context.Context, delta int64) bool {
 	}
 	r.pool.quotaMu.Lock()
 	hit, ok := r.pool.quota[r.email]
-	if !ok || !time.Now().Before(hit.expires) || hit.val.Free < 0 ||
-		hit.val.Free-r.pool.reserved[r.email] < need {
+	// Recompute against the CURRENT cap: a cap lowered after
+	// the probe must not let reservations claim bytes the new
+	// cap forbids (the cached Free embeds the old cap).
+	hitVal := r.pool.applyQuotaCap(hit.val)
+	if !ok || !time.Now().Before(hit.expires) || hitVal.Free < 0 ||
+		hitVal.Free-r.pool.reserved[r.email] < need {
 		r.pool.quotaMu.Unlock()
 		return false
 	}
@@ -489,13 +525,23 @@ func (p *Pool) SweepExpiredReservations() {
 
 // ensureFreshQuota makes sure a non-expired quota entry exists for email,
 // re-probing Google when the cache is empty/expired. An error means free
-// space cannot be proven and reservation must fail closed.
+// space cannot be proven and reservation must fail closed. It goes
+// through quotaFor (cache + singleflight probe + health overlay +
+// current-cap recompute) instead of reading the cache directly: a
+// cached row from before a reconnect mark or a cap change must not
+// prove free space for a dead grant or over the new cap.
 func (p *Pool) ensureFreshQuota(ctx context.Context, email string) error {
 	p.quotaMu.Lock()
 	hit, ok := p.quota[email]
 	p.quotaMu.Unlock()
-	if ok && time.Now().Before(hit.expires) && hit.val.Free >= 0 {
-		return nil
+	if ok && time.Now().Before(hit.expires) {
+		val := p.overlayQuotaHealth(p.applyQuotaCap(hit.val))
+		if val.Free >= 0 && val.Health != HealthReconnectRequired {
+			return nil
+		}
+		if val.Health == HealthReconnectRequired {
+			return ErrStorageFull
+		}
 	}
 	svc, stamp := p.ClientByEmailStamped(email)
 	if svc == nil {
@@ -504,7 +550,7 @@ func (p *Pool) ensureFreshQuota(ctx context.Context, email string) error {
 	pctx, cancel := context.WithTimeout(ctx, lookupTimeout)
 	defer cancel()
 	val := p.quotaFor(pctx, stamp, svc)
-	if val.Free < 0 {
+	if val.Free < 0 || val.Health == HealthReconnectRequired {
 		return ErrStorageFull
 	}
 	return nil

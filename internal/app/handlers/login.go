@@ -932,6 +932,13 @@ func (proof stepUpProof) confirmLocked(cfg *config.Config, w http.ResponseWriter
 	if !proof.checkGenerationLocked(cfg, w, r) {
 		return false
 	}
+	// Session/must-change recheck for EVERY snapshot caller,
+	// BEFORE consuming the TOTP counter: a session revoked (or
+	// a must-change flag flipped) while this queued for the
+	// lock must refuse without burning the one-time code.
+	if !requireSessionStillValid(cfg, w, r) {
+		return false
+	}
 	return consumeDeferredStepUp(cfg, w, r, proof.counter, proof.consume, proof.secretHash)
 }
 

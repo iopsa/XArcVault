@@ -35,6 +35,15 @@ func StorageStatus(cfg *config.Config, pool *drive.Pool) http.Handler {
 	})
 }
 
+// accountGrantMu serializes grant capture+delete+revoke
+// (DeleteAccount) against grant store (OAuth callback reconnect)
+// WITHOUT holding the config write lock across the Google revoke
+// network call: a reconnect either stores before the delete
+// captures its grant (deleted+revoked as part of the delete) or
+// stores after the revoke completed (live grant). Lock order:
+// accountGrantMu -> LockWrites -> tokenMu, everywhere.
+var accountGrantMu sync.Mutex
+
 // DeleteAccount mirrors DELETE /api/storage/accounts/:email:
 // removes only the locally stored credentials, never the Google
 // account. A service-account file for the same email is removed in
@@ -68,22 +77,25 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// arbitrary invalid string deletes nothing. Audit/log
 		// output strips control characters (auditLog) and the
 		// success log line below uses %q.
-		// Hold the config write lock across step-up proof and the
-		// token-store deletion (lock order writeMu -> tokenMu, as in
-		// backup import and the connect callback): a concurrent
-		// password change/session revocation or a reconnect of this
-		// account cannot interleave between proof and removal.
-		unlockWrites := cfg.LockWrites()
-		// Re-check journal-pending UNDER the write lock: the
-		// entry check raced an import that held the lock and
-		// marked pending while this delete queued — deleting
-		// (and revoking) then would be rolled back/resurrected
-		// by journal recovery at restart.
-		if journalPendingBlock(cfg, w) {
-			unlockWrites()
+		// Snapshot step-up proof BEFORE any lock (bcrypt must
+		// not stall config writers), confirmed under the locks
+		// below: journal state, session validity and credential
+		// generation rechecked there, TOTP consumed only then.
+		proof, ok := verifyStepUpDeferred(cfg, w, r, nil, stepUpBoth)
+		if !ok {
 			return
 		}
-		if _, _, _, ok := verifyStepUpModeLocked(cfg, w, r, nil, stepUpBoth, false); !ok {
+		accountGrantMu.Lock()
+		grantLocked := true
+		unlockGrant := func() {
+			if grantLocked {
+				grantLocked = false
+				accountGrantMu.Unlock()
+			}
+		}
+		defer unlockGrant()
+		unlockWrites := cfg.LockWrites()
+		if !proof.confirmLocked(cfg, w, r) {
 			unlockWrites()
 			return
 		}
@@ -182,23 +194,15 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 		for _, st := range staged {
 			_ = os.Remove(st.to)
 		}
-		// Revoke every captured grant BEFORE releasing the write
-		// lock, serialized with any reconnect of this account
-		// (the connect callback stores its token under the same
-		// lock). The previous background revoke raced a fast
-		// reconnect: Google can reissue the same refresh token
-		// for the same client/account, and the still-pending
-		// revoke of the old grant then killed the freshly
-		// reconnected one. Revoking under the lock means a
-		// reconnect either stored before the delete captured
-		// its grant (and is deleted/revoked as part of this
-		// operation) or stores after the revoke completed and
-		// gets a live grant. Grants revoke in parallel, each
-		// bounded by revokeOAuthToken's client timeout, so a
-		// slow Google endpoint delays the response (and other
-		// config writes) by at most that timeout — never
-		// unboundedly. Identical tokens (the same grant stored
-		// under two casings) are revoked once.
+		// Release the write lock BEFORE revoking: the Google
+		// revoke (up to its client timeout) must not stall
+		// every config writer / TOTP consume. accountGrantMu
+		// (held across capture+delete+revoke, taken by the
+		// connect callback around its grant store) still
+		// serializes against a fast reconnect reissuing the
+		// same refresh token. Grants revoke in parallel;
+		// identical tokens revoked once.
+		unlockWrites()
 		revoked := map[string]bool{}
 		var revokeWG sync.WaitGroup
 		for _, g := range grants {
@@ -214,9 +218,10 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}(g.refresh, g.access)
 		}
 		revokeWG.Wait()
-		unlockWrites()
+		unlockGrant()
 
-		if err := reloadPoolAfterMutation(r.Context(), pool); err != nil && !errors.Is(err, drive.ErrPoolLoadDegraded) {
+		reloadErr := reloadPoolAfterMutation(r.Context(), pool)
+		if reloadErr != nil && !errors.Is(reloadErr, drive.ErrPoolLoadDegraded) {
 			// Credentials are gone from disk and the grant is
 			// revoked, but the in-memory pool may still hold the
 			// client (for a service account, its private key).
@@ -224,12 +229,17 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// did swap the snapshot (the deleted client is gone;
 			// some other account is broken and reloadDirty stays
 			// set), so it is success-with-warning, logged below.
-			log.Printf("Google Storage pool reload after account removal FAILED: %v", err)
+			log.Printf("Google Storage pool reload after account removal FAILED: %v", reloadErr)
 			auditLog(cfg, "account_removed_reload_failed", email)
 			writeErr(w, http.StatusInternalServerError, "Account credentials were removed, but the storage pool failed to reload; restart the panel to finish removal.")
 			return
 		}
-		if pool.ReloadDirty() {
+		// Degraded success must be visible to the caller, not
+		// only the server log: the deleted account is gone
+		// from the swapped snapshot, but another account
+		// failed to load and a reload retry is pending.
+		degraded := errors.Is(reloadErr, drive.ErrPoolLoadDegraded) || pool.ReloadDirty()
+		if degraded {
 			log.Printf("Google Storage pool reload after account removal degraded; retry pending")
 		}
 		if len(staged) > 0 {
@@ -238,11 +248,16 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 			auditLog(cfg, "account_removed", email)
 		}
 		log.Printf("OAuth account removed from storage pool: %q", email)
-		writeJSON(w, http.StatusOK, map[string]interface{}{
+		resp := map[string]interface{}{
 			"message":                 "Account removed from the storage pool.",
 			"email":                   email,
 			"service_account_removed": len(staged) > 0,
-		})
+		}
+		if degraded {
+			resp["pool_reload_degraded"] = true
+			resp["warning"] = "Account removed, but the storage pool reload was degraded: another account failed to load and a reload retry is pending. Check the storage pool / server log."
+		}
+		writeJSON(w, http.StatusOK, resp)
 	})
 }
 

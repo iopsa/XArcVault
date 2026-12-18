@@ -134,8 +134,9 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
 .directory-frame{margin-top:8px}
 .directory-head,.directory-row{display:grid;grid-template-columns:40px minmax(0,1fr) 112px 76px minmax(110px,190px) auto;align-items:center;column-gap:10px}
 .directory-head{font:11px ui-monospace,Menlo,monospace;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);padding:14px 8px 8px}
-.directory-row{padding:11px 8px;border-top:1px solid var(--line)}
-.directory-list[aria-busy="true"] .directory-row{opacity:.65}
+.directory-row{padding:11px 8px;border-top:1px solid var(--line);content-visibility:auto;contain-intrinsic-size:auto 54px}
+.directory-list[aria-busy="true"] .directory-row{opacity:.65;pointer-events:none}
+.directory-list[aria-busy="true"] .show-more-row{pointer-events:none}
 .directory-cell{min-width:0}
 .file-icon{display:inline-flex;color:var(--accent)}
 .file-icon svg{width:19px;height:19px}
@@ -157,7 +158,7 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
 /* Storage pool */
 .pool-summary{display:flex;flex-wrap:wrap;gap:6px 14px;font:12.5px ui-monospace,Menlo,monospace;letter-spacing:.08em;color:var(--muted);padding:6px 0 14px}
 .quota-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:16px}
-.quota-card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px 22px}
+.quota-card{content-visibility:auto;contain-intrinsic-size:auto 150px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px 22px}
 .quota-card-header{display:flex;justify-content:space-between;gap:10px;align-items:center}
 .quota-email{font-family:'Ubuntu',system-ui,sans-serif;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .quota-info{display:flex;flex-wrap:wrap;gap:6px 16px;font:12.5px ui-monospace,Menlo,monospace;color:var(--muted);margin-top:10px}
@@ -179,7 +180,7 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
 .wizard-launch{text-transform:none;letter-spacing:0;font-family:'Ubuntu',system-ui,sans-serif;font-size:15px;color:var(--ink);border-radius:14px;padding:12px 18px}
 .move-folder-title{font-family:'Ubuntu',system-ui,sans-serif;font-weight:500;margin-bottom:10px}
 .move-folder-list{border-top:1px solid var(--line);max-height:46vh;overflow:auto}
-.move-folder-row{display:flex;width:100%;align-items:center;gap:10px;background:none;border:0;border-bottom:1px solid var(--line);color:var(--ink);font-family:'Ubuntu',system-ui,sans-serif;text-align:left;padding:11px 8px;cursor:pointer}
+.move-folder-row{content-visibility:auto;contain-intrinsic-size:auto 46px;display:flex;width:100%;align-items:center;gap:10px;background:none;border:0;border-bottom:1px solid var(--line);color:var(--ink);font-family:'Ubuntu',system-ui,sans-serif;text-align:left;padding:11px 8px;cursor:pointer}
 .move-folder-row:hover{color:var(--accent)}
 .move-folder-empty{padding:22px 8px;color:var(--muted);font-style:italic}
 .preview-body img,.preview-body video{max-width:100%;max-height:70vh;border-radius:10px;background:#000;display:block;margin:0 auto}

@@ -4,6 +4,7 @@ package config
 import (
 	"bytes"
 	"context"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -96,7 +97,11 @@ func IsReservedExampleHost(host string) bool {
 // succeed either), and is not fed to bcrypt unbounded. Results
 // are cached (bounded) by exact hash: load, trial-load, reload
 // and apply paths re-check the same hash, and each uncached
-// check is a full bcrypt compare.
+// check is a full bcrypt compare. A freshly generated hash of a
+// new password is a cache miss by construction (random salt, and
+// config never sees the plaintext), so a password change still
+// pays this compare once; the cache only removes the repeats
+// for a hash that is already stored.
 func IsDefaultAdminPasswordHash(hash string) bool {
 	cost, ok := crypto.BcryptCost(hash)
 	if !ok || cost < 4 || cost > 16 {
@@ -2887,27 +2892,19 @@ func (c *Config) ApplySettingsCASVersionedLocked(prev, next Settings, bumpSessio
 	return c.applySettingsLocked(&prev, next, bumpSessionVersion, expectedVersion, totpCounter, consumeTOTP, totpSecretHash)
 }
 
-// applySettingsLocked assumes writeMu is held.
-func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool, expectedVersion string, totpCounter int64, consumeTOTP bool, totpSecretHash string) (int64, error) {
-	// The default-password check is a bcrypt compare; run it
-	// before c.mu so a password change does not stall every
-	// config reader (auth is per-request) for ~100ms. writeMu
-	// is held, so the current hash cannot change between this
-	// read and the apply; the changed-hash judgement below
-	// reuses this result.
-	c.mu.RLock()
-	curHashForDefaultCheck := c.adminPasswordHash
-	c.mu.RUnlock()
-	nextIsDefault := next.AdminPasswordHash != curHashForDefaultCheck &&
-		IsDefaultAdminPasswordHash(next.AdminPasswordHash)
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// applyPrecheckLocked is the conflict/replay judgement of
+// applySettingsLocked, factored out so it can run under the read
+// lock before the default-password bcrypt compare (a conflicted
+// or replayed save must not pay ~100ms of bcrypt only to be
+// refused) and again under the write lock before applying.
+// Caller holds c.mu (either mode) and writeMu.
+func (c *Config) applyPrecheckLocked(prev *Settings, expectedVersion string, totpCounter int64, consumeTOTP bool, totpSecretHash string) error {
 	cur := c.settingsLocked()
 	if prev != nil && *prev != cur {
-		return c.sessionVersion, ErrSettingsConflict
+		return ErrSettingsConflict
 	}
 	if expectedVersion != "" && expectedVersion != c.settingsVersionLocked() {
-		return c.sessionVersion, ErrSettingsConflict
+		return ErrSettingsConflict
 	}
 	if consumeTOTP && (c.totpSecret == "" || totpSecretHash == "" ||
 		TOTPSecretHash(c.totpSecret) != totpSecretHash || totpCounter <= c.totpLastCounter) {
@@ -2915,7 +2912,41 @@ func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool, e
 		// verification and this apply: the counter was proven
 		// against a different secret and must not be consumed
 		// against the new one.
-		return c.sessionVersion, ErrTOTPReplay
+		return ErrTOTPReplay
+	}
+	return nil
+}
+
+// applySettingsLocked assumes writeMu is held.
+func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool, expectedVersion string, totpCounter int64, consumeTOTP bool, totpSecretHash string) (int64, error) {
+	// Conflict/replay precheck first (read lock): writeMu is
+	// held, so no other mutator can change the settings, TOTP
+	// secret/counter or session version between this check and
+	// the apply below, and a refused save skips the bcrypt
+	// default-password compare entirely.
+	c.mu.RLock()
+	precheckErr := c.applyPrecheckLocked(prev, expectedVersion, totpCounter, consumeTOTP, totpSecretHash)
+	curHashForDefaultCheck := c.adminPasswordHash
+	svAtPrecheck := c.sessionVersion
+	c.mu.RUnlock()
+	if precheckErr != nil {
+		return svAtPrecheck, precheckErr
+	}
+	// The default-password check is a bcrypt compare; run it
+	// before c.mu so a password change does not stall every
+	// config reader (auth is per-request) for ~100ms. writeMu
+	// is held, so the current hash cannot change between this
+	// read and the apply; the changed-hash judgement below
+	// reuses this result.
+	nextIsDefault := next.AdminPasswordHash != curHashForDefaultCheck &&
+		IsDefaultAdminPasswordHash(next.AdminPasswordHash)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cur := c.settingsLocked()
+	// Re-judged under the write lock: the precheck above is an
+	// optimisation, this is the authoritative check.
+	if err := c.applyPrecheckLocked(prev, expectedVersion, totpCounter, consumeTOTP, totpSecretHash); err != nil {
+		return c.sessionVersion, err
 	}
 	// Refuse setting the password to the public default. Only a
 	// CHANGED hash is judged: a settings save that keeps the
@@ -2926,9 +2957,15 @@ func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool, e
 		return c.sessionVersion, ErrDefaultAdminPassword
 	}
 	// No-op save: nothing changes, no session bump, no TOTP
-	// consumption owed — skip the persist entirely (5 fsyncs
-	// for a save that changes nothing). The must-change state
-	// is unchanged by construction when next == cur.
+	// consumption owed — skip the persist rewrite (5 fsyncs for
+	// a save that changes nothing) UNLESS the file still owes a
+	// repair a persist would have done: re-sealing a legacy
+	// stored secret (e.g. the load-time reseal failed on a
+	// read-only directory and this save is the retry), making
+	// an in-memory must-change override durable, pruning
+	// expired denylist entries, or tightening loose file
+	// permissions to 0600. needsRepairLocked decides; a truly
+	// clean no-op still skips the rewrite.
 	if next == cur && !bump && !consumeTOTP {
 		// Still surface journal-pending and external-change
 		// refusals a persist would have raised; only the
@@ -2936,8 +2973,14 @@ func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool, e
 		if c.journalPending {
 			return c.sessionVersion, ErrJournalPending
 		}
-		if _, err := c.externalChangeLocked(); err != nil {
+		data, err := c.externalChangeLocked()
+		if err != nil {
 			return c.sessionVersion, err
+		}
+		if c.needsRepairLocked(data) {
+			if err := c.persistLocked(); err != nil {
+				return c.sessionVersion, err
+			}
 		}
 		return c.sessionVersion, nil
 	}
@@ -3022,6 +3065,17 @@ func (c *Config) bumpSVLocked() error {
 // rename with fsync. Values sourced from the environment are never
 // written back: for env-overridden keys the file's previous value (if
 // any) is preserved untouched. Must be called with c.mu held.
+//
+// Reader stall, by design: callers swap the in-memory state in
+// before persisting and roll it back on error, so c.mu must stay
+// held across the file IO — releasing it mid-persist would let
+// readers observe (and authenticate against) state that is not
+// yet durable and may still be rolled back. writeMu already
+// serializes mutators, so the stall is bounded by one persist's
+// fsyncs and only on an actual change: the canonical no-op skip
+// below (with ciphertext reuse) makes unchanged persists a read,
+// and the bcrypt checks run before c.mu (applySettingsLocked,
+// SetAdminPassword).
 func (c *Config) persistLocked() error {
 	return c.persistLockedMode(persistBakRequired)
 }
@@ -3095,7 +3149,17 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 	}
 	// data == nil: fresh file; secret_key/token key are written below.
 
-	encSecret, err := c.encryptedSecretReuseLocked(c.clientSecret, ConfigClientSecretBinding, raw["client_secret"])
+	// One AEAD for both config secrets (key derivation + AES key
+	// schedule), shared by the reuse checks and any re-seal.
+	var aead cipher.AEAD
+	if c.clientSecret != "" || c.totpSecret != "" {
+		var aerr error
+		aead, aerr = c.secretAEADLocked()
+		if aerr != nil {
+			return fmt.Errorf("encrypting config secrets: %w", aerr)
+		}
+	}
+	encSecret, err := c.encryptedSecretReuseLocked(aead, c.clientSecret, ConfigClientSecretBinding, raw["client_secret"])
 	if err != nil {
 		return fmt.Errorf("encrypting client_secret: %w", err)
 	}
@@ -3137,7 +3201,7 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 		raw["auth_url"] = c.authURL
 	}
 	raw["session_version"] = c.sessionVersion
-	encTOTP, err := c.encryptedSecretReuseLocked(c.totpSecret, ConfigTOTPSecretBinding, raw["totp_secret"])
+	encTOTP, err := c.encryptedSecretReuseLocked(aead, c.totpSecret, ConfigTOTPSecretBinding, raw["totp_secret"])
 	if err != nil {
 		return fmt.Errorf("encrypting totp_secret: %w", err)
 	}
@@ -3164,16 +3228,37 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 	}
 
 	// No-op persist: the rebuilt file is canonically identical
-	// to what is on disk (unchanged secrets reuse their stored
-	// ciphertext above, so this actually fires). Skip the .bak
-	// cycle and the rewrite — repeated TOTP consumes / no-op
-	// saves / double-persist callers cost one read instead of
-	// five fsyncs. The journal-pending gate above still ran.
+	// to what is on disk (unchanged bound secrets reuse their
+	// stored ciphertext above, so this actually fires; legacy
+	// plaintext/v1/unbound forms were re-sealed above and make
+	// the canonical form differ, so they never skip). Skip the
+	// .bak cycle and the rewrite — repeated TOTP consumes /
+	// no-op saves / double-persist callers cost one read instead
+	// of five fsyncs. The journal-pending gate above still ran,
+	// the denylist prune above already applied in memory, and a
+	// must-change override whose flag is already in the file
+	// becomes the persisted flag here. Loose file permissions
+	// are the one repair a canonical match does not imply:
+	// tighten them (chmod + directory fsync) instead of
+	// rewriting, and surface a failure rather than reporting a
+	// repair that did not happen.
+	rawCanonical := canonicalJSONValue(raw)
 	if data != nil && c.fileCanonical != "" &&
-		canonicalJSONValue(raw) == c.fileCanonical {
+		rawCanonical == c.fileCanonical {
+		if c.configPermsLooseLocked() {
+			if err := os.Chmod(c.path, 0o600); err != nil {
+				return fmt.Errorf("tightening oauth_config.json permissions to 0600: %w", err)
+			}
+			if err := syncDir(filepath.Dir(c.path)); err != nil {
+				return fmt.Errorf("fsyncing config directory after tightening oauth_config.json permissions: %w", err)
+			}
+		}
 		if c.mustChangePasswordOverride {
 			c.mustChangePassword = true
 		}
+		// The file already holds the bound secrets / flag the
+		// load-time reseal warning said could not be persisted.
+		c.clearWarningsLocked("config_secrets_reseal")
 		return nil
 	}
 	// Backup of the pre-change file, written only once the new
@@ -3201,10 +3286,14 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 		return err
 	}
 	c.fileHash, c.fileExists = configFileHash(out), true
-	c.fileCanonical = canonicalJSONValue(raw)
+	c.fileCanonical = rawCanonical
 	if c.mustChangePasswordOverride {
 		c.mustChangePassword = true
 	}
+	// This persist landed the bound secrets / must-change flag
+	// a failed load-time reseal warned about; the warning's
+	// "retries on the next write" is now discharged.
+	c.clearWarningsLocked("config_secrets_reseal")
 	// .bak retention: the copy holds every secret the config
 	// holds, so it must not linger indefinitely. Once the new
 	// file is written and read back byte-identical, remove the
@@ -3224,6 +3313,13 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 	return nil
 }
 
+// secretAEADLocked builds the AEAD for the config secrets from
+// the current encryption key. Must be called with c.mu held
+// (the key fields are mu-guarded).
+func (c *Config) secretAEADLocked() (cipher.AEAD, error) {
+	return crypto.NewSecretAEAD(c.secretKeyForEncryption())
+}
+
 // encryptedSecretLocked seals a secret for storage, bound to its
 // config field (ConfigClientSecretBinding /
 // ConfigTOTPSecretBinding) so the ciphertext cannot be
@@ -3232,39 +3328,187 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 // plaintext itself happens to start with the enc:v1: prefix,
 // which must not be mistaken for already-sealed ciphertext.
 // Every persist therefore also migrates a legacy plaintext /
-// v1 / v2-unbound stored value to bound v2. Must be called with
-// c.mu held.
-func (c *Config) encryptedSecretLocked(plain, binding string) (string, error) {
+// v1 / v2-unbound stored value to bound v2. aead must be the
+// secretAEADLocked result (non-nil when plain is non-empty).
+// Must be called with c.mu held.
+func (c *Config) encryptedSecretLocked(aead cipher.AEAD, plain, binding string) (string, error) {
 	if plain == "" {
 		return "", nil
 	}
-	aead, err := crypto.NewSecretAEAD(c.secretKeyForEncryption())
-	if err != nil {
-		return "", err
+	if aead == nil {
+		return "", errors.New("encryption key is not configured")
 	}
 	return crypto.EncryptSecretBound(aead, plain, binding)
 }
 
 // encryptedSecretReuseLocked is encryptedSecretLocked with
-// ciphertext reuse: when the stored value already opens, bound
-// to this field, to exactly the in-memory plaintext, it is kept
-// verbatim instead of re-sealing with a fresh nonce. That makes
-// an unchanged persist canonically identical to the file (the
-// no-op skip in persistLockedMode) and stops ciphertext churn
-// on every TOTP consume. A stored value in any other form
-// (plaintext, legacy, transplanted, non-string) is re-sealed.
-func (c *Config) encryptedSecretReuseLocked(plain, binding string, storedRaw interface{}) (string, error) {
+// ciphertext reuse: the stored value is kept verbatim only when
+// it is already in current bound-v2 form for this field
+// (!crypto.SecretNeedsReseal) AND opens to exactly the
+// in-memory plaintext. That makes an unchanged persist
+// canonically identical to the file (the no-op skip in
+// persistLockedMode) and stops ciphertext churn on every TOTP
+// consume. The SecretNeedsReseal gate is load-bearing, not
+// redundant with the decrypt check: DecryptSecretAAD returns
+// legacy plaintext as-is and opens v1 (no AAD) under any
+// binding, so a decrypt-and-compare reuse would preserve
+// plaintext/v1 stored secrets forever — and the canonical
+// no-op skip would then never rewrite them. Plaintext, v1,
+// v2-unbound, transplanted and non-string stored values are
+// therefore always re-sealed bound. Must be called with c.mu
+// held; aead as in encryptedSecretLocked.
+func (c *Config) encryptedSecretReuseLocked(aead cipher.AEAD, plain, binding string, storedRaw interface{}) (string, error) {
 	if plain == "" {
 		return "", nil
 	}
-	if stored, ok := storedRaw.(string); ok && stored != "" {
-		if aead, err := crypto.NewSecretAEAD(c.secretKeyForEncryption()); err == nil {
-			if dec, derr := crypto.DecryptSecretAAD(aead, stored, binding); derr == nil && dec == plain {
-				return stored, nil
-			}
+	if stored, ok := storedRaw.(string); ok && stored != "" && aead != nil &&
+		!crypto.SecretNeedsReseal(aead, stored, binding) {
+		if dec, derr := crypto.DecryptSecretAAD(aead, stored, binding); derr == nil && dec == plain {
+			return stored, nil
 		}
 	}
-	return c.encryptedSecretLocked(plain, binding)
+	return c.encryptedSecretLocked(aead, plain, binding)
+}
+
+// configPermsLooseLocked reports whether the config file is
+// group/world-accessible. Windows permission bits do not model
+// this (Go reports 0666 for a normal file and chmod only
+// toggles read-only), so it never reports loose there — the
+// same reason syncDir is a no-op on Windows. Must hold c.mu.
+func (c *Config) configPermsLooseLocked() bool {
+	if runtime.GOOS == "windows" {
+		return false
+	}
+	info, err := os.Stat(c.path)
+	return err == nil && info.Mode().Perm()&0o077 != 0
+}
+
+// needsRepairLocked reports whether a no-op save (settings or
+// OAuth credentials unchanged) still owes the file a repair
+// only a persist performs, so the caller runs persistLocked
+// instead of skipping it:
+//
+//   - a stored config secret is not bound-v2 for its field
+//     (plaintext / v1 / v2-unbound / non-string / missing /
+//     opening to a different value) — the reseal retry for a
+//     load-time reseal that could not be written;
+//   - the must-change gate is not durable as the in-memory
+//     state says it should be (in-memory override not yet the
+//     persisted flag, or the file flag disagreeing);
+//   - the logout denylist holds expired entries, in memory
+//     (time passed since load) or only in the file (pruned in
+//     memory at load, never rewritten since), or the file
+//     denylist otherwise disagrees with the live set a persist
+//     would write;
+//   - the config file permissions are looser than 0600.
+//
+// data is the current file bytes from externalChangeLocked (nil
+// when absent: creating the file is itself the repair). Cheap
+// in-memory checks run before the file is parsed, so a clean
+// no-op costs one read (already owed for the external-change
+// check) plus one parse and two AES opens — never a rewrite.
+// Must be called with c.mu held.
+func (c *Config) needsRepairLocked(data []byte) bool {
+	if data == nil {
+		return true
+	}
+	if c.mustChangePasswordOverride && !c.mustChangePassword {
+		return true
+	}
+	now := time.Now().Unix()
+	for _, exp := range c.revokedJTIs {
+		if exp <= now {
+			return true
+		}
+	}
+	if c.configPermsLooseLocked() {
+		return true
+	}
+	raw, err := decodeRawObject(data)
+	if err != nil {
+		// Unreachable for a file externalChangeLocked accepted;
+		// let the persist surface the real error.
+		return true
+	}
+	if (c.mustChangePassword || c.mustChangePasswordOverride) != (raw["must_change_password"] == true) {
+		return true
+	}
+	if c.denylistNeedsRepairLocked(raw, now) {
+		return true
+	}
+	var aead cipher.AEAD
+	if c.clientSecret != "" || c.totpSecret != "" {
+		// A key error is the persist's to surface, not a reason
+		// to call the file clean.
+		aead, _ = c.secretAEADLocked()
+	}
+	return secretStoredNeedsRepair(aead, c.clientSecret, ConfigClientSecretBinding, raw["client_secret"], c.clientSecretUndecryptable) ||
+		secretStoredNeedsRepair(aead, c.totpSecret, ConfigTOTPSecretBinding, raw["totp_secret"], c.totpSecretUndecryptable)
+}
+
+// denylistNeedsRepairLocked reports whether the file's
+// revoked_jtis differs from the live in-memory set a persist
+// would write (expired, malformed or load-pruned entries still
+// in the file, or live entries missing from it). Caller has
+// already checked the in-memory set for expired entries.
+func (c *Config) denylistNeedsRepairLocked(raw map[string]interface{}, now int64) bool {
+	rawDenylist, present := raw["revoked_jtis"]
+	if !present || rawDenylist == nil {
+		return len(c.revokedJTIs) > 0
+	}
+	obj, ok := rawDenylist.(map[string]interface{})
+	if !ok || len(obj) != len(c.revokedJTIs) {
+		return true
+	}
+	for jti, v := range obj {
+		var exp int64
+		switch n := v.(type) {
+		case json.Number:
+			parsed, err := n.Int64()
+			if err != nil {
+				return true
+			}
+			exp = parsed
+		case string:
+			parsed, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
+			if err != nil {
+				return true
+			}
+			exp = parsed
+		default:
+			return true
+		}
+		if exp <= now || c.revokedJTIs[jti] != exp {
+			return true
+		}
+	}
+	return false
+}
+
+// secretStoredNeedsRepair is the per-field stored-secret half
+// of needsRepairLocked: clean only when a persist would keep
+// the stored value verbatim (bound-v2 opening to the in-memory
+// plaintext), or there is nothing stored and nothing to store,
+// or recovery is preserving an undecryptable ciphertext the
+// persist must not touch.
+func secretStoredNeedsRepair(aead cipher.AEAD, plain, binding string, storedRaw interface{}, undecryptable bool) bool {
+	if undecryptable && plain == "" {
+		return false
+	}
+	stored, isString := storedRaw.(string)
+	if plain == "" {
+		// A persist clears/deletes the field; clean only when
+		// the file already holds nothing (absent or empty).
+		return storedRaw != nil && !(isString && stored == "")
+	}
+	if !isString || stored == "" || aead == nil {
+		return true
+	}
+	if crypto.SecretNeedsReseal(aead, stored, binding) {
+		return true
+	}
+	dec, err := crypto.DecryptSecretAAD(aead, stored, binding)
+	return err != nil || dec != plain
 }
 
 // ApplyOAuthCredentials updates only the Google OAuth client settings and
@@ -3294,11 +3538,21 @@ func (c *Config) ApplyOAuthCredentialsLocked(clientID, clientSecret, redirectURI
 	}
 	if clientID == c.clientID && clientSecret == c.clientSecret &&
 		redirectURI == c.redirectURI {
+		// No-op save: skip the persist rewrite, unless the
+		// file still owes a repair (legacy secret reseal,
+		// must-change durability, denylist prune, 0600
+		// tightening) — see needsRepairLocked.
 		if c.journalPending {
 			return ErrJournalPending
 		}
-		_, err := c.externalChangeLocked()
-		return err // no-op save: skip the persist rewrite
+		data, err := c.externalChangeLocked()
+		if err != nil {
+			return err
+		}
+		if c.needsRepairLocked(data) {
+			return c.persistLocked()
+		}
+		return nil
 	}
 	c.clientID = clientID
 	c.clientSecret = clientSecret

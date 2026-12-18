@@ -55,7 +55,7 @@ func TestInvalidateQuotaAll(t *testing.T) {
 		"a@example.com": {val: AccountQuota{Email: "a@example.com", Free: 1}, expires: time.Now().Add(time.Minute)},
 		"b@example.com": {val: AccountQuota{Email: "b@example.com", Free: 2}, expires: time.Now().Add(time.Minute)},
 	}}
-	gen := p.quotaGeneration()
+	gen := p.quotaGenerationFor("a@example.com")
 	p.InvalidateQuotaAll()
 	if len(p.quota) != 0 {
 		t.Fatalf("quota cache not cleared: %v", p.quota)

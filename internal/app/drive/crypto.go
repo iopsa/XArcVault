@@ -120,3 +120,63 @@ func decryptRecord(aead cipher.AEAD, email string, rec TokenRecord) (TokenRecord
 	}
 	return rec, nil
 }
+
+// decryptSecretFieldEx is decryptSecretField plus whether the
+// stored form needs resealing, decided from the SAME decrypt:
+// the canonical-bound strict attempt succeeding on an enc:v2
+// value is the current form (no reseal); success only via a
+// fallback (legacy binding, unbound v2, v1, plaintext) needs
+// reseal. This lets Load compute reseal-needed during its one
+// token-store decrypt instead of ensureTokensEncrypted
+// re-reading and re-decrypting every field to check.
+func decryptSecretFieldEx(aead cipher.AEAD, email, field, stored string) (string, bool, error) {
+	if stored == "" {
+		return "", false, nil
+	}
+	if plain, err := crypto.DecryptSecretAAD(aead, stored, secretBinding(email, field)); err == nil {
+		// Strict canonical success: current form only if v2.
+		// v1/plaintext also open strictly (no AAD) but must
+		// migrate.
+		return plain, !isEncryptedSecret(stored) || !hasEncV2Prefix(stored), nil
+	}
+	plain, err := decryptSecretField(aead, email, field, stored)
+	if err != nil {
+		return "", false, err
+	}
+	return plain, true, nil
+}
+
+func hasEncV2Prefix(stored string) bool {
+	return len(stored) > len("enc:v2:") && stored[:len("enc:v2:")] == "enc:v2:"
+}
+
+// decryptRecordEx decrypts every field (even past a failing
+// one, so reseal-needed for the migratable siblings of an
+// undecryptable record is still reported) and returns the
+// decrypted record, whether any field needs reseal, and the
+// first decrypt error.
+func decryptRecordEx(aead cipher.AEAD, email string, rec TokenRecord) (TokenRecord, bool, error) {
+	var firstErr error
+	reseal := false
+	for _, f := range []struct {
+		name string
+		dst  *string
+	}{
+		{"token", &rec.Token},
+		{"refresh_token", &rec.RefreshToken},
+		{"client_secret", &rec.ClientSecret},
+	} {
+		plain, need, err := decryptSecretFieldEx(aead, email, f.name, *f.dst)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		*f.dst = plain
+		if need {
+			reseal = true
+		}
+	}
+	return rec, reseal, firstErr
+}

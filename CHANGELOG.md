@@ -3,6 +3,22 @@
 ## Unreleased
 
 ### Fixed
+- Audit round 6: stale directory rows inert during reload;
+  ciphertext reuse never preserves plaintext/legacy secrets;
+  degraded pool loads usable without cache thrash; ancestry
+  negative cache root/account-scoped; slow-upload reservations
+  touched; DeleteAccount bcrypt/revoke outside the write lock;
+  session recheck consistent before TOTP consumption; banner
+  ordering, quota dirty flag, focus/scroll preservation.
+
+### Performance
+- Pool Load reuses unchanged clients and decrypts once; quota
+  probes singleflighted; FindFile primary-first; per-account
+  invalidation; versioned assets immutable-cached; large
+  listings gzip-compressed; directory loads abort when
+  superseded; content-visibility rows; move picker chunked.
+
+### Fixed
 - Audit round 5 bugs: pool-warning toast ReferenceError removed;
   journal gate rechecked after token lock; journal marker must be
   durable-verified before cleanup-only classification; legacy

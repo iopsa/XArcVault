@@ -48,13 +48,57 @@ func (p *Pool) ReadTokensErr() (map[string]TokenRecord, error) {
 	return out, err
 }
 
+// maxTokenStoreBytes bounds oauth_tokens.json reads: a real
+// store is a few KiB per account, and an unbounded ReadFile of
+// a planted huge file (or a FIFO, see readTokenStoreFile) would
+// wedge or OOM every pool load. 16 MiB is far beyond any real
+// account count (backup archives cap at 5 MiB total).
+const maxTokenStoreBytes = 16 << 20
+
+// readTokenStoreFile reads the token store with the same hard
+// bounds as ReadServiceAccountCandidate: O_NONBLOCK open (Unix)
+// so a FIFO cannot block the caller forever, fstat regular-file
+// check on the pinned descriptor, and a capped read. A missing
+// store reports os.IsNotExist, as os.ReadFile did.
+func readTokenStoreFile(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|saCandidateOpenFlags, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("checking oauth_tokens.json: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("oauth_tokens.json is not a regular file (%s)", info.Mode().Type())
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxTokenStoreBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading oauth_tokens.json: %w", err)
+	}
+	if len(data) > maxTokenStoreBytes {
+		return nil, fmt.Errorf("oauth_tokens.json exceeds %d bytes", maxTokenStoreBytes)
+	}
+	return data, nil
+}
+
 // readTokensWithSkipped is ReadTokensErr plus the count of
-// individually undecryptable records skipped, so Load can surface
-// a degraded pool instead of silently dropping accounts.
-func (p *Pool) readTokensWithSkipped() (map[string]TokenRecord, int, error) {
-	p.tokenMu.Lock()
+// individually undecryptable records skipped and whether the
+// stored form needs resealing (computed during this decrypt),
+// so Load can surface a degraded pool and skip the redundant
+// ensureTokensEncrypted re-read. The tokenMu wait is bounded
+// by ctx: a stuck mutation (fsync stall) must not pin a
+// detached reload past its budget.
+func (p *Pool) readTokensWithSkipped(ctx context.Context) (map[string]TokenRecord, int, bool, error) {
+	if err := lockMutexCtx(ctx, &p.tokenMu); err != nil {
+		return nil, 0, false, err
+	}
 	defer p.tokenMu.Unlock()
-	return p.readTokensLockedEx()
+	if err := ctx.Err(); err != nil {
+		return nil, 0, false, err
+	}
+	return p.readTokensLockedEx2()
 }
 
 // readTokensLocked assumes tokenMu is held.
@@ -64,30 +108,41 @@ func (p *Pool) readTokensLocked() (map[string]TokenRecord, error) {
 }
 
 func (p *Pool) readTokensLockedEx() (map[string]TokenRecord, int, error) {
+	out, skipped, _, err := p.readTokensLockedEx2()
+	return out, skipped, err
+}
+
+// readTokensLockedEx2 additionally reports reseal-needed,
+// decided during the decrypt (see decryptRecordEx).
+func (p *Pool) readTokensLockedEx2() (map[string]TokenRecord, int, bool, error) {
 	out := map[string]TokenRecord{}
-	data, err := os.ReadFile(p.tokensPath())
+	data, err := readTokenStoreFile(p.tokensPath())
 	if err != nil {
 		if os.IsNotExist(err) {
-			return out, 0, nil
+			return out, 0, false, nil
 		}
-		return nil, 0, fmt.Errorf("reading oauth_tokens.json: %w", err)
+		return nil, 0, false, fmt.Errorf("reading oauth_tokens.json: %w", err)
 	}
 	if err := checkTokenStoreTopLevelKeys(data); err != nil {
-		return nil, 0, err
+		return nil, 0, false, err
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, 0, fmt.Errorf("oauth_tokens.json is corrupt: %w", err)
+		return nil, 0, false, fmt.Errorf("oauth_tokens.json is corrupt: %w", err)
 	}
 	if out == nil {
-		return nil, 0, fmt.Errorf("oauth_tokens.json is corrupt: top level is not an object")
+		return nil, 0, false, fmt.Errorf("oauth_tokens.json is corrupt: top level is not an object")
 	}
 	aead, err := p.tokenAEAD()
 	if err != nil {
-		return nil, 0, fmt.Errorf("token encryption key unavailable: %w", err)
+		return nil, 0, false, fmt.Errorf("token encryption key unavailable: %w", err)
 	}
 	skipped := 0
+	reseal := false
 	for email, rec := range out {
-		dec, derr := decryptRecord(aead, email, rec)
+		dec, need, derr := decryptRecordEx(aead, email, rec)
+		if need {
+			reseal = true
+		}
 		if derr != nil {
 			skipped++
 			logErr("Skipping account "+safeKeyForLog(email)+" (token cannot be decrypted):", derr)
@@ -96,7 +151,7 @@ func (p *Pool) readTokensLockedEx() (map[string]TokenRecord, int, error) {
 		}
 		out[email] = dec
 	}
-	return out, skipped, nil
+	return out, skipped, reseal, nil
 }
 
 // SnapshotTokensRaw returns the token store's raw bytes under tokenMu
@@ -107,7 +162,7 @@ func (p *Pool) SnapshotTokensRaw() ([]byte, error) {
 	defer unlock()
 	p.tokenMu.Lock()
 	defer p.tokenMu.Unlock()
-	return os.ReadFile(p.tokensPath())
+	return readTokenStoreFile(p.tokensPath())
 }
 
 // RemoveTokensFile deletes the token store under tokenMu (backup
@@ -326,11 +381,43 @@ func (p *Pool) EnsureTokensEncrypted() error {
 // caller takes the lock so plaintext sealing cannot race a backup
 // replacement (and seal old tokens under an imported key).
 func (p *Pool) ensureTokensEncrypted(ctx context.Context) error {
+	return p.ensureTokensEncryptedMode(ctx, false, false)
+}
+
+// ensureTokensEncryptedKnown is ensureTokensEncrypted for Load,
+// which already decrypted the store and knows whether reseal is
+// needed: the common already-bound case skips the re-read and
+// re-decrypt entirely. A store written since that read went
+// through MutateTokens (always bound-sealed), so a stale
+// "no reseal" cannot strand plaintext; an external hand-edit is
+// caught by the next Load's own decrypt.
+func (p *Pool) ensureTokensEncryptedKnown(ctx context.Context, resealNeeded bool) error {
+	return p.ensureTokensEncryptedMode(ctx, true, resealNeeded)
+}
+
+func (p *Pool) ensureTokensEncryptedMode(ctx context.Context, known, resealNeeded bool) error {
+	if known && !resealNeeded {
+		return nil
+	}
 	if p.cfg.JournalPending() {
 		// Resealing rewrites the store; during journal-pending
 		// that write would be rolled back at recovery (and the
 		// journal snapshot must stay the recovery source).
-		// Migration resumes on the first Load after recovery.
+		// Migration resumes on the first Load after recovery —
+		// but the skip is NOT silent success: if reseal is
+		// actually needed, surface it so Load reports degraded
+		// (plaintext/unbound secrets remain at rest until the
+		// restart) instead of a clean load.
+		if !known {
+			need, err := p.tokenStoreNeedsReseal()
+			if err != nil {
+				return err
+			}
+			resealNeeded = need
+		}
+		if resealNeeded {
+			return fmt.Errorf("%w: token reseal deferred while the backup import journal is pending; restart the server", config.ErrJournalPending)
+		}
 		return nil
 	}
 	if !config.TokenLockHeld(ctx) {
@@ -346,6 +433,9 @@ func (p *Pool) ensureTokensEncrypted(ctx context.Context) error {
 		defer unlock()
 	}
 	if p.cfg.JournalPending() {
+		if resealNeeded {
+			return fmt.Errorf("%w: token reseal deferred while the backup import journal is pending; restart the server", config.ErrJournalPending)
+		}
 		return nil
 	}
 	// Try-lock tokenMu: reseal is opportunistic and Load holds
@@ -356,34 +446,65 @@ func (p *Pool) ensureTokensEncrypted(ctx context.Context) error {
 		return nil
 	}
 	defer p.tokenMu.Unlock()
-	path := p.tokensPath()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
+	if !known {
+		data, err := readTokenStoreFile(p.tokensPath())
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if err := checkTokenStoreTopLevelKeys(data); err != nil {
+			return err
+		}
+		tokens := map[string]TokenRecord{}
+		if err := json.Unmarshal(data, &tokens); err != nil {
+			// Corrupt store: report it; never overwrite it silently.
+			return fmt.Errorf("parsing oauth_tokens.json: %w", err)
+		}
+		aead, err := p.tokenAEAD()
+		if err != nil {
+			return err
+		}
+		if !tokensNeedReseal(aead, tokens) {
 			return nil
 		}
-		return err
-	}
-	if err := checkTokenStoreTopLevelKeys(data); err != nil {
-		return err
-	}
-	tokens := map[string]TokenRecord{}
-	if err := json.Unmarshal(data, &tokens); err != nil {
-		// Corrupt store: report it; never overwrite it silently.
-		return fmt.Errorf("parsing oauth_tokens.json: %w", err)
-	}
-	aead, err := p.tokenAEAD()
-	if err != nil {
-		return err
-	}
-	if !tokensNeedReseal(aead, tokens) {
-		return nil
 	}
 	// mutateTokensLocked decrypts (canonical or legacy binding),
 	// normalizes keys and re-seals every field bound to the
 	// canonical account identity; undecryptable records are
 	// preserved untouched.
 	return p.mutateTokensLocked(func(map[string]TokenRecord) error { return nil })
+}
+
+// tokenStoreNeedsReseal reads (bounded, read-only) and checks
+// the stored form without taking tokenMu: used on the
+// journal-pending path, where no write may happen but a needed
+// reseal must still surface. The atomic-rename store makes the
+// unlocked read a consistent snapshot.
+func (p *Pool) tokenStoreNeedsReseal() (bool, error) {
+	data, err := readTokenStoreFile(p.tokensPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if err := checkTokenStoreTopLevelKeys(data); err != nil {
+		return false, err
+	}
+	tokens := map[string]TokenRecord{}
+	if err := json.Unmarshal(data, &tokens); err != nil {
+		return false, fmt.Errorf("parsing oauth_tokens.json: %w", err)
+	}
+	if tokens == nil {
+		return false, fmt.Errorf("oauth_tokens.json is corrupt: top level is not an object")
+	}
+	aead, err := p.tokenAEAD()
+	if err != nil {
+		return false, err
+	}
+	return tokensNeedReseal(aead, tokens), nil
 }
 
 func tokensFullyEncrypted(tokens map[string]TokenRecord) bool {
@@ -451,7 +572,7 @@ func (p *Pool) mutateTokensLocked(mutator func(map[string]TokenRecord) error) er
 func (p *Pool) mutateTokensLockedEx(mutator func(map[string]TokenRecord, map[string]bool) error) error {
 	path := p.tokensPath()
 	tokens := map[string]TokenRecord{}
-	data, err := os.ReadFile(path)
+	data, err := readTokenStoreFile(path)
 	switch {
 	case err == nil:
 		if err := checkTokenStoreTopLevelKeys(data); err != nil {
