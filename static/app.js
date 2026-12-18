@@ -2017,11 +2017,12 @@ function createAdminParentRow() {
   const button = document.createElement("button");
   button.className = "folder-button";
   button.type = "button";
-  button.textContent = "../ Parent directory";
+  button.textContent = "\u2190 Back";
+  button.setAttribute("aria-label", "Back to parent folder");
   button.addEventListener("click", handleParentNavigation);
   nameCell.appendChild(button);
   const dateCell = createArchiveCell("date-cell");
-  dateCell.textContent = "UP ONE LEVEL";
+  dateCell.textContent = "";
   const sizeCell = createArchiveCell("size-cell");
   sizeCell.textContent = "—";
   row.append(typeCell, nameCell, dateCell, sizeCell);
@@ -2323,6 +2324,7 @@ function updateFileLabel(input) {
   // clear folder input so submit uses latest selection source
   const folderInput = document.getElementById("folder-input");
   if (folderInput) folderInput.value = "";
+  syncUploadSubmitButton();
 }
 
 function updateFolderLabel(input) {
@@ -2344,6 +2346,12 @@ function updateFolderLabel(input) {
   if (dropzone) dropzone.classList.add("has-files");
   const fileInput = document.getElementById("file-input");
   if (fileInput) fileInput.value = "";
+  syncUploadSubmitButton();
+}
+
+function syncUploadSubmitButton() {
+  const btn = document.getElementById("start-upload-btn");
+  if (btn) btn.disabled = pendingArchiveSelection.length === 0;
 }
 
 function resetFileLabel() {
@@ -2352,6 +2360,7 @@ function resetFileLabel() {
   if (label) label.textContent = "Drop files here or choose from disk";
   if (dropzone) dropzone.classList.remove("has-files");
   pendingArchiveSelection = [];
+  syncUploadSubmitButton();
 }
 
 // collectDroppedEntry walks one dropped FileSystemEntry
@@ -2461,6 +2470,7 @@ function initDropzone() {
     if (fileInput) fileInput.value = "";
     const folderInput = document.getElementById("folder-input");
     if (folderInput) folderInput.value = "";
+    syncUploadSubmitButton();
   });
 }
 

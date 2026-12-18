@@ -11,6 +11,14 @@
 
 *,*::before,*::after{box-sizing:border-box}
 html{scroll-behavior:smooth}
+/* Thin, quiet scrollbars everywhere (page, modals incl. Settings,
+   lists, preview) — a small bar in the line colour, no track. */
+*{scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+::-webkit-scrollbar{width:6px;height:6px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:var(--line);border-radius:999px}
+::-webkit-scrollbar-thumb:hover{background:var(--muted)}
+::-webkit-scrollbar-corner{background:transparent}
 body{margin:0;min-width:320px;background:var(--bg);color:var(--ink);font:16px/1.55 Georgia,'Times New Roman',serif;-webkit-font-smoothing:antialiased}
 body.modal-open{overflow:hidden}
 .hidden{display:none!important}
