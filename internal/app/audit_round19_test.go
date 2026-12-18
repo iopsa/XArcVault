@@ -14,59 +14,45 @@ func wantAll19(t *testing.T, where, body string, wants ...string) {
 	}
 }
 
-// Round 19 (frontend, Low): the auth modal could be closed
-// (Cancel, Escape, backdrop) while a login attempt was in flight,
-// but the attempt ignored the close: on success it signed the
-// admin in anyway (authenticated UI, success toast, loads), a
-// totp_required answer unhid/focused the code field in the closed
-// modal, and a failure toasted after the cancel. Closing mid-
-// flight now bumps a login cancel epoch the attempt captured up
-// front; a stale completion is discarded, and a session the
-// server already issued is revoked by an immediate logout before
-// the single-flight flag is released, so no newer login can be
-// killed by it. No JS test harness, so pin the wiring like the
-// round 16/17/18 tests.
+// Round 19 (frontend, Low): a login attempt in flight must be
+// cancellable — originally by closing the auth modal, now (login
+// is a full page before the dashboard) by session teardown:
+// resetAuthedUi calls closeAuthModal, which bumps a login cancel
+// epoch the attempt captured up front; a stale completion is
+// discarded, and a session the server already issued is revoked
+// by an immediate logout before the single-flight flag is
+// released, so no newer login can be killed by it. No JS test
+// harness, so pin the wiring like the round 16/17/18 tests.
 func TestLoginCancelEpochClosePathsFrontendWiring(t *testing.T) {
 	js := readAppJS(t)
 	wantAll19(t, "app.js", js, "let loginEpoch = 0;")
 
 	// The bump lives in closeAuthModal, guarded on an attempt
-	// actually running, so every close path cancels exactly the
-	// in-flight attempt and a plain open/close moves nothing.
+	// actually running, and the secret fields are cleared with it.
 	closeAuth := jsFunctionSlice(t, js, "function closeAuthModal(cancelInFlightLogin = true) {")
 	wantAll19(t, "closeAuthModal", closeAuth,
 		"if (loginInFlight && cancelInFlightLogin) loginEpoch++;",
 		`clearFieldValue("password");`,
-		`closeGlassModal("auth-modal");`,
+		`clearFieldValue("login-totp");`,
 	)
 	bump := strings.Index(closeAuth, "loginEpoch++;")
-	hide := strings.Index(closeAuth, `closeGlassModal("auth-modal");`)
-	if bump == -1 || hide == -1 || bump > hide {
-		t.Error("closeAuthModal does not bump loginEpoch before hiding")
+	clear := strings.Index(closeAuth, `clearFieldValue("password");`)
+	if bump == -1 || clear == -1 || bump > clear {
+		t.Error("closeAuthModal does not bump loginEpoch before clearing fields")
 	}
 
-	// Escape/backdrop reach closeAuthModal through closeModalById
-	// with the default (cancelling) argument, and Cancel reaches it
-	// through toggleAuthModal; neither path may pass false.
-	byID := jsFunctionSlice(t, js, "function closeModalById(id, force = false) {")
-	wantAll19(t, "closeModalById", byID,
-		`else if (id === "auth-modal") closeAuthModal();`,
-	)
-	toggle := jsFunctionSlice(t, js, "function toggleAuthModal() {")
-	wantAll19(t, "toggleAuthModal", toggle, "closeAuthModal();")
-	if strings.Contains(toggle, "closeAuthModal(false)") {
-		t.Error("toggleAuthModal (Cancel path) must not skip the login cancel")
+	// Session teardown reaches closeAuthModal with the default
+	// (cancelling) argument; nothing may pass false except
+	// handleLogin's own success path (pinned below).
+	reset := jsFunctionSlice(t, js, "function resetAuthedUi() {")
+	wantAll19(t, "resetAuthedUi", reset, "closeAuthModal();")
+	if strings.Contains(reset, "closeAuthModal(false)") {
+		t.Error("resetAuthedUi must not skip the login cancel")
 	}
-	bind := jsFunctionSlice(t, js, "function bindUiHandlers() {")
-	wantAll19(t, "bindUiHandlers", bind,
-		`document.getElementById("auth-cancel-btn")?.addEventListener("click", toggleAuthModal);`,
-	)
-	// Escape and backdrop both funnel into closeModalById.
-	chrome := jsFunctionSlice(t, js, "function bindGlassModalChrome() {")
-	wantAll19(t, "bindGlassModalChrome", chrome,
-		"closeModalById(id);",
-		"closeTopModal();",
-	)
+	// The login form is a page, not a modal: no auth modal remains.
+	if strings.Contains(js, "auth-modal") {
+		t.Error("app.js still references the removed auth modal")
+	}
 }
 
 func TestLoginCancelledCompletionDiscardedFrontendWiring(t *testing.T) {

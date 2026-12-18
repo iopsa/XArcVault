@@ -3,6 +3,14 @@
 ## Unreleased
 
 ### Changed
+- Panel redesigned to match the XArchive viewer: cream/ink
+  dossier palette with a light/dark slider (choice remembered),
+  Georgia serif headline, Ubuntu for file/folder names (bundled,
+  no Google Fonts dependency), mono labels, pill controls, and
+  FOLDERS/FILES section rows in the directory. Sign-in is now a
+  login page shown before the dashboard instead of a modal over
+  it; the dashboard (tabs, upload, storage pool, settings) is
+  unchanged in function.
 - Renamed from XArchive to XArcVault everywhere: Go module, binary,
   systemd unit (`deploy/xarcvault.service`), system user, install
   and state paths (`/opt/xarcvault`, `/var/lib/xarcvault`), panel

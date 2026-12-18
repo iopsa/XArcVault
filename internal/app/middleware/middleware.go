@@ -445,8 +445,8 @@ func (m *M) csp(frameAncestors string) string {
 		"default-src 'self'",
 		"img-src 'self' https: data: blob:",
 		"media-src 'self' https: blob:",
-		"style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-		"font-src 'self' https://fonts.gstatic.com",
+		"style-src 'self' 'unsafe-inline'",
+		"font-src 'self'",
 		"script-src 'self'",
 		"connect-src " + connect,
 		// PDF preview iframes the (possibly cross-origin) backend download.

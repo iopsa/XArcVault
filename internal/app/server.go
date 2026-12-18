@@ -578,6 +578,9 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	// Shared static assets.
 	mux.Handle("GET /style.css", handlers.StaticFile(cfg, "style.css"))
 	mux.Handle("GET /favicon.svg", handlers.StaticFile(cfg, "favicon.svg"))
+	mux.Handle("GET /theme-init.js", handlers.StaticFile(cfg, "theme-init.js"))
+	mux.Handle("GET /fonts/ubuntu-400.woff2", handlers.StaticFile(cfg, "fonts/ubuntu-400.woff2"))
+	mux.Handle("GET /fonts/ubuntu-500.woff2", handlers.StaticFile(cfg, "fonts/ubuntu-500.woff2"))
 
 	// One full-admin panel at the root — no viewer page, no /admin path.
 	mux.Handle("GET /{$}", handlers.PanelHTML(cfg))

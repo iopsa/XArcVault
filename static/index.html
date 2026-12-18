@@ -3,51 +3,65 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="theme-color" content="#000000">
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f1ea">
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#16140f">
     <link rel="icon" href="/favicon.svg" type="image/svg+xml">
     <link rel="alternate icon" href="/favicon.svg">
     <meta name="description" content="Administrative control surface for XArcVault.">
-    <title>XArcVault — Operations</title>
-    <link rel="stylesheet" href="/style.css?v=15">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Space+Grotesk:wght@400;500;600&amp;display=swap" rel="stylesheet">
+    <title>XArcVault</title>
+    <link rel="stylesheet" href="/style.css?v=16">
+    <script src="/theme-init.js?v=16"></script>
 </head>
 <body class="admin-page">
     <a class="skip-link" href="#workspace">Skip to workspace</a>
     <div class="site-shell">
-        <header class="site-header">
-            <a class="brand" href="/" aria-label="XArcVault operations home">
-                <span class="brand-mark" aria-hidden="true">蔵</span>
-                <span class="brand-word">XARCVAULT</span>
-            </a>
+        <header class="toprow">
+            <div class="kicker">蔵 · Admin Dossier</div>
             <div class="auth-panel">
                 <button id="settings-btn" class="btn btn-compact hidden" type="button">Settings</button>
-                <button id="auth-btn" class="btn btn-compact" type="button">Admin login</button>
+                <button id="auth-btn" class="btn btn-compact hidden" type="button">Logout</button>
+                <label class="theme-switch" title="Light / dark">
+                    <input type="checkbox" id="themeToggle" aria-label="Dark mode">
+                    <span class="track">
+                        <svg class="ico-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+                        <svg class="ico-moon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>
+                        <span class="thumb"></span>
+                    </span>
+                </label>
             </div>
         </header>
 
         <main id="workspace">
+            <section id="login-page" class="login-page" aria-label="Sign in">
+                <div class="login-card">
+                    <h2>Enter the vault.</h2>
+                    <form id="auth-form">
+                        <div class="form-group">
+                            <label for="password">Admin password</label>
+                            <input type="password" id="password" required placeholder="Enter password" autocomplete="current-password">
+                        </div>
+                        <div class="form-group hidden" id="totp-login-group">
+                            <label for="login-totp">Two-factor code</label>
+                            <input type="text" id="login-totp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit code">
+                            <small class="field-hint">Enter the code from your authenticator app.</small>
+                        </div>
+                        <button type="submit" class="btn btn-primary btn-login" id="auth-submit-btn">Sign in</button>
+                    </form>
+                </div>
+            </section>
+
+            <div id="dashboard" class="hidden">
             <section class="console-hero" aria-labelledby="console-title">
-                <div class="hero-kicker">
-                    <span>蔵 · OPERATIONS DOSSIER</span>
-                    <span>RESTRICTED CONTROL SURFACE</span>
-                </div>
-                <div class="console-title-row">
-                    <div>
-                        <p class="eyebrow">POOL / ROUTE / MAINTAIN</p>
-                        <h1 id="console-title">XArcVault<br><em>operations.</em></h1>
-                    </div>
-                    <p>Move files through the storage pool, shape the directory tree, and inspect account capacity from one controlled interface.</p>
-                </div>
+                <h1 id="console-title">A quiet vault<br>for <em>every drive.</em></h1>
+                <p class="lede">Move files through the storage pool, shape the directory tree, and inspect account capacity from one controlled interface.</p>
             </section>
 
             <nav id="admin-tabs" class="hidden admin-tabs" role="tablist" aria-label="Admin workspace">
                 <button id="tab-btn-files" class="tab-btn is-active" data-tab="files" type="button" role="tab" aria-selected="true" aria-controls="file-manager-pane">
-                    <span>01</span> File manager
+                    File manager
                 </button>
                 <button id="tab-btn-storage" class="tab-btn" data-tab="storage" type="button" role="tab" aria-selected="false" aria-controls="storage-pool-pane" tabindex="-1">
-                    <span>02</span> Storage pool
+                    Storage pool
                 </button>
             </nav>
 
@@ -56,17 +70,13 @@
             <section id="admin-panel" class="hidden control-section" aria-labelledby="controls-title">
                 <div class="section-heading compact-heading">
                     <div>
-                        <p class="section-index">CONTROL // WRITE ACCESS</p>
                         <h2 id="controls-title">Transfer and organize.</h2>
                     </div>
-                    <span class="security-label">JWT · 120 MIN</span>
                 </div>
 
                 <div class="admin-grid">
                     <article class="admin-card upload-card">
-                        <div class="card-number">01</div>
                         <div class="card-copy">
-                            <p class="card-kicker">INGEST</p>
                             <h3>Upload files</h3>
                             <p>Files are queued in order, staged on the server, then routed to the drive with the most free space.</p>
                         </div>
@@ -95,9 +105,7 @@
                     </article>
 
                     <article class="admin-card action-card">
-                        <div class="card-number">02</div>
                         <div class="card-copy">
-                            <p class="card-kicker">STRUCTURE</p>
                             <h3>Manage archive</h3>
                             <p>Create a directory at the current path or authorize another Google Drive account for the pool.</p>
                         </div>
@@ -133,10 +141,9 @@
                 </div>
             </section>
 
-            <section id="file-manager-pane" class="archive-section" role="tabpanel" aria-labelledby="tab-btn-files">
+            <section id="file-manager-pane" class="archive-section hidden" role="tabpanel" aria-labelledby="tab-btn-files">
                 <div class="section-heading">
                     <div>
-                        <p class="section-index">03 // DIRECTORY</p>
                         <h2 id="archive-title">Index of /</h2>
                     </div>
                     <div class="section-note">
@@ -165,7 +172,6 @@
             <section id="storage-pool-pane" class="hidden storage-pool-pane" role="tabpanel" aria-labelledby="tab-btn-storage">
                 <div class="section-heading">
                     <div>
-                        <p class="section-index">02 // CAPACITY</p>
                         <h2 id="storage-pool-title">Google Drive pool.</h2>
                     </div>
                     <p class="heading-description">Inspect available capacity or detach OAuth accounts. Removing an account never deletes its Drive files.</p>
@@ -173,17 +179,14 @@
                 <div id="pool-summary" class="pool-summary hidden" aria-live="polite"></div>
                 <div id="app-quota-container" class="quota-grid" aria-live="polite"></div>
             </section>
+            </div>
         </main>
 
-        <footer class="site-footer">
-            <div><span class="footer-mark" aria-hidden="true">蔵</span><p>Order is a form of care.</p></div>
-            <div class="footer-meta"><span>XINU ARCHIVER</span><span>ADMIN SURFACE</span></div>
-        </footer>
+        <div class="foot">XArcVault</div>
     </div>
 
     <div id="preview-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="preview-title">
         <div class="modal-content modal-content-wide" tabindex="-1">
-            <p class="modal-index">PREVIEW</p>
             <h3 id="preview-title">Preview</h3>
             <!-- Focus sentinels: invisible guards bracketing the media
                  and Close so Tab cycles through the media's native/
@@ -198,32 +201,9 @@
         </div>
     </div>
 
-    <div id="auth-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
-        <div class="modal-content" tabindex="-1">
-            <p class="modal-index">AUTH // 01</p>
-            <h3 id="auth-modal-title">Enter operations.</h3>
-            <p class="modal-sub">Authenticate to upload, organize files, and manage the storage pool.</p>
-            <form id="auth-form">
-                <div class="form-group">
-                    <label for="password">Admin password</label>
-                    <input type="password" id="password" required placeholder="Enter password" autocomplete="current-password">
-                </div>
-                <div class="form-group hidden" id="totp-login-group">
-                    <label for="login-totp">Two-factor code</label>
-                    <input type="text" id="login-totp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit code">
-                    <small class="field-hint">Enter the code from your authenticator app.</small>
-                </div>
-                <div class="modal-actions">
-                    <button type="button" class="btn" id="auth-cancel-btn">Cancel</button>
-                    <button type="submit" class="btn btn-primary" id="auth-submit-btn">Sign in</button>
-                </div>
-            </form>
-        </div>
-    </div>
 
     <div id="folder-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="folder-modal-title">
         <div class="modal-content" tabindex="-1">
-            <p class="modal-index">DIRECTORY // NEW</p>
             <h3 id="folder-modal-title">Create a folder.</h3>
             <p class="modal-sub">The new folder will be placed inside the directory currently on screen.</p>
             <form id="folder-form">
@@ -241,7 +221,6 @@
 
     <div id="rename-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="rename-modal-title">
         <div class="modal-content" tabindex="-1">
-            <p class="modal-index">ORGANIZE // RENAME</p>
             <h3 id="rename-modal-title">Rename item.</h3>
             <p class="modal-sub">Enter a new name for this item.</p>
             <form id="rename-form">
@@ -259,7 +238,6 @@
 
     <div id="move-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="move-modal-title">
         <div class="modal-content" tabindex="-1">
-            <p class="modal-index">ORGANIZE // MOVE</p>
             <h3 id="move-modal-title">Move item.</h3>
             <p class="modal-sub">Choose the destination folder.</p>
             <div id="move-folder-title" class="move-folder-title">Move to: Root</div>
@@ -274,7 +252,6 @@
 
     <div id="confirm-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
         <div class="modal-content" tabindex="-1">
-            <p class="modal-index">CAUTION // PERMANENT</p>
             <h3 id="confirm-modal-title">Delete item?</h3>
             <p id="confirm-modal-message" class="modal-sub">This action cannot be undone.</p>
             <div class="modal-actions">
@@ -286,7 +263,6 @@
 
     <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
         <div class="modal-content modal-content-wide" tabindex="-1">
-            <p class="modal-index">CONFIG // RUNTIME</p>
             <h3 id="settings-modal-title">Settings.</h3>
             <p class="modal-sub">Adjust the archive backend. Saved values apply immediately without a restart and persist to the server config file.</p>
             <form id="settings-form">
@@ -414,7 +390,6 @@
 
     <div id="oauth-wizard-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="oauth-wizard-title">
         <div class="modal-content modal-content-wide" tabindex="-1">
-            <p class="modal-index">SETUP // GOOGLE OAUTH</p>
             <h3 id="oauth-wizard-title">Google Drive setup.</h3>
             <p class="modal-sub">Create your own Google Cloud OAuth client and connect it to this archive. Each step is checked automatically.</p>
 
@@ -499,7 +474,6 @@
 
     <div id="stepup-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="stepup-modal-title">
         <div class="modal-content" tabindex="-1">
-            <p class="modal-index">AUTH // STEP-UP</p>
             <h3 id="stepup-modal-title">Confirm it is you.</h3>
             <p class="modal-sub" id="stepup-modal-sub">This action needs a fresh proof of identity. Enter your admin password, a two-factor code, or both.</p>
             <form id="stepup-form">
@@ -522,6 +496,6 @@
 
     <div id="toast-container" aria-live="polite" aria-atomic="true"></div>
     <script src="/config.js"></script>
-    <script src="/app.js?v=17"></script>
+    <script src="/app.js?v=18"></script>
 </body>
 </html>

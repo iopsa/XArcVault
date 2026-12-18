@@ -380,7 +380,6 @@ function closeModalById(id, force = false) {
   else if (id === "rename-modal") closeRenameModal();
   else if (id === "move-modal") closeMoveModal();
   else if (id === "preview-modal") closePreview();
-  else if (id === "auth-modal") closeAuthModal();
   else if (id === "stepup-modal") resolveStepUp(null);
   else closeGlassModal(id);
 }
@@ -500,6 +499,7 @@ function resetAuthedUi() {
   // and the redirect suggestion (closeWizardModal, via
   // closeAllModals, only cleared the secret and operation
   // token).
+  closeAuthModal();
   wizardValidatedPayload = null;
   wizardDirtyInputIds.clear();
   wizardStep = 1;
@@ -1054,7 +1054,7 @@ function bindGlassModalChrome() {
     });
   });
 
-  ["auth-modal", "folder-modal", "rename-modal", "move-modal", "confirm-modal", "settings-modal", "oauth-wizard-modal", "preview-modal", "stepup-modal"].forEach((id) => {
+  ["folder-modal", "rename-modal", "move-modal", "confirm-modal", "settings-modal", "oauth-wizard-modal", "preview-modal", "stepup-modal"].forEach((id) => {
     const modal = document.getElementById(id);
     modal?.addEventListener("click", (e) => {
       // Backdrop clicks act only on the top modal of the stack; clicking
@@ -1119,12 +1119,24 @@ function bindGlassModalChrome() {
 
 // All handlers are bound here rather than via inline on* attributes, so the CSP
 // no longer needs script-src 'unsafe-inline'.
+function initThemeToggle() {
+  const toggle = document.getElementById("themeToggle");
+  if (!toggle) return;
+  const saved = document.documentElement.dataset.theme;
+  toggle.checked = saved === "dark" ||
+    (!saved && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  toggle.addEventListener("change", () => {
+    const theme = toggle.checked ? "dark" : "light";
+    document.documentElement.dataset.theme = theme;
+    try { localStorage.setItem("xarcvault-theme", theme); } catch (e) {}
+  });
+}
+
 function bindUiHandlers() {
+  initThemeToggle();
   document.getElementById("auth-btn")?.addEventListener("click", () => {
     if (isAuthenticated) handleLogout();
-    else toggleAuthModal();
   });
-  document.getElementById("auth-cancel-btn")?.addEventListener("click", toggleAuthModal);
   document.getElementById("auth-form")?.addEventListener("submit", handleLogin);
 
   document.getElementById("folder-form")?.addEventListener("submit", handleCreateFolder);
@@ -1322,14 +1334,19 @@ function checkAuthStatus() {
 
   if (isAuthenticated) {
     settingsBtn?.classList.remove("hidden");
+    authBtn?.classList.remove("hidden");
     authBtn.textContent = "Logout";
     adminPanel?.classList.remove("hidden");
     adminTabs?.classList.remove("hidden");
+    document.getElementById("login-page")?.classList.add("hidden");
+    document.getElementById("dashboard")?.classList.remove("hidden");
   } else {
     settingsBtn?.classList.add("hidden");
-    authBtn.textContent = "Admin login";
+    authBtn?.classList.add("hidden");
     adminPanel?.classList.add("hidden");
     adminTabs?.classList.add("hidden");
+    document.getElementById("dashboard")?.classList.add("hidden");
+    document.getElementById("login-page")?.classList.remove("hidden");
     const banner = document.getElementById("account-health-banner");
     if (banner) { banner.replaceChildren(); banner.classList.add("hidden"); }
     const summary = document.getElementById("pool-summary");
@@ -1360,18 +1377,11 @@ function closeAuthModal(cancelInFlightLogin = true) {
   clearFieldValue("password");
   clearFieldValue("login-totp");
   document.getElementById("totp-login-group")?.classList.add("hidden");
-  closeGlassModal("auth-modal");
 }
 
 function toggleAuthModal() {
-  const modal = document.getElementById("auth-modal");
-  if (!modal) return;
-  if (modal.classList.contains("hidden")) {
-    openGlassModal("auth-modal");
-    scheduleModalFocus("auth-modal", "password");
-  } else {
-    closeAuthModal();
-  }
+  // The login form is a page now, not a modal: just focus it.
+  document.getElementById("password")?.focus();
 }
 
 async function handleLogin(event) {
@@ -2033,7 +2043,22 @@ function appendDirectoryChunk() {
   directoryList.querySelector(".truncated-row")?.remove();
   const start = currentListing.rendered || 0;
   const chunk = currentListing.files.slice(start, start + DIRECTORY_RENDER_PAGE);
-  chunk.forEach((file) => directoryList.appendChild(createAdminDirectoryRow(file)));
+  const mixed = currentListing.files.some((f) => f.is_folder) &&
+    currentListing.files.some((f) => !f.is_folder);
+  chunk.forEach((file) => {
+    if (mixed) {
+      const section = file.is_folder ? "Folders" : "Files";
+      if (currentListing.section !== section) {
+        currentListing.section = section;
+        const sec = document.createElement("div");
+        sec.className = "sec-row";
+        sec.setAttribute("role", "row");
+        sec.textContent = section;
+        directoryList.appendChild(sec);
+      }
+    }
+    directoryList.appendChild(createAdminDirectoryRow(file));
+  });
   currentListing.rendered = start + chunk.length;
   const remaining = currentListing.files.length - currentListing.rendered;
   if (remaining > 0) {
@@ -2066,6 +2091,7 @@ function renderDirectory() {
     return;
   }
   currentListing.rendered = 0;
+  currentListing.section = null;
   appendDirectoryChunk();
 }
 
