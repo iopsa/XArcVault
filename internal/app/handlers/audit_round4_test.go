@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"xarchive/internal/app/config"
-	"xarchive/internal/app/crypto"
-	"xarchive/internal/app/drive"
+	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/crypto"
+	"xarcvault/internal/app/drive"
 )
 
 // Round 4 #4: export refuses a backup larger than the import limit

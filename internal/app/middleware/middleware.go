@@ -24,7 +24,7 @@ import (
 	"sort"
 	"strings"
 
-	"xarchive/internal/app/config"
+	"xarcvault/internal/app/config"
 )
 
 // M holds middleware state derived from config.

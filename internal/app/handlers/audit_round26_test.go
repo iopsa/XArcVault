@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"xarchive/internal/app/config"
-	"xarchive/internal/app/crypto"
-	"xarchive/internal/app/drive"
+	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/crypto"
+	"xarcvault/internal/app/drive"
 )
 
 // Round 26 (Low): root_folder_id and client_id were not

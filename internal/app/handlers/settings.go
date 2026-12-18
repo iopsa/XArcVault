@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"xarchive/internal/app/config"
-	"xarchive/internal/app/crypto"
-	"xarchive/internal/app/drive"
+	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/crypto"
+	"xarcvault/internal/app/drive"
 )
 
 // settingsResponse is the GET /api/admin/settings payload. Secrets (the bcrypt

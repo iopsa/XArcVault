@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"xarchive/internal/app/crypto"
-	"xarchive/internal/app/drive"
-	"xarchive/internal/app/middleware"
+	"xarcvault/internal/app/crypto"
+	"xarcvault/internal/app/drive"
+	"xarcvault/internal/app/middleware"
 )
 
 // #2: routing/credential settings fields require BOTH factors when

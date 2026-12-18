@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"xarchive/internal/app/config"
-	"xarchive/internal/app/drive"
+	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/drive"
 )
 
 // StorageStatus mirrors GET /api/storage/status: quota

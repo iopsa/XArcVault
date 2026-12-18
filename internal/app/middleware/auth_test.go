@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"xarchive/internal/app/config"
-	"xarchive/internal/app/crypto"
+	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/crypto"
 )
 
 func testConfig(t *testing.T) *config.Config {

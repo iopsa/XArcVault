@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"xarchive/internal/app/config"
+	"xarcvault/internal/app/config"
 )
 
 func TestAuditRotation(t *testing.T) {

@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"xarchive/internal/app/config"
-	"xarchive/internal/app/crypto"
-	"xarchive/internal/app/drive"
+	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/crypto"
+	"xarcvault/internal/app/drive"
 )
 
 // encRound6 encrypts a token value with the config's token key, as

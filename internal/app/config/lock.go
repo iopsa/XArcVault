@@ -9,10 +9,10 @@ import (
 	"strings"
 )
 
-// ErrInstanceLocked reports that another xarchive process (the server,
+// ErrInstanceLocked reports that another xarcvault process (the server,
 // or a set-password run) already holds the advisory instance lock for
 // this config file / credentials directory.
-var ErrInstanceLocked = errors.New("another xarchive process is using this configuration")
+var ErrInstanceLocked = errors.New("another xarcvault process is using this configuration")
 
 // ErrInstanceLockUnavailable reports the one lock failure the server
 // may warn-and-continue past (with a complete configuration, see
@@ -200,7 +200,7 @@ func acquireLockFileWith(lockPath, display string, open lockOpenFunc) (*Instance
 // same config fails the same way instead of two processes fighting
 // over one state dir.
 //
-// The lock is advisory: it only excludes other xarchive processes.
+// The lock is advisory: it only excludes other xarcvault processes.
 // Manual edits are caught separately by persistLocked's
 // external-change fingerprint.
 func AcquireInstanceLock(cfgPath string) (*InstanceLock, error) {
@@ -212,7 +212,7 @@ func AcquireInstanceLock(cfgPath string) (*InstanceLock, error) {
 }
 
 // AcquireCredentialsLock takes the advisory lock for a credentials
-// directory ("<dir>/.xarchive.lock", canonical + case-folded like
+// directory ("<dir>/.xarcvault.lock", canonical + case-folded like
 // the config lock). Two servers with different config files but a
 // SHARED credentials directory (same CREDENTIALS_DIR) would
 // otherwise both pass the per-config lock and then interleave
@@ -226,14 +226,14 @@ func credentialsLockPath(dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(resolved, ".xarchive.lock"), nil
+	return filepath.Join(resolved, ".xarcvault.lock"), nil
 }
 
 // InstanceAndCredentialsLocksCollide reports whether the config
 // instance lock and the credentials-directory lock are the same
-// file. That happens when the config file is named ".xarchive"
+// file. That happens when the config file is named ".xarcvault"
 // (any letter case) inside the credentials directory: its instance
-// lock is "<credentials>/.xarchive.lock", which is also the
+// lock is "<credentials>/.xarcvault.lock", which is also the
 // credentials lock. Acquiring both would make the server contend
 // with itself — flock conflicts even within one process — and
 // refuse to start with a misleading "another process" error.
@@ -260,7 +260,7 @@ func InstanceAndCredentialsLocksCollide(cfgPath, credDir string) (bool, error) {
 // paths resolve symlinks and case-fold the config base name, but
 // the DIRECTORY spelling is preserved, so on a case-insensitive
 // filesystem (default APFS, NTFS) a config at
-// "/Data/Credentials/.xarchive" with CREDENTIALS_DIR
+// "/Data/Credentials/.xarcvault" with CREDENTIALS_DIR
 // "/data/credentials" — or the same directory spelled with a
 // different Unicode normalization, which APFS also treats as one
 // directory — produces two different strings for one lock file,

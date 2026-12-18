@@ -18,6 +18,8 @@ credentials/
 **/*.bak
 *backup*.json
 **/*backup*.json
+xarcvault-backup*.json
+**/xarcvault-backup*.json
 xarchive-backup*.json
 **/xarchive-backup*.json
 *.log
@@ -32,6 +34,7 @@ upload_*
 **/upload_*
 
 # Build outputs and local artifacts
+xarcvault
 xarchive
 dist/
 *.tar.gz

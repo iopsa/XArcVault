@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"xarchive/internal/app/crypto"
+	"xarcvault/internal/app/crypto"
 )
 
 // CSRF: cookie-auth mutating requests from a foreign origin / cross-site

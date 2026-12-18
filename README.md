@@ -71,15 +71,15 @@ Every page requires the admin login; there is no public or viewer mode.
 ```bash
 git clone https://github.com/iopsa/XArcVault.git
 cd XArcVault
-go build -o xarchive .
+go build -o xarcvault .
 
 cp oauth_config.example.json oauth_config.json
-APP_DOMAIN=example.com ./xarchive
+APP_DOMAIN=example.com ./xarcvault
 ```
 
 Then open `http://localhost:3098` and log in with the
 default password `ChangeMe` (login is password-only, no username) — change it immediately in Settings
-(or beforehand with `./xarchive set-password`). The app binds to
+(or beforehand with `./xarcvault set-password`). The app binds to
 `127.0.0.1:3098` by default, so for remote access put it behind your HTTPS
 setup of choice and point your domain at it. Any host under `APP_DOMAIN`
 (the apex or any subdomain) may serve the panel same-origin; other hosts
@@ -89,49 +89,49 @@ trust model under Security. `APP_DOMAIN` should be a bare domain
 
 ### Release tarball install (systemd)
 
-Release tarballs (`xarchive-<version>-linux-amd64.tar.gz`,
+Release tarballs (`xarcvault-<version>-linux-amd64.tar.gz`,
 `...-linux-arm64.tar.gz`, `...-darwin-arm64.tar.gz`; no Windows
 builds) are self-contained: the binary, `static/`, the systemd unit
 under `deploy/`, the build scripts under `scripts/`, and the docs.
 Verify the download against the release `SHA256SUMS`, then install
-the binary and `static/` to `/opt/xarchive`, create the dedicated
+the binary and `static/` to `/opt/xarcvault`, create the dedicated
 user and the state directory, and enable the unit:
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf xarchive-<version>-linux-amd64.tar.gz
-sudo useradd --system --home /opt/xarchive --shell /usr/sbin/nologin xarchive
-sudo install -d -o root -g root -m 0755 /opt/xarchive
-sudo install -o root -g root -m 0755 xarchive /opt/xarchive/xarchive
-sudo cp -r static /opt/xarchive/static
-sudo chown -R root:root /opt/xarchive
-sudo chmod -R a+rX /opt/xarchive
-sudo install -d -o xarchive -g xarchive -m 0700 /var/lib/xarchive
+tar -xzf xarcvault-<version>-linux-amd64.tar.gz
+sudo useradd --system --home /opt/xarcvault --shell /usr/sbin/nologin xarcvault
+sudo install -d -o root -g root -m 0755 /opt/xarcvault
+sudo install -o root -g root -m 0755 xarcvault /opt/xarcvault/xarcvault
+sudo cp -r static /opt/xarcvault/static
+sudo chown -R root:root /opt/xarcvault
+sudo chmod -R a+rX /opt/xarcvault
+sudo install -d -o xarcvault -g xarcvault -m 0700 /var/lib/xarcvault
 # Edit APP_DOMAIN (and PORT/BACKEND_URL/AUTH_URL if needed) in the
 # unit first, then install and enable it:
-sudo install -o root -g root -m 0644 deploy/xarchive.service /etc/systemd/system/xarchive.service
+sudo install -o root -g root -m 0644 deploy/xarcvault.service /etc/systemd/system/xarcvault.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now xarchive
-sudo systemctl status xarchive   # must be active; journalctl -u xarchive on failure
+sudo systemctl enable --now xarcvault
+sudo systemctl status xarcvault   # must be active; journalctl -u xarcvault on failure
 ```
 
 Then open the panel and set the admin password if this is a fresh
 install: stop the service, run
-`sudo -u xarchive CONFIG_PATH=/var/lib/xarchive/oauth_config.json /opt/xarchive/xarchive set-password`,
+`sudo -u xarcvault CONFIG_PATH=/var/lib/xarcvault/oauth_config.json /opt/xarcvault/xarcvault set-password`,
 and start it again. Upgrading from a tarball is the same install
-step over the old binary + `static/` (state in `/var/lib/xarchive`
-is untouched), followed by `sudo systemctl restart xarchive` —
+step over the old binary + `static/` (state in `/var/lib/xarcvault`
+is untouched), followed by `sudo systemctl restart xarcvault` —
 read [Upgrading](#upgrading) first when crossing a version with
 breaking changes.
 
 From a source checkout the same layout applies: build with
 `./scripts/build.sh`, copy the binary and `static/` to
-`/opt/xarchive` as above, and install `deploy/xarchive.service`
+`/opt/xarcvault` as above, and install `deploy/xarcvault.service`
 the same way.
 
-The unit keeps `/opt/xarchive` (binary + `static/`) read-only for the
+The unit keeps `/opt/xarcvault` (binary + `static/`) read-only for the
 service (`ProtectSystem=strict`); writable state (`oauth_config.json`,
-`credentials/`) lives in the systemd state directory `/var/lib/xarchive`,
+`credentials/`) lives in the systemd state directory `/var/lib/xarcvault`,
 the only `ReadWritePaths` entry.
 
 The server holds advisory instance locks for its lifetime — one on the
@@ -152,7 +152,7 @@ without a lock means concurrent `set-password`/second-server runs are
 no longer excluded, and any write (settings, TOTP counter, token
 refresh) will fail loudly until the directory is writable again.
 
-**Migrating an install that kept state in `/opt/xarchive`** — do this
+**Migrating an install that kept state in `/opt/xarcvault`** — do this
 by hand before enabling the new unit, and stop at the first failure.
 Do not start the service against a half-moved state directory: it would
 mint fresh secret keys and orphan every stored OAuth token. The
@@ -161,23 +161,23 @@ destination that already exists means "look before you move", not
 "overwrite and hope":
 
 ```bash
-sudo systemctl stop xarchive
-sudo test -f /opt/xarchive/oauth_config.json
-sudo test -d /opt/xarchive/credentials
-sudo test ! -e /var/lib/xarchive/oauth_config.json
-sudo test ! -e /var/lib/xarchive/credentials
-sudo install -d -o xarchive -g xarchive -m 0700 /var/lib/xarchive
-sudo mv /opt/xarchive/oauth_config.json /var/lib/xarchive/
-sudo mv /opt/xarchive/credentials /var/lib/xarchive/
-sudo chown -R xarchive:xarchive /var/lib/xarchive
-sudo test -f /var/lib/xarchive/oauth_config.json
-sudo test -d /var/lib/xarchive/credentials
-sudo systemctl daemon-reload && sudo systemctl enable --now xarchive
-sudo systemctl status xarchive   # must be active; journalctl -u xarchive on failure
+sudo systemctl stop xarcvault
+sudo test -f /opt/xarcvault/oauth_config.json
+sudo test -d /opt/xarcvault/credentials
+sudo test ! -e /var/lib/xarcvault/oauth_config.json
+sudo test ! -e /var/lib/xarcvault/credentials
+sudo install -d -o xarcvault -g xarcvault -m 0700 /var/lib/xarcvault
+sudo mv /opt/xarcvault/oauth_config.json /var/lib/xarcvault/
+sudo mv /opt/xarcvault/credentials /var/lib/xarcvault/
+sudo chown -R xarcvault:xarcvault /var/lib/xarcvault
+sudo test -f /var/lib/xarcvault/oauth_config.json
+sudo test -d /var/lib/xarcvault/credentials
+sudo systemctl daemon-reload && sudo systemctl enable --now xarcvault
+sudo systemctl status xarcvault   # must be active; journalctl -u xarcvault on failure
 ```
 
 Fresh installs skip the migration: the service creates its config and
-credentials under `/var/lib/xarchive` on first start.
+credentials under `/var/lib/xarcvault` on first start.
 
 **`ADMIN_DOMAIN_ONLY` is no longer set in the unit.** An environment
 value overrides the Settings-panel checkbox and locks it (env-locked
@@ -198,9 +198,9 @@ Or with Docker (config and credentials persist on the `/data` volume;
 build context so secrets are never baked into an image):
 
 ```bash
-docker build -t xarchive .
-docker run -d --name xarchive -p 127.0.0.1:3098:3098 \
-  -e APP_DOMAIN=example.com -v xarchive-data:/data xarchive
+docker build -t xarcvault .
+docker run -d --name xarcvault -p 127.0.0.1:3098:3098 \
+  -e APP_DOMAIN=example.com -v xarcvault-data:/data xarcvault
 ```
 
 ## Upgrading
@@ -210,8 +210,40 @@ of `oauth_config.json`, `oauth_tokens.json` and `credentials/` from
 the state directory), stop the service, replace the binary and
 `static/` together (never one without the other — the panel and API
 version-check each other through behaviour, not a handshake), then
-start and check `journalctl -u xarchive`. Downgrading across a
+start and check `journalctl -u xarcvault`. Downgrading across a
 breaking change below is not supported: restore the backup instead.
+
+### Renamed from XArchive to XArcVault (unreleased)
+
+The project, binary, systemd unit, system user, and install/state
+paths were renamed from `xarchive` to `xarcvault`
+(`/opt/xarcvault`, `/var/lib/xarcvault`, `deploy/xarcvault.service`).
+State file names and formats (`oauth_config.json`, `credentials/`,
+backup contents) are unchanged. To migrate an existing systemd
+install: back up first, stop and disable the old unit, move the
+install and state directories, rename the system user (or create
+`xarcvault` and `chown` the state directory), install the new unit
+with your `APP_DOMAIN`, then enable it and check
+`journalctl -u xarcvault`:
+
+```bash
+sudo systemctl disable --now xarchive
+sudo mv /opt/xarchive /opt/xarcvault
+sudo mv /var/lib/xarchive /var/lib/xarcvault
+sudo usermod -l xarcvault -d /opt/xarcvault xarchive
+sudo groupmod -n xarcvault xarchive
+sudo chown -R xarcvault:xarcvault /var/lib/xarcvault
+# install the new binary + static/ and deploy/xarcvault.service as
+# in the tarball install above, then:
+sudo systemctl daemon-reload && sudo systemctl enable --now xarcvault
+```
+
+The session cookie was renamed too (`xarcvault_session`), so
+everyone is logged out once after upgrading. New TOTP enrolments
+show issuer `XArcVault`; existing authenticator entries keep their
+old `XArchive` label and keep working. Backup exports are now named
+`xarcvault-backup-<date>.json` (old exports still import), and
+`XARCHIVE_DEBUG=1` is still honoured alongside `XARCVAULT_DEBUG=1`.
 
 ### Upgrading to v1.4.0 (from v1.3.2 or earlier)
 
@@ -253,12 +285,12 @@ changes accumulated through v1.3.2–v1.4.0 are:
   longer trusted, and proxy headers (`X-Forwarded-For`/`-Proto`)
   are honoured only from a loopback peer.
 - **systemd state directory.** The unit runs with
-  `ProtectSystem=strict`: `/opt/xarchive` (binary + `static/`) is
+  `ProtectSystem=strict`: `/opt/xarcvault` (binary + `static/`) is
   read-only for the service and all writable state
   (`oauth_config.json`, `oauth_tokens.json`, `credentials/`) lives
-  in `/var/lib/xarchive` (`StateDirectory=xarchive`, mode `0700`,
+  in `/var/lib/xarcvault` (`StateDirectory=xarcvault`, mode `0700`,
   the only `ReadWritePaths` entry). Installs that kept state in
-  `/opt/xarchive` must move it by hand before enabling the new
+  `/opt/xarcvault` must move it by hand before enabling the new
   unit — see the migration steps in
   [Quick start](#quick-start); starting against a half-moved state
   directory mints fresh secret keys and orphans every stored
@@ -286,7 +318,7 @@ be edited later from the Settings panel.
 | `primary_download_account` | Preferred account for downloads (optional) |
 | `secret_key` / `token_encryption_key` | Leave empty — generated on first run |
 
-Do not fill in `admin_password_hash` by hand; use `./xarchive set-password`.
+Do not fill in `admin_password_hash` by hand; use `./xarcvault set-password`.
 
 ### Environment variables
 
@@ -300,9 +332,9 @@ to edit them there. The Docker image presets `BASE_DIR=/app`,
 `CONFIG_PATH=/data/oauth_config.json`,
 `CREDENTIALS_DIR=/data/credentials`, `BIND_ADDR=0.0.0.0` and
 `PORT=3098`; the systemd unit presets `PORT=3098`,
-`APP_DOMAIN=example.com` (edit this), `BASE_DIR=/opt/xarchive`,
-`CONFIG_PATH=/var/lib/xarchive/oauth_config.json` and
-`CREDENTIALS_DIR=/var/lib/xarchive/credentials`.
+`APP_DOMAIN=example.com` (edit this), `BASE_DIR=/opt/xarcvault`,
+`CONFIG_PATH=/var/lib/xarcvault/oauth_config.json` and
+`CREDENTIALS_DIR=/var/lib/xarcvault/credentials`.
 
 | Variable | Default | Description |
 |---|---|---|
@@ -319,7 +351,7 @@ to edit them there. The Docker image presets `BASE_DIR=/app`,
 | `BACKEND_URL` | empty (page origin) | Exact origin for upload/download; also editable in Settings |
 | `AUTH_URL` | empty (page origin) | Exact origin for login/API; also editable in Settings |
 | `TOKEN_ENCRYPTION_KEY` | unset (generated into the config on first run) | Encrypts stored OAuth tokens/client secret; use at least 32 characters (backups require it). Changing it makes stored tokens undecryptable |
-| `XARCHIVE_DEBUG` | unset (off) | `1` logs login attempt diagnostics (password length, match result — never the password) |
+| `XARCVAULT_DEBUG` | unset (off) | `1` logs login attempt diagnostics (password length, match result — never the password) |
 
 `BACKEND_URL` / `AUTH_URL` name the exact origins used for
 upload/download and login/API; leave both empty for single-origin
@@ -362,11 +394,11 @@ accounts you control.
 
 | Command | Purpose |
 |---|---|
-| `./xarchive` | Run the server |
-| `./xarchive set-password` | Set the admin password (prompted, min. 8 characters; `--clear-totp` / `--clear-client-secret` optional, a password argument starting with `-` goes after `--`) |
-| `./xarchive --help` | Show CLI usage (also `-h`) |
-| `./xarchive --version` | Print the version |
-| `go build -o xarchive .` | Build from source |
+| `./xarcvault` | Run the server |
+| `./xarcvault set-password` | Set the admin password (prompted, min. 8 characters; `--clear-totp` / `--clear-client-secret` optional, a password argument starting with `-` goes after `--`) |
+| `./xarcvault --help` | Show CLI usage (also `-h`) |
+| `./xarcvault --version` | Print the version |
+| `go build -o xarcvault .` | Build from source |
 | `./scripts/build.sh` | Production build (static, stripped) |
 | `./scripts/build-release.sh` | Release tarballs (binary + `static/` + `deploy/` + `scripts/` + docs) for linux/amd64, linux/arm64, darwin/arm64 into `dist/` with `SHA256SUMS`; no Windows builds |
 

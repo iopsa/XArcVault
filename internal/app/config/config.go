@@ -25,7 +25,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"xarchive/internal/app/crypto"
+	"xarcvault/internal/app/crypto"
 )
 
 // MaxSessionVersion bounds session_version. Values above 2^31 are
@@ -1114,7 +1114,7 @@ func (c *Config) loadConfigFile() error {
 	if c.secretKey != "" && c.secretKey != "SUPER_SECRET_SECURITY_KEY_CHANGE_ME" &&
 		len(c.secretKey) < 32 {
 		if !c.recovery {
-			return fmt.Errorf("secret_key in %s is too short (%d characters, minimum 32); refusing to start with a weak session signing key — run `xarchive set-password` to reset the admin password, which rotates secret_key to a fresh 64-character key (revoking all sessions), or replace secret_key in the config file with a random value of at least 32 characters and restart", c.path, len(c.secretKey))
+			return fmt.Errorf("secret_key in %s is too short (%d characters, minimum 32); refusing to start with a weak session signing key — run `xarcvault set-password` to reset the admin password, which rotates secret_key to a fresh 64-character key (revoking all sessions), or replace secret_key in the config file with a random value of at least 32 characters and restart", c.path, len(c.secretKey))
 		}
 		c.warnf("secret_key is too short (%d characters, minimum 32); set-password will rotate it", len(c.secretKey))
 	}

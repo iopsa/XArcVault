@@ -1,6 +1,9 @@
 # State
 *.log
 audit.log*
+xarcvault
+xarcvault.bak-*
+# Pre-rename (XArchive) binary/backups
 xarchive
 xarchive.bak-*
 upload_*
@@ -16,6 +19,7 @@ credentials/
 oauth_config.json
 oauth_tokens.json
 *backup*.json
+xarcvault-backup*.json
 xarchive-backup*.json
 .env
 .env.*

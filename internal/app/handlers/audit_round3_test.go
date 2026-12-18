@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"xarchive/internal/app/crypto"
-	"xarchive/internal/app/drive"
+	"xarcvault/internal/app/crypto"
+	"xarcvault/internal/app/drive"
 
 	gdrive "google.golang.org/api/drive/v3"
 	"google.golang.org/api/option"

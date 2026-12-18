@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"xarchive/internal/app/config"
-	"xarchive/internal/app/crypto"
-	"xarchive/internal/app/drive"
+	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/crypto"
+	"xarcvault/internal/app/drive"
 )
 
 func testConfig(t *testing.T) *config.Config {

@@ -1,4 +1,4 @@
-// Package app owns the XArchive server: configuration, the Drive pool, the
+// Package app owns the XArcVault server: configuration, the Drive pool, the
 // full-admin HTTP panel and the small CLI helper. The root main.go is only a
 // thin entry point that calls Run.
 package app
@@ -18,11 +18,11 @@ import (
 	"syscall"
 	"time"
 
-	"xarchive/internal/app/config"
-	"xarchive/internal/app/crypto"
-	"xarchive/internal/app/drive"
-	"xarchive/internal/app/handlers"
-	"xarchive/internal/app/middleware"
+	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/crypto"
+	"xarcvault/internal/app/drive"
+	"xarcvault/internal/app/handlers"
+	"xarcvault/internal/app/middleware"
 )
 
 // Version is stamped by release builds via -ldflags -X.
@@ -43,7 +43,7 @@ func configPathFromEnv() string {
 
 // usageText is the top-level CLI usage, printed for --help/-h (stdout,
 // exit 0) and after an unknown-argument error (stderr, exit 2).
-const usageText = `Usage: xarchive [command]
+const usageText = `Usage: xarcvault [command]
 
 With no arguments, runs the server.
 
@@ -70,7 +70,7 @@ const (
 // remaining arguments, and --help/-h/--version stand alone. Anything
 // else — a typo'd subcommand, an unknown flag, extra arguments after
 // --help/--version — is a usage error, never a silent server start:
-// `xarchive set-passwrod` must not boot the panel (and take the
+// `xarcvault set-passwrod` must not boot the panel (and take the
 // instance lock) while the operator thinks a password was set.
 func parseCLI(args []string) (cliAction, []string, error) {
 	if len(args) == 0 {
@@ -95,11 +95,11 @@ func parseCLI(args []string) (cliAction, []string, error) {
 }
 
 // Run loads configuration, initialises the storage pool and serves the panel.
-// It also handles `xarchive set-password` before starting the server.
+// It also handles `xarcvault set-password` before starting the server.
 func Run() {
 	action, rest, err := parseCLI(os.Args[1:])
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "xarchive: %v\n\n%s", err, usageText)
+		fmt.Fprintf(os.Stderr, "xarcvault: %v\n\n%s", err, usageText)
 		os.Exit(2)
 	}
 	switch action {
@@ -107,7 +107,7 @@ func Run() {
 		fmt.Print(usageText)
 		return
 	case cliVersion:
-		fmt.Printf("xarchive %s\n", Version)
+		fmt.Printf("xarcvault %s\n", Version)
 		return
 	case cliSetPassword:
 		// CLI helper for fresh installs (see README): set the admin
@@ -160,7 +160,7 @@ func Run() {
 	// token/service-account writes with this one. Same read-only
 	// warn-continue rule as the config lock.
 	//
-	// Collision case: a config named ".xarchive" inside the
+	// Collision case: a config named ".xarcvault" inside the
 	// credentials directory has the SAME lock file for both
 	// guards; acquiring it twice would self-contend (flock
 	// conflicts within one process) and refuse to start. The
@@ -180,7 +180,7 @@ func Run() {
 		}
 	}
 	if locksCollide {
-		log.Printf("Config file is named .xarchive inside the credentials directory, so the instance lock and credentials lock are the same file; holding it once for both.")
+		log.Printf("Config file is named .xarcvault inside the credentials directory, so the instance lock and credentials lock are the same file; holding it once for both.")
 	} else {
 		credLock, credErr = config.AcquireCredentialsLock(cfg.CredentialsDir())
 	}
@@ -196,7 +196,7 @@ func Run() {
 	}
 
 	cleanupStaleUploadTemps(cfg.UploadTmpDir(), 24*time.Hour)
-	// With the instance lock held, no other xarchive process can be
+	// With the instance lock held, no other xarcvault process can be
 	// mid-write, so any atomic-write temp left in the config /
 	// credentials dirs is crash debris holding secrets — remove it
 	// regardless of age.
@@ -240,7 +240,7 @@ func Run() {
 		}
 	}()
 
-	log.Printf("GDrive Pooling Admin Backend (Go) %s running on %s (admin-only)", Version, net.JoinHostPort(cfg.BindAddr(), cfg.Port()))
+	log.Printf("XArcVault (Go) %s running on %s (admin-only)", Version, net.JoinHostPort(cfg.BindAddr(), cfg.Port()))
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("Server stopped: %v", err)
 	}
@@ -296,7 +296,7 @@ func isUploadTempName(name string) bool {
 // secrets, so a crash mid-write must not leave them lying around
 // indefinitely. The caller must hold the instance lock (server
 // startup does, or has explicitly warned it could not), which
-// guarantees no live xarchive process owns them.
+// guarantees no live xarcvault process owns them.
 //
 // The match is deliberately narrow — only the exact temp shapes
 // this program creates for KNOWN base names: the config file (and
@@ -386,7 +386,7 @@ func isStaleSecretTempName(name string, bases []string, saJSON bool) bool {
 	return false
 }
 
-const setPasswordUsage = "Usage: xarchive set-password [--clear-totp] [--clear-client-secret] [--] [password]"
+const setPasswordUsage = "Usage: xarcvault set-password [--clear-totp] [--clear-client-secret] [--] [password]"
 
 // setPasswordArgs is the parsed `set-password` argument list.
 // hasPassword distinguishes an explicit password argument from no
@@ -446,7 +446,7 @@ func parseSetPasswordArgs(args []string) (setPasswordArgs, error) {
 }
 
 // runSetPassword implements
-// `xarchive set-password [--clear-totp] [--clear-client-secret] [--] [password]`
+// `xarcvault set-password [--clear-totp] [--clear-client-secret] [--] [password]`
 // — the bootstrap / recovery step: bcrypt-hashes the password into
 // oauth_config.json (atomically, every other key preserved), bumps
 // the session version so every existing session is revoked, and

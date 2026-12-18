@@ -3,7 +3,7 @@ package drive
 import (
 	"crypto/cipher"
 
-	"xarchive/internal/app/crypto"
+	"xarcvault/internal/app/crypto"
 )
 
 // encPrefix marks a stored secret as encrypted (AES-256-GCM). Values without

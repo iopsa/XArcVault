@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"strings"
 
-	"xarchive/internal/app/config"
+	"xarcvault/internal/app/config"
 )
 
 // UpdateOAuthCredentials mirrors POST /api/admin/oauth/credentials: validates

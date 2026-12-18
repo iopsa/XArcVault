@@ -1,4 +1,4 @@
-module xarchive
+module xarcvault
 
 go 1.26.0
 

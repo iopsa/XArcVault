@@ -1,46 +1,46 @@
 [Unit]
-Description=XArchive — Google Drive Pooling Archive Backend
+Description=XArcVault — Google Drive Pooling Archive Backend
 After=network.target
 
 [Service]
 Type=simple
 # Dedicated unprivileged user. Create it once:
-#   useradd --system --home /opt/xarchive --shell /usr/sbin/nologin xarchive
-# The install dir (/opt/xarchive: binary + static/) stays READ-ONLY for
+#   useradd --system --home /opt/xarcvault --shell /usr/sbin/nologin xarcvault
+# The install dir (/opt/xarcvault: binary + static/) stays READ-ONLY for
 # the service. All writable state — oauth_config.json and credentials/ —
-# lives in the systemd state directory /var/lib/xarchive, which is the
+# lives in the systemd state directory /var/lib/xarcvault, which is the
 # only path in ReadWritePaths.
 #
-# MIGRATING an existing install that kept state in /opt/xarchive: run
+# MIGRATING an existing install that kept state in /opt/xarcvault: run
 # these steps by hand BEFORE enabling this unit, and STOP at the first
 # failure — do not start the service against a half-moved state dir
 # (it would mint fresh secret keys and orphan every stored token).
 # The checks fail loudly on purpose: a missing source file or a
 # destination that already exists means "look before you move", not
 # "overwrite and hope".
-#   systemctl stop xarchive
-#   test -f /opt/xarchive/oauth_config.json
-#   test -d /opt/xarchive/credentials
-#   test ! -e /var/lib/xarchive/oauth_config.json
-#   test ! -e /var/lib/xarchive/credentials
-#   install -d -o xarchive -g xarchive -m 0700 /var/lib/xarchive
-#   mv /opt/xarchive/oauth_config.json /var/lib/xarchive/
-#   mv /opt/xarchive/credentials /var/lib/xarchive/
-#   chown -R xarchive:xarchive /var/lib/xarchive
-#   test -f /var/lib/xarchive/oauth_config.json
-#   test -d /var/lib/xarchive/credentials
-#   systemctl daemon-reload && systemctl enable --now xarchive
-#   systemctl status xarchive   # must be active; check journalctl -u xarchive on failure
+#   systemctl stop xarcvault
+#   test -f /opt/xarcvault/oauth_config.json
+#   test -d /opt/xarcvault/credentials
+#   test ! -e /var/lib/xarcvault/oauth_config.json
+#   test ! -e /var/lib/xarcvault/credentials
+#   install -d -o xarcvault -g xarcvault -m 0700 /var/lib/xarcvault
+#   mv /opt/xarcvault/oauth_config.json /var/lib/xarcvault/
+#   mv /opt/xarcvault/credentials /var/lib/xarcvault/
+#   chown -R xarcvault:xarcvault /var/lib/xarcvault
+#   test -f /var/lib/xarcvault/oauth_config.json
+#   test -d /var/lib/xarcvault/credentials
+#   systemctl daemon-reload && systemctl enable --now xarcvault
+#   systemctl status xarcvault   # must be active; check journalctl -u xarcvault on failure
 # Fresh installs skip the migration: the service creates its config and
-# credentials under /var/lib/xarchive on first start.
-User=xarchive
-Group=xarchive
+# credentials under /var/lib/xarcvault on first start.
+User=xarcvault
+Group=xarcvault
 UMask=0077
-WorkingDirectory=/opt/xarchive
-ExecStart=/opt/xarchive/xarchive
+WorkingDirectory=/opt/xarcvault
+ExecStart=/opt/xarcvault/xarcvault
 Restart=on-failure
 RestartSec=3
-StateDirectory=xarchive
+StateDirectory=xarcvault
 StateDirectoryMode=0700
 
 # Resource limits for minimum-spec VPS hosts.
@@ -55,7 +55,7 @@ LimitNOFILE=4096
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/xarchive
+ReadWritePaths=/var/lib/xarcvault
 RestrictSUIDSGID=yes
 ProtectHome=yes
 PrivateDevices=yes
@@ -92,9 +92,9 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 # login/API (empty = the page origin; single-origin is recommended).
 Environment=PORT=3098
 Environment=APP_DOMAIN=example.com
-Environment=BASE_DIR=/opt/xarchive
-Environment=CONFIG_PATH=/var/lib/xarchive/oauth_config.json
-Environment=CREDENTIALS_DIR=/var/lib/xarchive/credentials
+Environment=BASE_DIR=/opt/xarcvault
+Environment=CONFIG_PATH=/var/lib/xarcvault/oauth_config.json
+Environment=CREDENTIALS_DIR=/var/lib/xarcvault/credentials
 
 [Install]
 WantedBy=multi-user.target

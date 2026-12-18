@@ -3,6 +3,15 @@
 ## Unreleased
 
 ### Changed
+- Renamed from XArchive to XArcVault everywhere: Go module, binary,
+  systemd unit (`deploy/xarcvault.service`), system user, install
+  and state paths (`/opt/xarcvault`, `/var/lib/xarcvault`), panel
+  branding, session cookie (`xarcvault_session` — everyone is
+  logged out once), TOTP issuer for new enrolments, instance lock
+  file, and backup export file name. State file names and formats
+  are unchanged, old backup exports still import, and
+  `XARCHIVE_DEBUG=1` is still honoured. See "Renamed from XArchive
+  to XArcVault" under Upgrading in the README for migration steps.
 - Fresh installs now start with the default admin password
   `ChangeMe` when no password hash is set, so the panel is
   reachable immediately; a startup warning is logged and the

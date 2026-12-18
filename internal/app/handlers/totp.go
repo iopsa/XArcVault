@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"xarchive/internal/app/config"
-	"xarchive/internal/app/crypto"
+	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/crypto"
 )
 
 // TOTP two-factor management. Setup only generates a candidate secret —
@@ -38,9 +38,9 @@ func TOTPSetup(cfg *config.Config) http.Handler {
 			writeErr(w, http.StatusInternalServerError, "Failed to generate a TOTP secret.")
 			return
 		}
-		label := url.PathEscape("XArchive:" + cfg.AdminUsername())
+		label := url.PathEscape("XArcVault:" + cfg.AdminUsername())
 		uri := "otpauth://totp/" + label + "?secret=" + secret +
-			"&issuer=XArchive&algorithm=SHA1&digits=6&period=30"
+			"&issuer=XArcVault&algorithm=SHA1&digits=6&period=30"
 		writeJSON(w, http.StatusOK, map[string]string{
 			"secret":      secret,
 			"otpauth_uri": uri,

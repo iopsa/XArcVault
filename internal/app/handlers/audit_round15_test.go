@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"xarchive/internal/app/crypto"
-	"xarchive/internal/app/drive"
+	"xarcvault/internal/app/crypto"
+	"xarcvault/internal/app/drive"
 )
 
 // Round 15 (Medium, server half): the panel now imports by sending

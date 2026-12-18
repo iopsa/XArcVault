@@ -13,9 +13,9 @@ import (
 	"sync"
 	"time"
 
-	"xarchive/internal/app/config"
-	"xarchive/internal/app/crypto"
-	"xarchive/internal/app/middleware"
+	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/crypto"
+	"xarcvault/internal/app/middleware"
 )
 
 // Login mirrors POST /api/auth/login: host gate,
@@ -65,7 +65,8 @@ func Login(cfg *config.Config) http.Handler {
 			return
 		}
 		credentialsOk := crypto.CompareHashPassword(snap.AdminPasswordHash, password)
-		if config.TrimIdentifier(os.Getenv("XARCHIVE_DEBUG")) == "1" {
+		// XARCHIVE_DEBUG is the pre-rename spelling, still honoured.
+		if config.TrimIdentifier(os.Getenv("XARCVAULT_DEBUG")) == "1" || config.TrimIdentifier(os.Getenv("XARCHIVE_DEBUG")) == "1" {
 			log.Printf("[debug] login pwLen=%d hashSet=%v ok=%v",
 				len(password), snap.AdminPasswordHash != "", credentialsOk)
 		}

@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"xarchive/internal/app/crypto"
-	"xarchive/internal/app/drive"
+	"xarcvault/internal/app/crypto"
+	"xarcvault/internal/app/drive"
 )
 
 // Round 27 (Low) #1: settings accepted any non-empty client_id

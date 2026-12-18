@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"xarchive/internal/app/crypto"
+	"xarcvault/internal/app/crypto"
 )
 
 // frameAncestorsDirective extracts the frame-ancestors directive from

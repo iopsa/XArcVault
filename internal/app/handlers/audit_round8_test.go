@@ -11,9 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	"xarchive/internal/app/config"
-	"xarchive/internal/app/crypto"
-	"xarchive/internal/app/drive"
+	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/crypto"
+	"xarcvault/internal/app/drive"
 )
 
 // Round 8 #4: an env-locked ACCOUNT_STORAGE_CAP_BYTES over the

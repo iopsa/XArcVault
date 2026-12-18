@@ -9,8 +9,8 @@ func TestConfigPathFromEnvTrimmed(t *testing.T) {
 		{"", "oauth_config.json"},
 		{"   ", "oauth_config.json"},
 		{"\t \n", "oauth_config.json"},
-		{"/srv/xarchive/oauth_config.json", "/srv/xarchive/oauth_config.json"},
-		{"  /srv/xarchive/oauth_config.json\t", "/srv/xarchive/oauth_config.json"},
+		{"/srv/xarcvault/oauth_config.json", "/srv/xarcvault/oauth_config.json"},
+		{"  /srv/xarcvault/oauth_config.json\t", "/srv/xarcvault/oauth_config.json"},
 		{" relative/config.json ", "relative/config.json"},
 	} {
 		t.Setenv("CONFIG_PATH", tc.env)

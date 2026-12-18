@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"xarchive/internal/app/config"
-	"xarchive/internal/app/crypto"
+	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/crypto"
 )
 
 // Round 12 #1: service-account filenames that differ only in

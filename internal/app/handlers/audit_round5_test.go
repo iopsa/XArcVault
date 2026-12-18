@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"testing"
 
-	"xarchive/internal/app/drive"
+	"xarcvault/internal/app/drive"
 )
 
 // Round 5 #3: DeleteAccount fails closed (500, staged service

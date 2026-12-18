@@ -13,7 +13,7 @@ func TestConfigPathFromEnvFEFF(t *testing.T) {
 		{"\uFEFF", "oauth_config.json"},
 		{" \uFEFF ", "oauth_config.json"},
 		{"\uFEFF\uFEFF", "oauth_config.json"},
-		{"\uFEFF/srv/xarchive/oauth_config.json\uFEFF", "/srv/xarchive/oauth_config.json"},
+		{"\uFEFF/srv/xarcvault/oauth_config.json\uFEFF", "/srv/xarcvault/oauth_config.json"},
 		{" \uFEFFrelative/config.json\uFEFF ", "relative/config.json"},
 	} {
 		t.Setenv("CONFIG_PATH", tc.env)

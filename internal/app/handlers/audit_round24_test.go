@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"xarchive/internal/app/crypto"
-	"xarchive/internal/app/drive"
+	"xarcvault/internal/app/crypto"
+	"xarcvault/internal/app/drive"
 )
 
 // Round 24 (Low) #1: case-variant/duplicate secret keys inside a

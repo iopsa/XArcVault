@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"time"
 
-	"xarchive/internal/app/config"
-	"xarchive/internal/app/drive"
+	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/drive"
 
 	gdrive "google.golang.org/api/drive/v3"
 )

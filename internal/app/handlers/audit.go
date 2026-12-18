@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"xarchive/internal/app/config"
+	"xarcvault/internal/app/config"
 )
 
 // Audit log: append-only JSON lines next to the credentials, recording who

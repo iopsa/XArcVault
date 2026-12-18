@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"strings"
 
-	"xarchive/internal/app/config"
-	"xarchive/internal/app/crypto"
+	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/crypto"
 )
 
 type userKey struct{}
@@ -23,11 +23,11 @@ type userKey struct{}
 // rejected by browsers (the prefix requires Secure); that fallback is only
 // reachable on loopback/dev deployments because hostCheck + the trusted
 // proxy model keep the production panel on HTTPS.
-const SessionCookieName = "xarchive_session"
+const SessionCookieName = "xarcvault_session"
 
 // SecureSessionCookieName is the __Host--prefixed session cookie name used
 // whenever the cookie is set with Secure (see SessionCookieName).
-const SecureSessionCookieName = "__Host-xarchive_session"
+const SecureSessionCookieName = "__Host-xarcvault_session"
 
 // HostPrefixedCookieName returns the cookie name to set for base: the
 // __Host--prefixed form when the cookie will carry Secure (callers must

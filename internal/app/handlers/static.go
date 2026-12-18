@@ -9,9 +9,9 @@ import (
 	"strconv"
 	"strings"
 
-	"xarchive/internal/app/config"
-	"xarchive/internal/app/drive"
-	"xarchive/internal/app/middleware"
+	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/drive"
+	"xarcvault/internal/app/middleware"
 )
 
 // ConfigJS serves GET /config.js: runtime config for the admin frontend,

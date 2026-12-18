@@ -9,8 +9,8 @@ import (
 	"net/http"
 	"time"
 
-	"xarchive/internal/app/config"
-	"xarchive/internal/app/crypto"
+	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/crypto"
 )
 
 // DownloadTicket mirrors POST /api/download/:file_id/ticket:

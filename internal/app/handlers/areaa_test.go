@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"xarchive/internal/app/config"
-	"xarchive/internal/app/crypto"
-	"xarchive/internal/app/drive"
-	"xarchive/internal/app/middleware"
+	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/crypto"
+	"xarcvault/internal/app/drive"
+	"xarcvault/internal/app/middleware"
 )
 
 // settingsPayload builds a full settings form from the live snapshot,

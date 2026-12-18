@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"xarchive/internal/app/config"
-	"xarchive/internal/app/crypto"
-	"xarchive/internal/app/drive"
-	"xarchive/internal/app/middleware"
+	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/crypto"
+	"xarcvault/internal/app/drive"
+	"xarcvault/internal/app/middleware"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -63,7 +63,7 @@ const oauthCookieTTL = 600 * time.Second
 func oauthCookieMAC(cfg *config.Config, sessionToken, kind, value, other string, expiry int64) string {
 	sessHash := sha256.Sum256([]byte(sessionToken))
 	mac := hmac.New(sha256.New, []byte(cfg.SecretKey()))
-	mac.Write([]byte("xarchive-oauth-v2\x00" + kind + "\x00"))
+	mac.Write([]byte("xarcvault-oauth-v2\x00" + kind + "\x00"))
 	mac.Write(sessHash[:])
 	mac.Write([]byte("\x00" + value + "\x00" + other + "\x00" + strconv.FormatInt(expiry, 10)))
 	return hex.EncodeToString(mac.Sum(nil))

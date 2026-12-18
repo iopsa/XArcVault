@@ -8,25 +8,25 @@ RUN go mod download
 COPY . .
 ARG VERSION=dev
 RUN CGO_ENABLED=0 go build -trimpath \
-    -ldflags="-s -w -X xarchive/internal/app.Version=${VERSION}" \
-    -o /xarchive .
+    -ldflags="-s -w -X xarcvault/internal/app.Version=${VERSION}" \
+    -o /xarcvault .
 
 FROM alpine:3.21.3
 RUN apk add --no-cache ca-certificates \
- && adduser -D -H -u 10001 xarchive \
+ && adduser -D -H -u 10001 xarcvault \
  && mkdir -p /data/credentials \
- && chown -R xarchive:xarchive /data
-COPY --from=build --chown=xarchive:xarchive /xarchive /usr/local/bin/xarchive
-COPY --chown=xarchive:xarchive static /app/static
+ && chown -R xarcvault:xarcvault /data
+COPY --from=build --chown=xarcvault:xarcvault /xarcvault /usr/local/bin/xarcvault
+COPY --chown=xarcvault:xarcvault static /app/static
 # COPY preserves build-context modes: a repo checked out under a
 # restrictive umask (660/770) would leave static/ unreadable by the
-# xarchive user and the panel would 500 on every asset. Normalize
+# xarcvault user and the panel would 500 on every asset. Normalize
 # permissions explicitly so the image works regardless of the
 # builder's umask: everything world-readable, directories and the
 # binary executable.
 RUN chmod -R a+rX /app \
- && chmod 755 /usr/local/bin/xarchive
-USER xarchive
+ && chmod 755 /usr/local/bin/xarcvault
+USER xarcvault
 WORKDIR /app
 ENV BASE_DIR=/app \
     CONFIG_PATH=/data/oauth_config.json \
@@ -134,4 +134,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
       *) if [ -n "$wild" ]; then h=$wild; else h=$b; fi;; \
     esac; \
     exec wget -Y off -qO- --header="Host: 127.0.0.1:$p" "http://$h:$p/api/health"
-ENTRYPOINT ["/usr/local/bin/xarchive"]
+ENTRYPOINT ["/usr/local/bin/xarcvault"]

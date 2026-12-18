@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"xarchive/internal/app/config"
+	"xarcvault/internal/app/config"
 )
 
 // ReadTokens parses oauth_tokens.json and decrypts every stored secret (empty

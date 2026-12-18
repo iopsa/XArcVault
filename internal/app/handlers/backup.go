@@ -20,9 +20,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"xarchive/internal/app/config"
-	"xarchive/internal/app/crypto"
-	"xarchive/internal/app/drive"
+	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/crypto"
+	"xarcvault/internal/app/drive"
 )
 
 // Backup export/import. The backup contains oauth_config.json,
@@ -1422,7 +1422,7 @@ func ExportBackup(cfg *config.Config) http.Handler {
 			return
 		}
 		auditLog(cfg, "backup_exported", fmt.Sprintf("%d account(s), %d service account(s)", len(tokensRaw), len(saRaw)))
-		filename := "xarchive-backup-" + time.Now().Format("20060102") + ".json"
+		filename := "xarcvault-backup-" + time.Now().Format("20060102") + ".json"
 		// Release the locks before writing to the client: a slow
 		// download must not block settings/token mutations.
 		unlockAll()

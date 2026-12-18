@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"xarchive/internal/app/config"
+	"xarcvault/internal/app/config"
 
 	"golang.org/x/oauth2"
 )

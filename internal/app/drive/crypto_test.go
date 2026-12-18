@@ -10,7 +10,7 @@ import (
 	"sync"
 	"testing"
 
-	"xarchive/internal/app/config"
+	"xarcvault/internal/app/config"
 
 	"golang.org/x/oauth2"
 	"google.golang.org/api/googleapi"
@@ -29,7 +29,7 @@ var (
 // TestMain keeps the throwaway data dir alive for every test in the package
 // (t.TempDir would be removed when the first test ends).
 func TestMain(m *testing.M) {
-	dir, err := os.MkdirTemp("", "xarchive-drive-test-")
+	dir, err := os.MkdirTemp("", "xarcvault-drive-test-")
 	if err != nil {
 		panic(err)
 	}

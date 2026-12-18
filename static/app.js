@@ -4318,7 +4318,7 @@ async function handleBackupExport() {
     const match = disposition.match(/filename="([^"]+)"/);
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
-    link.download = match ? match[1] : "xarchive-backup.json";
+    link.download = match ? match[1] : "xarcvault-backup.json";
     document.body.appendChild(link);
     link.click();
     link.remove();

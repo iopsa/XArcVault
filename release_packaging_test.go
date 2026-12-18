@@ -8,7 +8,7 @@ import (
 
 // TestDockerfileStaticPermissions guards the restrictive-umask
 // regression: COPY preserves build-context modes, so a repo checked
-// out 660/770 produced an image whose static/ the xarchive user
+// out 660/770 produced an image whose static/ the xarcvault user
 // could not read. The Dockerfile must chown the copied tree and
 // chmod it world-readable regardless of the builder's umask.
 func TestDockerfileStaticPermissions(t *testing.T) {
@@ -18,9 +18,9 @@ func TestDockerfileStaticPermissions(t *testing.T) {
 	}
 	dockerfile := string(data)
 	for _, want := range []string{
-		"COPY --chown=xarchive:xarchive static /app/static",
+		"COPY --chown=xarcvault:xarcvault static /app/static",
 		"chmod -R a+rX /app",
-		"chmod 755 /usr/local/bin/xarchive",
+		"chmod 755 /usr/local/bin/xarcvault",
 	} {
 		if !strings.Contains(dockerfile, want) {
 			t.Errorf("Dockerfile missing %q: static/binary permissions must not depend on the builder's umask", want)
@@ -29,7 +29,7 @@ func TestDockerfileStaticPermissions(t *testing.T) {
 }
 
 // TestReleaseTarballContents guards the tarball completeness
-// regression: a release tarball must carry deploy/xarchive.service
+// regression: a release tarball must carry deploy/xarcvault.service
 // and scripts/ so the README systemd install works from the tarball
 // alone, without a source checkout. It also pins the supported
 // target set: Windows builds are explicitly dropped.
@@ -40,7 +40,7 @@ func TestReleaseTarballContents(t *testing.T) {
 	}
 	script := string(data)
 	for _, want := range []string{
-		"cp deploy/xarchive.service",
+		"cp deploy/xarcvault.service",
 		"scripts/build.sh",
 		"scripts/build-release.sh",
 		`"linux/amd64"`,

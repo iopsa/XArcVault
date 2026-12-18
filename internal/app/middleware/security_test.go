@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"xarchive/internal/app/crypto"
+	"xarcvault/internal/app/crypto"
 )
 
 // Regression: a download ticket must never act as an admin session.

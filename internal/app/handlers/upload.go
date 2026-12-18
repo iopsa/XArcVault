@@ -14,9 +14,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"xarchive/internal/app/config"
-	"xarchive/internal/app/drive"
-	"xarchive/internal/app/middleware"
+	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/drive"
+	"xarcvault/internal/app/middleware"
 
 	gdrive "google.golang.org/api/drive/v3"
 	"google.golang.org/api/googleapi"
