@@ -625,6 +625,7 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	mux.Handle("DELETE /api/files/{file_id}", auth(writeLimiter.Wrap(handlers.DeleteFile(cfg, pool))))
 	mux.Handle("POST /api/files/{file_id}/restore", auth(writeLimiter.Wrap(smallBody(handlers.RestoreFile(cfg, pool)))))
 	mux.Handle("GET /api/admin/audit", auth(readLimiter.Wrap(handlers.AuditTrail(cfg))))
+	mux.Handle("DELETE /api/admin/audit", auth(writeLimiter.Wrap(handlers.ClearAuditTrail(cfg))))
 
 	// Downloads (ticket + streaming proxy with ranges). The download
 	// limiter sits after ticket/session auth.

@@ -1209,6 +1209,7 @@ function bindUiHandlers() {
   document.getElementById("stepup-form")?.addEventListener("submit", submitStepUp);
   document.getElementById("stepup-cancel-btn")?.addEventListener("click", () => resolveStepUp(null));
   document.getElementById("audit-load-btn")?.addEventListener("click", loadAuditLog);
+  document.getElementById("audit-clear-btn")?.addEventListener("click", clearAuditLog);
 
   // Security actions run through runSecurityAction: one at a time,
   // with all six buttons disabled while it runs (see below).
@@ -1882,6 +1883,29 @@ function renderAuditEntries(list, entries, expanded) {
       : "See more (" + (entries.length - 5) + " more)";
     toggle.addEventListener("click", () => renderAuditEntries(list, entries, !expanded));
     list.appendChild(toggle);
+  }
+}
+
+async function clearAuditLog() {
+  if (!isAuthenticated) return;
+  const epoch = authEpoch;
+  const ok = await showConfirmDialog({
+    title: "Clear audit log",
+    message: "Delete all audit log entries? This cannot be undone.",
+    okText: "Clear log",
+    danger: true
+  });
+  if (!ok || !authEpochCurrent(epoch)) return;
+  try {
+    const res = await apiFetch(AUTH_URL + "/api/admin/audit", { method: "DELETE" });
+    if (!authEpochCurrent(epoch)) return;
+    if (res.status === 401) { clearExpiredSession(); return; }
+    if (!res.ok) throw new Error("Failed to clear the audit log.");
+    auditSeq++;
+    document.getElementById("audit-list")?.replaceChildren(createArchiveState("No audit entries yet"));
+    toast("Audit log cleared.");
+  } catch (err) {
+    if (authEpochCurrent(epoch)) toast(err.message || "Failed to clear the audit log.", "error");
   }
 }
 

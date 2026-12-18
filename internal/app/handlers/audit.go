@@ -152,3 +152,17 @@ func AuditTrail(cfg *config.Config) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]interface{}{"entries": entries})
 	})
 }
+
+// ClearAuditTrail empties the audit log (both generations) at the
+// admin's request from Settings. The clear itself is not recorded —
+// the point is an empty log.
+func ClearAuditTrail(cfg *config.Config) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auditMu.Lock()
+		for _, path := range []string{auditPath(cfg), auditPath(cfg) + ".1"} {
+			_ = os.Remove(path)
+		}
+		auditMu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+}
