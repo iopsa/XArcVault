@@ -335,12 +335,16 @@ func TestConnectGoogleDriveEpochGuardFrontendWiring(t *testing.T) {
 		"clearExpiredSession();",
 		"if (authEpochCurrent(epoch) || sessionExpired) {",
 	)
-	// The epoch is captured before the popup is pre-opened and
-	// before the fetch; the stale check precedes the 401
+	// The epoch is captured before the fetch, and no tab is
+	// pre-opened: the Google tab opens only after the step-up
+	// prompt + fetch succeed. The stale check precedes the 401
 	// handling, so a stale 401 cannot clear a newer session.
 	if strings.Index(connect, "const epoch = authEpoch;") >
-		strings.Index(connect, `window.open("about:blank", "_blank")`) {
-		t.Error("connectGoogleDrive captures the epoch after pre-opening the popup")
+		strings.Index(connect, "const res = await fetchWithStepUp") {
+		t.Error("connectGoogleDrive captures the epoch after the fetch")
+	}
+	if strings.Contains(connect, "about:blank") {
+		t.Error("connectGoogleDrive pre-opens a blank tab before the step-up prompt")
 	}
 	if strings.Index(connect, "if (!authEpochCurrent(epoch)) {") >
 		strings.Index(connect, "clearExpiredSession();") {
@@ -352,7 +356,7 @@ func TestConnectGoogleDriveEpochGuardFrontendWiring(t *testing.T) {
 		t.Errorf("connectGoogleDrive has %d stale-epoch checks, want 3 (fetch, parse, poll)", n)
 	}
 	parse := strings.Index(connect, "const data = await res.json()")
-	navigate := strings.Index(connect, "popup.location.href = data.url;")
+	navigate := strings.Index(connect, `popup = window.open(data.url, "_blank");`)
 	if parse == -1 || navigate == -1 ||
 		!strings.Contains(connect[parse:navigate], "if (!authEpochCurrent(epoch)) {") {
 		t.Error("connectGoogleDrive does not epoch-check after the parse, before navigating the popup")

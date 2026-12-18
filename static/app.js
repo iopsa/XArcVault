@@ -1963,7 +1963,7 @@ async function downloadAdminFile(file) {
     }
 
     const data = await res.json().catch(() => ({}));
-    if (!authEpochCurrent(epoch)) return;
+    if (!authEpochCurrent(epoch)) { return; }
     if (!data.ticket) throw new Error("Failed to authorize download.");
 
     const link = document.createElement("a");
@@ -3168,9 +3168,8 @@ async function handleMoveHere() {
 // and every connect/reconnect trigger is disabled for the run.
 // Buttons re-rendered mid-run (quota refresh) start enabled, so
 // the flag — not the disabled state — is the real guard; a
-// re-entrant call just explains itself. The inner call still
-// runs synchronously up to its popup open, preserving the click
-// gesture popup blockers require.
+// re-entrant call just explains itself. The Google tab opens
+// only after the step-up password prompt succeeds.
 async function connectGoogleDrive(loginHint) {
   if (connectDriveInFlight) {
     toast("A Google Drive connection is already in progress.", "info");
@@ -3195,68 +3194,34 @@ async function connectGoogleDrive(loginHint) {
 async function connectGoogleDriveOnce(loginHint) {
   // Epoch captured at entry (round 23): signing out (or expiry/
   // revocation, then possibly a new sign-in) while the step-up
-  // prompt/fetch runs must not let the completion navigate the
-  // pre-opened popup, toast, or start a quota refresh poll
-  // under the newer session. The expiry this attempt itself
-  // detects (a 401 under the same epoch) still reports, like
+  // prompt/fetch runs must not let the completion open the
+  // Google tab, toast, or start a quota refresh poll under the
+  // newer session. The expiry this attempt itself detects (a 401
+  // under the same epoch) still reports, like
   // removeStorageAccount (round 22).
+  //
+  // The Google tab opens only AFTER the step-up password prompt
+  // and the login-url fetch succeed (user request): no blank tab
+  // sits open while the password is typed. The step-up submit is
+  // a fresh user gesture and the fetch is fast, so popup blockers
+  // normally allow it; if one still blocks, a toast action lets
+  // the admin open the sign-in tab with a direct click.
   const epoch = authEpoch;
   let sessionExpired = false;
+  let popup = null;
   const url = new URL(AUTH_URL + "/api/auth/google/login");
   if (typeof loginHint === "string" && loginHint) {
     url.searchParams.set("login_hint", loginHint);
   }
-  // Pre-open the popup inside the click gesture: opening it only after
-  // the step-up prompt + fetch is exactly what popup blockers reject.
-  // (An async function body runs synchronously until its first
-  // await, so this is still inside the gesture.)
-  let popup = null;
-  try { popup = window.open("about:blank", "_blank"); } catch (error) {}
-  if (popup) {
-    try {
-      popup.document.title = "Connecting Google Drive";
-      popup.document.body.textContent = "Preparing Google sign-in...";
-    } catch (error) {}
-  }
-  try {
-    const res = await fetchWithStepUp(url.toString(), {});
-    if (!authEpochCurrent(epoch)) {
-      // Dead session's completion: close the pre-opened popup
-      // silently — no navigation, no toast, no poll.
-      if (popup && !popup.closed) popup.close();
-      return;
-    }
-    if (res.status === 401) {
-      sessionExpired = true;
-      clearExpiredSession();
-      throw new Error("Your admin session expired. Sign in again.");
-    }
-    const data = await res.json().catch(() => ({}));
-    if (!authEpochCurrent(epoch)) {
-      if (popup && !popup.closed) popup.close();
-      return;
-    }
-    if (!data.url) {
-      if (popup && !popup.closed) popup.close();
-      showSuccessModal(data.detail || "Failed to start Google Drive connection.", true);
-      return;
-    }
-    if (popup && !popup.closed) {
-      popup.location.href = data.url;
-    } else {
-      popup = window.open(data.url, "_blank");
-      if (!popup) {
-        showSuccessModal("Popup blocked. Allow popups for this site, then try Connect Drive again.", true);
-        return;
-      }
-    }
-    // Fallback if the success page's postMessage never arrives (wrong
-    // target origin, split panel/auth hosts): when the popup closes,
-    // refresh the pool view anyway. No success toast here — the user
-    // may have cancelled in the popup; the quota/banner state shows
-    // whether the account actually connected. The poll belongs to
-    // the session that started it: an epoch change stops it
-    // instead of refreshing quota under a newer session.
+  const startPoll = () => {
+    // Fallback if the success page's postMessage never arrives
+    // (wrong target origin, split panel/auth hosts): when the
+    // popup closes, refresh the pool view anyway. No success
+    // toast here — the user may have cancelled in the popup; the
+    // quota/banner state shows whether the account actually
+    // connected. The poll belongs to the session that started
+    // it: an epoch change stops it instead of refreshing quota
+    // under a newer session.
     const startedAt = Date.now();
     const poll = setInterval(() => {
       if (!authEpochCurrent(epoch)) {
@@ -3268,6 +3233,31 @@ async function connectGoogleDriveOnce(loginHint) {
         loadStoragePoolQuota();
       }
     }, 1000);
+  };
+  try {
+    const res = await fetchWithStepUp(url.toString(), {});
+    if (!authEpochCurrent(epoch)) { return; }
+    if (res.status === 401) {
+      sessionExpired = true;
+      clearExpiredSession();
+      throw new Error("Your admin session expired. Sign in again.");
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!authEpochCurrent(epoch)) { return; }
+    if (!data.url) {
+      showSuccessModal(data.detail || "Failed to start Google Drive connection.", true);
+      return;
+    }
+    popup = window.open(data.url, "_blank");
+    if (!popup) {
+      toastWithAction("Popup blocked.", "Open Google sign-in", () => {
+        if (!authEpochCurrent(epoch)) return;
+        popup = window.open(data.url, "_blank");
+        if (popup) startPoll();
+      }, 15000);
+      return;
+    }
+    startPoll();
   } catch (err) {
     if (popup && !popup.closed) popup.close();
     if (authEpochCurrent(epoch) || sessionExpired) {
@@ -3690,7 +3680,7 @@ async function removeStorageAccount(email, button) {
     const res = await fetchWithStepUp(
       AUTH_URL + "/api/storage/accounts/" + encodeURIComponent(email), { method: "DELETE" });
     const data = await res.json().catch(() => ({}));
-    if (!authEpochCurrent(epoch)) return;
+    if (!authEpochCurrent(epoch)) { return; }
     if (res.status === 401) {
       sessionExpired = true;
       clearExpiredSession();
@@ -4288,7 +4278,7 @@ async function handleTOTPEnable() {
       { method: "POST" }, { secret: pendingTOTPSecret, code },
       { requirement: { password: true, totp: false } });
     const data = await res.json().catch(() => ({}));
-    if (!authEpochCurrent(epoch)) return;
+    if (!authEpochCurrent(epoch)) { return; }
     if (!res.ok) throw new Error(data.detail || "Failed to enable two-factor authentication.");
     clearTOTPSecretDom();
     totpEnabledKnown = true;
@@ -4318,7 +4308,7 @@ async function handleTOTPDisable() {
   try {
     const res = await fetchWithStepUp(AUTH_URL + "/api/admin/totp/disable", { method: "POST" }, payload);
     const data = await res.json().catch(() => ({}));
-    if (!authEpochCurrent(epoch)) return;
+    if (!authEpochCurrent(epoch)) { return; }
     if (!res.ok) throw new Error(data.detail || "Failed to disable two-factor authentication.");
     clearFieldValue("totp-disable-password");
     clearFieldValue("totp-disable-code");
