@@ -1963,7 +1963,7 @@ async function downloadAdminFile(file) {
     }
 
     const data = await res.json().catch(() => ({}));
-    if (!authEpochCurrent(epoch)) { return; }
+    if (!authEpochCurrent(epoch)) return;
     if (!data.ticket) throw new Error("Failed to authorize download.");
 
     const link = document.createElement("a");
@@ -3680,7 +3680,7 @@ async function removeStorageAccount(email, button) {
     const res = await fetchWithStepUp(
       AUTH_URL + "/api/storage/accounts/" + encodeURIComponent(email), { method: "DELETE" });
     const data = await res.json().catch(() => ({}));
-    if (!authEpochCurrent(epoch)) { return; }
+    if (!authEpochCurrent(epoch)) return;
     if (res.status === 401) {
       sessionExpired = true;
       clearExpiredSession();
@@ -4278,7 +4278,7 @@ async function handleTOTPEnable() {
       { method: "POST" }, { secret: pendingTOTPSecret, code },
       { requirement: { password: true, totp: false } });
     const data = await res.json().catch(() => ({}));
-    if (!authEpochCurrent(epoch)) { return; }
+    if (!authEpochCurrent(epoch)) return;
     if (!res.ok) throw new Error(data.detail || "Failed to enable two-factor authentication.");
     clearTOTPSecretDom();
     totpEnabledKnown = true;
@@ -4308,7 +4308,7 @@ async function handleTOTPDisable() {
   try {
     const res = await fetchWithStepUp(AUTH_URL + "/api/admin/totp/disable", { method: "POST" }, payload);
     const data = await res.json().catch(() => ({}));
-    if (!authEpochCurrent(epoch)) { return; }
+    if (!authEpochCurrent(epoch)) return;
     if (!res.ok) throw new Error(data.detail || "Failed to disable two-factor authentication.");
     clearFieldValue("totp-disable-password");
     clearFieldValue("totp-disable-code");
