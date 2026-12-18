@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+- Audit log in Settings collapses to the newest 5 entries with a
+  See more / Show less toggle and a Clear log button; auth events
+  (login, failed login, logout, failed step-up) now record the public
+  client IP, shown next to the entry.
+- RAM usage pill in the bottom-left corner, visible only while signed in.
+
 ### Changed
 - Panel redesigned to match the XArchive viewer: cream/ink
   dossier palette with a light/dark slider (choice remembered),
@@ -30,6 +37,11 @@
   older client still sends. `admin_username` remains in the
   config/backup format for compatibility but is no longer used
   for authentication.
+- Connect Drive now asks for the step-up password before opening the
+  Google sign-in tab, so no empty tab opens first.
+- Panel polish: upload button disabled until files are selected, clean
+  "← Back" parent row, thin scrollbars, themed backup-import file
+  picker, shortened descriptions, and a vault-door favicon.
 
 ## v1.4.1 — 2026-12-15
 

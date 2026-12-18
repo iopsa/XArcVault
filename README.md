@@ -57,13 +57,15 @@ before authentication
 - **Light/dark theme** — a slider in the header switches themes; the
   choice is remembered across visits and the first visit follows the
   system preference, with no flash of the wrong theme.
+- **At a glance** — a small pill shows the server's RAM use while signed in.
 - **Settings panel** — root folder, quota cap, admin credentials, and OAuth
   credentials can be changed live, without a restart.
 - **Hardened by default** — bcrypt passwords, HttpOnly-cookie JWT sessions
   (revocable), optional TOTP 2FA, per-endpoint rate limiting (strict buckets
   for TOTP, backup, OAuth validation and settings), request body caps,
   encrypted secret storage, a size-capped rotating audit log (viewable in
-  Settings), exact-origin CORS, HSTS and strict security headers, and file
+  Settings, collapsed to the newest 5 with See more, auth entries show
+  the client IP, clearable from Settings), exact-origin CORS, HSTS and strict security headers, and file
   access limited to the archive folder subtree. Corrupt config or
   unpersistable secrets abort startup instead of running degraded.
 
