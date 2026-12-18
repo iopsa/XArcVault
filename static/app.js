@@ -851,7 +851,7 @@ function resetAuthedUi() {
     directoryList.setAttribute("aria-busy", "false");
   }
   const itemCount = document.getElementById("item-count");
-  if (itemCount) itemCount.textContent = "AUTH REQUIRED";
+  if (itemCount) itemCount.textContent = "Auth required";
   renderDirectoryTitle([]);
   archiveFolderCache.clear();
   archiveUploadQueue.length = 0;
@@ -1853,7 +1853,7 @@ function renderMustChangeDirectoryState() {
     directoryList.setAttribute("aria-busy", "false");
   }
   const itemCount = document.getElementById("item-count");
-  if (itemCount) itemCount.textContent = "PASSWORD CHANGE REQUIRED";
+  if (itemCount) itemCount.textContent = "Password change required";
 }
 
 function promptMustChangePassword() {
@@ -3257,7 +3257,7 @@ async function loadDirectory(folderId = null) {
       renderDirectoryTitle(displayedFolderHistory);
       preserve?.cleanup?.();
       directoryList.replaceChildren(createArchiveState("Sign in to open the admin panel"));
-      itemCount.textContent = "AUTH REQUIRED";
+      itemCount.textContent = "Auth required";
       return;
     }
     const res = await apiFetch(url, { signal: abortController.signal });
@@ -3268,7 +3268,7 @@ async function loadDirectory(folderId = null) {
       clearExpiredSession();
       toast("Your admin session expired. Sign in again.", "error");
       directoryList.replaceChildren(createArchiveState("Sign in to open the admin panel"));
-      itemCount.textContent = "AUTH REQUIRED";
+      itemCount.textContent = "Auth required";
       return;
     }
     if (!res.ok) throw new Error(data.detail || "Failed to load this directory.");
@@ -3288,7 +3288,7 @@ async function loadDirectory(folderId = null) {
       directoryList.replaceChildren();
       if (!data.is_root) directoryList.appendChild(createAdminParentRow());
       directoryList.appendChild(createArchiveState(data.message));
-      itemCount.textContent = "UNAVAILABLE";
+      itemCount.textContent = "Unavailable";
       return;
     }
 
@@ -3296,7 +3296,7 @@ async function loadDirectory(folderId = null) {
     currentListing = { files, isRoot: !!data.is_root, truncated: !!data.truncated };
     directoryList.inert = false;
     renderDirectory(preserve);
-    itemCount.textContent = files.length + (files.length === 1 ? " ITEM" : " ITEMS") + (data.truncated ? "+" : "");
+    itemCount.textContent = files.length + (files.length === 1 ? " Item" : " Items") + (data.truncated ? "+" : "");
   } catch (err) {
     if (seq !== directorySeq || err?.name === "AbortError") return;
     // Reconcile with the displayed state (round 23):
@@ -3323,7 +3323,7 @@ async function loadDirectory(folderId = null) {
       directoryList.querySelector(".load-error-row")?.remove();
       directoryList.prepend(createDirectoryRetryRow(message, folderId));
       const count = currentListing.files.length;
-      itemCount.textContent = count + (count === 1 ? " ITEM" : " ITEMS") +
+      itemCount.textContent = count + (count === 1 ? " Item" : " Items") +
         (currentListing.truncated ? "+" : "");
     } else {
       currentListing = null;
@@ -3332,7 +3332,7 @@ async function loadDirectory(folderId = null) {
         directoryList.appendChild(createAdminParentRow());
       }
       directoryList.appendChild(createDirectoryRetryRow(message, folderId));
-      itemCount.textContent = "LOAD ERROR";
+      itemCount.textContent = "Load error";
     }
     // Keyboard user whose focus was in the list (or dropped to
     // <body> by inert) lands on Retry, not the top of the page.

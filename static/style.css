@@ -119,7 +119,7 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
 .crumbs button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .crumbs button[aria-current="page"]{color:var(--ink);cursor:default;text-decoration:none}
 .crumbs span{color:var(--muted);margin:0 6px}
-.section-note{display:flex;gap:14px;font:12px ui-monospace,Menlo,monospace;letter-spacing:.1em;color:var(--muted);text-transform:uppercase}
+.section-note{display:flex;gap:14px;font:12px ui-monospace,Menlo,monospace;letter-spacing:.1em;color:var(--muted)}
 .heading-description{color:var(--muted);max-width:30em;margin:0}
 
 /* Admin cards */
