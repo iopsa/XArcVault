@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.5.2 — 2026-12-18
+
 ### Changed
 - The file manager path is now an XArchive-style breadcrumb
   (Root / folder / folder, mono, clickable ancestors) instead of
