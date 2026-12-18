@@ -4250,15 +4250,15 @@ function handleUpload(event) {
 
 async function deleteItem(fileId, filename) {
   // Epoch captured before the confirm (round 22): signing out
-  // (or expiry/revocation) under the confirm, the delete, or the
-  // Undo toast must not let the trash/restore run under, toast
+  // (or expiry/revocation) under the confirm or the delete must
+  // not let the delete run under, toast
   // into, reload, or clear a newer session — a stale 401
   // included.
   const epoch = authEpoch;
   const ok = await showConfirmDialog({
-    title: "Move to Trash",
-    message: "Move '" + filename + "' to the Drive trash? You can undo right after, or restore it later from Google Drive.",
-    okText: "Move to trash",
+    title: "Delete Permanently",
+    message: "Delete '" + filename + "' permanently? It will not go to the Drive trash, cannot be restored, and its storage quota is freed immediately.",
+    okText: "Delete permanently",
     danger: true
   });
   if (!ok || !authEpochCurrent(epoch)) return;
@@ -4279,18 +4279,7 @@ async function deleteItem(fileId, filename) {
       throw new Error(errData.detail || "Failed to delete file.");
     }
     invalidateFolderCacheForId(fileId);
-    toastWithAction("Moved to trash: " + filename, "Undo", async () => {
-      if (!authEpochCurrent(epoch)) return;
-      const undo = await apiFetch(API_URL + "/api/files/" + fileId + "/restore", { method: "POST" });
-      if (!authEpochCurrent(epoch)) return;
-      if (undo.status === 401) {
-        clearExpiredSession();
-        throw new Error("Your admin session expired. Sign in again.");
-      }
-      if (!undo.ok) throw new Error("Restore failed.");
-      toast("Restored: " + filename);
-      loadDirectory(navigationFolderId());
-    });
+    toast("Deleted permanently: " + filename);
     loadDirectory(navigationFolderId());
   } catch (err) {
     if (authEpochCurrent(epoch) || sessionExpired) {

@@ -272,16 +272,12 @@ func TestEpochGuardsStaleCompletionsFrontendWiring(t *testing.T) {
 		strings.Index(del, "clearExpiredSession();") {
 		t.Error("deleteItem can clear a newer session on a stale 401")
 	}
-	// The Undo closure is epoch-guarded on both sides of its
-	// restore request: before sending and before toasting/
-	// reloading (in addition to the delete's own check).
-	if n := strings.Count(del, "if (!authEpochCurrent(epoch)) return;"); n != 4 {
-		t.Errorf("deleteItem has %d epoch checks, want 4 (delete, error parse, undo before, undo after)", n)
+	// Permanent delete has no Undo closure (2026-12-18): the two
+	// epoch checks are after the delete and after the error parse.
+	if n := strings.Count(del, "if (!authEpochCurrent(epoch)) return;"); n != 2 {
+		t.Errorf("deleteItem has %d epoch checks, want 2 (delete, error parse)", n)
 	}
-	undo := strings.Index(del, `"/restore"`)
-	if undo == -1 ||
-		!strings.Contains(del[:undo], "if (!authEpochCurrent(epoch)) return;") ||
-		!strings.Contains(del[undo:], "if (!authEpochCurrent(epoch)) return;") {
-		t.Error("deleteItem Undo is not epoch-guarded around the restore request")
+	if strings.Contains(del, `"/restore"`) {
+		t.Error("deleteItem still offers Undo/restore after permanent delete")
 	}
 }

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+- Delete is now permanent: files/folders are deleted from Google
+  Drive immediately (quota freed at once) instead of moving to
+  the Drive trash. No undo; the confirm dialog warns first.
+
 ## v1.5.2 — 2026-12-18
 
 ### Changed

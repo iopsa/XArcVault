@@ -338,18 +338,19 @@ func DeleteFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		trash := &gdrive.File{Trashed: true}
-		trash.ForceSendFields = []string{"Trashed"}
-		trashCtx, trashCancel := context.WithTimeout(r.Context(), driveCallTimeout)
-		_, err := found.Service.Files.Update(fileID, trash).Context(trashCtx).Do()
-		trashCancel()
+		// Permanent delete (user decision 2026-12-18): quota is
+		// freed immediately instead of after the 30-day trash
+		// retention. No undo — the confirm dialog says so.
+		delCtx, delCancel := context.WithTimeout(r.Context(), driveCallTimeout)
+		err := found.Service.Files.Delete(fileID).Context(delCtx).Do()
+		delCancel()
 		if err != nil {
 			pool.HandleAuthError(found.Stamp, err)
 			if !isOwnerResult(found, fileID, pool) {
 				writeErr(w, http.StatusForbidden, "This file is owned by an account outside the storage pool, so it cannot be deleted here.")
 				return
 			}
-			log.Printf("Failed to trash %s: %v", fileID, err)
+			log.Printf("Failed to delete %s: %v", fileID, err)
 			writeErr(w, driveErrorStatus(err), "Failed to delete the file.")
 			return
 		}
@@ -357,12 +358,12 @@ func DeleteFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		pool.AncestryDelete(fileID)
 		pool.MetaDelete(fileID)
 		drive.FindCacheDelete(fileID)
-		log.Printf("Moved %s to trash on account %s", fileID, found.Email)
+		log.Printf("Permanently deleted %s on account %s", fileID, found.Email)
 		auditLog(cfg, "delete", fileID+" via "+found.Email)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"status":  "success",
 			"account": found.Email,
-			"message": "Moved to trash. It can be restored from here or Google Drive.",
+			"message": "Deleted permanently. Storage quota freed.",
 		})
 	})
 }
