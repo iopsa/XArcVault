@@ -236,7 +236,7 @@ func TestEpochGuardsStaleCompletionsFrontendWiring(t *testing.T) {
 		t.Error("removeStorageAccount can clear a newer session on a stale 401")
 	}
 
-	open := jsFunctionSlice(t, js, "async function openSettingsModal() {")
+	open := jsFunctionSlice(t, js, `async function openSettingsModal(initialFocusId = "setting-root-folder") {`)
 	wantAll22(t, "openSettingsModal", open,
 		"const epoch = authEpoch;",
 		"const seq = ++settingsSeq;",

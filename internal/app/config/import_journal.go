@@ -498,6 +498,16 @@ func (j *ImportJournal) Clear() error {
 	return err
 }
 
+// ClearState is Clear plus whether the committed marker is durable
+// when it returns. Callers must split the failure modes: marker
+// present means startup recovery can only clean up (no rollback,
+// no mutation lockout — a cleanup note suffices); marker absent
+// with a prepared journal possibly on disk means mutations must
+// block until restart recovery.
+func (j *ImportJournal) ClearState() (markerPresent bool, err error) {
+	return j.clear()
+}
+
 // clear is Clear plus whether the committed marker is present
 // when it returns, so recovery can decide whether a Clear
 // failure is safe to serve past (marker present: no re-rollback

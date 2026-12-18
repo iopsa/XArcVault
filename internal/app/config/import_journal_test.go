@@ -164,22 +164,22 @@ func TestRedirectURIHostVsAppDomain(t *testing.T) {
 		}
 		return cfg
 	}
-	if got := mk("example.org", "https://evil.example.net/cb").RedirectURI(); got != "" {
+	if got := mk("vault.test", "https://evil.test/cb").RedirectURI(); got != "" {
 		t.Errorf("mismatched redirect kept: %q, want cleared", got)
 	}
-	if got := mk("example.org", "https://example.org/cb").RedirectURI(); got != "https://example.org/cb" {
+	if got := mk("vault.test", "https://vault.test/cb").RedirectURI(); got != "https://vault.test/cb" {
 		t.Errorf("apex redirect = %q, want kept", got)
 	}
-	if got := mk("example.org", "https://api.example.org/cb").RedirectURI(); got != "https://api.example.org/cb" {
+	if got := mk("vault.test", "https://api.vault.test/cb").RedirectURI(); got != "https://api.vault.test/cb" {
 		t.Errorf("subdomain redirect = %q, want kept", got)
 	}
-	if got := mk("example.org", "https://notexample.org/cb").RedirectURI(); got != "" {
+	if got := mk("vault.test", "https://notvault.test/cb").RedirectURI(); got != "" {
 		t.Errorf("look-alike suffix redirect kept: %q, want cleared", got)
 	}
-	if got := mk("example.org", "http://localhost:3098/cb").RedirectURI(); got != "http://localhost:3098/cb" {
+	if got := mk("vault.test", "http://localhost:3098/cb").RedirectURI(); got != "http://localhost:3098/cb" {
 		t.Errorf("loopback redirect = %q, want kept", got)
 	}
-	if got := mk("", "https://anything.example.net/cb").RedirectURI(); got != "https://anything.example.net/cb" {
+	if got := mk("", "https://anything.test/cb").RedirectURI(); got != "https://anything.test/cb" {
 		t.Errorf("unset APP_DOMAIN redirect = %q, want kept", got)
 	}
 }

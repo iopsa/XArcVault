@@ -174,21 +174,55 @@ const reloadFailCooldown = 5 * time.Second
 // reload actually succeeded, so callers only retry their lookup
 // against a fresh snapshot.
 func (p *Pool) ReloadThrottled(ctx context.Context) bool {
+	// Cancellable wait for the reload slot: refreshMu held across
+	// Load blocked queued callers past their own cancellation
+	// (and each then ran its own Load). One slot, ctx-aware.
 	p.refreshMu.Lock()
-	defer p.refreshMu.Unlock()
-	if time.Since(p.lastRefresh) < refreshCooldown {
+	if p.refreshSem == nil {
+		p.refreshSem = make(chan struct{}, 1)
+	}
+	sem := p.refreshSem
+	p.refreshMu.Unlock()
+	select {
+	case sem <- struct{}{}:
+	case <-ctx.Done():
 		return false
 	}
-	if time.Since(p.lastRefreshFail) < reloadFailCooldown {
+	defer func() { <-sem }()
+
+	p.refreshMu.Lock()
+	lastRefresh, lastFail := p.lastRefresh, p.lastRefreshFail
+	p.refreshMu.Unlock()
+	// A dirty pool (last Load failed, snapshot stale or empty)
+	// bypasses the success cooldown: opportunistic retry on a
+	// lookup miss is the recovery path, and the success that set
+	// the cooldown predates the failure. The fail cooldown still
+	// bounds retries of a persistently failing load.
+	if !p.ReloadDirty() && time.Since(lastRefresh) < refreshCooldown {
 		return false
 	}
-	if err := p.Load(ctx); err != nil {
+	if time.Since(lastFail) < reloadFailCooldown {
+		return false
+	}
+	// Detached bounded load: once started, a caller disconnect
+	// must not cancel the reload halfway and leave the pool
+	// dirty/stale for everyone (and a cancelled load used to
+	// poison the fail cooldown).
+	loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
+	err := p.Load(loadCtx)
+	cancel()
+	p.refreshMu.Lock()
+	if err != nil {
 		p.lastRefreshFail = time.Now()
+	} else {
+		p.lastRefresh = time.Now()
+		p.lastRefreshFail = time.Time{}
+	}
+	p.refreshMu.Unlock()
+	if err != nil {
 		logErr("Failed to reload the Google Drive pool:", err)
 		return false
 	}
-	p.lastRefresh = time.Now()
-	p.lastRefreshFail = time.Time{}
 	return true
 }
 

@@ -73,22 +73,22 @@ func TestClientIPResolver(t *testing.T) {
 	}
 }
 
-// Forwarded headers from a non-loopback peer are stripped before any
-// downstream consumer sees them; from loopback they pass through.
+// Forwarded headers from a non-loopback peer are stripped before
+// any downstream consumer sees them. From loopback the consumed
+// headers (CF with router trust on, XFF, X-Forwarded-Proto) pass;
+// the unconsumed ones (X-Forwarded-Host, X-Real-IP, Forwarded)
+// are stripped from every peer.
 func TestStripUntrustedForwardedHeaders(t *testing.T) {
-	// With CF trust on, loopback peers keep every forwarded
-	// header; the default-off stripping is covered separately.
-	SetTrustCFConnectingIP(true)
-	defer SetTrustCFConnectingIP(false)
 	names := []string{"CF-Connecting-IP", "X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host", "X-Real-IP", "Forwarded"}
+	unconsumed := map[string]bool{"X-Forwarded-Host": true, "X-Real-IP": true, "Forwarded": true}
 	var seen http.Header
-	handler := stripUntrustedForwarded(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := (&M{trustCF: true}).stripUntrustedForwarded(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen = r.Header.Clone()
 	}))
-	for peer, wantStripped := range map[string]bool{
-		"203.0.113.9:5555": true,
-		"127.0.0.1:5555":   false,
-		"[::1]:5555":       false,
+	for peer, loopback := range map[string]bool{
+		"203.0.113.9:5555": false,
+		"127.0.0.1:5555":   true,
+		"[::1]:5555":       true,
 	} {
 		req := httptest.NewRequest("GET", "/", nil)
 		req.RemoteAddr = peer
@@ -97,6 +97,7 @@ func TestStripUntrustedForwardedHeaders(t *testing.T) {
 		}
 		handler.ServeHTTP(httptest.NewRecorder(), req)
 		for _, name := range names {
+			wantStripped := !loopback || unconsumed[name]
 			if got := seen.Get(name); wantStripped && got != "" {
 				t.Errorf("peer %s: %s = %q, want stripped", peer, name, got)
 			} else if !wantStripped && got == "" {

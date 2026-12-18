@@ -172,6 +172,9 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
 .modal-actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;margin-top:20px}
 .settings-group{font:11px ui-monospace,Menlo,monospace;letter-spacing:.18em;text-transform:uppercase;color:var(--accent);border-top:1px solid var(--line);padding-top:18px;margin:22px 0 14px}
 .env-locked-note{color:var(--warn)}
+.settings-warnings{border:1px solid var(--warn);background:var(--warnbg);color:var(--ink);border-radius:14px;padding:14px 16px;margin:0 0 18px;font-family:'Ubuntu',system-ui,sans-serif;font-size:14.5px}
+.settings-warnings strong{color:var(--warn)}
+.settings-warnings ul{margin:8px 0 0;padding-left:1.2em;display:grid;gap:4px;overflow-wrap:anywhere}
 .wizard-launch{text-transform:none;letter-spacing:0;font-family:'Ubuntu',system-ui,sans-serif;font-size:15px;color:var(--ink);border-radius:14px;padding:12px 18px}
 .move-folder-title{font-family:'Ubuntu',system-ui,sans-serif;font-weight:500;margin-bottom:10px}
 .move-folder-list{border-top:1px solid var(--line);max-height:46vh;overflow:auto}

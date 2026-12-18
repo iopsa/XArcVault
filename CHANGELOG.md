@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fixed
+- Audit round 4: config warnings never quote secret or URL
+  values; journal-pending gate enforced at the token-store layer
+  (refresh-token rotation included) and rechecked under the write
+  lock; committed-journal cleanup no longer locks out mutations;
+  TOTP during journal-pending fails distinctly without burning
+  budget; argon2 slots held only around derivation; passphrase
+  strength rules hardened (NFC, rune-based, leet/separator fold);
+  ancestry uncertainty answers 503; second-signal force-exit
+  race fixed; pool reloads detached from request cancellation.
+
 ## v1.5.1 — 2026-12-18
 
 ### Fixed

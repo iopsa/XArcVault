@@ -402,8 +402,10 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return reserveChunkBytes
 		}
 		if pool.Size() == 0 {
-			fail(http.StatusServiceUnavailable, "No Google Drive account is connected.")
-			return
+			if !pool.ReloadDirty() || !pool.ReloadThrottled(ctx) || pool.Size() == 0 {
+				fail(http.StatusServiceUnavailable, "No Google Drive account is connected.")
+				return
+			}
 		}
 		if !pickTarget(initialNeed) {
 			// Chunked uploads get one fresh-quota retry: the cached

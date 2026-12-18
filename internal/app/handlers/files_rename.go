@@ -93,21 +93,21 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 
-		// One overall deadline for lock wait + lookups + fresh
-		// walks + update, so a queued/slow operation cannot hold
-		// the global lock (and every other rename/move) for
-		// stacked per-call timeouts.
-		ctx, cancel := context.WithTimeout(r.Context(), renameMoveTimeout)
-		defer cancel()
-		// Serialize from the parent snapshot read through the update
-		// (L15): validation above is lock-free, everything that
-		// observes or changes parents happens under the mutex.
-		unlock, locked := lockRenameMoveCtx(ctx)
+		// Separate budgets for lock wait and the operation
+		// itself: sharing one deadline meant acquiring the lock
+		// at second ~89 left the walks/update no time and
+		// answered a misleading 404. The holder is bounded by
+		// its own operation budget, so the wait is bounded too.
+		lockCtx, lockCancel := context.WithTimeout(r.Context(), renameMoveTimeout)
+		unlock, locked := lockRenameMoveCtx(lockCtx)
+		lockCancel()
 		if !locked {
 			writeErr(w, http.StatusServiceUnavailable, "Another rename or move is in progress. Try again shortly.")
 			return
 		}
 		defer unlock()
+		ctx, cancel := context.WithTimeout(r.Context(), renameMoveTimeout)
+		defer cancel()
 
 		found := pool.FindFileOwner(ctx, fileID)
 		if found == nil {

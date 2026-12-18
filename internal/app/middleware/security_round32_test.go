@@ -27,7 +27,7 @@ func TestCFConnectingIPIgnoredByDefault(t *testing.T) {
 	// Stripped even from a loopback peer while trust is off;
 	// XFF survives.
 	var seen http.Header
-	handler := stripUntrustedForwarded(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := (&M{}).stripUntrustedForwarded(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen = r.Header.Clone()
 	}))
 	handler.ServeHTTP(httptest.NewRecorder(), req)
@@ -49,18 +49,16 @@ func TestCFConnectingIPIgnoredByDefault(t *testing.T) {
 	}
 }
 
-// H1 wiring: New(cfg) sets the gate from TRUST_CF_CONNECTING_IP.
+// H1 wiring: New(cfg) sets the per-router gate from TRUST_CF_CONNECTING_IP.
 func TestNewWiresCFTrustFromEnv(t *testing.T) {
 	defer SetTrustCFConnectingIP(false)
 	t.Setenv("TRUST_CF_CONNECTING_IP", "1")
-	_ = New(testConfig(t))
-	if !TrustCFConnectingIP() {
-		t.Error("TRUST_CF_CONNECTING_IP=1: gate off after New, want on")
+	if m := New(testConfig(t)); !m.trustCF {
+		t.Error("TRUST_CF_CONNECTING_IP=1: router trust off after New, want on")
 	}
 	t.Setenv("TRUST_CF_CONNECTING_IP", "")
-	_ = New(testConfig(t))
-	if TrustCFConnectingIP() {
-		t.Error("TRUST_CF_CONNECTING_IP unset: gate on after New, want off")
+	if m := New(testConfig(t)); m.trustCF {
+		t.Error("TRUST_CF_CONNECTING_IP unset: router trust on after New, want off")
 	}
 }
 

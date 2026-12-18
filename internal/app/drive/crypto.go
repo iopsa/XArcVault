@@ -68,6 +68,11 @@ func decryptSecretField(aead cipher.AEAD, email, field, stored string) (string, 
 	return "", err
 }
 
+// encryptSecretField seals one field in canonical-bound form.
+func encryptSecretField(aead cipher.AEAD, email, field, plain string) (string, error) {
+	return crypto.EncryptSecretBound(aead, plain, secretBinding(email, field))
+}
+
 // secretFieldNeedsReseal reports whether a stored field is not in
 // the current canonical-bound v2 form but CAN be opened (so a
 // reseal can actually migrate it): legacy plaintext, v1, unbound

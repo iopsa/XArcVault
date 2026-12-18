@@ -126,8 +126,13 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 		if pool.Size() == 0 {
-			writeErr(w, http.StatusServiceUnavailable, "No Google Drive account is connected.")
-			return
+			// A failed reload can leave the pool empty while
+			// accounts exist on disk: retry it (throttled,
+			// dirty-aware) before declaring none connected.
+			if !pool.ReloadDirty() || !pool.ReloadThrottled(r.Context()) || pool.Size() == 0 {
+				writeErr(w, http.StatusServiceUnavailable, "No Google Drive account is connected.")
+				return
+			}
 		}
 
 		found := pool.FindFile(r.Context(), fileID)

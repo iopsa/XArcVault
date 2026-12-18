@@ -35,36 +35,64 @@ func TestFloodExemptMethodChecked(t *testing.T) {
 	_ = http.MethodGet
 }
 
-// Round-3 Low: second signal force-exits even when both signals
-// were buffered before the watcher ran; a signal after a clean
-// drain (done set) does not.
-func TestWatchSecondSignal(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+// Round-4 M2: signals are counted from ONE channel — the first
+// cancels (drain), only the second force-exits, and a signal
+// after a clean drain (done set) does not. The old
+// NotifyContext+sigCh pair could consume the first signal as
+// the second under fan-out interleaving.
+func TestWatchSignals(t *testing.T) {
 	sigCh := make(chan os.Signal, 2)
+	ctx, cancel := context.WithCancel(context.Background())
 	var done atomic.Bool
 	exited := make(chan struct{}, 1)
-	go watchSecondSignal(ctx, sigCh, &done, func() { exited <- struct{}{} })
-	// Both signals land before cancellation is observed.
+	go watchSignals(sigCh, cancel, &done, func() { exited <- struct{}{} })
 	sigCh <- syscall.SIGTERM
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("first signal did not cancel ctx")
+	}
+	select {
+	case <-exited:
+		t.Fatal("first signal force-exited")
+	case <-time.After(100 * time.Millisecond):
+	}
 	sigCh <- syscall.SIGTERM
-	cancel()
 	select {
 	case <-exited:
 	case <-time.After(2 * time.Second):
 		t.Fatal("second signal did not force exit")
 	}
 
-	ctx2, cancel2 := context.WithCancel(context.Background())
+	// Both buffered before the watcher runs: still first=cancel,
+	// second=exit, in order.
 	sigCh2 := make(chan os.Signal, 2)
+	ctx2, cancel2 := context.WithCancel(context.Background())
 	var done2 atomic.Bool
-	done2.Store(true)
 	exited2 := make(chan struct{}, 1)
-	go watchSecondSignal(ctx2, sigCh2, &done2, func() { exited2 <- struct{}{} })
 	sigCh2 <- syscall.SIGINT
 	sigCh2 <- syscall.SIGINT
-	cancel2()
+	go watchSignals(sigCh2, cancel2, &done2, func() { exited2 <- struct{}{} })
 	select {
 	case <-exited2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("buffered second signal did not force exit")
+	}
+	if ctx2.Err() == nil {
+		t.Fatal("buffered first signal did not cancel ctx")
+	}
+
+	// Clean drain finished: late second signal does not exit.
+	sigCh3 := make(chan os.Signal, 2)
+	_, cancel3 := context.WithCancel(context.Background())
+	var done3 atomic.Bool
+	done3.Store(true)
+	exited3 := make(chan struct{}, 1)
+	go watchSignals(sigCh3, cancel3, &done3, func() { exited3 <- struct{}{} })
+	sigCh3 <- syscall.SIGTERM
+	sigCh3 <- syscall.SIGTERM
+	select {
+	case <-exited3:
 		t.Fatal("late signal force-exited after clean drain")
 	case <-time.After(200 * time.Millisecond):
 	}

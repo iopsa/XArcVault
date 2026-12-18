@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"xarcvault/internal/app/config"
 	"xarcvault/internal/app/middleware"
@@ -68,8 +70,8 @@ func auditLogEntry(cfg *config.Config, event, detail, ip string) {
 	}
 	line, err := json.Marshal(auditEntry{
 		Time:   time.Now().UTC().Format(time.RFC3339),
-		Event:  truncateRunes(stripControl(event), auditMaxEventRunes),
-		Detail: truncateRunes(stripControl(detail), auditMaxDetailRunes),
+		Event:  truncateRunes(stripAuditUnsafe(event), auditMaxEventRunes),
+		Detail: truncateRunes(stripAuditUnsafe(detail), auditMaxDetailRunes),
 		IP:     ip,
 	})
 	if err != nil {
@@ -95,6 +97,12 @@ func auditLogEntry(cfg *config.Config, event, detail, ip string) {
 // rotateAuditIfNeeded moves audit.log to audit.log.1 when appending nextBytes
 // would exceed the cap. Caller holds auditMu. Best-effort like the log itself.
 func rotateAuditIfNeeded(cfg *config.Config, nextBytes int64) {
+	if cfg.JournalPending() {
+		// No rotation while an import journal is pending
+		// recovery: keep the full trail of the interrupted
+		// state in one file until restart resolves it.
+		return
+	}
 	info, err := os.Stat(auditPath(cfg))
 	if err != nil || info.Size()+nextBytes <= auditMaxBytes {
 		return
@@ -173,7 +181,16 @@ func ClearAuditTrail(cfg *config.Config) http.Handler {
 		if !ok {
 			return
 		}
-		if _, _, _, ok := verifyStepUpMode(cfg, w, r, body, stepUpBoth, false); !ok {
+		// Hold the config write lock across re-check + step-up +
+		// clear: an import holding it can mark journal-pending
+		// while this queues, and clearing after that would erase
+		// the trail of a state recovery is about to roll back.
+		unlockWrites := cfg.LockWrites()
+		defer unlockWrites()
+		if journalPendingBlock(cfg, w) {
+			return
+		}
+		if _, _, _, ok := verifyStepUpModeLocked(cfg, w, r, body, stepUpBoth, false); !ok {
 			return
 		}
 		auditMu.Lock()
@@ -192,4 +209,21 @@ func ClearAuditTrail(cfg *config.Config) http.Handler {
 		auditLogReq(cfg, r, "audit_cleared", cfg.AdminUsername())
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
+}
+
+// stripAuditUnsafe is stripControl plus C1 controls and Unicode
+// Cf format characters (zero-width, bidi overrides, BOM): a
+// hand-edited Cf account key reaching the audit detail (e.g.
+// DeleteAccount of an invalid-email record) could visually spoof
+// the entry in the panel/log. Filenames keep Cf (ZWJ is
+// legitimate there), so this is audit-only.
+func stripAuditUnsafe(s string) string {
+	var sb strings.Builder
+	for _, r := range s {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) || unicode.In(r, unicode.Cf) {
+			continue
+		}
+		sb.WriteRune(r)
+	}
+	return sb.String()
 }

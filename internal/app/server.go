@@ -233,23 +233,25 @@ func Run() {
 	// arrangement (Shutdown in a goroutine, ListenAndServe in main) exited
 	// the process the moment the listener closed, cutting in-flight
 	// transfers instead of draining them.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	// A second signal during the drain force-exits: NotifyContext
-	// keeps capturing signals until stop() runs, so without this a
-	// impatient operator's second Ctrl+C / SIGTERM is swallowed for
-	// the whole grace window. The second-signal channel is
-	// registered NOW, not after the first signal: registering it
-	// in the goroutine after ctx.Done raced a fast second signal
-	// (swallowed, needing a third). Buffer 2 holds both signals
-	// even if the goroutine has not run yet. serveDone disarms
-	// the force-exit once the drain finished cleanly, so a signal
+	// ONE signal channel counts both signals: the first cancels
+	// ctx (graceful drain), the second force-exits. The previous
+	// NotifyContext + separate sigCh pair raced: os/signal fans
+	// out to each registered channel in turn, so the watcher
+	// could wake on ctx.Done before the first signal reached
+	// sigCh, drain nothing, and then consume that first signal
+	// as the "second" — force-exiting mid-drain on a single
+	// SIGTERM. Counting from one channel makes the interleaving
+	// impossible. Buffer 2 holds a fast double Ctrl+C even if
+	// the goroutine has not run yet. serveDone disarms the
+	// force-exit once the drain finished cleanly, so a signal
 	// landing in the exit path cannot flip a clean stop to 1.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 	var serveDone atomic.Bool
-	go watchSecondSignal(ctx, sigCh, &serveDone, func() {
+	go watchSignals(sigCh, cancel, &serveDone, func() {
 		log.Printf("Second shutdown signal received, exiting immediately.")
 		os.Exit(1)
 	})
@@ -267,18 +269,15 @@ func Run() {
 	log.Printf("Server stopped cleanly.")
 }
 
-// watchSecondSignal calls forceExit on the second shutdown
-// signal: it waits for ctx cancellation (first signal), drains
-// that first signal from sigCh (registered before serving, so
-// both signals are buffered even under a fast double Ctrl+C),
-// then waits for one more. Once done is set (clean drain
-// finished) a late signal no longer force-exits.
-func watchSecondSignal(ctx context.Context, sigCh <-chan os.Signal, done *atomic.Bool, forceExit func()) {
-	<-ctx.Done()
-	select {
-	case <-sigCh: // the first signal, already delivered
-	default:
-	}
+// watchSignals counts shutdown signals from the single
+// registered channel: the first cancels ctx (starting the
+// graceful drain), the second calls forceExit unless done is
+// set (clean drain finished; a late signal must not flip the
+// exit code). One channel, counted in order — no fan-out race
+// between a NotifyContext and a second channel.
+func watchSignals(sigCh <-chan os.Signal, cancel context.CancelFunc, done *atomic.Bool, forceExit func()) {
+	<-sigCh
+	cancel()
 	<-sigCh
 	if !done.Load() {
 		forceExit()

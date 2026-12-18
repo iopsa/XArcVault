@@ -392,14 +392,38 @@ function closeGlassModal(id) {
   if (entry) {
     const top = modalStack[modalStack.length - 1];
     const topEl = top ? document.getElementById(top.id) : null;
-    if (topEl && entry.returnFocus && topEl.contains(entry.returnFocus)) {
+    const returnFocus = entry.returnFocus;
+    const returnFocusUsable = returnFocus && document.contains(returnFocus) &&
+      !returnFocus.disabled && !returnFocus.closest(".hidden");
+    if (topEl && returnFocusUsable && topEl.contains(returnFocus)) {
       // Return to the invoking control inside the modal below
       // (e.g. Export/Import backup in Settings), not its container.
-      entry.returnFocus.focus();
+      returnFocus.focus();
     } else if (topEl) {
-      topEl.querySelector(".modal-content")?.focus();
-    } else if (entry.returnFocus && document.contains(entry.returnFocus)) {
-      entry.returnFocus.focus();
+      const container = topEl.querySelector(".modal-content");
+      container?.focus();
+      // The invoker may only be disabled for the action that owned
+      // this dialog (backup passphrase under runSecurityAction):
+      // focus() on it now would be a no-op and focus would fall to
+      // <body>. Keep the modal container focused meanwhile, then
+      // move to the invoker once it is re-enabled — but only while
+      // that modal is still on top and focus has not moved on to
+      // another control/dialog (e.g. the step-up prompt).
+      if (returnFocus && topEl.contains(returnFocus) && returnFocus.disabled) {
+        const topId = top.id;
+        let attempts = 0;
+        const retryFocus = () => {
+          if (activeGlassModalId !== topId) return;
+          if (!document.contains(returnFocus) || returnFocus.closest(".hidden")) return;
+          if (document.activeElement !== container &&
+              document.activeElement !== document.body) return;
+          if (!returnFocus.disabled) { returnFocus.focus(); return; }
+          if (++attempts < 40) setTimeout(retryFocus, 50);
+        };
+        setTimeout(retryFocus, 50);
+      }
+    } else if (returnFocusUsable) {
+      returnFocus.focus();
     }
   }
 }
@@ -492,6 +516,7 @@ function resetAuthedUi() {
   archiveUploadDone = 0;
   archiveUploadFailed = 0;
   clearToasts();
+  try { sessionStorage.removeItem(POOL_WARNINGS_STORAGE_KEY); } catch (error) {}
   directorySeq++;
   storageSeq++;
   moveSeq++;
@@ -637,6 +662,7 @@ function resetAuthedUi() {
   const clientSecret = document.getElementById("setting-client-secret");
   if (clientSecret) clientSecret.placeholder = "Leave blank to keep current";
   settingsVersionToken = null;
+  clearSettingsWarnings();
   settingsCapOriginalBytes = null;
   settingsCapDisplayed = "";
   applyEnvLockedSettings([]);
@@ -1203,12 +1229,21 @@ function bindUiHandlers() {
   document.getElementById("move-cancel-btn")?.addEventListener("click", closeMoveModal);
   document.getElementById("move-here-btn")?.addEventListener("click", handleMoveHere);
 
-  document.getElementById("settings-btn")?.addEventListener("click", openSettingsModal);
+  document.getElementById("settings-btn")?.addEventListener("click", () => openSettingsModal());
   document.getElementById("settings-form")?.addEventListener("submit", handleSaveSettings);
   // Arrow wrapper, not the bare function: a click event passed as
   // `force` would bypass the security-action close guard.
   document.getElementById("settings-cancel-btn")?.addEventListener("click", () => closeSettingsModal());
   document.getElementById("launch-wizard-btn")?.addEventListener("click", () => {
+    // The wizard's validate/save endpoints are gated during a
+    // forced password change; keep Settings open on the password
+    // field instead of closing it (which re-showed the warning)
+    // and opening a wizard that cannot complete.
+    if (mustChangePassword) {
+      showMustChangePasswordToast();
+      document.getElementById("setting-admin-password")?.focus();
+      return;
+    }
     // Refused while a security action runs: do not stack the wizard
     // over a Settings modal that would not close.
     if (closeSettingsModal()) openWizard();
@@ -1341,7 +1376,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     // or (with no load running, so the round 22 pending target
     // still wins) shows a different folder than the entry.
     const targetFolderId = state.currentFolderId || null;
-    if (targetFolderId !== navigationFolderId() || directoryLoadFailed ||
+    if (isAuthenticated && mustChangePassword) {
+      renderMustChangeDirectoryState();
+    } else if (targetFolderId !== navigationFolderId() || directoryLoadFailed ||
         (!pendingFolderLoad && targetFolderId !== displayedFolderId)) {
       loadDirectory(state.currentFolderId);
     }
@@ -1395,6 +1432,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (initialAuthCurrent()) isAuthenticated = false;
   }
   checkAuthStatus();
+  restorePersistedPoolWarnings();
   if (isAuthenticated && mustChangePassword) {
     promptMustChangePassword();
   } else {
@@ -1470,9 +1508,10 @@ function renderMustChangeDirectoryState() {
 function promptMustChangePassword() {
   renderMustChangeDirectoryState();
   showMustChangePasswordToast();
-  openSettingsModal().then(() => {
-    document.getElementById("setting-admin-password")?.focus();
-  }).catch(() => {});
+  // Initial-focus parameter, not a .then() focus: openSettingsModal
+  // schedules its own delayed focus, which used to land after (and
+  // override) the password-field focus.
+  openSettingsModal("setting-admin-password").catch(() => {});
 }
 
 function checkAuthStatus() {
@@ -1711,6 +1750,7 @@ function closeSettingsModal(force = false) {
   settingsSeq++;
   clearSecretFields();
   clearAuditDom();
+  clearSettingsWarnings();
   closeGlassModal("settings-modal");
   // Closing Settings without changing the default password leaves
   // the panel gated: restore the state row and re-show the warning
@@ -1773,7 +1813,62 @@ function captureSettingsVersion(res, data) {
   return settingsVersionToken;
 }
 
-async function openSettingsModal() {
+// Settings warnings from the GET payload: journal_pending (a
+// backup-import journal awaiting restart recovery blocks
+// mutations) and config_warnings (server-redacted strings).
+// Rendered with textContent only; cleared on close/reset so no
+// stale warning describes a later session.
+function renderSettingsWarnings(data) {
+  const box = document.getElementById("settings-warnings");
+  if (!box) return;
+  const warnings = (Array.isArray(data?.config_warnings) ? data.config_warnings : [])
+    .filter((warning) => typeof warning === "string" && warning.trim() !== "");
+  const journalPending = data?.journal_pending === true;
+  const journalCleanupPending = data?.journal_cleanup_pending === true;
+  box.replaceChildren();
+  if (!journalPending && !journalCleanupPending && warnings.length === 0) {
+    box.classList.add("hidden");
+    return;
+  }
+  const title = document.createElement("strong");
+  title.textContent = journalPending
+    ? "Backup import recovery pending"
+    : journalCleanupPending
+      ? "Backup import cleanup pending"
+      : "Configuration warnings";
+  box.appendChild(title);
+  const list = document.createElement("ul");
+  if (journalPending) {
+    const item = document.createElement("li");
+    item.textContent = "A backup import journal is awaiting recovery. " +
+      "Settings, account and credential changes are blocked until the " +
+      "panel restarts and recovery completes.";
+    list.appendChild(item);
+  }
+  if (journalCleanupPending) {
+    const item = document.createElement("li");
+    item.textContent = "A completed backup import left journal cleanup " +
+      "unfinished. The panel keeps working; restart it when convenient " +
+      "so cleanup can finish.";
+    list.appendChild(item);
+  }
+  warnings.forEach((warning) => {
+    const item = document.createElement("li");
+    item.textContent = warning;
+    list.appendChild(item);
+  });
+  box.appendChild(list);
+  box.classList.remove("hidden");
+}
+
+function clearSettingsWarnings() {
+  const box = document.getElementById("settings-warnings");
+  if (!box) return;
+  box.replaceChildren();
+  box.classList.add("hidden");
+}
+
+async function openSettingsModal(initialFocusId = "setting-root-folder") {
   if (!isAuthenticated) return;
   // Epoch + sequence captured before the fetch (round 22): the
   // settings sequence alone did not stop a stale completion's
@@ -1821,10 +1916,13 @@ async function openSettingsModal() {
     document.getElementById("setting-backend-url").value = data.backend_url || "";
     document.getElementById("setting-auth-url").value = data.auth_url || "";
     applyEnvLockedSettings(data.env_locked);
+    renderSettingsWarnings(data);
     renderTOTPSettings(!!data.totp_enabled);
 
     openGlassModal("settings-modal");
-    scheduleModalFocus("settings-modal", "setting-root-folder");
+    scheduleModalFocus("settings-modal",
+      typeof initialFocusId === "string" && initialFocusId
+        ? initialFocusId : "setting-root-folder");
     loadAuditLog();
   } catch (err) {
     if (loadCurrent() || sessionExpired) {
@@ -1833,29 +1931,123 @@ async function openSettingsModal() {
   }
 }
 
-// surfacePoolReloadWarnings shows backend signals a save response
-// may carry: pool_reload_failed (credentials stored but the live
-// pool still runs the old clients) and reconnect_required_accounts
-// (accounts whose stored grant no longer matches the configured
-// client and must reconnect). Both were previously dropped behind
-// an unconditional success toast.
-function surfacePoolReloadWarnings(data) {
-  if (!data || typeof data !== "object") return;
+// Pool warnings a save response may carry: pool_reload_failed
+// (credentials stored but the live pool still runs the old
+// clients) and reconnect_required_accounts (accounts whose stored
+// grant no longer matches the configured client and must
+// reconnect). The backend returns them on every save while the
+// condition holds, so the toasts carry fixed ids — a repeat save
+// replaces the toast instead of stacking another persistent one,
+// and a save without the warning dismisses the stale toast.
+const POOL_WARNING_TOAST_IDS = {
+  reloadFailed: "pool-reload-failed-toast",
+  reconnect: "pool-reconnect-required-toast",
+  reconnectUnknown: "pool-reconnect-unknown-toast"
+};
+// Session-storage key carrying pool warnings across the
+// reload_required page reload (new Backend/Auth URLs): the
+// reload happens ~1s after the save, far too soon to read the
+// account list, and reloading the page does not restart the
+// pool, so the warning is still true afterwards.
+const POOL_WARNINGS_STORAGE_KEY = "xarcvault-pool-warnings";
+
+function poolReloadWarnings(data) {
+  const warnings = [];
+  if (!data || typeof data !== "object") return warnings;
   if (data.pool_reload_failed) {
-    toast("Saved, but the storage pool could not reload, so connected accounts may still use the previous credentials. Save again to retry, or restart the panel.",
-      "error", 0, { persist: true });
+    warnings.push({
+      id: POOL_WARNING_TOAST_IDS.reloadFailed,
+      message: "Saved, but the storage pool could not reload, so connected accounts may still use the previous credentials. Save again to retry, or restart the panel.",
+      items: []
+    });
   }
   const reconnect = Array.isArray(data.reconnect_required_accounts)
     ? data.reconnect_required_accounts : [];
   const emails = reconnect
     .map((entry) => typeof entry === "string" ? entry : entry?.email)
     .filter((email) => typeof email === "string" && email !== "");
-  if (emails.length) {
-    toast("Reconnect required for " + emails.length + " account" +
-      (emails.length === 1 ? "" : "s") +
-      " before uploads can use them again.",
-      "error", 0, { persist: true, items: emails });
+  if (data.reconnect_required_unknown) {
+    warnings.push({
+      id: POOL_WARNING_TOAST_IDS.reconnectUnknown,
+      message: "Could not verify which accounts need reconnecting after this save. Check the storage pool before relying on uploads.",
+      items: []
+    });
   }
+  if (emails.length) {
+    warnings.push({
+      id: POOL_WARNING_TOAST_IDS.reconnect,
+      message: "Reconnect required for " + emails.length + " account" +
+        (emails.length === 1 ? "" : "s") +
+        " before uploads can use them again.",
+      items: emails
+    });
+  }
+  return warnings;
+}
+
+function showPoolReloadWarningToasts(warnings) {
+  const shown = new Set(warnings.map((warning) => warning.id));
+  Object.values(POOL_WARNING_TOAST_IDS).forEach((id) => {
+    if (!shown.has(id)) dismissToastById(id);
+  });
+  if (journalCleanupPending) {
+    const item = document.createElement("li");
+    item.textContent = "A completed backup import left journal cleanup " +
+      "unfinished. The panel keeps working; restart it when convenient " +
+      "so cleanup can finish.";
+    list.appendChild(item);
+  }
+  warnings.forEach((warning) => {
+    toast(warning.message, "error", 0,
+      { persist: true, id: warning.id, items: warning.items });
+  });
+}
+
+// Returns the warnings shown, so the settings save can persist
+// them across its reload_required reload.
+function surfacePoolReloadWarnings(data) {
+  const warnings = poolReloadWarnings(data);
+  showPoolReloadWarningToasts(warnings);
+  return warnings;
+}
+
+function persistPoolWarningsForReload(warnings) {
+  try {
+    if (warnings.length) {
+      sessionStorage.setItem(POOL_WARNINGS_STORAGE_KEY, JSON.stringify(warnings));
+    } else {
+      sessionStorage.removeItem(POOL_WARNINGS_STORAGE_KEY);
+    }
+    return true;
+  } catch (error) {
+    return false;
+  }
+}
+
+// After the reload_required reload: re-show the persisted pool
+// warnings (once — the entry is removed first). Only for an
+// authenticated session; the account list must not render into a
+// signed-out panel if the session did not survive the reload.
+function restorePersistedPoolWarnings() {
+  let raw = null;
+  try {
+    raw = sessionStorage.getItem(POOL_WARNINGS_STORAGE_KEY);
+    if (raw) sessionStorage.removeItem(POOL_WARNINGS_STORAGE_KEY);
+  } catch (error) { return; }
+  if (!raw || !isAuthenticated) return;
+  let parsed = null;
+  try { parsed = JSON.parse(raw); } catch (error) { return; }
+  const knownIds = new Set(Object.values(POOL_WARNING_TOAST_IDS));
+  const warnings = (Array.isArray(parsed) ? parsed : [])
+    .filter((warning) => warning && knownIds.has(warning.id) &&
+      typeof warning.message === "string" && warning.message !== "")
+    .map((warning) => ({
+      id: warning.id,
+      message: warning.message,
+      items: (Array.isArray(warning.items) ? warning.items : [])
+        .filter((item) => typeof item === "string" && item !== "")
+    }));
+  if (warnings.length) showPoolReloadWarningToasts(warnings);
 }
 
 async function handleSaveSettings(event) {
@@ -1980,7 +2172,7 @@ async function handleSaveSettings(event) {
     mustChangePassword = false;
     dismissToastById("must-change-password-toast");
     toast("Settings saved.");
-    surfacePoolReloadWarnings(data);
+    const poolWarnings = surfacePoolReloadWarnings(data);
     if (discardedEnvLocked.length) {
       const labels = discardedEnvLocked.map((key) =>
         ENV_LOCKED_SETTINGS_FIELDS[key]?.label || key);
@@ -1992,14 +2184,22 @@ async function handleSaveSettings(event) {
     }
     if (data.reload_required) {
       toast("Reloading to apply the new URLs...", "info");
-      // Give the discarded-edit warning time to be read first.
-      // Epoch-checked at fire time: a sign-out (and possible new
-      // sign-in) during the wait must not be reloaded away. The
-      // sequence has moved on by design (the save closed
-      // Settings), so only the epoch is checked here.
+      // Pool warnings persist across the reload and re-show
+      // after it (restorePersistedPoolWarnings); if session
+      // storage is unavailable, hold the reload long enough to
+      // read them first. The discarded-edit warning likewise
+      // gets reading time. Epoch-checked at fire time: a
+      // sign-out (and possible new sign-in) during the wait must
+      // not be reloaded away. The sequence has moved on by
+      // design (the save closed Settings), so only the epoch is
+      // checked here.
+      const poolWarningsPersisted = persistPoolWarningsForReload(poolWarnings);
+      const reloadDelayMs = poolWarnings.length && !poolWarningsPersisted
+        ? 15000
+        : discardedEnvLocked.length ? 3500 : 900;
       setTimeout(() => {
         if (authEpochCurrent(epoch)) window.location.reload();
-      }, discardedEnvLocked.length ? 3500 : 900);
+      }, reloadDelayMs);
       return;
     }
     // The archive root may have moved: restart browsing at the root.
@@ -2104,6 +2304,14 @@ async function clearAuditLog() {
 async function loadAuditLog() {
   const list = document.getElementById("audit-list");
   if (!list || !isAuthenticated) return;
+  if (mustChangePassword) {
+    // The audit endpoint is gated until the password changes;
+    // opening Settings must not fire a doomed load into it.
+    auditSeq++;
+    list.replaceChildren(createArchiveState(
+      "Audit log is unavailable until the admin password is changed."));
+    return;
+  }
   const seq = ++auditSeq;
   list.replaceChildren(createArchiveState("Reading audit log"));
   try {
@@ -2356,6 +2564,19 @@ function renderDirectory() {
 }
 
 async function loadDirectory(folderId = null) {
+  if (isAuthenticated && mustChangePassword) {
+    // Every directory load is gated until the password changes
+    // (popstate, tab round-trips, reloads after operations):
+    // keep the must-change state row instead of firing a doomed
+    // fetch that replaces it with a load error. Invalidate any
+    // in-flight load and clear its pending target.
+    directorySeq++;
+    pendingFolderId = null;
+    pendingFolderLoad = false;
+    directoryLoadFailed = false;
+    renderMustChangeDirectoryState();
+    return;
+  }
   const seq = ++directorySeq;
   // Record the pending target before any await (round 22), so
   // popstate, folder creation and upload submitted during the
@@ -2888,6 +3109,12 @@ async function resolveArchiveUploadFolderId(relativePath, fileName, destinationF
   const { dirs } = normalizeArchiveRelPath(relativePath, fileName);
   let parentId = destinationFolderId || null;
   for (const dir of dirs) {
+    // Cancel all stops between nested folders too, not only
+    // during a folder-create backoff sleep: without this check
+    // the whole remaining chain was still created.
+    if (uploadCancelAllRequested(uploadLoopId)) {
+      throw new Error("Upload canceled.");
+    }
     parentId = await ensureArchiveFolder(parentId, dir, uploadLoopId);
   }
   return parentId;
@@ -2989,10 +3216,14 @@ function uploadSingleArchiveFile(file, folderId) {
       if (settled) return;
       settled = true;
       clearInterval(stallTimer);
+      // Null the active transfer BEFORE syncing the buttons:
+      // sync reads activeUploadXhr to enable/disable single
+      // Cancel, so syncing first left it enabled through the
+      // following backoff with nothing transferring.
+      if (activeUploadXhr === xhr) activeUploadXhr = null;
       // Keep Cancel/Cancel all visible through backoff and the
       // gap between files; the queue loop hides them at the end.
       syncUploadCancelButtons(archiveUploading);
-      if (activeUploadXhr === xhr) activeUploadXhr = null;
       resolve(result);
     };
     xhr.addEventListener("load", () => {
@@ -3510,6 +3741,10 @@ async function handleMoveHere() {
 // re-entrant call just explains itself. The Google tab opens
 // only after the step-up password prompt succeeds.
 async function connectGoogleDrive(loginHint) {
+  if (mustChangePassword) {
+    showMustChangePasswordToast();
+    return;
+  }
   if (connectDriveInFlight) {
     toast("A Google Drive connection is already in progress.", "info");
     return;
@@ -3712,6 +3947,9 @@ function releaseWizardOperation(token) {
 }
 
 function closeWizardModal() {
+  // No gated load or warning toast on wizard close during a
+  // forced password change; just keep the state row accurate.
+  if (isAuthenticated && mustChangePassword) renderMustChangeDirectoryState();
   wizardSeq++;
   wizardValidatedPayload = null;
   // Revoke any running validate/save's operation token
@@ -3729,6 +3967,12 @@ function suggestedRedirectURI() {
 
 async function openWizard() {
   if (!isAuthenticated) return;
+  if (mustChangePassword) {
+    // Validate/save are gated; do not open a wizard that cannot
+    // complete (the launch button guards this too).
+    showMustChangePasswordToast();
+    return;
+  }
   const seq = ++wizardSeq;
   wizardStep = 1;
   renderWizardStep();
@@ -4130,8 +4374,19 @@ function renderPoolSummary(data) {
 }
 
 async function loadStoragePoolQuota() {
-  const seq = ++storageSeq;
   const quotaContainer = document.getElementById("app-quota-container");
+  if (isAuthenticated && mustChangePassword) {
+    // Storage status is gated until the password changes (tab
+    // switch, OAuth-complete message, reconnect poll): show the
+    // state instead of firing a doomed fetch + error.
+    storageSeq++;
+    renderAccountHealthBanner([]);
+    renderPoolSummary([]);
+    quotaContainer?.replaceChildren(createArchiveState(
+      "Set a new admin password in Settings to continue."));
+    return;
+  }
+  const seq = ++storageSeq;
   quotaContainer.replaceChildren(createArchiveState("Reading storage pool capacity"));
   try {
     // Requires an admin token — the endpoint is no longer gated by Host alone.
@@ -4745,7 +5000,10 @@ function showBackupWarningsToast(title, warnings) {
 // encrypted backup that can never be restored. Resolves the
 // passphrase ("" = plaintext) or null when canceled.
 function encodeBackupPassphrase(passphrase) {
-  const bytes = new TextEncoder().encode(passphrase);
+  // NFC-normalize like the backend (normalizeBackupPassphrase) so
+  // the same typed passphrase derives the same key regardless of
+  // keyboard/OS composition form, on export and import alike.
+  const bytes = new TextEncoder().encode(passphrase.normalize("NFC"));
   let binary = "";
   const CHUNK = 0x8000;
   for (let i = 0; i < bytes.length; i += CHUNK) {
@@ -4803,53 +5061,132 @@ function resolveBackupPassphrase(value) {
   }
 }
 
-// backupPassphraseWeak mirrors the backend rule
-// (handlers/backup.go backupPassphraseWeak): fewer than 5 distinct
-// bytes, or under ~36 bits of per-byte Shannon entropy over the
-// UTF-8 bytes, is rejected server-side — check here so the admin
-// learns before burning a both-factors step-up on a doomed export.
+// backupPassphraseWeak mirrors the backend rule EXACTLY
+// (handlers/backup.go backupPassphraseWeak + helpers): NFC first,
+// all metrics rune-based (code points). Weak means any of:
+// exact/case-folded repetition of a shorter unit; a common
+// pattern after leet/separator folding at any length (waived only
+// >= 28 runes, cover <= 30%, >= 20 folded runes outside it);
+// too few character classes for its length (<16: 3+; 16-23: 2+;
+// >=24: 2+ or 4+ words); a sequence/keyboard run large for its
+// length (limits 4/6/8); < 6 distinct runes; < 40 bits per-rune
+// Shannon entropy. Checked here so the admin learns before
+// burning a both-factors step-up on a doomed export.
+function foldPassphraseForCommonCheck(passphrase) {
+  let out = "";
+  for (const r of passphrase.toLowerCase()) {
+    switch (r) {
+      case "@": case "4": out += "a"; break;
+      case "0": out += "o"; break;
+      case "1": case "!": case "|": out += "i"; break;
+      case "3": out += "e"; break;
+      case "5": case "$": out += "s"; break;
+      case "7": out += "t"; break;
+      case "8": out += "b"; break;
+      default:
+        if (/\p{L}|\p{Nd}/u.test(r)) out += r;
+        // Separators/punctuation are dropped entirely.
+    }
+  }
+  return out;
+}
+
+function longestSequenceRun(folded) {
+  if (!folded.length) return 0;
+  let best = 1, run = 1, step = 0;
+  for (let i = 1; i < folded.length; i++) {
+    const d = folded[i].codePointAt(0) - folded[i - 1].codePointAt(0);
+    if (d !== 0 && d >= -2 && d <= 2) {
+      if (d === step) run++; else { run = 2; step = d; }
+      if (run > best) best = run;
+    } else { run = 1; step = 0; }
+  }
+  return best;
+}
+
+function longestKeyboardRun(folded) {
+  const rows = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"];
+  const pos = new Map();
+  rows.forEach((row, ri) => {
+    [...row].forEach((r, ci) => pos.set(r, [ri, ci]));
+  });
+  let best = 0, run = 0, dir = 0, prevRow = -1, prevCol = -1;
+  for (const r of folded) {
+    const p = pos.get(r);
+    if (!p) { run = 0; dir = 0; prevRow = -1; prevCol = -1; continue; }
+    if (p[0] === prevRow && (p[1] - prevCol === 1 || p[1] - prevCol === -1)) {
+      const d = p[1] - prevCol;
+      if (d === dir) run++; else { run = 2; dir = d; }
+    } else { run = 1; dir = 0; }
+    prevRow = p[0]; prevCol = p[1];
+    if (run > best) best = run;
+  }
+  return best;
+}
+
 function backupPassphraseWeak(passphrase) {
-  const bytes = new TextEncoder().encode(passphrase);
-  const counts = new Array(256).fill(0);
-  let distinct = 0;
-  for (const byte of bytes) {
-    if (counts[byte] === 0) distinct++;
-    counts[byte]++;
-  }
-  if (distinct < 5) return true;
-  if (bytes.length < 20) {
-    const lower = passphrase.toLowerCase();
-    const common = ["password", "passwd", "qwerty", "letmein", "welcome",
-      "admin", "changeme", "xarcvault", "xarchive", "123456", "654321",
-      "abc123", "iloveyou", "monkey", "dragon", "football", "sunshine",
-      "master", "shadow"];
-    if (common.some((word) => lower.includes(word))) return true;
-  }
-  if (bytes.length < 16) {
-    let lower = false, upper = false, digit = false, symbol = false;
-    for (const byte of bytes) {
-      if (byte >= 97 && byte <= 122) lower = true;
-      else if (byte >= 65 && byte <= 90) upper = true;
-      else if (byte >= 48 && byte <= 57) digit = true;
-      else symbol = true;
+  passphrase = passphrase.normalize("NFC");
+  const runes = [...passphrase];
+  const n = runes.length;
+  if (n === 0) return true;
+  // Repetition of a shorter unit, exact or case-folded.
+  const folded = [...passphrase.toLowerCase()];
+  for (let unit = 1; unit * 2 <= n; unit++) {
+    if (n % unit !== 0) continue;
+    let repeats = true;
+    for (let i = unit; i < n; i++) {
+      if (folded[i] !== folded[i % unit]) { repeats = false; break; }
     }
-    if ([lower, upper, digit, symbol].filter(Boolean).length < 3) return true;
-    let run = 1, dir = 0;
-    for (let i = 1; i < bytes.length; i++) {
-      const d = bytes[i] - bytes[i - 1];
-      if (d === 1 || d === -1) {
-        if (d === dir) run++; else { run = 2; dir = d; }
-        if (run >= 4) return true;
-      } else { run = 1; dir = 0; }
+    if (repeats) return true;
+  }
+  // Common patterns on the leet/separator-folded form.
+  const normalized = foldPassphraseForCommonCheck(passphrase);
+  const normalizedRunes = [...normalized].length;
+  const common = ["password", "passwd", "qwerty", "letmein", "welcome",
+    "admin", "changeme", "xarcvault", "xarchive",
+    "123456", "654321", "123456789", "987654321", "abc123",
+    "iloveyou", "monkey", "dragon", "football", "sunshine",
+    "master", "shadow", "hello", "jakarta", "bismillah",
+    "indonesia", "superman", "batman", "princess", "qwertyuiop",
+    "asdfghjkl", "zxcvbnm", "abcdef", "fedcba"];
+  for (const word of common) {
+    if (!normalized.includes(word)) continue;
+    const cover = word.length / normalizedRunes;
+    if (n >= 28 && cover <= 0.30 && normalizedRunes - word.length >= 20) {
+      continue;
     }
+    return true;
   }
-  let entropyPerByte = 0;
-  for (const count of counts) {
-    if (!count) continue;
-    const p = count / bytes.length;
-    entropyPerByte -= p * Math.log2(p);
+  // Character classes, length-scaled (Go unicode.IsLower/IsUpper/
+  // IsDigit = Ll/Lu/Nd; everything else counts as symbol).
+  let lower = false, upper = false, digit = false, symbol = false;
+  for (const r of runes) {
+    if (/\p{Ll}/u.test(r)) lower = true;
+    else if (/\p{Lu}/u.test(r)) upper = true;
+    else if (/\p{Nd}/u.test(r)) digit = true;
+    else symbol = true;
   }
-  return entropyPerByte * bytes.length < 36;
+  const classes = [lower, upper, digit, symbol].filter(Boolean).length;
+  const words = passphrase.split(/\s+/u).filter(Boolean).length;
+  if (n < 16 && classes < 3) return true;
+  if (n >= 16 && n < 24 && classes < 2) return true;
+  if (n >= 24 && classes < 2 && words < 4) return true;
+  // Sequence runs, length-scaled.
+  let seqLimit = 4;
+  if (n >= 20) seqLimit = 6;
+  if (n >= 32) seqLimit = 8;
+  if (longestSequenceRun(folded) >= seqLimit) return true;
+  if (longestKeyboardRun(folded) >= seqLimit) return true;
+  // Distinct runes + per-rune Shannon entropy.
+  const counts = new Map();
+  for (const r of runes) counts.set(r, (counts.get(r) || 0) + 1);
+  if (counts.size < 6) return true;
+  let entropyPerRune = 0;
+  for (const c of counts.values()) {
+    const p = c / n;
+    entropyPerRune -= p * Math.log2(p);
+  }
+  return entropyPerRune * n < 40;
 }
 
 function submitBackupPassphrase(event) {
@@ -4873,9 +5210,9 @@ function submitBackupPassphrase(event) {
           "backup-passphrase");
         return;
       }
-      // The backend minimum is 12 BYTES, not characters.
-      if (new TextEncoder().encode(passphrase).length < 12) {
-        fail("Passphrase must be at least 12 bytes.", "backup-passphrase");
+      // The backend minimum is 12 code points after NFC.
+      if ([...passphrase.normalize("NFC")].length < 12) {
+        fail("Passphrase must be at least 12 characters.", "backup-passphrase");
         return;
       }
       if (backupPassphraseWeak(passphrase)) {
@@ -4883,7 +5220,7 @@ function submitBackupPassphrase(event) {
           "backup-passphrase");
         return;
       }
-      if (confirm !== passphrase) {
+      if (confirm.normalize("NFC") !== passphrase.normalize("NFC")) {
         fail("Passphrases do not match.", "backup-passphrase-confirm");
         return;
       }

@@ -3,10 +3,12 @@ package drive
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/oauth2"
 	"google.golang.org/api/googleapi"
@@ -158,7 +160,9 @@ func (p *Pool) RemoveAccount(ctx context.Context, email string) error {
 	}); err != nil {
 		return err
 	}
-	return p.Load(ctx)
+	loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
+	defer cancel()
+	return p.Load(loadCtx)
 }
 
 // ClearHealth drops the recorded health of one account (fresh reconnect:
@@ -224,6 +228,22 @@ func (p *Pool) ClearAllHealth() {
 		// Already-bumped keys bump again; harmless. The point is
 		// no pre-clear generation survives for any known key.
 		p.healthGen[email]++
+	}
+	// Prune generation entries for accounts no longer pooled:
+	// the epoch bump above already invalidates every pre-clear
+	// stamp regardless of generation, so tombstones for removed
+	// accounts are not needed for safety here (unlike Load,
+	// where a pruned-then-reappearing account could re-match an
+	// old stamp's generation). Without pruning the map grew by
+	// one entry per account ever seen.
+	pooledSet := make(map[string]bool, len(pooled))
+	for _, email := range pooled {
+		pooledSet[email] = true
+	}
+	for email := range p.healthGen {
+		if !pooledSet[email] {
+			delete(p.healthGen, email)
+		}
 	}
 	p.health = map[string]accountHealth{}
 	p.healthMu.Unlock()
@@ -293,6 +313,18 @@ func (s *persistingTokenSource) Token() (*oauth2.Token, error) {
 // (MutateTokens still dedupes the variants to the preferred record,
 // which is the newer grant).
 func (p *Pool) persistRotatedRefreshToken(email, expected, refresh string) (bool, error) {
+	if p.cfg.JournalPending() {
+		// Do not persist: journal recovery at restart would
+		// restore the pre-import (now rotated-away, dead)
+		// refresh token over this one either way, and writing
+		// now only makes the rollback resurrect a dead grant
+		// after a restart the admin was told to perform. The
+		// token source keeps the rotated token in memory
+		// (current advances in Token()), so Drive calls keep
+		// working until that restart.
+		log.Printf("Not persisting rotated refresh token for %s: backup import journal pending recovery; restart the server.", NormalizeAccountEmail(email))
+		return false, nil
+	}
 	email = NormalizeAccountEmail(email)
 	applied := false
 	err := p.mutateTokensEx(func(data map[string]TokenRecord, undecryptable map[string]bool) error {

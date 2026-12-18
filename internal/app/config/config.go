@@ -77,10 +77,11 @@ var ErrJournalPending = errors.New("a backup import journal is still pending rec
 // naming one must not earn credentialed CORS/CSP trust or be
 // handed to the frontend as an API origin.
 func IsReservedExampleHost(host string) bool {
-	host = strings.TrimSuffix(strings.ToLower(TrimIdentifier(host)), ".")
+	host = strings.ToLower(TrimIdentifier(host))
 	if i := strings.LastIndex(host, ":"); i != -1 && !strings.Contains(host[:i], ":") {
 		host = host[:i]
 	}
+	host = strings.TrimSuffix(host, ".")
 	for _, reserved := range []string{"example.com", "example.org", "example.net", "example"} {
 		if host == reserved || strings.HasSuffix(host, "."+reserved) {
 			return true
@@ -169,7 +170,7 @@ type Config struct {
 	// keys are minted behind the operator's back.
 	recovery bool
 	// warnings collects tolerant-migration warnings from the last load.
-	warnings []string
+	warnings []configWarning
 	// fileTokenKey is the token_encryption_key as stored in the file,
 	// before any TOKEN_ENCRYPTION_KEY override.
 	fileTokenKey string
@@ -180,6 +181,16 @@ type Config struct {
 	totpSecretUndecryptable   bool
 	// revokedJTIs is the per-token logout denylist: jti -> exp (unix).
 	revokedJTIs map[string]int64
+	// memoryRevokedJTIs is a process-lifetime logout denylist overlay.
+	// It is populated on every RevokeJTI and is the only revocation
+	// record while a prepared import journal blocks config persists:
+	// logout must still kill the presented token in this process even
+	// though writing the denylist would be rolled back at restart.
+	// ReloadFromDisk deliberately preserves it. Restart recovery is
+	// the documented boundary: the operator must restart to resolve
+	// the journal, after which pre-import sessions are governed by
+	// the restored snapshot.
+	memoryRevokedJTIs map[string]int64
 	// Env-override tracking: values sourced from the environment win
 	// over the file at runtime but are never persisted back into it
 	// (an env secret must not leak into oauth_config.json or backups).
@@ -276,6 +287,18 @@ type Config struct {
 	// config mutations then fail with ErrJournalPending until
 	// restart. Guarded by mu.
 	journalPending bool
+	// journalCleanupPending records a committed journal/marker that
+	// could not be fully removed. Unlike journalPending it never
+	// blocks mutations: the durable committed marker means startup
+	// recovery can only clean up, never roll back. It is surfaced
+	// for operator visibility and cleared by a later successful
+	// import cleanup (or restart recovery).
+	journalCleanupPending bool
+}
+
+type configWarning struct {
+	key string
+	msg string
 }
 
 // defaultString returns s if non-empty, else def.
@@ -530,42 +553,42 @@ func canonicalHTTPURL(raw string, origin bool) (string, error) {
 		return "", nil
 	}
 	if len(v) > 2048 || strings.ContainsAny(v, " \t\r\n\\\uFEFF") {
-		return "", fmt.Errorf("URL %q is invalid", raw)
+		return "", fmt.Errorf("URL is invalid")
 	}
 	for i := 0; i < len(v); i++ {
 		if v[i] < 0x20 || v[i] == 0x7f {
-			return "", fmt.Errorf("URL %q is invalid", raw)
+			return "", fmt.Errorf("URL is invalid")
 		}
 	}
 	u, err := url.Parse(v)
 	if err != nil || u.Host == "" || u.Opaque != "" {
-		return "", fmt.Errorf("URL %q is invalid: must be an http(s) URL", raw)
+		return "", fmt.Errorf("URL is invalid: must be an http(s) URL")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return "", fmt.Errorf("URL %q is invalid: must be an http(s) URL", raw)
+		return "", fmt.Errorf("URL is invalid: must be an http(s) URL")
 	}
 	if u.User != nil {
-		return "", fmt.Errorf("URL %q is invalid: userinfo is not allowed", raw)
+		return "", fmt.Errorf("URL is invalid: userinfo is not allowed")
 	}
 	if u.Fragment != "" || strings.Contains(v, "#") {
-		return "", fmt.Errorf("URL %q is invalid: fragments are not allowed", raw)
+		return "", fmt.Errorf("URL is invalid: fragments are not allowed")
 	}
 	if origin && u.RawQuery != "" {
-		return "", fmt.Errorf("URL %q is invalid: query strings are not allowed", raw)
+		return "", fmt.Errorf("URL is invalid: query strings are not allowed")
 	}
 	host := u.Hostname()
 	if host == "" || strings.Contains(host, "%") {
-		return "", fmt.Errorf("URL %q is invalid: bad host", raw)
+		return "", fmt.Errorf("URL is invalid: bad host")
 	}
 	port := u.Port()
 	if strings.HasSuffix(u.Host, ":") && port == "" {
-		return "", fmt.Errorf("URL %q is invalid: empty port", raw)
+		return "", fmt.Errorf("URL is invalid: empty port")
 	}
 	if port != "" {
 		n, perr := strconv.Atoi(port)
 		if perr != nil || n < 1 || n > 65535 {
-			return "", fmt.Errorf("URL %q is invalid: port must be 1-65535", raw)
+			return "", fmt.Errorf("URL is invalid: port must be 1-65535")
 		}
 		if (scheme == "http" && n == 80) || (scheme == "https" && n == 443) {
 			port = ""
@@ -582,15 +605,15 @@ func canonicalHTTPURL(raw string, origin bool) (string, error) {
 	} else {
 		h := strings.TrimSuffix(strings.ToLower(host), ".")
 		if h == "" || len(h) > 253 {
-			return "", fmt.Errorf("URL %q is invalid: bad host", raw)
+			return "", fmt.Errorf("URL is invalid: bad host")
 		}
 		for _, label := range strings.Split(h, ".") {
 			if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
-				return "", fmt.Errorf("URL %q is invalid: bad host", raw)
+				return "", fmt.Errorf("URL is invalid: bad host")
 			}
 			for _, ch := range label {
 				if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-') {
-					return "", fmt.Errorf("URL %q is invalid: bad host", raw)
+					return "", fmt.Errorf("URL is invalid: bad host")
 				}
 			}
 		}
@@ -614,10 +637,11 @@ func canonicalHTTPURL(raw string, origin bool) (string, error) {
 }
 
 // isExampleAppDomain reports whether a canonical APP_DOMAIN is
-// the reserved example.com placeholder or a subdomain of it.
+// any RFC 2606 reserved example domain (example.com/.org/.net,
+// .example, or a subdomain): placeholders copied from docs must
+// never earn host/origin trust, whichever spelling was copied.
 func isExampleAppDomain(domain string) bool {
-	domain = strings.TrimSuffix(strings.ToLower(domain), ".")
-	return domain == "example.com" || strings.HasSuffix(domain, ".example.com")
+	return IsReservedExampleHost(domain)
 }
 
 // canonicalAppDomain validates and canonicalizes APP_DOMAIN (pasted
@@ -628,7 +652,7 @@ func canonicalAppDomain(raw string) (string, error) {
 	}
 	d := normalizeAppDomain(raw)
 	if d == "" {
-		return "", fmt.Errorf("APP_DOMAIN=%q is invalid: must be a hostname like example.com", raw)
+		return "", fmt.Errorf("APP_DOMAIN is invalid: must be a hostname")
 	}
 	return d, nil
 }
@@ -854,19 +878,59 @@ func LoadStrict(cfgPath string) (*Config, error) {
 // arbitrarily long — escaped against log forging, but uncapped
 // it would bloat both the log line and the stored warning.
 func (c *Config) warnf(format string, args ...interface{}) {
+	c.warnfKey("", format, args...)
+}
+
+// warnfKey records a warning under the config key it concerns so a
+// later reseal/rotation of that key can clear exactly the stale
+// warning instead of leaving it exposed for the process lifetime.
+// Callers must never format a stored value into a warning: warnings
+// are returned to an authenticated session via GET settings, and a
+// numeric/legacy secret or a URL with userinfo must not be quoted
+// there (or in the log). Key names and fixed explanations only.
+func (c *Config) warnfKey(key, format string, args ...interface{}) {
 	msg := fmt.Sprintf(format, args...)
 	if runes := []rune(msg); len(runes) > 512 {
 		msg = fmt.Sprintf("%s… (%d chars total)", string(runes[:512]), len(runes))
 	}
-	c.warnings = append(c.warnings, msg)
+	c.warnings = append(c.warnings, configWarning{key: key, msg: msg})
 	log.Printf("WARNING: config: %s", msg)
+}
+
+func (c *Config) warningsLocked() []string {
+	out := make([]string, 0, len(c.warnings))
+	for _, w := range c.warnings {
+		out = append(out, w.msg)
+	}
+	return out
+}
+
+// clearWarningsLocked drops warnings for the named keys after the
+// underlying value has been resealed, rotated or repaired and that
+// change has persisted. Must hold c.mu (load/ensureSecrets run
+// before sharing, where the same invariant holds by construction).
+func (c *Config) clearWarningsLocked(keys ...string) {
+	if len(keys) == 0 || len(c.warnings) == 0 {
+		return
+	}
+	drop := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		drop[k] = true
+	}
+	kept := c.warnings[:0]
+	for _, w := range c.warnings {
+		if !drop[w.key] {
+			kept = append(kept, w)
+		}
+	}
+	c.warnings = kept
 }
 
 // Warnings returns the migration warnings from the last load.
 func (c *Config) Warnings() []string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return append([]string(nil), c.warnings...)
+	return c.warningsLocked()
 }
 
 // validateEnv fails loudly on invalid environment values instead of
@@ -888,24 +952,24 @@ func validateEnv() error {
 	}
 	if v := TrimIdentifier(os.Getenv("ADMIN_DOMAIN_ONLY")); v != "" {
 		if _, ok := parseBoolStrict(v); !ok {
-			return fmt.Errorf("ADMIN_DOMAIN_ONLY=%q is invalid: must be true or false", v)
+			return fmt.Errorf("ADMIN_DOMAIN_ONLY is invalid: must be a boolean (1/true/yes/on/y/t/enabled or 0/false/no/off/n/f/disabled)")
 		}
 	}
 	if v := TrimIdentifier(os.Getenv("TRUST_CF_CONNECTING_IP")); v != "" {
 		if _, ok := parseBoolStrict(v); !ok {
-			return fmt.Errorf("TRUST_CF_CONNECTING_IP=%q is invalid: must be true or false (set 1 only behind Cloudflare Tunnel)", v)
+			return fmt.Errorf("TRUST_CF_CONNECTING_IP is invalid: must be a boolean (1/true/yes/on/y/t/enabled or 0/false/no/off/n/f/disabled; set 1 only behind Cloudflare Tunnel)")
 		}
 	}
 	if v := TrimIdentifier(os.Getenv("ACCOUNT_STORAGE_CAP_BYTES")); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || n < 0 {
-			return fmt.Errorf("ACCOUNT_STORAGE_CAP_BYTES=%q is invalid: must be a non-negative integer (0 = unlimited)", v)
+			return fmt.Errorf("ACCOUNT_STORAGE_CAP_BYTES is invalid: must be a non-negative integer (0 = unlimited)")
 		}
 	}
 	if v := TrimIdentifier(os.Getenv("MAX_UPLOAD_BYTES")); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || n <= 0 {
-			return fmt.Errorf("MAX_UPLOAD_BYTES=%q is invalid: must be a positive integer", v)
+			return fmt.Errorf("MAX_UPLOAD_BYTES is invalid: must be a positive integer")
 		}
 	}
 	for _, name := range []string{"BACKEND_URL", "AUTH_URL"} {
@@ -930,6 +994,40 @@ func validateEnv() error {
 func (c *Config) LockWrites() func() {
 	c.writeMu.Lock()
 	return c.writeMu.Unlock
+}
+
+// LockWritesContext is LockWrites that abandons the wait when ctx
+// is cancelled (client disconnect), so a queued backup handler does
+// not later consume a TOTP code or mutate state for a caller that
+// is already gone. sync.Mutex has no cancellable wait, so this
+// polls TryLock on a short timer; contention windows are handler
+// critical sections, not long sleeps.
+func (c *Config) LockWritesContext(ctx context.Context) (func(), error) {
+	return lockMutexContext(ctx, c.writeMu)
+}
+
+// LockTokensContext is LockTokens with the same cancellation
+// semantics as LockWritesContext.
+func (c *Config) LockTokensContext(ctx context.Context) (func(), error) {
+	return lockMutexContext(ctx, c.tokenMu)
+}
+
+func lockMutexContext(ctx context.Context, mu *sync.Mutex) (func(), error) {
+	if mu.TryLock() {
+		return mu.Unlock, nil
+	}
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+			if mu.TryLock() {
+				return mu.Unlock, nil
+			}
+		}
+	}
 }
 
 // LockTokens acquires the shared token-store mutex and returns the
@@ -1216,12 +1314,12 @@ func (c *Config) loadConfigFile() error {
 		case string:
 			*dst = str
 		case nil:
-			c.warnf("%s is null; ignoring it", key)
+			c.warnfKey(key, "%s is null; ignoring it", key)
 		case json.Number:
-			c.warnf("%s is a number, not a string; migrating it to %q", key, str.String())
+			c.warnfKey(key, "%s is a number, not a string; migrating it to a string (value redacted)", key)
 			*dst = str.String()
 		case bool:
-			c.warnf("%s is a boolean, not a string; migrating it", key)
+			c.warnfKey(key, "%s is a boolean, not a string; migrating it", key)
 			*dst = strconv.FormatBool(str)
 		default:
 			typeErr = fmt.Errorf("%s must be a string", key)
@@ -1245,7 +1343,7 @@ func (c *Config) loadConfigFile() error {
 			}
 			rounded := math.Round(f)
 			if rounded != f {
-				c.warnf("%s is fractional (%v); rounding to %d", key, f, int64(rounded))
+				c.warnfKey(key, "%s is fractional; rounding it to an integer", key)
 			}
 			if f < 0 && rounded == 0 {
 				// -0.4 must stay negative for the caller's range
@@ -1268,11 +1366,11 @@ func (c *Config) loadConfigFile() error {
 		case string:
 			trimmed := strings.TrimSpace(n)
 			if parsed, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
-				c.warnf("%s is a string; migrating it to a number", key)
+				c.warnfKey(key, "%s is a string; migrating it to a number", key)
 				return parsed, true, nil
 			}
 			if f, err := strconv.ParseFloat(trimmed, 64); err == nil {
-				c.warnf("%s is a numeric string; migrating it to a number", key)
+				c.warnfKey(key, "%s is a numeric string; migrating it to a number", key)
 				parsed, err := parseFloat(f)
 				return parsed, true, err
 			}
@@ -1311,7 +1409,7 @@ func (c *Config) loadConfigFile() error {
 		if !c.recovery {
 			return fmt.Errorf("secret_key in %s is too short (%d characters, minimum 32); refusing to start with a weak session signing key — run `xarcvault set-password` to reset the admin password, which rotates secret_key to a fresh 64-character key (revoking all sessions), or replace secret_key in the config file with a random value of at least 32 characters and restart", c.path, len(c.secretKey))
 		}
-		c.warnf("secret_key is too short (%d characters, minimum 32); set-password will rotate it", len(c.secretKey))
+		c.warnfKey("secret_key", "secret_key is too short (%d characters, minimum 32); set-password will rotate it", len(c.secretKey))
 	}
 	c.fileTokenKey = c.tokenKey
 	// Sanitize identity/routing fields a legacy config may have left
@@ -1334,7 +1432,7 @@ func (c *Config) loadConfigFile() error {
 		{"root_folder_id", &c.rootFolderID},
 	} {
 		if trimmed := TrimIdentifier(*field.dst); trimmed != *field.dst {
-			c.warnf("%s had surrounding whitespace; trimming it", field.name)
+			c.warnfKey(field.name, "%s had surrounding whitespace; trimming it", field.name)
 			*field.dst = trimmed
 		}
 	}
@@ -1344,19 +1442,19 @@ func (c *Config) loadConfigFile() error {
 	// values below instead of installing an identifier the UI
 	// can never reproduce.
 	if strings.Contains(c.clientID, "\uFEFF") {
-		c.warnf("client_id contains an internal U+FEFF; clearing it")
+		c.warnfKey("client_id", "client_id contains an internal U+FEFF; clearing it")
 		c.clientID = ""
 	}
 	if strings.Contains(c.rootFolderID, "\uFEFF") {
-		c.warnf("root_folder_id contains an internal U+FEFF; using the placeholder until it is set in Settings")
+		c.warnfKey("root_folder_id", "root_folder_id contains an internal U+FEFF; using the placeholder until it is set in Settings")
 		c.rootFolderID = ""
 	}
 	if c.adminUsername == "" || strings.ContainsAny(c.adminUsername, " \t\r\n\uFEFF") {
-		c.warnf("admin_username %q is unusable; resetting it to \"admin\"", c.adminUsername)
+		c.warnfKey("admin_username", "admin_username is unusable; resetting it to \"admin\" (value redacted)")
 		c.adminUsername = "admin"
 	}
 	if c.rootFolderID == "" {
-		c.warnf("root_folder_id is empty; using the placeholder until it is set in Settings")
+		c.warnfKey("root_folder_id", "root_folder_id is empty; using the placeholder until it is set in Settings")
 		c.rootFolderID = "YOUR_SHARED_ROOT_FOLDER_ID_HERE"
 	}
 	// Pool emails are canonical lowercase; a hand-edited
@@ -1364,7 +1462,7 @@ func (c *Config) loadConfigFile() error {
 	// (settings and backup install normalize the same way).
 	c.primaryDownloadAccount = strings.ToLower(TrimIdentifier(c.primaryDownloadAccount))
 	if c.primaryDownloadAccount != "" && (!strings.Contains(c.primaryDownloadAccount, "@") || strings.Contains(c.primaryDownloadAccount, "\uFEFF")) {
-		c.warnf("primary_download_account %q is not an email address; clearing it", c.primaryDownloadAccount)
+		c.warnfKey("primary_download_account", "primary_download_account is not an email address; clearing it (value redacted)")
 		c.primaryDownloadAccount = ""
 	}
 	// Stored URLs go through the same canonicalizer as env/settings
@@ -1381,7 +1479,7 @@ func (c *Config) loadConfigFile() error {
 		}
 		canon, err := CanonicalOriginURL(*field.dst)
 		if err != nil {
-			c.warnf("%s is not a valid http(s) URL (%v); clearing it", field.name, err)
+			c.warnfKey(field.name, "%s is not a valid http(s) URL (%v); clearing it", field.name, err)
 			*field.dst = ""
 		} else {
 			*field.dst = canon
@@ -1390,7 +1488,7 @@ func (c *Config) loadConfigFile() error {
 	if TrimIdentifier(c.redirectURI) == "" {
 		c.redirectURI = ""
 	} else if canon, err := CanonicalRedirectURL(c.redirectURI); err != nil {
-		c.warnf("redirect_uri is not a valid redirect URI (%v); clearing it", err)
+		c.warnfKey("redirect_uri", "redirect_uri is not a valid redirect URI (%v); clearing it", err)
 		c.redirectURI = ""
 	} else if c.appDomainSet && !RedirectURIHostMatchesAppDomain(canon, c.appDomain) {
 		// APP_DOMAIN is explicitly configured, so a redirect URI
@@ -1399,7 +1497,7 @@ func (c *Config) loadConfigFile() error {
 		// Clear it like other unusable stored values; the operator
 		// re-enters a redirect under APP_DOMAIN in Settings.
 		// Loopback dev redirects stay allowed (helper above).
-		c.warnf("redirect_uri host does not match APP_DOMAIN %q or a subdomain of it; clearing it — set a redirect URI under %q in Settings", c.appDomain, c.appDomain)
+		c.warnfKey("redirect_uri", "redirect_uri host does not match APP_DOMAIN or a subdomain of it; clearing it — set a redirect URI under APP_DOMAIN in Settings")
 		c.redirectURI = ""
 	} else {
 		c.redirectURI = canon
@@ -1410,9 +1508,9 @@ func (c *Config) loadConfigFile() error {
 	// leaving the operator guessing; set-password is the recovery.
 	if c.adminPasswordHash != "" {
 		if cost, ok := crypto.BcryptCost(c.adminPasswordHash); !ok {
-			c.warnf("admin_password_hash is not a valid bcrypt hash; login will always fail until the password is reset with set-password")
+			c.warnfKey("admin_password_hash", "admin_password_hash is not a valid bcrypt hash; login will always fail until the password is reset with set-password")
 		} else if cost < 4 || cost > 16 {
-			c.warnf("admin_password_hash has bcrypt cost %d, outside the accepted 4-16 range; login will always fail until the password is reset with set-password", cost)
+			c.warnfKey("admin_password_hash", "admin_password_hash has bcrypt cost %d, outside the accepted 4-16 range; login will always fail until the password is reset with set-password", cost)
 		}
 	}
 	// Logout denylist (jti -> exp). Malformed entries are dropped with
@@ -1421,7 +1519,7 @@ func (c *Config) loadConfigFile() error {
 	if rawDenylist, present := raw["revoked_jtis"]; present && rawDenylist != nil {
 		obj, ok := rawDenylist.(map[string]interface{})
 		if !ok {
-			c.warnf("revoked_jtis is not an object; ignoring it")
+			c.warnfKey("revoked_jtis", "revoked_jtis is not an object; ignoring it")
 		} else {
 			now := time.Now().Unix()
 			for jti, v := range obj {
@@ -1454,9 +1552,9 @@ func (c *Config) loadConfigFile() error {
 			c.tokenKey = env
 			c.envTokenKey = true
 			if c.fileTokenKey == "" {
-				c.warnf("token encryption key comes only from the TOKEN_ENCRYPTION_KEY environment variable and is not stored in the config file; removing TOKEN_ENCRYPTION_KEY will make every stored token undecryptable")
+				c.warnfKey("token_encryption_key", "token encryption key comes only from the TOKEN_ENCRYPTION_KEY environment variable and is not stored in the config file; removing TOKEN_ENCRYPTION_KEY will make every stored token undecryptable")
 			} else if c.fileTokenKey != env {
-				c.warnf("TOKEN_ENCRYPTION_KEY overrides a different token_encryption_key in the config file; removing TOKEN_ENCRYPTION_KEY will change the decryption key")
+				c.warnfKey("token_encryption_key", "TOKEN_ENCRYPTION_KEY overrides a different token_encryption_key in the config file; removing TOKEN_ENCRYPTION_KEY will change the decryption key")
 			}
 		}
 	}
@@ -1498,7 +1596,7 @@ func (c *Config) loadConfigFile() error {
 			// Recovery must not be blocked by the very breakage it
 			// exists to fix: keep the ciphertext preserved on disk,
 			// treat the secret as absent in memory, and say so.
-			c.warnf("%s cannot be decrypted with the configured keys; it is preserved on disk but unusable until the correct token_encryption_key / TOKEN_ENCRYPTION_KEY is restored", field.name)
+			c.warnfKey(field.name, "%s cannot be decrypted with the configured keys; it is preserved on disk but unusable until the correct token_encryption_key / TOKEN_ENCRYPTION_KEY is restored", field.name)
 			*field.dst = ""
 			*field.undecryptable = true
 			continue
@@ -1528,7 +1626,7 @@ func (c *Config) loadConfigFile() error {
 		case v < 0 && c.strictTrial:
 			return fmt.Errorf("totp_last_counter must be a non-negative integer")
 		case v < 0:
-			c.warnf("totp_last_counter is negative; resetting it to 0")
+			c.warnfKey("totp_last_counter", "totp_last_counter is negative; resetting it to 0")
 			c.totpLastCounter = 0
 		case v > nowCounter+1 && c.strictTrial:
 			return fmt.Errorf("totp_last_counter is in the future")
@@ -1537,7 +1635,7 @@ func (c *Config) loadConfigFile() error {
 			// as a replay until wall-clock catches up — a lockout.
 			// Clamp to now: the current step's code stays rejected,
 			// the next step works.
-			c.warnf("totp_last_counter is in the future; clamping it to the current time step so two-factor login is not locked out")
+			c.warnfKey("totp_last_counter", "totp_last_counter is in the future; clamping it to the current time step so two-factor login is not locked out")
 			c.totpLastCounter = nowCounter
 		default:
 			c.totpLastCounter = v
@@ -1555,14 +1653,14 @@ func (c *Config) loadConfigFile() error {
 		if !ok {
 			return fmt.Errorf("admin_domain_only must be a boolean")
 		}
-		c.warnf("admin_domain_only is the string %q; migrating it to a boolean", v)
+		c.warnfKey("admin_domain_only", "admin_domain_only is a string; migrating it to a boolean (value redacted)")
 		c.adminDomainOnly = parsed
 	case json.Number:
 		f, ferr := v.Float64()
 		if ferr != nil || (f != 0 && f != 1) {
 			return fmt.Errorf("admin_domain_only must be a boolean")
 		}
-		c.warnf("admin_domain_only is the number %s; migrating it to a boolean", v.String())
+		c.warnfKey("admin_domain_only", "admin_domain_only is a number; migrating it to a boolean (value redacted)")
 		c.adminDomainOnly = f == 1
 	default:
 		return fmt.Errorf("admin_domain_only must be a boolean")
@@ -1589,7 +1687,7 @@ func (c *Config) loadConfigFile() error {
 		// Override only: mustChangePassword stays as the file
 		// had it until a persist actually writes the flag.
 		c.mustChangePasswordOverride = true
-		c.warnf("SECURITY: the admin password is still the PUBLIC default \"ChangeMe\"; API access is gated until it is changed in Settings or with set-password")
+		c.warnfKey("admin_password_hash", "SECURITY: the admin password is still the PUBLIC default \"ChangeMe\"; API access is gated until it is changed in Settings or with set-password")
 	}
 	c.envAdminDomainOnly = false
 	c.envAdminDomainOnlyValue = false
@@ -1608,7 +1706,7 @@ func (c *Config) loadConfigFile() error {
 		return err
 	} else if ok {
 		if v < 0 {
-			c.warnf("account_storage_cap_bytes is negative; ignoring it and using the default cap")
+			c.warnfKey("account_storage_cap_bytes", "account_storage_cap_bytes is negative; ignoring it and using the default cap")
 		} else {
 			c.accountStorageCapBytes = v
 			c.capConfigured = true
@@ -2028,7 +2126,7 @@ func (c *Config) ensureSecrets() error {
 			}
 			c.tokenKey = c.secretKey
 			migratedToken = true
-			c.warnf("token_encryption_key was missing; the stored tokens decrypt with secret_key, so secret_key has been persisted as token_encryption_key (the two keys are now the same; reconnect accounts after rotating if you want them separated)")
+			c.warnfKey("token_encryption_key", "token_encryption_key was missing; the stored tokens decrypt with secret_key, so secret_key has been persisted as token_encryption_key (the two keys are now the same; reconnect accounts after rotating if you want them separated)")
 			tokenOK = true
 		}
 	}
@@ -2091,7 +2189,7 @@ func (c *Config) ensureSecrets() error {
 			raw["must_change_password"] = true
 			essentialChanged = true
 		}
-		c.warnf("SECURITY: no admin password was set, so the PUBLIC default password \"ChangeMe\" was applied — anyone who can reach this panel can sign in as admin with it until you change it in Settings or with set-password; do not expose the panel before changing it")
+		c.warnfKey("admin_password_hash", "SECURITY: no admin password was set, so the PUBLIC default password \"ChangeMe\" was applied — anyone who can reach this panel can sign in as admin with it until you change it in Settings or with set-password; do not expose the panel before changing it")
 	} else if c.mustChangePasswordOverride {
 		// Detected default password (loadConfigFile): persist the
 		// flag best-effort so other tools/restarts see it even
@@ -2120,6 +2218,7 @@ func (c *Config) ensureSecrets() error {
 	// token key existed) would be undecryptable under the new
 	// token key. Already-bound values are left untouched so a
 	// normal startup does not rewrite the config.
+	var resealedFields []string
 	for _, field := range []struct {
 		key     string
 		binding string
@@ -2144,6 +2243,7 @@ func (c *Config) ensureSecrets() error {
 			return eerr
 		}
 		raw[field.key] = enc
+		resealedFields = append(resealedFields, field.key)
 		if mintedToken || mintedSecret {
 			essentialChanged = true
 		} else {
@@ -2161,7 +2261,7 @@ func (c *Config) ensureSecrets() error {
 
 	if rawKeyErr != nil {
 		if !essentialChanged {
-			c.warnf("could not persist must_change_password / re-sealed config secrets (%v); the must-change gate still applies in memory and migration retries on the next write or restart", rawKeyErr)
+			c.warnfKey("config_secrets_reseal", "could not persist must_change_password / re-sealed config secrets; the must-change gate still applies in memory and migration retries on the next write or restart (details in server log)")
 			return nil
 		}
 		// Writing would collapse/rename the offending keys.
@@ -2184,7 +2284,7 @@ func (c *Config) ensureSecrets() error {
 					c.fileCanonical = canonicalJSONValue(parsed)
 				}
 			}
-			c.warnf("could not persist must_change_password / re-sealed config secrets (%v); the must-change gate still applies in memory and migration retries on the next write or restart", err)
+			c.warnfKey("config_secrets_reseal", "could not persist must_change_password / re-sealed config secrets; the must-change gate still applies in memory and migration retries on the next write or restart (details in server log)")
 			return nil
 		}
 		return err
@@ -2196,6 +2296,17 @@ func (c *Config) ensureSecrets() error {
 	if c.mustChangePasswordOverride {
 		// The flag write above landed; it is durable now.
 		c.mustChangePassword = true
+	}
+	// The reseal/rotation just persisted: warnings describing the
+	// old stored form (numeric migration, legacy sealing, a prior
+	// failed reseal persist) are stale and must not linger in
+	// GET settings for the rest of the process lifetime.
+	c.clearWarningsLocked(append(resealedFields, "config_secrets_reseal")...)
+	if mintedSecret {
+		c.clearWarningsLocked("secret_key")
+	}
+	if mintedToken || migratedToken {
+		c.clearWarningsLocked("token_encryption_key")
 	}
 	if mintedSecret || mintedToken {
 		fmt.Println("A new SECRET_KEY was generated automatically for JWT security.")
@@ -2426,6 +2537,32 @@ func (c *Config) JournalPending() bool {
 	return c.journalPending
 }
 
+// MarkJournalCleanupPending records a committed journal/marker
+// whose cleanup failed. It never blocks mutations (the durable
+// committed marker rules out rollback); it only surfaces that a
+// secret-bearing journal file may still need manual removal or a
+// restart cleanup.
+func (c *Config) MarkJournalCleanupPending() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.journalCleanupPending = true
+}
+
+// JournalCleanupPending reports the MarkJournalCleanupPending state.
+func (c *Config) JournalCleanupPending() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.journalCleanupPending
+}
+
+// ClearJournalCleanupPending discharges the cleanup note after a
+// later import cleanup succeeds.
+func (c *Config) ClearJournalCleanupPending() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.journalCleanupPending = false
+}
+
 // FormatBytes exposes the shared human-readable byte formatter.
 func (c *Config) FormatBytes(n int64) string { return formatBytes(n) }
 
@@ -2476,6 +2613,37 @@ func (c *Config) SettingsSnapshotWithVersion() (settings Settings, version strin
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.settingsLocked(), c.settingsVersionLocked(), c.totpSecret != "", c.envLockedKeysLocked()
+}
+
+// SettingsSnapshotFull is every GET-settings input from ONE lock
+// acquisition: fields, version, TOTP state, env locks, warnings,
+// must-change and journal states. Reading warnings/journal through
+// separate getters could pair a new warning set with a stale
+// must-change verdict (or vice versa) across a concurrent reload.
+type SettingsSnapshotFull struct {
+	Settings              Settings
+	Version               string
+	TOTPEnabled           bool
+	EnvLocked             []string
+	Warnings              []string
+	MustChangePassword    bool
+	JournalPending        bool
+	JournalCleanupPending bool
+}
+
+func (c *Config) SettingsSnapshotFull() SettingsSnapshotFull {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return SettingsSnapshotFull{
+		Settings:              c.settingsLocked(),
+		Version:               c.settingsVersionLocked(),
+		TOTPEnabled:           c.totpSecret != "",
+		EnvLocked:             c.envLockedKeysLocked(),
+		Warnings:              c.warningsLocked(),
+		MustChangePassword:    c.mustChangePassword || c.mustChangePasswordOverride,
+		JournalPending:        c.journalPending,
+		JournalCleanupPending: c.journalCleanupPending,
+	}
 }
 
 // AuthSnapshot is the atomic credential state a login is verified
@@ -2719,6 +2887,27 @@ func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool, e
 		c.sessionVersion, c.secretKey, c.totpLastCounter = prevSV, prevSecret, prevCounter
 		c.mustChangePassword, c.mustChangePasswordOverride = prevMustChange, prevMustChangeOverride
 		return prevSV, err
+	}
+	// Repaired/rotated fields no longer need their load warnings.
+	for _, f := range []struct {
+		key     string
+		changed bool
+	}{
+		{"root_folder_id", cur.RootFolderID != next.RootFolderID},
+		{"primary_download_account", cur.PrimaryDownloadAccount != next.PrimaryDownloadAccount},
+		{"account_storage_cap_bytes", cur.AccountStorageCapBytes != next.AccountStorageCapBytes},
+		{"admin_username", cur.AdminUsername != next.AdminUsername},
+		{"admin_password_hash", cur.AdminPasswordHash != next.AdminPasswordHash},
+		{"admin_domain_only", cur.AdminDomainOnly != next.AdminDomainOnly},
+		{"client_id", cur.ClientID != next.ClientID},
+		{"client_secret", cur.ClientSecret != next.ClientSecret},
+		{"redirect_uri", cur.RedirectURI != next.RedirectURI},
+		{"backend_url", cur.BackendURL != next.BackendURL},
+		{"auth_url", cur.AuthURL != next.AuthURL},
+	} {
+		if f.changed {
+			c.clearWarningsLocked(f.key)
+		}
 	}
 	return c.sessionVersion, nil
 }
@@ -3021,8 +3210,12 @@ func (c *Config) IsTokenRevoked(jti string) bool {
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	now := time.Now().Unix()
+	if exp, ok := c.memoryRevokedJTIs[jti]; ok && exp > now {
+		return true
+	}
 	exp, ok := c.revokedJTIs[jti]
-	return ok && exp > time.Now().Unix()
+	return ok && exp > now
 }
 
 // RevokeJTI adds one session token to the persisted logout denylist,
@@ -3039,6 +3232,28 @@ func (c *Config) RevokeJTI(jti string, exp int64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now().Unix()
+	if c.memoryRevokedJTIs == nil {
+		c.memoryRevokedJTIs = map[string]int64{}
+	}
+	for k, e := range c.memoryRevokedJTIs {
+		if e <= now {
+			delete(c.memoryRevokedJTIs, k)
+		}
+	}
+	// The in-memory overlay is recorded first and unconditionally:
+	// logout kills the token in this process even when the
+	// persisted denylist cannot be written.
+	c.memoryRevokedJTIs[jti] = exp
+	if c.journalPending {
+		// Prepared-journal pending: persisting the denylist would
+		// be rolled back at restart, but refusing logout would
+		// leave a possibly stolen token usable until then. The
+		// memory overlay is the safe exception — it mutates no
+		// on-disk state the journal can resurrect, and restart
+		// recovery (the required exit from pending) is where the
+		// operator re-establishes sessions from the snapshot.
+		return nil
+	}
 	for k, e := range c.revokedJTIs {
 		if e <= now {
 			delete(c.revokedJTIs, k)
@@ -3133,6 +3348,13 @@ func (c *Config) SetAdminPassword(hash string, clearTOTP, clearClientSecret bool
 		c.clientSecret, c.clientSecretUndecryptable = prevClient, prevClientUndecryptable
 		return 0, err
 	}
+	c.clearWarningsLocked("admin_password_hash", "secret_key")
+	if clearTOTP {
+		c.clearWarningsLocked("totp_secret", "totp_last_counter")
+	}
+	if clearClientSecret {
+		c.clearWarningsLocked("client_secret")
+	}
 	return c.sessionVersion, nil
 }
 
@@ -3191,6 +3413,7 @@ func (c *Config) SetTOTPSecretWithCounter(secret string, counter int64) error {
 		c.totpSecret, c.totpLastCounter = prevSecret, prevCounter
 		return err
 	}
+	c.clearWarningsLocked("totp_secret", "totp_last_counter")
 	return nil
 }
 
@@ -3223,6 +3446,7 @@ func (c *Config) EnableTOTPLocked(secret string, counter int64) (int64, error) {
 		c.totpSecret, c.totpLastCounter, c.sessionVersion, c.secretKey = "", prevCounter, prevSV, prevKey
 		return prevSV, err
 	}
+	c.clearWarningsLocked("totp_secret", "totp_last_counter")
 	return c.sessionVersion, nil
 }
 
@@ -3253,6 +3477,7 @@ func (c *Config) DisableTOTPLocked() (int64, error) {
 		c.totpSecret, c.totpLastCounter, c.sessionVersion, c.secretKey = prevSecret, prevCounter, prevSV, prevKey
 		return prevSV, err
 	}
+	c.clearWarningsLocked("totp_secret", "totp_last_counter")
 	return c.sessionVersion, nil
 }
 
@@ -3261,6 +3486,19 @@ func (c *Config) DisableTOTPLocked() (int64, error) {
 // TOTPSecretHash of the secret the code was verified against. A counter at or below the last accepted
 // one is a replay and is rejected. The update is persisted before
 // returning true, so a restart cannot reopen the replay window.
+// TOTPConsumeResult distinguishes why a verified counter was not
+// consumed, so callers can answer journal-pending (a server state
+// the admin did not cause, and must not burn failure budget or be
+// reported as a wrong code) differently from a replay.
+type TOTPConsumeResult int
+
+const (
+	TOTPConsumed TOTPConsumeResult = iota
+	TOTPReplayOrMismatch
+	TOTPJournalPending
+	TOTPPersistFailed
+)
+
 func (c *Config) ConsumeTOTPCounter(counter int64, expectedSecretHash string) bool {
 	// writeMu like every other config mutator: the counter persist
 	// must serialize with whole multi-step mutations (settings CAS,
@@ -3275,9 +3513,23 @@ func (c *Config) ConsumeTOTPCounter(counter int64, expectedSecretHash string) bo
 	return c.ConsumeTOTPCounterLocked(counter, expectedSecretHash)
 }
 
+// ConsumeTOTPCounterResult is ConsumeTOTPCounter with the refusal
+// reason (see TOTPConsumeResult).
+func (c *Config) ConsumeTOTPCounterResult(counter int64, expectedSecretHash string) TOTPConsumeResult {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.ConsumeTOTPCounterLockedResult(counter, expectedSecretHash)
+}
+
 // ConsumeTOTPCounterLocked is ConsumeTOTPCounter for a caller already
 // holding LockWrites.
 func (c *Config) ConsumeTOTPCounterLocked(counter int64, expectedSecretHash string) bool {
+	return c.ConsumeTOTPCounterLockedResult(counter, expectedSecretHash) == TOTPConsumed
+}
+
+// ConsumeTOTPCounterLockedResult is ConsumeTOTPCounterLocked with
+// the refusal reason.
+func (c *Config) ConsumeTOTPCounterLockedResult(counter int64, expectedSecretHash string) TOTPConsumeResult {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// Bound to the secret the code was verified against: if TOTP
@@ -3288,15 +3540,24 @@ func (c *Config) ConsumeTOTPCounterLocked(counter int64, expectedSecretHash stri
 	if c.totpSecret == "" || expectedSecretHash == "" ||
 		TOTPSecretHash(c.totpSecret) != expectedSecretHash ||
 		counter <= c.totpLastCounter {
-		return false
+		return TOTPReplayOrMismatch
+	}
+	if c.journalPending {
+		// Checked before mutating: the counter persist would fail
+		// closed anyway, but the caller needs to know this is the
+		// journal state, not a wrong/replayed code.
+		return TOTPJournalPending
 	}
 	prev := c.totpLastCounter
 	c.totpLastCounter = counter
 	if err := c.persistLockedBestEffortBak(); err != nil {
 		c.totpLastCounter = prev
-		return false
+		if errors.Is(err, ErrJournalPending) {
+			return TOTPJournalPending
+		}
+		return TOTPPersistFailed
 	}
-	return true
+	return TOTPConsumed
 }
 
 // ReloadFromDisk re-reads oauth_config.json after an external replacement
@@ -3348,6 +3609,11 @@ func (c *Config) ReloadFromDiskLocked() error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// journalPending / journalCleanupPending / memoryRevokedJTIs
+	// are process state, not file state: a reload (import install
+	// or rollback) neither clears a prepared-journal block nor
+	// resurrects a token logged out in this process. Only restart
+	// recovery discharges journalPending.
 	c.strictTrial, c.recovery = fresh.strictTrial, fresh.recovery
 	c.warnings = fresh.warnings
 	c.fileTokenKey = fresh.fileTokenKey

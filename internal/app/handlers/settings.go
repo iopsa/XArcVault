@@ -46,6 +46,10 @@ type settingsResponse struct {
 	// JournalPending: a backup-import journal is awaiting
 	// restart recovery and mutations are blocked (503).
 	JournalPending bool `json:"journal_pending,omitempty"`
+	// JournalCleanupPending: a committed journal/marker could not
+	// be fully removed. Non-blocking (no rollback is possible);
+	// surfaced so the operator can restart/remove it manually.
+	JournalCleanupPending bool `json:"journal_cleanup_pending,omitempty"`
 }
 
 // GetSettings mirrors GET /api/admin/settings (Bearer auth at the route).
@@ -54,25 +58,44 @@ func GetSettings(cfg *config.Config) http.Handler {
 		// One lock for fields + version + TOTP state + env-locked
 		// keys: the form and the version it must echo back always
 		// describe the same moment.
-		s, version, totpEnabled, envLocked := cfg.SettingsSnapshotWithVersion()
-		mustChange := mustChangeEffective(cfg)
+		// One lock for every field below (warnings and journal
+		// states included): separate getters could pair warnings
+		// from after a reload with a must-change verdict from
+		// before it. The handler-level must-change override is
+		// ORed in after; it only ever adds gating.
+		snap := cfg.SettingsSnapshotFull()
+		s, version, totpEnabled, envLocked := snap.Settings, snap.Version, snap.TOTPEnabled, snap.EnvLocked
+		mustChange := snap.MustChangePassword || mustChangeOverride.Load()
+		journalPending := snap.JournalPending
+		journalCleanupPending := snap.JournalCleanupPending
+		var configWarnings []string
 		if mustChange {
 			// A session authenticated with the public default
 			// password gets only what the forced-change form
-			// needs: routing/pool identifiers and URLs stay
-			// hidden until a real password is set. The save
-			// pins these fields to their stored values, so the
-			// blanked form cannot wipe them.
+			// needs: identifiers, URLs, cap, username, TOTP and
+			// client-secret presence, env locks and warnings all
+			// stay hidden until a real password is set. The save
+			// pins every non-password field to its stored value,
+			// so the blanked form cannot wipe them. Kept visible:
+			// must_change_password, the settings version (CAS),
+			// and journal_pending — the last because it explains
+			// why even the password change is blocked and that a
+			// restart is the exit; it carries no identifier.
 			s.RootFolderID = ""
 			s.PrimaryDownloadAccount = ""
+			s.AccountStorageCapBytes = 0
+			s.AdminUsername = ""
+			s.AdminDomainOnly = false
 			s.ClientID = ""
+			s.ClientSecret = ""
 			s.RedirectURI = ""
 			s.BackendURL = ""
 			s.AuthURL = ""
-		}
-		var configWarnings []string
-		if !mustChange {
-			configWarnings = cfg.Warnings()
+			totpEnabled = false
+			envLocked = nil
+			journalCleanupPending = false
+		} else {
+			configWarnings = snap.Warnings
 		}
 		w.Header().Set("ETag", `"`+version+`"`)
 		writeJSON(w, http.StatusOK, settingsResponse{
@@ -91,7 +114,8 @@ func GetSettings(cfg *config.Config) http.Handler {
 			SettingsVersion:        version,
 			EnvLocked:              envLocked,
 			ConfigWarnings:         configWarnings,
-			JournalPending:         cfg.JournalPending(),
+			JournalPending:         journalPending,
+			JournalCleanupPending:  journalCleanupPending,
 		})
 	})
 }
@@ -515,6 +539,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// secret at Load time.
 		poolReloadFailed := false
 		reconnect := []string{}
+		reconnectUnknown := false
 		if pool != nil {
 			needsReload := pool.ReloadDirty()
 			for _, name := range changed {
@@ -524,13 +549,16 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 				}
 			}
 			if needsReload {
-				if err := pool.Load(r.Context()); err != nil {
+				if err := reloadPoolAfterMutation(r.Context(), pool); err != nil {
 					log.Printf("pool reload after settings credential change failed: %v", err)
 					poolReloadFailed = true
 				}
 			}
 			if list, err := pool.ReconnectRequiredAccounts(); err != nil {
+				// Surface it: an empty list here reads as "no
+				// account needs reconnect" — false assurance.
 				log.Printf("listing reconnect-required accounts: %v", err)
+				reconnectUnknown = true
 			} else {
 				reconnect = list
 			}
@@ -558,6 +586,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			"discarded_env_locked_fields": discarded,
 			"pool_reload_failed":          poolReloadFailed,
 			"reconnect_required_accounts": reconnect,
+			"reconnect_required_unknown":  reconnectUnknown,
 		})
 	})
 }

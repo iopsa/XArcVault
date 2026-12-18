@@ -99,7 +99,29 @@ func Login(cfg *config.Config) http.Handler {
 				return
 			}
 			counter, valid := crypto.VerifyTOTPCounter(snap.TOTPSecret, code, time.Now())
-			if !valid || !cfg.ConsumeTOTPCounter(counter, snap.TOTPSecretHash) {
+			if !valid {
+				auditLogReq(cfg, r, "login_failed", auditUser+" (bad TOTP code)")
+				time.Sleep(1500 * time.Millisecond)
+				writeErr(w, http.StatusBadRequest, "The two-factor code is incorrect.")
+				return
+			}
+			switch cfg.ConsumeTOTPCounterResult(counter, snap.TOTPSecretHash) {
+			case config.TOTPConsumed:
+			case config.TOTPJournalPending:
+				// Correct code, unusable server state: the replay
+				// counter cannot persist while a prepared import
+				// journal is pending. Distinct error, no failure
+				// budget burn, limiter-neutral — the exit is a
+				// restart running journal recovery, not a new code.
+				globalAuthBudget.release(slot)
+				middleware.MarkLimiterNeutral(r)
+				auditLogReq(cfg, r, "login_journal_pending", auditUser)
+				writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{
+					"detail": "Sign-in is temporarily unavailable: a backup import journal is pending recovery, so two-factor codes cannot be verified. Restart the server to run journal recovery, then sign in again.",
+					"code":   "import_journal_pending",
+				})
+				return
+			default:
 				auditLogReq(cfg, r, "login_failed", auditUser+" (bad TOTP code)")
 				time.Sleep(1500 * time.Millisecond)
 				writeErr(w, http.StatusBadRequest, "The two-factor code is incorrect.")
@@ -135,7 +157,7 @@ func Login(cfg *config.Config) http.Handler {
 						log.Printf("persisting must_change_password: %v", err)
 						auditLogReq(cfg, r, "login_must_change_persist_failed", auditUser)
 						writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
-							"detail":               "The default password must be changed, but the forced-change flag could not be saved, so sign-in was refused. Check the server log and disk, then try again.",
+							"detail":               mustChangePersistDetail(cfg),
 							"code":                 "must_change_password",
 							"must_change_password": true,
 						})
@@ -179,6 +201,19 @@ func Login(cfg *config.Config) http.Handler {
 		time.Sleep(1500 * time.Millisecond)
 		writeErr(w, http.StatusBadRequest, "The password is incorrect.")
 	})
+}
+
+// mustChangePersistDetail explains a refused default-password
+// sign-in. Must-change + journal-pending is a deadlock from the
+// panel alone (the password change itself is journal-blocked), so
+// name the exit explicitly: restart for journal recovery first,
+// then change the password (or set-password --clear-totp on the
+// host if TOTP also blocks sign-in).
+func mustChangePersistDetail(cfg *config.Config) string {
+	if cfg.JournalPending() {
+		return "The default password must be changed, but a backup import journal is pending recovery and blocks configuration changes. Restart the server to run journal recovery first, then sign in and change the password."
+	}
+	return "The default password must be changed, but the forced-change flag could not be saved, so sign-in was refused. Check the server log and disk, then try again."
 }
 
 // parseTextBody mirrors parseTextFields plus the Express
@@ -807,6 +842,33 @@ func verifyStepUpLocked(cfg *config.Config, w http.ResponseWriter, r *http.Reque
 	return ok
 }
 
+// consumeDeferredStepUp consumes a TOTP counter validated earlier
+// with deferTOTP, at the point the authorized action is actually
+// about to proceed — so predictable failures (busy argon2 slot,
+// fingerprint/validation refusal, wrong backup passphrase) never
+// burn the one-time code. Caller holds LockWrites. Journal-pending
+// answers distinctly and limiter-neutrally, like step-up itself.
+func consumeDeferredStepUp(cfg *config.Config, w http.ResponseWriter, r *http.Request, counter int64, consume bool, secretHash string) bool {
+	if !consume {
+		return true
+	}
+	switch cfg.ConsumeTOTPCounterLockedResult(counter, secretHash) {
+	case config.TOTPConsumed:
+		return true
+	case config.TOTPJournalPending:
+		middleware.MarkLimiterNeutral(r)
+		auditLogReq(cfg, r, "step_up_journal_pending", cfg.AdminUsername())
+		writeStepUpErr(w, r, http.StatusServiceUnavailable, "import_journal_pending",
+			"A backup import journal is pending recovery, so this action is blocked. Restart the server to run journal recovery, then try again.")
+		return false
+	default:
+		auditLogReq(cfg, r, "step_up_failed", cfg.AdminUsername())
+		writeStepUpErr(w, r, http.StatusForbidden, "step_up_failed",
+			"Step-up authentication failed: the password or two-factor code is incorrect.")
+		return false
+	}
+}
+
 // verifyStepUpModeLocked is verifyStepUpMode under LockWrites.
 func verifyStepUpModeLocked(cfg *config.Config, w http.ResponseWriter, r *http.Request, body map[string]string, mode stepUpMode, deferTOTP bool) (counter int64, consume bool, secretHash string, ok bool) {
 	return verifyStepUpModeImpl(cfg, w, r, body, mode, deferTOTP, true)
@@ -857,9 +919,9 @@ func stepUpPasswordFromHeaders(r *http.Request) string {
 // credential generation.
 func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Request, body map[string]string, mode stepUpMode, deferTOTP, writesLocked bool) (counter int64, consume bool, secretHash string, ok bool) {
 	snap := cfg.AuthSnapshot()
-	consumeCounter := cfg.ConsumeTOTPCounter
+	consumeCounter := cfg.ConsumeTOTPCounterResult
 	if writesLocked {
-		consumeCounter = cfg.ConsumeTOTPCounterLocked
+		consumeCounter = cfg.ConsumeTOTPCounterLockedResult
 	}
 	password := body["step_up_password"]
 	if password == "" {
@@ -909,6 +971,18 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 			"Too many failed authentication attempts. Try again in 15 minutes.")
 		return 0, false, "", false
 	}
+	journalPending := func() (int64, bool, string, bool) {
+		// Correct proof, unusable server state: release both
+		// failure slots and answer distinctly instead of
+		// step_up_failed (which would burn budget and mislead).
+		globalStepUpLimiter.release(ip, ipSlot)
+		globalAuthBudget.release(globalSlot)
+		middleware.MarkLimiterNeutral(r)
+		auditLogReq(cfg, r, "step_up_journal_pending", cfg.AdminUsername())
+		writeStepUpErr(w, r, http.StatusServiceUnavailable, "import_journal_pending",
+			"A backup import journal is pending recovery, so this action is blocked. Restart the server to run journal recovery, then try again.")
+		return 0, false, "", false
+	}
 	fail := func() (int64, bool, string, bool) {
 		// Reserved slots stay as recorded failures.
 		auditLogReq(cfg, r, "step_up_failed", cfg.AdminUsername())
@@ -949,7 +1023,11 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 			globalAuthBudget.release(globalSlot)
 			return ctr, true, snap.TOTPSecretHash, true
 		}
-		if !consumeCounter(ctr, snap.TOTPSecretHash) {
+		switch consumeCounter(ctr, snap.TOTPSecretHash) {
+		case config.TOTPConsumed:
+		case config.TOTPJournalPending:
+			return journalPending()
+		default:
 			return fail()
 		}
 		globalStepUpLimiter.release(ip, ipSlot)
@@ -971,10 +1049,13 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 				globalAuthBudget.release(globalSlot)
 				return ctr, true, snap.TOTPSecretHash, true
 			}
-			if consumeCounter(ctr, snap.TOTPSecretHash) {
+			switch consumeCounter(ctr, snap.TOTPSecretHash) {
+			case config.TOTPConsumed:
 				globalStepUpLimiter.release(ip, ipSlot)
 				globalAuthBudget.release(globalSlot)
 				return 0, false, "", true
+			case config.TOTPJournalPending:
+				return journalPending()
 			}
 		}
 	}

@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"strings"
@@ -15,18 +16,38 @@ import (
 // (nginx/Caddy) forwards a client-supplied CF-Connecting-IP
 // verbatim unless explicitly configured to strip it, so trusting
 // it by default would let any client rotate the header to mint
-// fresh rate-limit buckets and forge audit identities. Process-
-// wide because ClientIP's callers (handlers, limiters) do not
-// all carry the config; New sets it from the loaded config.
+// fresh rate-limit buckets and forge audit identities. The gate
+// is per-router: Wrap stamps it on each request context, since
+// ClientIP's callers (handlers, limiters) do not all carry the
+// config. The atomic below is only the fallback for requests
+// that never passed through Wrap.
 var trustCFConnectingIP atomic.Bool
 
-// SetTrustCFConnectingIP sets the CF-Connecting-IP trust gate
-// (see trustCFConnectingIP). New calls it from config; tests may
-// set it directly and must restore it.
+// SetTrustCFConnectingIP sets the fallback CF-Connecting-IP trust
+// gate for requests that did not pass through a router's Wrap
+// (direct handler tests). Production requests carry their own
+// router's gate in the request context (see WithTrustCFConnectingIP),
+// so constructing a second router never flips the first router's
+// trust decision. Tests that set it must restore it.
 func SetTrustCFConnectingIP(trust bool) { trustCFConnectingIP.Store(trust) }
 
-// TrustCFConnectingIP reports the current gate state.
+// TrustCFConnectingIP reports the fallback gate state.
 func TrustCFConnectingIP() bool { return trustCFConnectingIP.Load() }
+
+type trustCFConnectingIPKey struct{}
+
+// WithTrustCFConnectingIP stamps one router's CF trust decision on
+// the request. ClientIP prefers it over the process fallback.
+func WithTrustCFConnectingIP(r *http.Request, trust bool) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), trustCFConnectingIPKey{}, trust))
+}
+
+func trustCFConnectingIPFor(r *http.Request) bool {
+	if v, ok := r.Context().Value(trustCFConnectingIPKey{}).(bool); ok {
+		return v
+	}
+	return trustCFConnectingIP.Load()
+}
 
 // ClientIP is the single client-IP resolver for the whole panel: rate
 // limiting, audit logging and login bookkeeping must all call this so
@@ -60,7 +81,7 @@ func ClientIP(r *http.Request) string {
 	if peer == nil || !peer.IsLoopback() {
 		return peerStr
 	}
-	if trustCFConnectingIP.Load() {
+	if trustCFConnectingIPFor(r) {
 		if ip := parseForwardedIP(joinedHeader(r, "CF-Connecting-IP")); ip != nil {
 			return ip.String()
 		}

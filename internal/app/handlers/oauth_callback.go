@@ -154,6 +154,15 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// must be the very one that started the callback, still at
 		// the current session version and not denylisted.
 		unlockWrites := cfg.LockWrites()
+		if cfg.JournalPending() {
+			// Marked while the exchange ran / this waited for
+			// the lock: storing the grant now would be rolled
+			// back by journal recovery at restart.
+			unlockWrites()
+			htmlError(w, http.StatusServiceUnavailable,
+				"A backup import journal is still pending recovery. Restart the server to run journal recovery, then connect the Drive account again. Nothing was saved.")
+			return
+		}
 		if mustChangeEffective(cfg) {
 			unlockWrites()
 			htmlError(w, http.StatusForbidden,
@@ -191,13 +200,17 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		// A reconnected account starts with a clean health slate; Load
-		// otherwise preserves the old dead-grant mark. Clear and
-		// audit even when the reload fails: the grant IS stored,
-		// and skipping both left the fresh grant carrying the old
-		// dead-grant mark with no audit trace of the connect.
-		loadErr := pool.Load(ctx)
-		pool.ClearHealth(email)
+		// A reconnected account starts with a clean health slate
+		// once the new grant is actually pooled. Audit even when
+		// the reload fails (the grant IS stored), but only clear
+		// health on success: clearing while the old dead client
+		// is still pooled whitewashes it until the next probe.
+		// The eventual successful Load (dirty retry) clears the
+		// sticky mark itself via the grant-identity change.
+		loadErr := reloadPoolAfterMutation(r.Context(), pool)
+		if loadErr == nil {
+			pool.ClearHealth(email)
+		}
 		if loadErr != nil {
 			auditLog(cfg, "account_connected", email+" (pool reload failed)")
 			renderOauthPage(w, false, escapeHTML(loadErr.Error()))

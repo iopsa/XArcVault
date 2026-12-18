@@ -37,6 +37,9 @@ type oauthValidateResponse struct {
 // must not be able to use it as a credential oracle.
 func ValidateOAuth(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if journalPendingBlock(cfg, w) {
+			return
+		}
 		body, ok := parseTextBody(cfg, w, r)
 		if !ok {
 			return

@@ -96,6 +96,9 @@ func (p *Pool) SnapshotTokensRaw() ([]byte, error) {
 // RemoveTokensFile deletes the token store under tokenMu (backup
 // rollback to a previously-absent store).
 func (p *Pool) RemoveTokensFile() error {
+	if p.cfg.JournalPending() {
+		return config.ErrJournalPending
+	}
 	unlock := p.cfg.LockTokens()
 	defer unlock()
 	p.tokenMu.Lock()
@@ -259,6 +262,17 @@ func (p *Pool) MutateTokens(mutator func(map[string]TokenRecord) error) error {
 // undecryptable variants). The set is a copy; mutating it has no
 // effect on the write.
 func (p *Pool) mutateTokensEx(mutator func(map[string]TokenRecord, map[string]bool) error) error {
+	// Journal-pending gate at the token-store layer: while a
+	// backup-import journal awaits recovery, the next restart
+	// rolls the store back to the pre-import snapshot, so ANY
+	// write here — connect, delete, and especially automatic
+	// refresh-token rotation from an ordinary Drive call — would
+	// be silently undone (a rotated-away refresh token restored
+	// after Google killed it). Handler-level checks alone missed
+	// the rotation path, which no handler mediates.
+	if p.cfg.JournalPending() {
+		return config.ErrJournalPending
+	}
 	// Shared lock with backup export/import: a connect/delete/refresh
 	// mutation must never interleave with a backup snapshot/replace.
 	unlock := p.cfg.LockTokens()
@@ -282,6 +296,13 @@ func (p *Pool) EnsureTokensEncrypted() error {
 // caller takes the lock so plaintext sealing cannot race a backup
 // replacement (and seal old tokens under an imported key).
 func (p *Pool) ensureTokensEncrypted(ctx context.Context) error {
+	if p.cfg.JournalPending() {
+		// Resealing rewrites the store; during journal-pending
+		// that write would be rolled back at recovery (and the
+		// journal snapshot must stay the recovery source).
+		// Migration resumes on the first Load after recovery.
+		return nil
+	}
 	if !config.TokenLockHeld(ctx) {
 		// Try-lock only: pool.Load holds loadMu here, and a backup
 		// import holds the token lock while waiting for loadMu —
@@ -446,7 +467,7 @@ func (p *Pool) mutateTokensLockedEx(mutator func(map[string]TokenRecord, map[str
 	tokens, undecryptable = normalizeTokenStore(tokens, before, undecryptable)
 	for email, rec := range tokens {
 		if undecryptable[email] {
-			sealed, serr := sealPlaintextFields(aead, email, rec)
+			sealed, serr := sealMigratableFields(aead, email, rec)
 			if serr != nil {
 				return fmt.Errorf("gagal mengenkripsi token %s: %w", safeKeyForLog(email), serr)
 			}
@@ -626,6 +647,41 @@ func sealPlaintextFields(aead cipher.AEAD, email string, rec TokenRecord) (Token
 	return enc, nil
 }
 
+// sealMigratableFields reseals every field of a partially
+// undecryptable record that CAN be opened (plaintext, v1, unbound
+// or legacy-bound v2) into canonical-bound form, leaving the
+// undecryptable sibling ciphertext untouched. sealPlaintextFields
+// alone left migratable enc: fields as-is, so tokensNeedReseal
+// kept counting them and ensureTokensEncrypted rewrote the store
+// (atomic write + fsync + generation bump) on every Load forever
+// without converging. After this, the only fields left unbound
+// are the ones that cannot be opened, which tokensNeedReseal
+// deliberately does not count.
+func sealMigratableFields(aead cipher.AEAD, email string, rec TokenRecord) (TokenRecord, error) {
+	for _, f := range []struct {
+		name string
+		dst  *string
+	}{
+		{"token", &rec.Token},
+		{"refresh_token", &rec.RefreshToken},
+		{"client_secret", &rec.ClientSecret},
+	} {
+		if *f.dst == "" || !secretFieldNeedsReseal(aead, email, f.name, *f.dst) {
+			continue
+		}
+		plain, err := decryptSecretField(aead, email, f.name, *f.dst)
+		if err != nil {
+			continue // raced undecryptable: preserve verbatim
+		}
+		sealed, err := encryptSecretField(aead, email, f.name, plain)
+		if err != nil {
+			return rec, err
+		}
+		*f.dst = sealed
+	}
+	return rec, nil
+}
+
 // writeFileAtomicSync writes via a unique temp file in the same
 // directory, fsyncs, renames, and fsyncs the directory. 0600 file,
 // 0700 directory creation.
@@ -693,6 +749,9 @@ func randHex(n int) string {
 // single Decode would silently ignore while the verbatim bytes were
 // installed — is rejected instead of installed.
 func (p *Pool) ReplaceTokensRaw(data []byte) error {
+	if p.cfg.JournalPending() {
+		return config.ErrJournalPending
+	}
 	unlock := p.cfg.LockTokens()
 	defer unlock()
 	p.tokenMu.Lock()

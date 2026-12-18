@@ -239,6 +239,17 @@ type storageStatusCall struct {
 	// skipped: the round was superseded while queued for a probe
 	// slot and never probed; waiters must re-join, not serve it.
 	skipped bool
+	// abandoned is closed by invalidateStorageStatus while this
+	// call is the current one, so a round still QUEUED for a probe
+	// slot wakes and exits instead of piling up behind the probing
+	// rounds (unbounded queued goroutines in an invalidate storm).
+	abandoned chan struct{}
+	// invalidated holds accounts whose cached quota was invalidated
+	// (per-account, e.g. an upload switch) while this round was in
+	// flight: their rows may predate the invalidation and are
+	// marked Stale on return instead of served as fresh. Guarded
+	// by statusMu.
+	invalidated map[string]bool
 }
 
 // maxStorageStatusRounds bounds concurrently probing rounds,
@@ -259,6 +270,9 @@ const maxStorageStatusRounds = 2
 func (p *Pool) invalidateStorageStatus() {
 	p.statusMu.Lock()
 	p.statusGen++
+	if p.statusCall != nil && p.statusCall.abandoned != nil {
+		close(p.statusCall.abandoned)
+	}
 	p.statusCall = nil
 	p.statusMu.Unlock()
 }
@@ -271,6 +285,10 @@ var quotaProbeTimeout = 15 * time.Second
 
 // storageStatusRoundTimeout bounds a whole shared probe round.
 var storageStatusRoundTimeout = 60 * time.Second
+
+// storageStatusWaitTimeout bounds one caller's total wait across
+// re-joins (two detached rounds probing ahead of it, plus its own).
+var storageStatusWaitTimeout = 150 * time.Second
 
 // StorageStatus lists quotas for all pooled accounts in parallel.
 // Concurrent callers share a single probe round (the panel polls this
@@ -303,21 +321,37 @@ func (p *Pool) StorageStatusStale(ctx context.Context) ([]AccountQuota, bool) {
 	// latest round's results are returned even if the generation
 	// moved again — slightly stale beats never answering — but
 	// marked stale. Globally, at most maxStorageStatusRounds
-	// rounds probe at once (detached rounds count), and a queued
-	// round superseded before it starts probing skips the probe
-	// entirely, so an invalidate storm queues at most one real
-	// probe round per generation that is still current.
-	for attempt := 0; ; attempt++ {
+	// rounds probe at once (detached rounds count); a queued round
+	// superseded before it starts probing abandons its queue slot
+	// immediately (see abandoned), so at most one round ever waits
+	// for a slot. Skipped rounds never probed, so re-joining after
+	// one does not consume the stale-serving budget — a fresh
+	// caller queued behind two detached rounds used to burn all
+	// re-joins on skipped rounds and return an empty stale list
+	// while accounts existed. The overall wait is still bounded
+	// (storageStatusWaitTimeout) so a continuous invalidate storm
+	// cannot pin the caller.
+	waitCtx, waitCancel := context.WithTimeout(ctx, storageStatusWaitTimeout)
+	defer waitCancel()
+	var lastProbed []AccountQuota
+	for attempt := 0; ; {
 		p.statusMu.Lock()
 		if p.statusRoundSem == nil {
 			p.statusRoundSem = make(chan struct{}, maxStorageStatusRounds)
 		}
 		sem := p.statusRoundSem
 		if p.statusCall == nil {
-			call := &storageStatusCall{done: make(chan struct{}), gen: p.statusGen}
+			call := &storageStatusCall{done: make(chan struct{}), abandoned: make(chan struct{}), gen: p.statusGen}
 			p.statusCall = call
 			go func() {
-				sem <- struct{}{}
+				select {
+				case sem <- struct{}{}:
+				case <-call.abandoned:
+					call.skipped = true
+					call.results = []AccountQuota{}
+					close(call.done)
+					return
+				}
 				defer func() { <-sem }()
 				p.statusMu.Lock()
 				current := p.statusCall == call && call.gen == p.statusGen
@@ -347,32 +381,63 @@ func (p *Pool) StorageStatusStale(ctx context.Context) ([]AccountQuota, bool) {
 		case <-call.done:
 			p.statusMu.Lock()
 			current := call.gen == p.statusGen && !call.skipped
+			invalidated := call.invalidated
 			p.statusMu.Unlock()
+			if !call.skipped && call.results != nil {
+				lastProbed = call.results
+			}
 			if current {
-				return call.results, false
-			}
-			if attempt >= 4 {
-				if call.skipped || call.results == nil {
-					// Nothing probed to serve; an empty stale
-					// answer beats a nil that the handler
-					// would read as caller cancellation.
-					return []AccountQuota{}, true
+				if len(invalidated) == 0 {
+					return call.results, false
 				}
-				stale := make([]AccountQuota, len(call.results))
-				copy(stale, call.results)
-				for i := range stale {
-					stale[i].Stale = true
+				rows := make([]AccountQuota, len(call.results))
+				copy(rows, call.results)
+				for i := range rows {
+					if invalidated[rows[i].Email] {
+						rows[i].Stale = true
+					}
 				}
-				return stale, true
+				return rows, true
 			}
-			// Pool changed mid-round: discard and re-join.
+			if call.skipped {
+				// Never probed: re-join without consuming the
+				// stale budget; waitCtx bounds the total wait.
+				if waitCtx.Err() != nil {
+					if ctx.Err() != nil {
+						return nil, false
+					}
+					return staleRows(lastProbed), true
+				}
+				continue
+			}
+			attempt++
+			if attempt > 4 {
+				return staleRows(lastProbed), true
+			}
 			if ctx.Err() != nil {
 				return nil, false
 			}
-		case <-ctx.Done():
-			return nil, false
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return nil, false
+			}
+			return staleRows(lastProbed), true
 		}
 	}
+}
+
+// staleRows copies rows with every row marked Stale (nil becomes an
+// empty non-nil slice: nil would read as caller cancellation).
+func staleRows(rows []AccountQuota) []AccountQuota {
+	if rows == nil {
+		return []AccountQuota{}
+	}
+	stale := make([]AccountQuota, len(rows))
+	copy(stale, rows)
+	for i := range stale {
+		stale[i].Stale = true
+	}
+	return stale
 }
 
 func (p *Pool) storageStatusProbe(ctx context.Context) []AccountQuota {
@@ -519,6 +584,21 @@ func (p *Pool) ReleaseUpload(email string, bytes int64) {
 	}
 }
 
+// quotaInvalidateMark records one coalesced invalidation.
+type quotaInvalidateMark struct {
+	at  time.Time
+	seq uint64
+}
+
+// quotaInvalidateCoalesceWindow: repeated invalidation of an
+// account with no cached entry and no probe started since the
+// last invalidation is redundant — the entry is already gone and
+// the generation already bumped past every in-flight probe — so
+// concurrent chunked uploads invalidating the same scanned set do
+// not each bump the generation (which also discarded unrelated
+// accounts' in-flight probe stores).
+const quotaInvalidateCoalesceWindow = 2 * time.Second
+
 // InvalidateQuota drops cached quota entries for the named
 // accounts so the next upload re-probes Google (used after a
 // storageQuotaExceeded upload failure). The generation bump stops
@@ -541,12 +621,52 @@ func (p *Pool) InvalidateQuota(emails ...string) {
 	if len(emails) == 0 {
 		return
 	}
-	p.quotaMu.Lock()
-	p.quotaGen++
+	// Probe sequences first (probeMu released before quotaMu;
+	// storeQuotaProbe takes probeMu -> quotaMu).
+	seqs := make(map[string]uint64, len(emails))
+	quotaProbeMu.Lock()
 	for _, e := range emails {
+		seqs[e] = quotaProbeSeq[quotaProbeKey{p, e}]
+	}
+	quotaProbeMu.Unlock()
+
+	now := time.Now()
+	p.quotaMu.Lock()
+	if p.quotaInvalidateAt == nil {
+		p.quotaInvalidateAt = map[string]quotaInvalidateMark{}
+	}
+	changed := false
+	for _, e := range emails {
+		_, cached := p.quota[e]
+		if mark, ok := p.quotaInvalidateAt[e]; ok && !cached &&
+			mark.seq == seqs[e] && now.Sub(mark.at) < quotaInvalidateCoalesceWindow {
+			continue // redundant: already invalidated, nothing re-probed since
+		}
 		delete(p.quota, e)
+		p.quotaInvalidateAt[e] = quotaInvalidateMark{at: now, seq: seqs[e]}
+		changed = true
+	}
+	if changed {
+		p.quotaGen++
 	}
 	p.quotaMu.Unlock()
+	if !changed {
+		return
+	}
+	// Mark the in-flight StorageStatus round's rows for these
+	// accounts stale (detaching the round on every per-account
+	// invalidation amplified detached rounds; serving the rows
+	// as fresh hid that they may predate the invalidation).
+	p.statusMu.Lock()
+	if p.statusCall != nil {
+		if p.statusCall.invalidated == nil {
+			p.statusCall.invalidated = map[string]bool{}
+		}
+		for _, e := range emails {
+			p.statusCall.invalidated[e] = true
+		}
+	}
+	p.statusMu.Unlock()
 }
 
 // InvalidateQuotaAll drops every cached quota entry and detaches

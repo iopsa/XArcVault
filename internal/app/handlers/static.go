@@ -33,7 +33,7 @@ func ConfigJS(cfg *config.Config) http.Handler {
 		payload := cfgJS{
 			BackendURL:  trustedOriginURL(cfg.BackendURL()),
 			AuthURL:     trustedOriginURL(cfg.AuthURL()),
-			OAuthOrigin: oauthURLHost(cfg.RedirectURI()),
+			OAuthOrigin: trustedOAuthOrigin(cfg.RedirectURI()),
 		}
 		data, _ := json.Marshal(payload)
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
@@ -47,6 +47,21 @@ func ConfigJS(cfg *config.Config) http.Handler {
 // documentation): the frontend must fall back to its own origin
 // instead of calling example.com, matching the middleware's
 // refusal to trust such an origin for CORS/CSP.
+// trustedOAuthOrigin is trustedOriginURL for the redirect URI's
+// origin: a reserved-example placeholder redirect must not join
+// the frontend postMessage allowlist.
+func trustedOAuthOrigin(raw string) string {
+	origin := oauthURLHost(raw)
+	if origin == "" {
+		return ""
+	}
+	u, err := url.Parse(origin)
+	if err != nil || config.IsReservedExampleHost(u.Hostname()) {
+		return ""
+	}
+	return origin
+}
+
 func trustedOriginURL(raw string) string {
 	if raw == "" {
 		return ""
@@ -145,8 +160,18 @@ func Health(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// while the forced default-password change is pending: a
 		// ChangeMe session gets the same minimal body as an
 		// unauthenticated caller.
-		if mustChangeEffective(cfg) || !middleware.IsAdminRequest(cfg, r) {
+		if !middleware.IsAdminRequest(cfg, r) {
 			writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok"})
+			return
+		}
+		if mustChangeEffective(cfg) {
+			// Minimal detail under the forced change, but journal
+			// state is actionable (restart is the exit) and carries
+			// no identifier, so an authenticated session sees it.
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"status":          "ok",
+				"journal_pending": cfg.JournalPending(),
+			})
 			return
 		}
 		accounts := pool.Size()
@@ -162,6 +187,8 @@ func Health(cfg *config.Config, pool *drive.Pool) http.Handler {
 			"accounts_needing_reconnect": needingReconnect,
 			"root_configured":            rootConfigured,
 			"memory_bytes":               processRSSBytes(),
+			"journal_pending":            cfg.JournalPending(),
+			"journal_cleanup_pending":    cfg.JournalCleanupPending(),
 		})
 	})
 }

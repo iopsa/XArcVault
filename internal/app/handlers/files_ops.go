@@ -38,6 +38,9 @@ func checkDestFolderMode(ctx context.Context, cfg *config.Config, pool *drive.Po
 	if verdict.Trashed {
 		return http.StatusGone, "Destination folder is in the trash.", false
 	}
+	if verdict.Uncertain {
+		return http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.", false
+	}
 	if !verdict.Allowed {
 		return http.StatusForbidden, "Destination folder is outside the archive.", false
 	}

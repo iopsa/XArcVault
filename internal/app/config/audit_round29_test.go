@@ -99,8 +99,11 @@ func TestWarnfCapsQuotedFileValues(t *testing.T) {
 	for _, w := range cfg.Warnings() {
 		if strings.Contains(w, "primary_download_account") {
 			found = true
-			if len(w) > 600 || !strings.Contains(w, "chars total") {
-				t.Errorf("warning not capped (%d chars): %.80q...", len(w), w)
+			// Round 4: warnings never quote the stored value at
+			// all (they are served to plain sessions), so the
+			// warning is short and value-free.
+			if len(w) > 200 || !strings.Contains(w, "value redacted") {
+				t.Errorf("warning not redacted (%d chars): %.80q...", len(w), w)
 			}
 		}
 		if strings.Contains(w, "\nFORGED") {

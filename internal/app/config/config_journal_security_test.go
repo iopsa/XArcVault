@@ -123,8 +123,8 @@ func TestMustChangeOverrideSurvivesPersistFailure(t *testing.T) {
 	}
 }
 
-// APP_DOMAIN=example.com (or a subdomain) is the reserved
-// placeholder: never trusted, even when explicitly set.
+// Reserved example hosts (example.com/.org/.net, .example, and
+// subdomains) are placeholders: never trusted, even when set.
 func TestExampleAppDomainNotTrusted(t *testing.T) {
 	hash := mustHash(t, "a-real-password-123")
 	for _, tc := range []struct {
@@ -135,7 +135,10 @@ func TestExampleAppDomainNotTrusted(t *testing.T) {
 		{"example.com", ""},
 		{"panel.example.com", ""},
 		{"https://EXAMPLE.com:443/", ""},
-		{"example.org", "example.org"},
+		{"example.org", ""},
+		{"panel.example.net", ""},
+		{"foo.example", ""},
+		{"vault.test", "vault.test"},
 	} {
 		path := writeConfig(t, configWithHash(hash))
 		t.Setenv("APP_DOMAIN", tc.domain)

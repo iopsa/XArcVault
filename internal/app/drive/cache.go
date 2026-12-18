@@ -566,7 +566,7 @@ type withinResult struct {
 
 func (p *Pool) withinRoot(ctx context.Context, svc *gdrive.Service, id string, stamp HealthStamp, root string, depth int, visiting map[string]bool, memo map[string]withinResult, allowTrashed bool, gen uint64, fresh bool, budget *ancestryBudget) ArchiveVerdict {
 	res := p.withinRootInner(ctx, svc, id, stamp, root, depth, visiting, memo, allowTrashed, gen, fresh, budget)
-	return ArchiveVerdict{Allowed: res.allowed, Trashed: res.trashed}
+	return ArchiveVerdict{Allowed: res.allowed, Trashed: res.trashed, Uncertain: !res.allowed && !res.certain}
 }
 
 // withinRootInner walks parents up to the root. Trashed nodes short-circuit

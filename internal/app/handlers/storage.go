@@ -73,6 +73,15 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// password change/session revocation or a reconnect of this
 		// account cannot interleave between proof and removal.
 		unlockWrites := cfg.LockWrites()
+		// Re-check journal-pending UNDER the write lock: the
+		// entry check raced an import that held the lock and
+		// marked pending while this delete queued — deleting
+		// (and revoking) then would be rolled back/resurrected
+		// by journal recovery at restart.
+		if journalPendingBlock(cfg, w) {
+			unlockWrites()
+			return
+		}
 		if _, _, _, ok := verifyStepUpModeLocked(cfg, w, r, nil, stepUpBoth, false); !ok {
 			unlockWrites()
 			return
@@ -106,7 +115,7 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 				// restore, and reloading could itself drop
 				// accounts if the scan failed because the
 				// credentials directory is unreadable.)
-				if err := pool.Load(r.Context()); err != nil {
+				if err := reloadPoolAfterMutation(r.Context(), pool); err != nil {
 					log.Printf("Google Storage pool reload after failed account removal: %v", err)
 				}
 			}
@@ -156,7 +165,7 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 					// failure above: a concurrent pool Load
 					// may have dropped the restored service
 					// account from the pool snapshot.
-					if lerr := pool.Load(r.Context()); lerr != nil {
+					if lerr := reloadPoolAfterMutation(r.Context(), pool); lerr != nil {
 						log.Printf("Google Storage pool reload after failed account removal: %v", lerr)
 					}
 				}
@@ -206,7 +215,7 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 		revokeWG.Wait()
 		unlockWrites()
 
-		if err := pool.Load(r.Context()); err != nil {
+		if err := reloadPoolAfterMutation(r.Context(), pool); err != nil {
 			// Credentials are gone from disk and the grant is
 			// revoked, but the in-memory pool may still hold the
 			// client (for a service account, its private key).

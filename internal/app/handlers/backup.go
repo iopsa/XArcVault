@@ -6,6 +6,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -22,14 +23,18 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
+	"golang.org/x/text/unicode/norm"
 
 	"xarcvault/internal/app/config"
 	"xarcvault/internal/app/crypto"
 	"xarcvault/internal/app/drive"
+	"xarcvault/internal/app/middleware"
 )
 
 // Backup export/import. The backup contains oauth_config.json,
@@ -108,10 +113,12 @@ const backupWarning = "SENSITIVE: this file contains the keys that decrypt every
 const (
 	backupEnvelopeFormat  = "xarcvault-backup-encrypted"
 	backupEnvelopeVersion = 1
-	// minBackupPassphraseBytes is the export-side floor. Import
+	// minBackupPassphraseRunes is the export-side floor, counted in
+	// runes after NFC normalization (bytes would let a 6-rune CJK
+	// passphrase pass on byte length alone). Import
 	// accepts any non-empty passphrase (it either decrypts or
 	// it does not).
-	minBackupPassphraseBytes = 12
+	minBackupPassphraseRunes = 12
 	backupPassphraseHeader   = "X-Backup-Passphrase-B64"
 )
 
@@ -209,24 +216,94 @@ func parseBackupEnvelopeHeader(data []byte) (*backupEnvelope, error) {
 // CPU, so unbounded concurrency is a memory/CPU exhaustion vector
 // even behind auth. Two slots keep a legitimate export+import
 // overlap working; excess callers wait briefly, then get 503.
+// A per-session cap of one derivation additionally stops a single
+// (possibly stolen) session from occupying both slots.
 var backupArgon2Sem = make(chan struct{}, 2)
+
+var backupArgon2Sessions = struct {
+	sync.Mutex
+	held map[string]bool
+}{held: map[string]bool{}}
 
 // backupArgon2Wait bounds how long a caller queues for a slot;
 // a var so tests can shorten it.
 var backupArgon2Wait = 5 * time.Second
 
+// backupArgon2SessionKey identifies the caller's session for the
+// per-session cap without retaining the token: a hash of the
+// presented Authorization/cookie credentials, falling back to the
+// client IP when no credential is presented.
+func backupArgon2SessionKey(r *http.Request) string {
+	h := sha256.New()
+	presented := false
+	if v := r.Header.Get("Authorization"); v != "" {
+		h.Write([]byte(v))
+		presented = true
+	}
+	for _, c := range r.Cookies() {
+		if strings.Contains(c.Name, "session") && c.Value != "" {
+			h.Write([]byte{0})
+			h.Write([]byte(c.Value))
+			presented = true
+		}
+	}
+	if !presented {
+		return "ip:" + middleware.ClientIP(r)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // acquireBackupArgon2 claims a derivation slot, waiting up to
 // backupArgon2Wait (or request cancellation). ok=false means the
-// caller answers 503 backup_busy without deriving.
+// caller answers 503 backup_busy without deriving. The release
+// function is idempotent: a second call is a no-op, never a
+// stolen slot or a deadlock.
 func acquireBackupArgon2(r *http.Request) (release func(), ok bool) {
-	timer := time.NewTimer(backupArgon2Wait)
+	return acquireBackupArgon2Wait(r, backupArgon2Wait)
+}
+
+func acquireBackupArgon2Wait(r *http.Request, wait time.Duration) (release func(), ok bool) {
+	key := backupArgon2SessionKey(r)
+	backupArgon2Sessions.Lock()
+	if backupArgon2Sessions.held[key] {
+		backupArgon2Sessions.Unlock()
+		return nil, false
+	}
+	backupArgon2Sessions.held[key] = true
+	backupArgon2Sessions.Unlock()
+	releaseSession := func() {
+		backupArgon2Sessions.Lock()
+		delete(backupArgon2Sessions.held, key)
+		backupArgon2Sessions.Unlock()
+	}
+	claim := func() (func(), bool) {
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-backupArgon2Sem
+				releaseSession()
+			})
+		}, true
+	}
+	if wait <= 0 {
+		select {
+		case backupArgon2Sem <- struct{}{}:
+			return claim()
+		default:
+			releaseSession()
+			return nil, false
+		}
+	}
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case backupArgon2Sem <- struct{}{}:
-		return func() { <-backupArgon2Sem }, true
+		return claim()
 	case <-timer.C:
+		releaseSession()
 		return nil, false
 	case <-r.Context().Done():
+		releaseSession()
 		return nil, false
 	}
 }
@@ -239,99 +316,242 @@ func writeBackupBusy(w http.ResponseWriter) {
 	})
 }
 
+// normalizeBackupPassphrase NFC-normalizes a passphrase so the
+// same typed passphrase derives the same key regardless of the
+// keyboard/OS composition form (composed vs decomposed accents).
+// Export and import both pass through here (via the header
+// reader); import additionally falls back to the raw form for
+// envelopes created before normalization existed.
+func normalizeBackupPassphrase(passphrase string) string {
+	return norm.NFC.String(passphrase)
+}
+
 // backupPassphraseWeak reports whether an export passphrase meets
 // the length floor but is trivially guessable. The envelope is
 // only as strong as this passphrase against offline guessing, so
-// length alone is not enough. Weak means any of:
+// length alone is not enough. All metrics are rune-based after
+// NFC normalization (byte metrics let a handful of multibyte
+// runes pass on length/entropy they do not have). Weak means
+// any of:
 //
-//   - too few distinct bytes, or under ~36 bits of per-character
-//     Shannon entropy (all-same-character, short repeats like
+//   - a common-password pattern after leet/separator
+//     normalization ("P@ssw0rd", "pass-word", "Ch@ng3Me" all
+//     fold to the common word), at ANY length — waived only for
+//     a genuinely long passphrase (>= 28 runes) where the common
+//     word is a small part of a non-repeating whole;
+//   - exact repetition of a shorter unit ("Password123!" twice,
 //     "abcabcabcabc");
-//   - under 16 bytes without at least three character classes
-//     (lower/upper/digit/symbol) — a 12-byte single- or
-//     two-class passphrase is a small search space;
-//   - a common-password pattern ("password", "qwerty",
-//     "letmein", the app name, ...) anywhere in it, unless it is
-//     at least 20 bytes (a long passphrase merely containing a
-//     common word is a different proposition from
-//     "Password123!");
-//   - an ascending/descending sequence run ("abcd…",
-//     "9876…") of 4+ in a short passphrase.
+//   - too few distinct runes, or under ~40 bits of per-rune
+//     Shannon entropy;
+//   - too few character classes for its length (<16 runes: 3+
+//     classes; 16-23: 2+; >=24: 2+ or 4+ words);
+//   - a sequence run (alphabet/digit/keyboard rows, either
+//     direction, constant-step patterns like "acegikmo") whose
+//     length is large for the passphrase length.
 func backupPassphraseWeak(passphrase string) bool {
-	if len(passphrase) < 20 {
-		lower := strings.ToLower(passphrase)
-		for _, common := range []string{
-			"password", "passwd", "qwerty", "letmein", "welcome",
-			"admin", "changeme", "xarcvault", "xarchive",
-			"123456", "654321", "abc123", "iloveyou", "monkey",
-			"dragon", "football", "sunshine", "master", "shadow",
-		} {
-			if strings.Contains(lower, common) {
-				return true
-			}
-		}
-	}
-	if len(passphrase) < 16 {
-		var lower, upper, digit, symbol bool
-		for i := 0; i < len(passphrase); i++ {
-			switch c := passphrase[i]; {
-			case c >= 'a' && c <= 'z':
-				lower = true
-			case c >= 'A' && c <= 'Z':
-				upper = true
-			case c >= '0' && c <= '9':
-				digit = true
-			default:
-				symbol = true
-			}
-		}
-		classes := 0
-		for _, present := range []bool{lower, upper, digit, symbol} {
-			if present {
-				classes++
-			}
-		}
-		if classes < 3 {
-			return true
-		}
-		// Sequence runs: 4+ strictly ascending/descending bytes.
-		run, dir := 1, 0
-		for i := 1; i < len(passphrase); i++ {
-			d := int(passphrase[i]) - int(passphrase[i-1])
-			if d == 1 || d == -1 {
-				if d == dir {
-					run++
-				} else {
-					run, dir = 2, d
-				}
-				if run >= 4 {
-					return true
-				}
-			} else {
-				run, dir = 1, 0
-			}
-		}
-	}
-	var counts [256]int
-	distinct := 0
-	for i := 0; i < len(passphrase); i++ {
-		if counts[passphrase[i]] == 0 {
-			distinct++
-		}
-		counts[passphrase[i]]++
-	}
-	if distinct < 5 {
+	passphrase = normalizeBackupPassphrase(passphrase)
+	runes := []rune(passphrase)
+	n := len(runes)
+	if n == 0 {
 		return true
 	}
-	entropyPerByte := 0.0
-	for _, c := range counts {
-		if c == 0 {
+	// Repetition of a shorter unit, exact or case-folded.
+	folded := []rune(strings.ToLower(passphrase))
+	for unit := 1; unit*2 <= n; unit++ {
+		if n%unit != 0 {
 			continue
 		}
-		p := float64(c) / float64(len(passphrase))
-		entropyPerByte -= p * math.Log2(p)
+		repeats := true
+		for i := unit; i < n; i++ {
+			if folded[i] != folded[i%unit] {
+				repeats = false
+				break
+			}
+		}
+		if repeats {
+			return true
+		}
 	}
-	return entropyPerByte*float64(len(passphrase)) < 36
+	// Common patterns on the leet/separator-folded form.
+	normalized := foldPassphraseForCommonCheck(passphrase)
+	for _, common := range []string{
+		"password", "passwd", "qwerty", "letmein", "welcome",
+		"admin", "changeme", "xarcvault", "xarchive",
+		"123456", "654321", "123456789", "987654321", "abc123",
+		"iloveyou", "monkey", "dragon", "football", "sunshine",
+		"master", "shadow", "hello", "jakarta", "bismillah",
+		"indonesia", "superman", "batman", "princess", "qwertyuiop",
+		"asdfghjkl", "zxcvbnm", "abcdef", "fedcba",
+	} {
+		idx := strings.Index(normalized, common)
+		if idx == -1 {
+			continue
+		}
+		// Waiver: a long passphrase merely containing a common
+		// word, where the word covers at most 30% of the
+		// folded form and at least 20 folded runes remain
+		// outside it, is a different proposition. Repetition
+		// was already rejected above, so "Password123!" twice
+		// can never reach the waiver.
+		cover := float64(len(common)) / float64(len([]rune(normalized)))
+		if n >= 28 && cover <= 0.30 && len([]rune(normalized))-len(common) >= 20 {
+			continue
+		}
+		return true
+	}
+	// Character classes, length-scaled.
+	var lower, upper, digit, symbol bool
+	for _, r := range runes {
+		switch {
+		case unicode.IsLower(r):
+			lower = true
+		case unicode.IsUpper(r):
+			upper = true
+		case unicode.IsDigit(r):
+			digit = true
+		default:
+			symbol = true
+		}
+	}
+	classes := 0
+	for _, present := range []bool{lower, upper, digit, symbol} {
+		if present {
+			classes++
+		}
+	}
+	words := len(strings.Fields(passphrase))
+	switch {
+	case n < 16 && classes < 3:
+		return true
+	case n < 24 && classes < 2:
+		return true
+	case n >= 24 && classes < 2 && words < 4:
+		return true
+	}
+	// Sequence runs, length-scaled: a 4-run condemns a short
+	// passphrase; a long one is judged on proportionally longer
+	// runs so an incidental "abcd" inside a sentence survives.
+	seqLimit := 4
+	if n >= 20 {
+		seqLimit = 6
+	}
+	if n >= 32 {
+		seqLimit = 8
+	}
+	if longestSequenceRun(folded) >= seqLimit {
+		return true
+	}
+	if longestKeyboardRun(folded) >= seqLimit {
+		return true
+	}
+	// Distinct runes + per-rune Shannon entropy.
+	counts := map[rune]int{}
+	for _, r := range runes {
+		counts[r]++
+	}
+	if len(counts) < 6 {
+		return true
+	}
+	entropyPerRune := 0.0
+	for _, c := range counts {
+		p := float64(c) / float64(n)
+		entropyPerRune -= p * math.Log2(p)
+	}
+	return entropyPerRune*float64(n) < 40
+}
+
+// foldPassphraseForCommonCheck lowercases, maps common leet
+// substitutions back to letters, and drops separators, so
+// "P@ss-w0rd!", "pass_word" and "Ch@ng3Me" fold to the common
+// words they disguise.
+func foldPassphraseForCommonCheck(passphrase string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(passphrase) {
+		switch r {
+		case '@', '4':
+			b.WriteRune('a')
+		case '0':
+			b.WriteRune('o')
+		case '1', '!', '|':
+			b.WriteRune('i')
+		case '3':
+			b.WriteRune('e')
+		case '5', '$':
+			b.WriteRune('s')
+		case '7':
+			b.WriteRune('t')
+		case '8':
+			b.WriteRune('b')
+		default:
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				b.WriteRune(r)
+			}
+			// Separators/punctuation are dropped entirely.
+		}
+	}
+	return b.String()
+}
+
+// longestSequenceRun returns the longest run of runes advancing
+// by a constant non-zero step of magnitude 1 or 2 ("abcd",
+// "9876", "acegikmo", "13579"). Case is folded by the caller.
+func longestSequenceRun(folded []rune) int {
+	if len(folded) == 0 {
+		return 0
+	}
+	best, run, step := 1, 1, 0
+	for i := 1; i < len(folded); i++ {
+		d := int(folded[i]) - int(folded[i-1])
+		if d != 0 && d >= -2 && d <= 2 {
+			if d == step {
+				run++
+			} else {
+				run, step = 2, d
+			}
+			if run > best {
+				best = run
+			}
+		} else {
+			run, step = 1, 0
+		}
+	}
+	return best
+}
+
+// longestKeyboardRun returns the longest run that walks a QWERTY
+// row in either direction ("qwerty", "asdfgh", "zxcvbn", and
+// their reverses), which codepoint sequences do not capture.
+func longestKeyboardRun(folded []rune) int {
+	rows := []string{"1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"}
+	pos := map[rune][2]int{}
+	for ri, row := range rows {
+		for ci, r := range row {
+			pos[r] = [2]int{ri, ci}
+		}
+	}
+	best, run, dir, prevRow, prevCol := 0, 0, 0, -1, -1
+	for _, r := range folded {
+		p, ok := pos[r]
+		if !ok {
+			run, dir, prevRow, prevCol = 0, 0, -1, -1
+			continue
+		}
+		if p[0] == prevRow && (p[1]-prevCol == 1 || p[1]-prevCol == -1) {
+			d := p[1] - prevCol
+			if d == dir {
+				run++
+			} else {
+				run, dir = 2, d
+			}
+		} else {
+			run, dir = 1, 0
+		}
+		prevRow, prevCol = p[0], p[1]
+		if run > best {
+			best = run
+		}
+	}
+	return best
 }
 
 // encryptBackupEnvelope seals plaintext backup JSON under passphrase.
@@ -354,7 +574,7 @@ func encryptBackupEnvelope(plaintext []byte, passphrase string) ([]byte, error) 
 	env.KDF.Salt = base64.StdEncoding.EncodeToString(salt)
 	env.Cipher.Name = "aes-256-gcm"
 	env.Cipher.Nonce = base64.StdEncoding.EncodeToString(nonce)
-	key, _, err := env.deriveKey(passphrase)
+	key, _, err := env.deriveKey(normalizeBackupPassphrase(passphrase))
 	if err != nil {
 		return nil, err
 	}
@@ -383,6 +603,19 @@ var errBackupDecryption = errors.New("backup decryption failed")
 // so the client gets one clean 400 and nothing distinguishes a
 // wrong passphrase from corruption.
 func decryptBackupEnvelope(data []byte, passphrase string) ([]byte, error) {
+	plaintext, err := decryptBackupEnvelopeOnce(data, normalizeBackupPassphrase(passphrase))
+	if err == nil {
+		return plaintext, nil
+	}
+	if raw := passphrase; raw != normalizeBackupPassphrase(raw) {
+		// Envelope created before NFC normalization: the raw
+		// composition form was the KDF input then.
+		return decryptBackupEnvelopeOnce(data, raw)
+	}
+	return nil, err
+}
+
+func decryptBackupEnvelopeOnce(data []byte, passphrase string) ([]byte, error) {
 	var env backupEnvelope
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -446,7 +679,7 @@ func backupPassphraseFromHeader(r *http.Request) (passphrase string, present, va
 		base64.URLEncoding, base64.RawURLEncoding,
 	} {
 		if decoded, err := enc.DecodeString(encoded); err == nil && len(decoded) > 0 {
-			return string(decoded), true, true
+			return normalizeBackupPassphrase(string(decoded)), true, true
 		}
 	}
 	return "", true, false
@@ -1770,13 +2003,16 @@ func writeExportReadError(w http.ResponseWriter, what string, err error) {
 // loudly instead of producing a file that only fails at restore time.
 func ExportBackup(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Passphrase shape is validated, and the argon2 slot
-		// claimed, BEFORE the locks and step-up: a busy
-		// semaphore must not burn a TOTP code, and queueing for
-		// a slot must not hold the config+token locks. Lock
-		// order is therefore argon2-slot -> write -> token,
-		// the same order import uses, so the two cannot
-		// deadlock against each other.
+		if journalPendingBlock(cfg, w) {
+			return
+		}
+		// Passphrase shape is validated before the locks/step-up.
+		// The argon2 slot is claimed only after the snapshot is
+		// validated (below), and the TOTP code is consumed only
+		// after the slot is held: a busy semaphore, a fingerprint
+		// refusal or an unrestorable snapshot must not burn it,
+		// and the slot is never held across step-up, snapshot
+		// validation or the client write.
 		passphrase, _, passphraseValid := backupPassphraseFromHeader(r)
 		if !passphraseValid {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{
@@ -1785,9 +2021,9 @@ func ExportBackup(cfg *config.Config) http.Handler {
 			})
 			return
 		}
-		if passphrase != "" && len(passphrase) < minBackupPassphraseBytes {
+		if passphrase != "" && utf8.RuneCountInString(passphrase) < minBackupPassphraseRunes {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{
-				"detail": fmt.Sprintf("Backup passphrase is too short (minimum %d characters). Nothing was exported.", minBackupPassphraseBytes),
+				"detail": fmt.Sprintf("Backup passphrase is too short (minimum %d characters). Nothing was exported.", minBackupPassphraseRunes),
 				"code":   "backup_passphrase_too_short",
 			})
 			return
@@ -1799,16 +2035,17 @@ func ExportBackup(cfg *config.Config) http.Handler {
 			})
 			return
 		}
-		if passphrase != "" {
-			release, ok := acquireBackupArgon2(r)
-			if !ok {
-				writeBackupBusy(w)
-				return
-			}
-			defer release()
+		unlockWrites, lockErr := cfg.LockWritesContext(r.Context())
+		if lockErr != nil {
+			writeBackupBusy(w)
+			return
 		}
-		unlockWrites := cfg.LockWrites()
-		unlockTokens := cfg.LockTokens()
+		unlockTokens, lockErr := cfg.LockTokensContext(r.Context())
+		if lockErr != nil {
+			unlockWrites()
+			writeBackupBusy(w)
+			return
+		}
 		unlocked := false
 		unlockAll := func() {
 			if !unlocked {
@@ -1823,7 +2060,8 @@ func ExportBackup(cfg *config.Config) http.Handler {
 		// every key that decrypts every stored secret, so neither a
 		// leaked password nor a stolen authenticator code alone
 		// suffices.
-		if _, _, _, ok := verifyStepUpModeLocked(cfg, w, r, nil, stepUpBoth, false); !ok {
+		totpCounter, consumeTOTP, totpSecretHash, ok := verifyStepUpModeLocked(cfg, w, r, nil, stepUpBoth, true)
+		if !ok {
 			return
 		}
 		// Fingerprint preflight: never export a config file that
@@ -1969,15 +2207,34 @@ func ExportBackup(cfg *config.Config) http.Handler {
 		}
 		encrypted := passphrase != ""
 		accountCount, saCount := len(tokensRaw), len(saRaw)
+		var releaseArgon2 func()
+		if encrypted {
+			// Claim the slot only now — snapshot validated, locks
+			// still held but the wait is a short try so a busy
+			// semaphore neither blocks mutations nor burns the
+			// deferred TOTP code.
+			release, ok := acquireBackupArgon2Wait(r, 250*time.Millisecond)
+			if !ok {
+				writeBackupBusy(w)
+				return
+			}
+			releaseArgon2 = release
+			defer releaseArgon2()
+		}
+		if !consumeDeferredStepUp(cfg, w, r, totpCounter, consumeTOTP, totpSecretHash) {
+			return
+		}
 		// Release the locks before the argon2 encryption and the
 		// client write: the snapshot bytes are immutable now, and
 		// seconds of KDF work (or a slow download) must not block
 		// settings/token mutations.
 		unlockAll()
 		if encrypted {
-			// Argon2 slot already held (claimed before the
-			// locks/step-up above).
 			envelope, eerr := encryptBackupEnvelope(data, passphrase)
+			// Derivation done: free the slot before the size check,
+			// audit and client write. Release is idempotent, so
+			// the deferred call above stays as a safety net.
+			releaseArgon2()
 			if eerr != nil {
 				writeBackup500(w, "encrypting backup for export", eerr)
 				return
@@ -2003,6 +2260,9 @@ func ExportBackup(cfg *config.Config) http.Handler {
 		if len(data) == 0 || data[len(data)-1] != '\n' {
 			data = append(data, '\n')
 		}
+		// Bounded write: a slow-read client must not pin the
+		// handler (the argon2 slot is already released).
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(2 * time.Minute))
 		_, _ = w.Write(data)
 	})
 }
@@ -2586,6 +2846,16 @@ func importJournalBlocks(cfg *config.Config) bool {
 	return err == nil || !os.IsNotExist(err)
 }
 
+// importJournalMarkerPresent reports whether the committed
+// marker exists beside the journal: with the marker durable,
+// startup recovery only cleans up and never rolls back, so a
+// leftover journal+marker is a cleanup note, not a mutation
+// lockout (prepared journal without marker is the lockout).
+func importJournalMarkerPresent(cfg *config.Config) bool {
+	_, err := os.Lstat(config.ImportJournalPath(cfg.ConfigPath()) + ".committed")
+	return err == nil
+}
+
 // ImportBackup handles POST /api/admin/backup. The config+token locks
 // are taken first and step-up is verified inside them against the
 // CURRENT credentials, so no settings/TOTP change or token mutation
@@ -2610,6 +2880,13 @@ func importJournalBlocks(cfg *config.Config) bool {
 // admin signs in again with the restored credentials.
 func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Prepared-journal pending blocks import explicitly,
+		// before the body is even read: the in-memory flag is
+		// authoritative even when the journal file itself is
+		// already gone (marker-only / clear-failed states).
+		if journalPendingBlock(cfg, w) {
+			return
+		}
 		// Idle + total body-read deadlines (round 18, see
 		// body.go): a stalled or trickling import must not hold
 		// the handler and its backup-limiter slot indefinitely,
@@ -2698,57 +2975,34 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		// Claim the argon2 slot BEFORE the locks and step-up
-		// (same order as export): queueing for a slot must not
-		// hold the config+token locks, and a busy semaphore
-		// must not burn the step-up TOTP code. The derivation
-		// itself still runs only after step-up proof below.
 		if encrypted {
+			// Journal pre-check (best-effort, unlocked; rechecked
+			// under the locks below) so a leftover journal does
+			// not cost an argon2 derivation.
+			if importJournalBlocks(cfg) {
+				writeJSON(w, http.StatusConflict, map[string]interface{}{
+					"detail": "A previous backup import was interrupted and its recovery journal is still present. Restart the server to run journal recovery, then import again. Nothing was changed.",
+					"code":   "import_journal_pending",
+				})
+				return
+			}
+			// Step-up proof (deferred TOTP consumption) gates the
+			// derivation: a session holder without both factors
+			// must not burn KDF work, and a wrong passphrase must
+			// not burn the one-time code. Decryption runs OUTSIDE
+			// the config/token locks; the authoritative proof is
+			// re-verified inside the locks below before anything
+			// is validated against live state or mutated.
+			if _, _, _, ok := verifyStepUpMode(cfg, w, r, nil, stepUpBoth, true); !ok {
+				return
+			}
 			release, ok := acquireBackupArgon2(r)
 			if !ok {
 				writeBackupBusy(w)
 				return
 			}
-			defer release()
-		}
-		unlockWrites := cfg.LockWrites()
-		defer unlockWrites()
-		unlockTokens := cfg.LockTokens()
-		defer unlockTokens()
-		// Pool loads inside the import must not deadlock on the token
-		// lock this handler already holds.
-		loadCtx := config.WithTokenLockHeld(r.Context())
-
-		// A leftover prepared import journal means a previous
-		// import was interrupted (or its rollback failed): the
-		// on-disk state may be a mix only startup recovery may
-		// resolve. Refuse before step-up (no TOTP burn) and
-		// before overwriting the journal with a new snapshot.
-		if importJournalBlocks(cfg) {
-			writeJSON(w, http.StatusConflict, map[string]interface{}{
-				"detail": "A previous backup import was interrupted and its recovery journal is still present. Restart the server to run journal recovery, then import again. Nothing was changed.",
-				"code":   "import_journal_pending",
-			})
-			return
-		}
-
-		// Step-up against the CURRENT credentials, inside the locks,
-		// before any validation work on the uploaded file — and,
-		// for an envelope, before the argon2 decryption.
-		stepUpBody := map[string]string{
-			"step_up_password": backup.StepUpPassword,
-			"step_up_totp":     backup.StepUpTOTP,
-		}
-		if encrypted {
-			stepUpBody = nil // proof comes from headers only
-		}
-		if _, _, _, ok := verifyStepUpModeLocked(cfg, w, r, stepUpBody, stepUpBoth, false); !ok {
-			return
-		}
-		if encrypted {
-			// Argon2 slot already held (claimed before the
-			// locks/step-up above).
 			plaintext, derr := decryptBackupEnvelope(data, envelopePassphrase)
+			release()
 			if derr != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]interface{}{
 					"detail": "Could not decrypt this backup: wrong passphrase or corrupted file. Nothing was changed.",
@@ -2759,6 +3013,53 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			if !decodeBackup(plaintext) {
 				return
 			}
+		}
+		unlockWrites, lockErr := cfg.LockWritesContext(r.Context())
+		if lockErr != nil {
+			writeBackupBusy(w)
+			return
+		}
+		defer unlockWrites()
+		unlockTokens, lockErr := cfg.LockTokensContext(r.Context())
+		if lockErr != nil {
+			writeBackupBusy(w)
+			return
+		}
+		defer unlockTokens()
+		// Pool loads inside the import must not deadlock on the token
+		// lock this handler already holds.
+		loadCtx := config.WithTokenLockHeld(r.Context())
+
+		// A leftover prepared import journal means a previous
+		// import was interrupted (or its rollback failed): the
+		// on-disk state may be a mix only startup recovery may
+		// resolve. Refuse before step-up (no TOTP burn) and
+		// before overwriting the journal with a new snapshot.
+		// The in-memory pending flag is checked too: it can be
+		// latched with no journal file left to see.
+		if cfg.JournalPending() || importJournalBlocks(cfg) {
+			writeJSON(w, http.StatusConflict, map[string]interface{}{
+				"detail": "A previous backup import was interrupted and its recovery journal is still present. Restart the server to run journal recovery, then import again. Nothing was changed.",
+				"code":   "import_journal_pending",
+			})
+			return
+		}
+
+		// Authoritative step-up against the CURRENT credentials,
+		// inside the locks, TOTP consumption deferred until every
+		// predictable refusal (fingerprint, validation, env
+		// preflight, trial load) has passed and the journal is
+		// about to be written.
+		stepUpBody := map[string]string{
+			"step_up_password": backup.StepUpPassword,
+			"step_up_totp":     backup.StepUpTOTP,
+		}
+		if encrypted {
+			stepUpBody = nil // proof comes from headers only
+		}
+		totpCounter, consumeTOTP, totpSecretHash, ok := verifyStepUpModeLocked(cfg, w, r, stepUpBody, stepUpBoth, true)
+		if !ok {
+			return
 		}
 		// Fingerprint preflight: if the config changed semantically
 		// on disk behind the server's back, importing would silently
@@ -2880,6 +3181,13 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 				if aead, aerr := crypto.NewSecretAEAD(backupTokenKey); aerr == nil {
 					if plain, derr := decryptBackupSecret(aead, enc, config.ConfigTOTPSecretBinding); derr == nil && plain == curSecret {
 						backupCounter, _, _ := backupConfigInt(backup.Config, "totp_last_counter", 1<<62)
+						// The deferred step-up counter is consumed
+						// just before the journal write; count it
+						// as current so the consumed code cannot
+						// replay after the import.
+						if consumeTOTP && totpCounter > curCounter {
+							curCounter = totpCounter
+						}
 						if curCounter > backupCounter {
 							counterJSON, _ := json.Marshal(curCounter)
 							backup.Config["totp_last_counter"] = counterJSON
@@ -2976,6 +3284,12 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 
+		// Every predictable refusal has passed; consume the
+		// deferred TOTP code now, immediately before the first
+		// mutation (the journal write).
+		if !consumeDeferredStepUp(cfg, w, r, totpCounter, consumeTOTP, totpSecretHash) {
+			return
+		}
 		// Crash journal FIRST, before any mutation (and before
 		// the .bak copies, so a crash while writing those is
 		// also recovered): it snapshots the exact pre-import
@@ -2999,10 +3313,21 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		if err := config.WriteImportJournal(journal); err != nil {
 			if errors.Is(err, config.ErrImportJournalExists) {
-				// Includes the journal-landed-but-directory-
-				// fsync-failed case: a prepared journal is on
-				// disk and the next restart will roll back to
-				// it, so mutations are blocked until then.
+				// A committed journal+marker left by an earlier
+				// import only needs cleanup (startup recovery
+				// will not roll anything back): note it, but do
+				// not lock out mutations. A prepared journal
+				// (including journal-landed-but-directory-fsync-
+				// failed) rolls back at restart, so mutations
+				// block until then.
+				if importJournalMarkerPresent(cfg) {
+					cfg.MarkJournalCleanupPending()
+					writeJSON(w, http.StatusConflict, map[string]interface{}{
+						"detail": "A previous backup import completed but its recovery journal cleanup is still pending. Restart the server to finish cleanup, then import again. Nothing was changed.",
+						"code":   "import_journal_cleanup_pending",
+					})
+					return
+				}
 				cfg.MarkJournalPending()
 				writeJSON(w, http.StatusConflict, map[string]interface{}{
 					"detail": "A previous backup import was interrupted and its recovery journal is still present. Restart the server to run journal recovery, then import again. Nothing was changed. WARNING: configuration changes are blocked until the server is restarted.",
@@ -3011,7 +3336,11 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 				return
 			}
 			if _, serr := os.Lstat(config.ImportJournalPath(cfg.ConfigPath())); serr == nil {
-				cfg.MarkJournalPending()
+				if importJournalMarkerPresent(cfg) {
+					cfg.MarkJournalCleanupPending()
+				} else {
+					cfg.MarkJournalPending()
+				}
 			}
 			writeBackup500(w, "writing backup import journal", err)
 			return
@@ -3031,14 +3360,17 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		writeBak := func(path string, data []byte) bool {
 			if err := writeFileAtomic(path+".bak", data); err != nil {
 				removeBakCopies()
-				if cerr := journal.Clear(); cerr != nil {
-					// The prepared journal may still be on
-					// disk: the next restart would roll back
-					// to the pre-import snapshot, undoing any
-					// change made meanwhile. Block mutations
-					// and warn the operator hard.
-					cfg.MarkJournalPending()
+				if markerPresent, cerr := journal.ClearState(); cerr != nil {
 					log.Printf("backup: clearing import journal after .bak failure: %v", cerr)
+					if markerPresent {
+						cfg.MarkJournalCleanupPending()
+						writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+							"detail": "Backup import failed before anything was changed, and its recovery journal cleanup is pending. Restart the server to finish cleanup before importing again. Check the server log for details.",
+							"code":   "import_journal_cleanup_pending",
+						})
+						return false
+					}
+					cfg.MarkJournalPending()
 					writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
 						"detail": "Backup import failed before anything was changed, but its recovery journal could not be removed. WARNING: restart the server to run journal recovery before making any configuration changes; changes are blocked until then. Check the server log for details.",
 						"code":   "import_journal_pending",
@@ -3097,7 +3429,7 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 				errs = append(errs, fmt.Errorf("restoring service accounts: %w", err))
 			}
 			if pool != nil {
-				if err := pool.Load(loadCtx); err != nil {
+				if err := reloadPoolAfterMutation(loadCtx, pool); err != nil {
 					errs = append(errs, fmt.Errorf("reloading previous accounts: %w", err))
 				}
 			}
@@ -3120,15 +3452,17 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 				return
 			}
 			removeBakCopies()
-			if cerr := journal.Clear(); cerr != nil {
-				// Rollback succeeded but the prepared journal
-				// could not be cleared: the next restart may
-				// roll back AGAIN to the pre-import snapshot,
-				// undoing any change made meanwhile. Block
-				// mutations and warn the operator hard instead
-				// of reporting a clean restore.
-				cfg.MarkJournalPending()
+			if markerPresent, cerr := journal.ClearState(); cerr != nil {
 				log.Printf("backup: clearing import journal after rollback: %v", cerr)
+				if markerPresent {
+					cfg.MarkJournalCleanupPending()
+					writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+						"detail": "Backup import failed; the previous configuration was restored, but the import recovery journal cleanup is pending. Restart the server to finish cleanup before importing again. Check the server log for details.",
+						"code":   "import_journal_cleanup_pending",
+					})
+					return
+				}
+				cfg.MarkJournalPending()
 				writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
 					"detail": "Backup import failed; the previous configuration was restored, but the import recovery journal could not be removed. WARNING: restart the server to run journal recovery before making any configuration changes; changes are blocked until then. Check the server log for details.",
 					"code":   "import_journal_pending",
@@ -3169,7 +3503,7 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 		if pool != nil {
-			if err := pool.Load(loadCtx); err != nil {
+			if err := reloadPoolAfterMutation(loadCtx, pool); err != nil {
 				fail("Restored accounts failed to load: ", err)
 				return
 			}
@@ -3194,6 +3528,7 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// warning, and let the next startup finish cleanup.
 		if err := journal.MarkCommitted(); err != nil {
 			if errors.Is(err, config.ErrImportJournalCommitAmbiguous) {
+				cfg.MarkJournalCleanupPending()
 				log.Printf("backup: import journal commit ambiguous: %v (import verified; startup recovery will clean up)", err)
 				warnings = append(warnings, "the import completed and verified, but its recovery journal could not be finalized; restart the server to finish cleanup before importing again")
 			} else {
@@ -3202,10 +3537,17 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 		removeBakCopies()
-		if err := journal.Clear(); err != nil {
-			// Committed journal left behind is cleaned by the
-			// next startup; the import itself succeeded.
+		if markerPresent, err := journal.ClearState(); err != nil {
 			log.Printf("backup: clearing committed import journal: %v", err)
+			if markerPresent {
+				cfg.MarkJournalCleanupPending()
+				warnings = append(warnings, "the import completed, but its recovery journal cleanup is pending; restart the server to finish cleanup before importing again")
+			} else {
+				cfg.MarkJournalPending()
+				warnings = append(warnings, "the import completed, but its recovery journal could not be finalized; restart the server to run journal recovery before making configuration changes")
+			}
+		} else {
+			cfg.ClearJournalCleanupPending()
 		}
 		// Sessions were already killed by the target session
 		// version installed into the restored config before the

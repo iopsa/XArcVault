@@ -364,9 +364,9 @@ trusted, so only loopback works until you set a real domain),
 |---|---|---|
 | `PORT` | `3098` | Listen port (1–65535) |
 | `BIND_ADDR` | `127.0.0.1` | Listen address (IP, IPv6 with optional `%zone`, or hostname); loopback by default — put a reverse proxy in front for remote access |
-| `APP_DOMAIN` | `example.com` (placeholder, never trusted) | Parent domain; the apex or any subdomain may serve the panel same-origin, other hosts get `403`. Unset/placeholder = loopback hosts only. A pasted scheme/port/path is normalised away |
-| `TRUST_CF_CONNECTING_IP` | unset (off) | `1` trusts `CF-Connecting-IP` from a loopback peer as the client identity (rate limits, audit). Enable **only** behind Cloudflare Tunnel / a Cloudflare-fronted proxy that overwrites the header; a generic nginx/Caddy proxy forwards a client-supplied value verbatim, so with this off the header is stripped and the rightmost `X-Forwarded-For` entry is used instead |
-| `ADMIN_DOMAIN_ONLY` | unset (config/panel decide, default off) | `true`/`1` blocks loopback panel access; when set it overrides and locks the Settings checkbox |
+| `APP_DOMAIN` | `example.com` (reserved placeholder hosts — `example.com/.org/.net`, `.example` — are never trusted) | Parent domain; the apex or any subdomain may serve the panel same-origin, other hosts get `403`. Unset/placeholder = loopback hosts only. A pasted scheme/port/path is normalised away |
+| `TRUST_CF_CONNECTING_IP` | unset (off) | `1` (boolean: `1/true/yes/on/y/t/enabled` or `0/false/no/off/n/f/disabled`) trusts `CF-Connecting-IP` from a loopback peer as the client identity (rate limits, audit). Enable **only** behind Cloudflare Tunnel / a Cloudflare-fronted proxy that overwrites the header; a generic nginx/Caddy proxy forwards a client-supplied value verbatim, so with this off the header is stripped and the rightmost `X-Forwarded-For` entry is used instead |
+| `ADMIN_DOMAIN_ONLY` | unset (config/panel decide, default off) | a true boolean (`1/true/yes/on/y/t/enabled`; false: `0/false/no/off/n/f/disabled`) blocks loopback panel access; when set it overrides and locks the Settings checkbox |
 | `BASE_DIR` | Directory of the binary if `static/` sits beside it, else the working directory | Install directory holding `static/` |
 | `CONFIG_PATH` | `oauth_config.json` (working directory) | Path to the config file |
 | `CREDENTIALS_DIR` | `$BASE_DIR/credentials` | Directory holding service-account JSON files |

@@ -121,6 +121,9 @@ func verifyOAuthCookieAt(cfg *config.Config, sessionToken, kind, signed, other s
 // completed connection is audit-logged in the callback.
 func OAuthLogin(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if journalPendingBlock(cfg, w) {
+			return
+		}
 		credSnap := cfg.SettingsSnapshot()
 		if credSnap.ClientID == "" || credSnap.ClientSecret == "" {
 			writeErr(w, http.StatusInternalServerError, "Google OAuth credentials are not configured.")

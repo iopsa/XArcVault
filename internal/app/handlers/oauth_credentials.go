@@ -106,7 +106,7 @@ func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 		unlockWrites()
 		locked = false
 		if needsReload && pool != nil {
-			if err := pool.Load(r.Context()); err != nil {
+			if err := reloadPoolAfterMutation(r.Context(), pool); err != nil {
 				log.Printf("pool reload after OAuth credential change failed: %v", err)
 				reloadFailed = true
 			}
@@ -115,9 +115,13 @@ func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// reached by the rotation; name them so the panel can
 		// tell the admin to reconnect them.
 		reconnect := []string{}
+		reconnectUnknown := false
 		if pool != nil {
 			if list, err := pool.ReconnectRequiredAccounts(); err != nil {
+				// Surface it: an empty list here reads as "no
+				// account needs reconnect" — false assurance.
 				log.Printf("listing reconnect-required accounts: %v", err)
+				reconnectUnknown = true
 			} else {
 				reconnect = list
 			}
@@ -126,6 +130,7 @@ func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 			"status":                      "ok",
 			"pool_reload_failed":          reloadFailed,
 			"reconnect_required_accounts": reconnect,
+			"reconnect_required_unknown":  reconnectUnknown,
 		})
 	})
 }

@@ -292,7 +292,10 @@ type Pool struct {
 	emails   []string // insertion order, primary account stays untouched
 	oauthSet map[string]bool
 
-	refreshMu   sync.Mutex
+	refreshMu sync.Mutex
+	// refreshSem serializes ReloadThrottled with a ctx-cancellable
+	// wait (refreshMu alone blocked waiters past cancellation).
+	refreshSem  chan struct{}
 	lastRefresh time.Time
 	// lastRefreshFail throttles ReloadThrottled retries after a
 	// failed load briefly (seconds), instead of burning the full
@@ -352,7 +355,11 @@ type Pool struct {
 	quotaMu  sync.Mutex
 	quota    map[string]quotaEntry
 	quotaGen uint64
-	reserved map[string]int64 // bytes promised to in-flight uploads, per account
+	// quotaInvalidateAt coalesces redundant per-account quota
+	// invalidations (concurrent chunked uploads invalidating the
+	// same scanned set): email -> last invalidation + probe seq.
+	quotaInvalidateAt map[string]quotaInvalidateMark
+	reserved          map[string]int64 // bytes promised to in-flight uploads, per account
 	// pendingDeductions are completed-upload bytes Google's quota
 	// probe may not reflect yet (see quota.go): fresh probes have
 	// them subtracted until they expire, so invalidating the quota
@@ -406,6 +413,8 @@ func NewPool(cfg *config.Config) *Pool {
 		meta:              map[string]metaEntry{},
 		metaSeq:           map[string]uint64{},
 		quota:             map[string]quotaEntry{},
+		quotaInvalidateAt: map[string]quotaInvalidateMark{},
+		refreshSem:        make(chan struct{}, 1),
 		reserved:          map[string]int64{},
 		pendingDeductions: map[string][]pendingQuotaDeduction{},
 		health:            map[string]accountHealth{},
@@ -444,21 +453,24 @@ func NewPool(cfg *config.Config) *Pool {
 func (p *Pool) ReloadDirty() bool { return p.reloadDirty.Load() }
 
 func (p *Pool) Load(ctx context.Context) error {
-	err := p.load(ctx)
-	if err != nil {
-		p.reloadDirty.Store(true)
-	} else {
-		p.reloadDirty.Store(false)
-	}
+	// reloadDirty is stored while loadMu is still held: storing it
+	// after load() released the lock let a concurrent Load finish
+	// and store its own verdict first, so the flag could end up
+	// describing whichever goroutine was scheduled last instead of
+	// the snapshot actually installed (false-clean defeated the
+	// credential re-save retry).
+	p.loadMu.Lock()
+	err := p.loadLocked(ctx)
+	p.reloadDirty.Store(err != nil)
+	p.loadMu.Unlock()
 	return err
 }
 
-func (p *Pool) load(ctx context.Context) error {
+// loadLocked is Load's body; caller holds loadMu.
+func (p *Pool) loadLocked(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	p.loadMu.Lock()
-	defer p.loadMu.Unlock()
 
 	// Bounded retries with backoff: each retry is caused by a real
 	// token-store write during construction, but a pathological
