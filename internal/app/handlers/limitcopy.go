@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"runtime"
 	"sync"
@@ -104,10 +105,35 @@ func (s *stagingSink) Write(p []byte) (int, error) {
 // bytes it covers reach disk. onProgress (the read-deadline reset)
 // is throttled by time — the idle deadline is minutes, resetting
 // it per 4KiB chunk is pure syscall churn.
+// stagingBufPool recycles copyStaging's buffer pair (256KiB
+// bufio writer + 256KiB read buffer): unpooled, every upload
+// allocated and zeroed 512KiB before its first byte.
+type stagingBufs struct {
+	buf []byte
+	bw  *bufio.Writer
+}
+
+var stagingBufPool = sync.Pool{
+	New: func() interface{} {
+		return &stagingBufs{
+			buf: make([]byte, 256<<10),
+			bw:  bufio.NewWriterSize(io.Discard, 256<<10),
+		}
+	},
+}
+
 func copyStaging(dst io.Writer, src io.Reader, limit int64, ensure func(target int64) error, onProgress func()) (int64, error) {
 	sink := &stagingSink{dst: dst, limit: limit, ensure: ensure}
-	buffered := bufio.NewWriterSize(sink, 256<<10)
-	buf := make([]byte, 256<<10)
+	bufs := stagingBufPool.Get().(*stagingBufs)
+	buffered := bufs.bw
+	buffered.Reset(sink)
+	buf := bufs.buf
+	defer func() {
+		// Drop any unflushed tail and the sink reference so a
+		// pooled writer never pins a finished upload's state.
+		buffered.Reset(io.Discard)
+		stagingBufPool.Put(bufs)
+	}()
 	var lastProgress time.Time
 	for {
 		n, rerr := src.Read(buf)
@@ -155,21 +181,47 @@ var errShortBody = errors.New("upstream body shorter than promised content lengt
 // io.Closer is closed on return so a blocked Read wakes up. Callers that
 // wrap the real body (LimitReader/NopCloser) must still close/cancel the
 // underlying body themselves, as Download does.
-// downloadBufPool recycles the 256KiB copy buffers: allocating a
-// fresh one per Read meant ~16x the download size in allocations
-// when upstream chunks are TLS-record sized (16KiB).
-var downloadBufPool = sync.Pool{
-	New: func() interface{} {
-		buf := make([]byte, 256<<10)
-		return &buf
-	},
+// downloadBufPools recycles copy buffers by size class.
+// Upstream reads are TLS-record sized (~16KiB), so the old
+// single 256KiB class pinned up to 8 queued chunks x 256KiB =
+// 2MiB per download to hold ~128KiB of data. The reader starts
+// in the 32KiB class and adapts: a Read that fills its buffer
+// doubles the next class (fast/local sources that return large
+// reads still get 256KiB buffers), a Read returning at most a
+// quarter of the buffer shrinks it back.
+var downloadBufSizes = []int{32 << 10, 64 << 10, 128 << 10, 256 << 10}
+
+var downloadBufPools = func() []sync.Pool {
+	pools := make([]sync.Pool, len(downloadBufSizes))
+	for i, size := range downloadBufSizes {
+		size := size
+		pools[i].New = func() interface{} {
+			buf := make([]byte, size)
+			return &buf
+		}
+	}
+	return pools
+}()
+
+// nextDownloadBufClass adapts the buffer class after a Read of
+// n bytes into a bufLen buffer (see downloadBufPools).
+func nextDownloadBufClass(class, n, bufLen int) int {
+	switch {
+	case n >= bufLen && class < len(downloadBufSizes)-1:
+		return class + 1
+	case n <= bufLen/4 && class > 0:
+		return class - 1
+	default:
+		return class
+	}
 }
 
 func copyIdleProgress(dst io.Writer, src io.Reader, idle time.Duration, onProgress func()) (int64, error) {
 	type chunk struct {
-		buf *[]byte
-		n   int
-		err error
+		buf   *[]byte
+		class int
+		n     int
+		err   error
 	}
 	// Buffered so the reader can run a few chunks ahead instead
 	// of lock-stepping with the writer on every TLS record; the
@@ -183,18 +235,20 @@ func copyIdleProgress(dst io.Writer, src io.Reader, idle time.Duration, onProgre
 		defer func() { _ = closer.Close() }()
 	}
 	go func() {
+		class := 0
 		for {
-			buf := downloadBufPool.Get().(*[]byte)
+			buf := downloadBufPools[class].Get().(*[]byte)
 			n, err := src.Read(*buf)
 			select {
-			case ch <- chunk{buf: buf, n: n, err: err}:
+			case ch <- chunk{buf: buf, class: class, n: n, err: err}:
 			case <-done:
-				downloadBufPool.Put(buf)
+				downloadBufPools[class].Put(buf)
 				return
 			}
 			if err != nil {
 				return
 			}
+			class = nextDownloadBufClass(class, n, len(*buf))
 		}
 	}()
 	timer := time.NewTimer(idle)
@@ -244,33 +298,48 @@ func copyIdleProgress(dst io.Writer, src io.Reader, idle time.Duration, onProgre
 					onProgress()
 				}
 			}
+			// Coalesce the batch into one write: net.Buffers
+			// uses writev where the destination supports it
+			// and a single WriteTo call everywhere else,
+			// instead of one Write (and, through the HTTP
+			// response writer, one flush decision) per
+			// 16KiB TLS record.
+			var vecArr [8][]byte
+			vec := net.Buffers(vecArr[:0])
+			var batchBytes int64
+			var streamErr error
 			for i := 0; i < count; i++ {
 				c := batch[i]
-				data := (*c.buf)[:c.n]
-				if len(data) > 0 {
-					n, err := dst.Write(data)
-					written += int64(n)
-					downloadBufPool.Put(c.buf)
-					if err != nil || n != len(data) {
-						// Return the unwritten
-						// batch buffers to the pool.
-						for j := i + 1; j < count; j++ {
-							downloadBufPool.Put(batch[j].buf)
-						}
-						if err != nil {
-							return written, err
-						}
-						return written, io.ErrShortWrite
-					}
-				} else {
-					downloadBufPool.Put(c.buf)
+				if c.n > 0 {
+					vec = append(vec, (*c.buf)[:c.n])
+					batchBytes += int64(c.n)
 				}
 				if c.err != nil {
-					if c.err == io.EOF {
-						return written, nil
-					}
-					return written, c.err
+					streamErr = c.err
 				}
+			}
+			if batchBytes > 0 {
+				n, err := vec.WriteTo(dst)
+				written += n
+				for i := 0; i < count; i++ {
+					downloadBufPools[batch[i].class].Put(batch[i].buf)
+				}
+				if err != nil {
+					return written, err
+				}
+				if n != batchBytes {
+					return written, io.ErrShortWrite
+				}
+			} else {
+				for i := 0; i < count; i++ {
+					downloadBufPools[batch[i].class].Put(batch[i].buf)
+				}
+			}
+			if streamErr != nil {
+				if streamErr == io.EOF {
+					return written, nil
+				}
+				return written, streamErr
 			}
 			lastActivity = time.Now()
 			// One idle-timer reset per batch, throttled with

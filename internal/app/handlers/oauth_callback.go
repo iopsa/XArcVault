@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -159,6 +160,17 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// delete capture+revoke without holding the write
 		// lock across the revoke network call.
 		accountGrantMu.Lock()
+		if grantTokenRecentlyRevoked(rec.RefreshToken, rec.Token) {
+			// The exchange returned a token a concurrent
+			// account deletion just revoked (Google reissues
+			// the same refresh token for a still-live grant):
+			// storing it would pool a dead grant and report
+			// success. Refuse; a fresh connect mints a new
+			// token now that the old grant is gone.
+			accountGrantMu.Unlock()
+			renderOauthPage(w, false, escapeHTML("This account was just removed and its grant revoked while connecting. Connect the Drive account again. Nothing was saved."))
+			return
+		}
 		unlockWrites := cfg.LockWrites()
 		if cfg.JournalPending() {
 			// Marked while the exchange ran / this waited for
@@ -230,6 +242,19 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 			renderOauthPage(w, false, escapeHTML(loadErr.Error()))
 			return
 		}
+		// Degraded success must be visible to the caller, not
+		// only the server log (like DeleteAccount): this
+		// account IS pooled, but another account failed to
+		// load and a reload retry is pending. The warning
+		// rides the success page and its postMessage payload
+		// (pool_reload_degraded + warning) so the panel can
+		// toast it after the popup closes.
+		_, degraded := poolReloadOutcome(loadErr, pool)
+		if degraded {
+			auditLog(cfg, "account_connected", email+" (pool reload degraded)")
+			renderOauthPageWithWarning(w, true, "", poolReloadDegradedWarning)
+			return
+		}
 		auditLog(cfg, "account_connected", email)
 		renderOauthPage(w, true, "")
 	})
@@ -237,6 +262,7 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 // htmlError mirrors res.status(400).send('...') (text/html).
 func htmlError(w http.ResponseWriter, status int, message string) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(jsonWriteTimeout))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = w.Write([]byte(message))
@@ -250,18 +276,45 @@ func htmlError(w http.ResponseWriter, status int, message string) {
 // the admin panel may live on any host under the app domain (split
 // panel/auth/backend origins), so no single origin can be named
 // here, and an empty target would silently drop the message. The
-// payload is a bare {type} with no secret, and the receiving panel
-// filters event.origin against its configured origins itself.
+// payload carries no secret (a bare {type}, plus
+// pool_reload_degraded/warning on a degraded success), and the
+// receiving panel filters event.origin against its configured
+// origins itself.
 func renderOauthPage(w http.ResponseWriter, success bool, message string) {
+	renderOauthPageWithWarning(w, success, message, "")
+}
+
+// renderOauthPageWithWarning is renderOauthPage plus a
+// degraded-reload warning on the success card: shown in the
+// popup and included in the postMessage payload as
+// pool_reload_degraded/warning, mirroring DeleteAccount's JSON.
+func renderOauthPageWithWarning(w http.ResponseWriter, success bool, message, warning string) {
 	nonce, err := randomHex(16)
 	if err != nil {
 		http.Error(w, "failed to generate page nonce", http.StatusInternalServerError)
 		return
 	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(jsonWriteTimeout))
 	w.Header().Set("Content-Security-Policy",
 		"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-"+nonce+"'; frame-ancestors 'none'")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if success {
+		warningHTML := ""
+		postMessage := `{ type: 'archive-oauth-complete' }`
+		if warning != "" {
+			warningHTML = `<p style="margin:0 0 24px;color:#d8a24a;line-height:1.6;">` +
+				escapeHTML(warning) + `</p>`
+			// JSON-encode the payload so the warning text can
+			// never break out of the script block.
+			payload, merr := json.Marshal(map[string]interface{}{
+				"type":                 "archive-oauth-complete",
+				"pool_reload_degraded": true,
+				"warning":              warning,
+			})
+			if merr == nil {
+				postMessage = string(payload)
+			}
+		}
 		_, _ = w.Write([]byte(`<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Drive connected</title></head>
@@ -270,11 +323,12 @@ func renderOauthPage(w http.ResponseWriter, success bool, message string) {
 <p style="font-size:12px;letter-spacing:.12em;color:#716c66;">OAUTH // COMPLETE</p>
 <h1 style="margin:18px 0 10px;color:#eee8df;font-size:30px;">Drive connected.</h1>
 <p style="margin:0 0 24px;color:#9a938b;line-height:1.6;">The Google Drive account is now part of the storage pool.</p>
+` + warningHTML + `
 <button id="close-btn" style="min-height:44px;padding:10px 18px;background:#cdc4ba;color:#000;border:1px solid #cdc4ba;font:inherit;cursor:pointer;">Close window</button>
 </main>
 <script nonce="` + nonce + `">
 document.getElementById('close-btn').addEventListener('click', function () { window.close(); });
-if (window.opener) window.opener.postMessage({ type: 'archive-oauth-complete' }, '*');
+if (window.opener) window.opener.postMessage(` + postMessage + `, '*');
 window.setTimeout(function () { window.close(); }, 700);
 </script></body></html>`))
 		return

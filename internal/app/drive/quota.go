@@ -13,6 +13,15 @@ import (
 // CheckAccountQuota implements checkAccountQuota() (line 606-636):
 // effective limit = min(real quota, ACCOUNT_STORAGE_CAP_BYTES).
 func (p *Pool) CheckAccountQuota(ctx context.Context, stamp HealthStamp, svc *gdrive.Service) AccountQuota {
+	q, _ := p.checkAccountQuota(ctx, stamp, svc)
+	return q
+}
+
+// checkAccountQuota is CheckAccountQuota plus the probe error,
+// so quotaFor can refuse to cache deadline/cancel rows (a
+// caller- or probe-timeout verdict says nothing about the
+// account and must not poison the error cache).
+func (p *Pool) checkAccountQuota(ctx context.Context, stamp HealthStamp, svc *gdrive.Service) (AccountQuota, error) {
 	// stamp was captured when svc was acquired: if the account is
 	// reconnected or a backup is imported while this probe is in
 	// flight, its verdict describes the old grant and must not mark
@@ -28,12 +37,14 @@ func (p *Pool) CheckAccountQuota(ctx context.Context, stamp HealthStamp, svc *gd
 			HealthMessage: "Failed to check quota: " + err.Error()}
 		if status, _ := p.AccountHealth(email); status == HealthReconnectRequired {
 			// overlayQuotaHealth below applies the sticky mark.
-		} else if !errors.Is(err, context.Canceled) {
-			// A cancelled caller says nothing about the account; do not
-			// record it as an account error.
+		} else if !isContextErr(err) {
+			// A cancelled caller or an expired probe deadline says
+			// nothing about the account; do not record it as an
+			// account error (a short leader deadline used to mark
+			// healthy accounts HealthError for every waiter).
 			p.markHealthStamp(stamp, HealthError, q.HealthMessage)
 		}
-		return p.overlayQuotaHealth(q)
+		return p.overlayQuotaHealth(q), err
 	}
 	// Sticky reconnect_required is not whitewashed by this success (see
 	// markHealth); reflect the recorded health in the result too.
@@ -65,7 +76,13 @@ func (p *Pool) CheckAccountQuota(ctx context.Context, stamp HealthStamp, svc *gd
 		Cap:         &cap,
 		Health:      HealthOK,
 	}
-	return p.overlayQuotaHealth(p.applyQuotaCap(q2))
+	return p.overlayQuotaHealth(p.applyQuotaCap(q2)), nil
+}
+
+// isContextErr reports whether err is a caller cancellation or
+// deadline expiry (possibly wrapped by the Google client).
+func isContextErr(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // quotaErrorTTL caches failed quota probes only briefly: a transient
@@ -211,18 +228,31 @@ func (p *Pool) quotaGeneration() uint64 {
 type quotaGenSnapshot struct {
 	global uint64
 	acct   uint64
+	// epoch is the pool cache epoch (ClearCaches) at snapshot
+	// time: a probe that started before a changed-snapshot swap
+	// must not store its old-grant row after it, even if it
+	// captured its generation after the quota map was cleared
+	// but before the epoch bump at the end of ClearCaches.
+	epoch uint64
 }
 
 func (p *Pool) quotaGenerationFor(email string) quotaGenSnapshot {
 	p.quotaMu.Lock()
 	defer p.quotaMu.Unlock()
-	return quotaGenSnapshot{global: p.quotaGen, acct: p.quotaAcctGen[email]}
+	return p.quotaGenSnapshotLocked(email)
+}
+
+// quotaGenSnapshotLocked snapshots the generation state for
+// email. Caller holds quotaMu.
+func (p *Pool) quotaGenSnapshotLocked(email string) quotaGenSnapshot {
+	return quotaGenSnapshot{global: p.quotaGen, acct: p.quotaAcctGen[email], epoch: p.cacheEpoch.Load()}
 }
 
 // quotaGenCurrentLocked reports whether snap is still current
 // for email. Caller holds quotaMu.
 func (p *Pool) quotaGenCurrentLocked(email string, snap quotaGenSnapshot) bool {
-	return snap.global == p.quotaGen && snap.acct == p.quotaAcctGen[email]
+	return snap.global == p.quotaGen && snap.acct == p.quotaAcctGen[email] &&
+		snap.epoch == p.cacheEpoch.Load()
 }
 
 // bumpQuotaAcctGenLocked advances one account's quota
@@ -247,11 +277,20 @@ func (p *Pool) bumpQuotaAcctGenLocked(email string) {
 func (p *Pool) storeQuotaGen(email string, val AccountQuota, gen quotaGenSnapshot) AccountQuota {
 	p.quotaMu.Lock()
 	defer p.quotaMu.Unlock()
+	return p.storeQuotaGenLocked(email, val, gen, true)
+}
+
+// storeQuotaGenLocked is storeQuotaGen under quotaMu. cacheable
+// is false for deadline/cancel probe rows: they are returned to
+// the caller (with pending deductions applied) but never cached,
+// so a timed-out probe cannot poison the error cache for the
+// next caller.
+func (p *Pool) storeQuotaGenLocked(email string, val AccountQuota, gen quotaGenSnapshot, cacheable bool) AccountQuota {
 	// Pending completed-upload deductions apply whether or not the
 	// probe result is cacheable: the caller must not act on
 	// pre-upload free space either.
 	val = p.applyPendingDeductionsLocked(email, val)
-	if !p.quotaGenCurrentLocked(email, gen) {
+	if !cacheable || !p.quotaGenCurrentLocked(email, gen) {
 		return val
 	}
 	if p.quota == nil {
@@ -269,47 +308,58 @@ func (p *Pool) storeQuotaGen(email string, val AccountQuota, gen quotaGenSnapsho
 // probe for an account may store. An older probe that finishes
 // first still stores (nothing fresher exists yet) and is then
 // overwritten by the newer one; an older probe finishing after a
-// newer probe has started is dropped. Keyed by pool like the
-// nodeMeta side cache, since Pool's fields live in pool.go.
-type quotaProbeKey struct {
-	pool  *Pool
-	email string
-}
-
-var (
-	quotaProbeMu  sync.Mutex
-	quotaProbeSeq = map[quotaProbeKey]uint64{}
-)
+// newer probe has started is dropped. The sequence map lives on
+// the Pool under quotaMu (see pool.go), so begin/store and
+// InvalidateQuota's coalescing snapshot are one critical section
+// each — no second mutex, no snapshot-outside-the-lock race.
 
 // beginQuotaProbe registers a probe start for email and returns its
 // sequence number.
 func (p *Pool) beginQuotaProbe(email string) uint64 {
-	quotaProbeMu.Lock()
-	defer quotaProbeMu.Unlock()
-	key := quotaProbeKey{p, email}
-	quotaProbeSeq[key]++
-	return quotaProbeSeq[key]
+	p.quotaMu.Lock()
+	defer p.quotaMu.Unlock()
+	return p.beginQuotaProbeLocked(email)
 }
+
+// beginQuotaProbeLocked is beginQuotaProbe under quotaMu.
+func (p *Pool) beginQuotaProbeLocked(email string) uint64 {
+	if p.quotaProbeSeq == nil {
+		p.quotaProbeSeq = map[string]uint64{}
+	}
+	// Bound growth from removed/renamed accounts: values come
+	// from the monotonic counter, so evicting entries only drops
+	// in-flight stores (sequence mismatch), never resurrects one.
+	trimMapSample(p.quotaProbeSeq, quotaProbeSeqMax)
+	p.quotaProbeSeqCounter++
+	p.quotaProbeSeq[email] = p.quotaProbeSeqCounter
+	return p.quotaProbeSeqCounter
+}
+
+// quotaProbeSeqMax bounds the per-account probe sequence map
+// (accounts are normally a dozen; this only fires on churn).
+const quotaProbeSeqMax = 4096
 
 // storeQuotaProbe is storeQuotaGen plus the probe-sequence check: a
 // probe superseded by a newer probe of the same account must not
 // overwrite the newer result.
 func (p *Pool) storeQuotaProbe(email string, val AccountQuota, gen quotaGenSnapshot, seq uint64) AccountQuota {
-	// Hold quotaProbeMu across the store (lock order probeMu ->
-	// quotaMu): releasing it between the sequence check and the
-	// store would let a newer probe begin AND store in between,
-	// and this older result would still overwrite it.
-	quotaProbeMu.Lock()
-	defer quotaProbeMu.Unlock()
-	if seq != quotaProbeSeq[quotaProbeKey{p, email}] {
+	return p.storeQuotaProbeEx(email, val, gen, seq, true)
+}
+
+// storeQuotaProbeEx is storeQuotaProbe with the cacheable flag
+// for deadline/cancel rows (see storeQuotaGenLocked). Sequence
+// check and store are one quotaMu critical section: a newer
+// probe cannot begin and store between them.
+func (p *Pool) storeQuotaProbeEx(email string, val AccountQuota, gen quotaGenSnapshot, seq uint64, cacheable bool) AccountQuota {
+	p.quotaMu.Lock()
+	defer p.quotaMu.Unlock()
+	if seq != p.quotaProbeSeq[email] {
 		// A newer probe started after this one; its result wins for
 		// the cache, but this caller still gets pending deductions
 		// applied to the value it acts on.
-		p.quotaMu.Lock()
-		defer p.quotaMu.Unlock()
 		return p.applyPendingDeductionsLocked(email, val)
 	}
-	return p.storeQuotaGen(email, val, gen)
+	return p.storeQuotaGenLocked(email, val, gen, cacheable)
 }
 
 // quotaCallKey identifies one in-flight quota probe: account
@@ -337,19 +387,46 @@ type quotaCall struct {
 // predates a cap change or a reconnect mark.
 func (p *Pool) quotaFor(ctx context.Context, stamp HealthStamp, svc *gdrive.Service) AccountQuota {
 	email := stamp.Email
+	if err := ctx.Err(); err != nil {
+		return AccountQuota{Email: email, Free: -1, Health: HealthError,
+			HealthMessage: "Quota check cancelled: " + err.Error()}
+	}
 	key := quotaCallKey{email: email, epoch: stamp.epoch, gen: stamp.gen}
-	p.quotaMu.Lock()
-	hit, ok := p.quota[email]
-	gen := quotaGenSnapshot{global: p.quotaGen, acct: p.quotaAcctGen[email]}
-	if ok && time.Now().Before(hit.expires) {
+	for attempt := 0; ; attempt++ {
+		epoch := p.cacheEpoch.Load()
+		p.quotaMu.Lock()
+		hit, ok := p.quota[email]
+		gen := p.quotaGenSnapshotLocked(email)
+		if ok && time.Now().Before(hit.expires) {
+			p.quotaMu.Unlock()
+			val := p.transformQuota(hit.val)
+			// A ClearCaches (changed-snapshot swap) landed while
+			// the hit was being read: it describes the old grant.
+			// Re-read once against the cleared cache instead of
+			// serving it after the swap.
+			if p.cacheEpoch.Load() != epoch && attempt == 0 {
+				continue
+			}
+			return val
+		}
+		if p.quotaCalls == nil {
+			p.quotaCalls = map[quotaCallKey]*quotaCall{}
+		}
+		call, flying := p.quotaCalls[key]
+		if !flying {
+			call = &quotaCall{done: make(chan struct{})}
+			p.quotaCalls[key] = call
+			// Register the probe sequence in the same critical
+			// section that publishes the call, so an
+			// InvalidateQuota coalescing snapshot taken after
+			// this point always sees the probe start.
+			seq := p.beginQuotaProbeLocked(email)
+			go p.runQuotaProbe(ctx, key, call, stamp, svc, gen, seq, quotaProbeTimeout)
+		}
 		p.quotaMu.Unlock()
-		return p.transformQuota(hit.val)
-	}
-	if p.quotaCalls == nil {
-		p.quotaCalls = map[quotaCallKey]*quotaCall{}
-	}
-	if call, flying := p.quotaCalls[key]; flying {
-		p.quotaMu.Unlock()
+		// Leader and waiters alike return promptly on their own
+		// cancellation; the shared probe continues detached (see
+		// runQuotaProbe) for the remaining waiters and the cache.
 		select {
 		case <-call.done:
 			return p.transformQuota(call.val)
@@ -358,31 +435,22 @@ func (p *Pool) quotaFor(ctx context.Context, stamp HealthStamp, svc *gdrive.Serv
 				HealthMessage: "Quota check cancelled: " + ctx.Err().Error()}
 		}
 	}
-	call := &quotaCall{done: make(chan struct{})}
-	p.quotaCalls[key] = call
-	p.quotaMu.Unlock()
+}
 
-	seq := p.beginQuotaProbe(email)
-	// Detached but bounded probe: the leader's caller
-	// disconnecting must not poison the shared result for
-	// waiters, and the bound is the earlier of the caller's
-	// deadline and quotaProbeTimeout.
-	timeout := quotaProbeTimeout
-	if deadline, has := ctx.Deadline(); has {
-		if remaining := time.Until(deadline); remaining < timeout {
-			timeout = remaining
-		}
-	}
-	var val AccountQuota
-	if timeout <= 0 {
-		val = AccountQuota{Email: email, Free: -1, Health: HealthError,
-			HealthMessage: "Quota check timed out."}
-	} else {
-		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-		val = p.CheckAccountQuota(probeCtx, stamp, svc)
-		cancel()
-	}
-	stored := p.storeQuotaProbe(email, val, gen, seq)
+// runQuotaProbe executes the shared quota probe for one
+// singleflight call. The probe gets its OWN quotaProbeTimeout
+// budget, detached from the leader's context: the leader's
+// deadline (a panel disconnect, a short upload-selection budget)
+// must not bound the shared probe, or every waiter inherits a
+// deadline error row — which then used to be cached and mark
+// the account HealthError. Deadline/cancel rows are still
+// returned to waiters but never cached and never mark health
+// (checkAccountQuota).
+func (p *Pool) runQuotaProbe(ctx context.Context, key quotaCallKey, call *quotaCall, stamp HealthStamp, svc *gdrive.Service, gen quotaGenSnapshot, seq uint64, timeout time.Duration) {
+	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	val, err := p.checkAccountQuota(probeCtx, stamp, svc)
+	cancel()
+	stored := p.storeQuotaProbeEx(stamp.Email, val, gen, seq, !isContextErr(err))
 	p.quotaMu.Lock()
 	if p.quotaCalls[key] == call {
 		delete(p.quotaCalls, key)
@@ -390,7 +458,6 @@ func (p *Pool) quotaFor(ctx context.Context, stamp HealthStamp, svc *gdrive.Serv
 	call.val = stored
 	close(call.done)
 	p.quotaMu.Unlock()
-	return p.transformQuota(stored)
 }
 
 // storageStatusCall is one in-flight StorageStatus probe round shared
@@ -792,29 +859,40 @@ func (p *Pool) InvalidateQuota(emails ...string) {
 	if len(emails) == 0 {
 		return
 	}
-	// Probe sequences first (probeMu released before quotaMu;
-	// storeQuotaProbe takes probeMu -> quotaMu).
-	seqs := make(map[string]uint64, len(emails))
-	quotaProbeMu.Lock()
-	for _, e := range emails {
-		seqs[e] = quotaProbeSeq[quotaProbeKey{p, e}]
-	}
-	quotaProbeMu.Unlock()
-
 	now := time.Now()
 	p.quotaMu.Lock()
 	if p.quotaInvalidateAt == nil {
 		p.quotaInvalidateAt = map[string]quotaInvalidateMark{}
 	}
+	// Prune expired coalescing marks (removed accounts otherwise
+	// accumulate one entry each forever); only when the map has
+	// grown past account scale, so the common path stays O(1).
+	if len(p.quotaInvalidateAt) > quotaProbeSeqMax {
+		for e, mark := range p.quotaInvalidateAt {
+			if now.Sub(mark.at) >= quotaInvalidateCoalesceWindow {
+				delete(p.quotaInvalidateAt, e)
+			}
+		}
+		trimMapSample(p.quotaInvalidateAt, quotaProbeSeqMax)
+	}
 	var changed []string
 	for _, e := range emails {
+		// Probe sequence snapshot under quotaMu, in the same
+		// critical section as the coalescing decision: a probe
+		// starting concurrently either registered before this
+		// snapshot (seq differs from the mark, invalidation
+		// proceeds and bumps past it) or starts after it (its
+		// generation snapshot is taken under quotaMu too, so it
+		// captures the bumped generation). Snapshotting the
+		// sequence under a separate mutex first raced both ways.
+		seq := p.quotaProbeSeq[e]
 		_, cached := p.quota[e]
 		if mark, ok := p.quotaInvalidateAt[e]; ok && !cached &&
-			mark.seq == seqs[e] && now.Sub(mark.at) < quotaInvalidateCoalesceWindow {
+			mark.seq == seq && now.Sub(mark.at) < quotaInvalidateCoalesceWindow {
 			continue // redundant: already invalidated, nothing re-probed since
 		}
 		delete(p.quota, e)
-		p.quotaInvalidateAt[e] = quotaInvalidateMark{at: now, seq: seqs[e]}
+		p.quotaInvalidateAt[e] = quotaInvalidateMark{at: now, seq: seq}
 		// Per-account generation only: other accounts'
 		// in-flight probe stores must survive this
 		// invalidation.
@@ -849,6 +927,14 @@ func (p *Pool) InvalidateQuotaAll() {
 	p.quotaGen++
 	p.quota = make(map[string]quotaEntry)
 	p.quotaCalls = map[quotaCallKey]*quotaCall{}
+	// Prune per-account bookkeeping for removed accounts. Safe
+	// here: the global generation bump above already invalidates
+	// every outstanding snapshot, so resetting the per-account
+	// generations/sequences/marks cannot resurrect a stale store
+	// (sequence values still come from the monotonic counter).
+	p.quotaAcctGen = map[string]uint64{}
+	p.quotaProbeSeq = map[string]uint64{}
+	p.quotaInvalidateAt = map[string]quotaInvalidateMark{}
 	p.quotaMu.Unlock()
 	p.invalidateStorageStatus()
 }

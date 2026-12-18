@@ -39,26 +39,83 @@ var scanTimeout = 30 * time.Second
 // negative-cached: a transient error (5xx, quota, dead grant, timeout) must
 // not make an existing file look missing for the cache TTL.
 func (p *Pool) FindFile(ctx context.Context, fileID string) *Found {
-	if !isValidDriveIDLocal(fileID) {
+	if !isValidDriveIDLocal(fileID) || ctx.Err() != nil {
 		return nil
 	}
-	if hit, cached := findCacheGet(fileID); cached {
-		return hit // may be nil: cached-missing
+	for attempt := 0; ; attempt++ {
+		gen := findCacheGeneration()
+		if hit, cached := findCacheGet(fileID); cached {
+			// A clear, or this file's delete, landing while the
+			// hit was read invalidates it; re-read once. An
+			// unrelated file's delete does not.
+			if attempt == 0 && findSnapshotStale(gen, fileID) {
+				continue
+			}
+			return hit // may be nil: cached-missing
+		}
+		// Singleflight: concurrent lookups of the same file share
+		// one pool scan instead of each fanning out to every
+		// account. The scan runs detached (scanPool bounds it
+		// with scanTimeout); leader/waiters return nil promptly
+		// on their own cancellation.
+		key := findCallKey{pool: p, fileID: fileID}
+		findCacheMu.Lock()
+		if findCalls == nil {
+			findCalls = map[findCallKey]*findCall{}
+		}
+		call, flying := findCalls[key]
+		if !flying {
+			call = &findCall{done: make(chan struct{})}
+			findCalls[key] = call
+			// Generation snapshot at registration (see
+			// runAncestryWalk): a clear/delete before the
+			// goroutine runs must drop this scan's store.
+			scanGen := findGenSnapshot{clear: findCacheGen, deletes: findDeletes.counter}
+			go p.runFindScan(ctx, key, call, fileID, scanGen, scanTimeout)
+		}
+		findCacheMu.Unlock()
+		select {
+		case <-call.done:
+			return call.found
+		case <-ctx.Done():
+			return nil
+		}
 	}
-	gen := findCacheGeneration()
+}
+
+// findCallKey identifies one in-flight FindFile scan.
+type findCallKey struct {
+	pool   *Pool
+	fileID string
+}
+
+type findCall struct {
+	done  chan struct{}
+	found *Found
+}
+
+// runFindScan executes the shared pool scan for one
+// singleflight call and publishes its result.
+func (p *Pool) runFindScan(ctx context.Context, key findCallKey, call *findCall, fileID string, gen findGenSnapshot, timeout time.Duration) {
 	// Per-key sequencing: only the latest-started scan of this
 	// file may store, so a slow older scan finishing last cannot
 	// overwrite a fresher verdict (e.g. resurrect a cached-missing
 	// over a found entry, or vice versa) or reset its TTL.
 	seq := beginFindFetch(fileID)
 	snap := p.snapshot()
-	found, definitiveMissing := p.scanPool(ctx, snap, "name, mimeType, size, parents, trashed", fileID)
+	found, definitiveMissing := p.scanPool(context.WithoutCancel(ctx), snap, "name, mimeType, size, parents, trashed", fileID, timeout)
 	if found != nil {
 		findCacheStoreSeq(fileID, found, false, gen, seq)
 	} else if definitiveMissing {
 		findCacheStoreSeq(fileID, nil, true, gen, seq)
 	}
-	return found
+	findCacheMu.Lock()
+	if findCalls[key] == call {
+		delete(findCalls, key)
+	}
+	call.found = found
+	close(call.done)
+	findCacheMu.Unlock()
 }
 
 // FindFileOwner mirrors findFileOwnerInPool(): only the
@@ -251,8 +308,8 @@ func (p *Pool) snapshot() poolSnapshot {
 // instead of waited on — a dead/slow account no longer stalls downloads
 // of files the primary already found. The whole scan is bounded by
 // scanTimeout.
-func (p *Pool) scanPool(ctx context.Context, snap poolSnapshot, fields googleapi.Field, fileID string) (*Found, bool) {
-	ctx, cancel := context.WithTimeout(ctx, scanTimeout)
+func (p *Pool) scanPool(ctx context.Context, snap poolSnapshot, fields googleapi.Field, fileID string, timeout time.Duration) (*Found, bool) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	// Primary-first: the primary account owns most files, so
 	// probe it alone before fanning out. A primary hit costs
@@ -370,10 +427,12 @@ func isDefinitiveNotFound(err error) bool {
 	return false
 }
 
-// findCache stores resolved lookups with a short TTL. findCacheGen is bumped
-// by ClearFindCache/FindCacheDelete; a scan stores its result only if the
-// generation is unchanged since the scan started, so a clear/delete racing
-// an in-flight scan cannot be undone by that scan's stale verdict.
+// findCache stores resolved lookups with a short TTL. findCacheGen is the
+// CLEAR generation (ClearFindCache); deletes scope per file via
+// findDeletes tombstones. A scan stores its result only if no clear
+// raced it and its file was not deleted since it started, so a
+// clear/delete racing an in-flight scan cannot be undone by that
+// scan's stale verdict — without dropping unrelated files' stores.
 // findCacheSeq additionally sequences overlapping scans of the same
 // file by start order (see beginAncestryFetch): the generation alone
 // cannot order two scans that both started after the last clear.
@@ -383,7 +442,23 @@ var (
 	findCacheGen        uint64
 	findCacheSeq        = map[string]uint64{}
 	findCacheSeqCounter uint64
+	findDeletes         deleteTombstones[string]
+	findCalls           = map[findCallKey]*findCall{}
 )
+
+// findGenSnapshot is ancestryGenSnapshot for the find cache.
+type findGenSnapshot struct {
+	clear   uint64
+	deletes uint64
+}
+
+// findSnapshotStale reports whether a clear landed since gen,
+// or fileID was deleted since gen.
+func findSnapshotStale(gen findGenSnapshot, fileID string) bool {
+	findCacheMu.Lock()
+	defer findCacheMu.Unlock()
+	return gen.clear != findCacheGen || findDeletes.deletedAfter(fileID, gen.deletes)
+}
 
 const findTTL = int64(30) // seconds; positive entries refresh via meta cache anyway
 
@@ -393,10 +468,10 @@ type findCacheEntry struct {
 	expires int64
 }
 
-func findCacheGeneration() uint64 {
+func findCacheGeneration() findGenSnapshot {
 	findCacheMu.Lock()
 	defer findCacheMu.Unlock()
-	return findCacheGen
+	return findGenSnapshot{clear: findCacheGen, deletes: findDeletes.counter}
 }
 
 // findCacheGet returns (found, true) on a cache hit — found is nil for a
@@ -426,12 +501,19 @@ func findCacheStoreMissing(fileID string) {
 // FindCacheDelete drops cached lookup state for one file. Called after a
 // successful delete so a just-removed file cannot be served from the 30s
 // lookup cache (Node answers 404 immediately; parity requires the same).
-// The generation bump also stops an in-flight scan from resurrecting it.
+// The per-file tombstone stops an in-flight scan of THIS file
+// from resurrecting it (and detaches its singleflight call so
+// new lookups rescan), without invalidating unrelated scans.
 func FindCacheDelete(fileID string) {
 	findCacheMu.Lock()
 	delete(findCache, fileID)
 	delete(findCacheSeq, fileID)
-	findCacheGen++
+	for key := range findCalls {
+		if key.fileID == fileID {
+			delete(findCalls, key)
+		}
+	}
+	findDeletes.mark(fileID)
 	findCacheMu.Unlock()
 }
 
@@ -445,12 +527,10 @@ func beginFindFetch(fileID string) uint64 {
 
 // nextFindSeqLocked issues the next sequence for fileID. Caller
 // holds findCacheMu. Sequence numbers come from one monotonic
-// counter, so resetting the map (size cap / clear) only invalidates
+// counter, so evicting entries (size cap / clear) only invalidates
 // in-flight stores, never resurrects a stale one.
 func nextFindSeqLocked(fileID string) uint64 {
-	if len(findCacheSeq) > metaMaxSize {
-		findCacheSeq = map[string]uint64{}
-	}
+	trimMapSample(findCacheSeq, metaMaxSize)
 	findCacheSeqCounter++
 	findCacheSeq[fileID] = findCacheSeqCounter
 	return findCacheSeqCounter
@@ -459,11 +539,11 @@ func nextFindSeqLocked(fileID string) uint64 {
 // findCacheStoreGen stores a verdict only if no clear/delete raced
 // the scan. A direct store supersedes any in-flight scan of the
 // same file.
-func findCacheStoreGen(fileID string, found *Found, missing bool, gen uint64) {
+func findCacheStoreGen(fileID string, found *Found, missing bool, gen findGenSnapshot) {
 	findCacheMu.Lock()
 	defer findCacheMu.Unlock()
-	if gen != findCacheGen {
-		return // cleared/deleted while the scan ran; verdict is stale
+	if gen.clear != findCacheGen || findDeletes.deletedAfter(fileID, gen.deletes) {
+		return // cleared, or this file deleted, while the scan ran
 	}
 	nextFindSeqLocked(fileID)
 	storeFindLocked(fileID, found, missing)
@@ -472,10 +552,10 @@ func findCacheStoreGen(fileID string, found *Found, missing bool, gen uint64) {
 // findCacheStoreSeq is findCacheStoreGen plus the per-key sequence
 // check: a scan superseded by a newer scan of the same file must
 // not store.
-func findCacheStoreSeq(fileID string, found *Found, missing bool, gen, seq uint64) {
+func findCacheStoreSeq(fileID string, found *Found, missing bool, gen findGenSnapshot, seq uint64) {
 	findCacheMu.Lock()
 	defer findCacheMu.Unlock()
-	if gen != findCacheGen || seq != findCacheSeq[fileID] {
+	if gen.clear != findCacheGen || seq != findCacheSeq[fileID] || findDeletes.deletedAfter(fileID, gen.deletes) {
 		return
 	}
 	storeFindLocked(fileID, found, missing)
@@ -484,8 +564,10 @@ func findCacheStoreSeq(fileID string, found *Found, missing bool, gen, seq uint6
 // storeFindLocked writes the entry. Caller holds findCacheMu and
 // has already validated gen/seq.
 func storeFindLocked(fileID string, found *Found, missing bool) {
-	if len(findCache) > metaMaxSize {
-		findCache = map[string]findCacheEntry{}
+	if _, exists := findCache[fileID]; !exists {
+		trimCacheMap(findCache, metaMaxSize, func(e findCacheEntry) bool {
+			return nowSec() > e.expires
+		})
 	}
 	findCache[fileID] = findCacheEntry{
 		found:   found,

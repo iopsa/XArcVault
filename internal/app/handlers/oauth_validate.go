@@ -44,13 +44,22 @@ func ValidateOAuth(cfg *config.Config) http.Handler {
 		if !ok {
 			return
 		}
-		if _, _, _, ok := verifyStepUpMode(cfg, w, r, body, stepUpBoth, false); !ok {
+		// Deferred proof, confirmed under LockWrites:
+		// journal state, session revocation/expiry,
+		// must-change flip and credential generation are
+		// rechecked there and the TOTP counter consumed
+		// only then — a session revoked (or gated) during
+		// the bcrypt compare neither burns the code nor
+		// reaches the credential-oracle probe below. The
+		// lock is released before the probe network call.
+		proof, ok := verifyStepUpDeferred(cfg, w, r, body, stepUpBoth)
+		if !ok {
 			return
 		}
-		// Journal recheck after step-up: an import marking
-		// pending during the bcrypt compare must not let the
-		// credential oracle probe run.
-		if journalPendingBlock(cfg, w) {
+		unlockWrites := cfg.LockWrites()
+		confirmed := proof.confirmLocked(cfg, w, r)
+		unlockWrites()
+		if !confirmed {
 			return
 		}
 

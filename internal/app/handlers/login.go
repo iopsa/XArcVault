@@ -3,6 +3,7 @@ package handlers
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"mime"
@@ -473,12 +474,17 @@ func RevokeSessions(cfg *config.Config) http.Handler {
 			return
 		}
 		unlockWrites := cfg.LockWrites()
-		if !proof.confirmLocked(cfg, w, r) {
+		if !proof.confirmLockedNoConsume(cfg, w, r) {
 			unlockWrites()
 			return
 		}
-		_, err := cfg.BumpSessionVersionLocked()
+		// Counter consumption folds into the bump's single
+		// persist instead of paying a separate consume rewrite.
+		_, err := cfg.BumpSessionVersionWithTOTPLocked(proof.counter, proof.consume, proof.secretHash)
 		unlockWrites()
+		if writeCombinedTOTPError(cfg, w, r, err) {
+			return
+		}
 		if err != nil {
 			log.Printf("revoking sessions: %v", err)
 			writeErr(w, http.StatusInternalServerError, "Failed to revoke sessions.")
@@ -929,6 +935,20 @@ func verifyStepUpDeferred(cfg *config.Config, w http.ResponseWriter, r *http.Req
 // (distinct, limiter-neutral), a stale credential generation
 // answers step_up_failed.
 func (proof stepUpProof) confirmLocked(cfg *config.Config, w http.ResponseWriter, r *http.Request) bool {
+	if !proof.confirmLockedNoConsume(cfg, w, r) {
+		return false
+	}
+	return consumeDeferredStepUp(cfg, w, r, proof.counter, proof.consume, proof.secretHash)
+}
+
+// confirmLockedNoConsume is confirmLocked without TOTP
+// consumption, for callers whose config mutator folds the
+// counter into its own single persist (revoke-sessions, TOTP
+// disable, OAuth credentials — see the *WithTOTPLocked config
+// methods): generation + journal + session/must-change are
+// rechecked here, the counter is validated and landed by the
+// mutator, and writeCombinedTOTPError maps its refusal.
+func (proof stepUpProof) confirmLockedNoConsume(cfg *config.Config, w http.ResponseWriter, r *http.Request) bool {
 	if !proof.checkGenerationLocked(cfg, w, r) {
 		return false
 	}
@@ -936,10 +956,28 @@ func (proof stepUpProof) confirmLocked(cfg *config.Config, w http.ResponseWriter
 	// BEFORE consuming the TOTP counter: a session revoked (or
 	// a must-change flag flipped) while this queued for the
 	// lock must refuse without burning the one-time code.
-	if !requireSessionStillValid(cfg, w, r) {
-		return false
+	return requireSessionStillValid(cfg, w, r)
+}
+
+// writeCombinedTOTPError maps a combined mutator's TOTP
+// refusal (ErrTOTPReplay / ErrJournalPending) to the same
+// responses consumeDeferredStepUp gives. Reports whether err
+// was one of those (and a response was written).
+func writeCombinedTOTPError(cfg *config.Config, w http.ResponseWriter, r *http.Request, err error) bool {
+	switch {
+	case errors.Is(err, config.ErrJournalPending):
+		middleware.MarkLimiterNeutral(r)
+		auditLogReq(cfg, r, "step_up_journal_pending", cfg.AdminUsername())
+		writeStepUpErr(w, r, http.StatusServiceUnavailable, "import_journal_pending",
+			"A backup import journal is pending recovery, so this action is blocked. Restart the server to run journal recovery, then try again.")
+		return true
+	case errors.Is(err, config.ErrTOTPReplay):
+		auditLogReq(cfg, r, "step_up_failed", cfg.AdminUsername())
+		writeStepUpErr(w, r, http.StatusForbidden, "step_up_failed",
+			"Step-up authentication failed: the password or two-factor code is incorrect.")
+		return true
 	}
-	return consumeDeferredStepUp(cfg, w, r, proof.counter, proof.consume, proof.secretHash)
+	return false
 }
 
 // checkGenerationLocked is confirmLocked without TOTP

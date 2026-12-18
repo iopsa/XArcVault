@@ -270,6 +270,14 @@ func (p *Pool) ClearAllHealth() {
 // instead of the stored (now-invalid) refresh token being reused until
 // the grant dies. Persistence failure is logged loudly but does not
 // fail the API call that triggered the refresh.
+// journalRotationRetryBackoff bounds how often a token source
+// retries (and logs) rotation persistence while a backup-import
+// journal is pending. Without it every Token() call — i.e. every
+// Drive call — took the source mutex, attempted persistence and
+// logged, serializing the account's traffic behind a known-
+// blocked write. A var so tests can shrink it.
+var journalRotationRetryBackoff = 30 * time.Second
+
 type persistingTokenSource struct {
 	pool  *Pool
 	email string
@@ -277,31 +285,51 @@ type persistingTokenSource struct {
 
 	mu      sync.Mutex
 	current string // last refresh token known to be persisted
+	// nextPersistRetry is the journal-pending backoff deadline:
+	// Token() returns the in-memory token immediately until it
+	// passes, without attempting persistence or logging.
+	nextPersistRetry time.Time
 }
 
 func (s *persistingTokenSource) Token() (*oauth2.Token, error) {
 	tok, err := s.inner.Token()
-	if err != nil || tok == nil || tok.RefreshToken == "" {
+	if err != nil || tok == nil {
+		return tok, err
+	}
+	// Same trimming rule as seeding (seedRefreshToken).
+	refresh := config.TrimIdentifier(tok.RefreshToken)
+	if refresh == "" {
 		return tok, err
 	}
 	// Serialize rotation persistence so concurrent Token() calls cannot
 	// interleave compare-and-swap attempts for the same account.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if tok.RefreshToken == s.current {
+	if refresh == s.current {
+		return tok, nil
+	}
+	if time.Now().Before(s.nextPersistRetry) {
+		// Journal-pending backoff: the rotation stays in memory
+		// and a Token() after the deadline retries the CAS.
 		return tok, nil
 	}
 	expected := s.current
-	refresh := tok.RefreshToken
 	applied, merr := s.pool.persistRotatedRefreshToken(s.email, expected, refresh)
 	if merr != nil {
-		logErr("Failed to persist rotated refresh token for "+s.email+":", merr)
+		if errors.Is(merr, config.ErrJournalPending) {
+			s.nextPersistRetry = time.Now().Add(journalRotationRetryBackoff)
+			// persistRotatedRefreshToken already logged
+			// (throttled per account); do not log again here.
+		} else {
+			logErr("Failed to persist rotated refresh token for "+s.email+":", merr)
+		}
 		// s.current stays at expected, so a later Token() retries
 		// the same compare-and-swap instead of losing the
 		// rotation (including after a journal-pending block
 		// clears without a restart).
 		return tok, nil
 	}
+	s.nextPersistRetry = time.Time{}
 	// Whether applied or superseded by a newer grant, this source's
 	// latest known rotation is refresh: a future rotation CASes against
 	// it and still cannot overwrite the newer stored grant.
@@ -339,10 +367,25 @@ func (p *Pool) persistRotatedRefreshToken(email, expected, refresh string) (bool
 		// the next Token() after the journal clears — restart
 		// or any in-process clear — retries the CAS instead of
 		// the rotation being silently forgotten.
-		log.Printf("Not persisting rotated refresh token for %s: backup import journal pending recovery; restart the server.", NormalizeAccountEmail(email))
+		// Throttled per account: multiple pooled sources (or a
+		// rebuilt client) must not each log on every attempt.
+		acct := NormalizeAccountEmail(email)
+		p.journalRotationLogMu.Lock()
+		if p.journalRotationLogAt == nil {
+			p.journalRotationLogAt = map[string]time.Time{}
+		}
+		trimMapSample(p.journalRotationLogAt, quotaProbeSeqMax)
+		last := p.journalRotationLogAt[acct]
+		if time.Since(last) >= journalRotationRetryBackoff {
+			p.journalRotationLogAt[acct] = time.Now()
+			log.Printf("Not persisting rotated refresh token for %s: backup import journal pending recovery; restart the server.", acct)
+		}
+		p.journalRotationLogMu.Unlock()
 		return false, config.ErrJournalPending
 	}
 	email = NormalizeAccountEmail(email)
+	expected = config.TrimIdentifier(expected)
+	refresh = config.TrimIdentifier(refresh)
 	applied := false
 	err := p.mutateTokensEx(func(data map[string]TokenRecord, undecryptable map[string]bool) error {
 		var variants []string
@@ -376,7 +419,9 @@ func (p *Pool) persistRotatedRefreshToken(email, expected, refresh string) (bool
 			return nil
 		}
 		rec := data[preferred]
-		if rec.RefreshToken != expected && rec.RefreshToken != refresh {
+		// Judged trimmed, like seeding: a hand-padded stored
+		// token is the same grant the source was seeded with.
+		if stored := seedRefreshToken(rec); stored != expected && stored != refresh {
 			// Stored grant changed under us (reconnect):
 			// keep the newer one.
 			return nil

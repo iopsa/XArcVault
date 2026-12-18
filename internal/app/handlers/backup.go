@@ -290,6 +290,9 @@ func parseBackupEnvelopeHeader(data []byte) (*backupEnvelope, error) {
 		return nil, errBackupDecryption
 	}
 	env.ciphertext = ciphertext
+	// Drop the base64 form: holding both copies of a
+	// multi-MiB ciphertext for the whole import is waste.
+	env.Ciphertext = ""
 	return &env, nil
 }
 
@@ -411,14 +414,39 @@ func acquireBackupArgon2(cfg *config.Config, r *http.Request, memoryKiB uint32) 
 	return acquireBackupArgon2Wait(cfg, r, memoryKiB, backupArgon2Wait)
 }
 
+// acquireBackupArgon2KDF is acquireBackupArgon2 with the
+// envelope's full KDF parameters: slot weight counts CPU
+// (time*parallelism) as well as memory, so a t=10/p=16
+// envelope at 64 MiB — far more CPU than a fresh export —
+// claims both slots instead of one.
+func acquireBackupArgon2KDF(cfg *config.Config, r *http.Request, kdfTime, memoryKiB uint32, parallelism uint8) (release func(), ok bool) {
+	return acquireBackupArgon2WaitWeight(cfg, r, argon2SlotWeight(kdfTime, memoryKiB, parallelism), backupArgon2Wait)
+}
+
+// argon2SlotWeight: 2 slots when memory exceeds the export
+// 64 MiB OR CPU work (time*parallelism) exceeds a fresh
+// export's (3*4=12); else 1.
+func argon2SlotWeight(kdfTime, memoryKiB uint32, parallelism uint8) int {
+	if memoryKiB > 64<<10 || uint64(kdfTime)*uint64(parallelism) > uint64(backupKDFTime)*uint64(backupKDFParallelism) {
+		return 2
+	}
+	return 1
+}
+
 // acquireBackupArgon2Wait claims derivation slots. A derivation
 // over 64 MiB (import envelopes may demand up to 256 MiB)
 // claims BOTH global slots, so two max-memory derivations can
 // never run concurrently (512 MiB on a 1.9 GiB host); the
 // export derivation (64 MiB) claims one.
 func acquireBackupArgon2Wait(cfg *config.Config, r *http.Request, memoryKiB uint32, wait time.Duration) (release func(), ok bool) {
-	slots := 1
-	if memoryKiB > 64<<10 {
+	return acquireBackupArgon2WaitWeight(cfg, r, argon2SlotWeight(backupKDFTime, memoryKiB, backupKDFParallelism), wait)
+}
+
+func acquireBackupArgon2WaitWeight(cfg *config.Config, r *http.Request, slots int, wait time.Duration) (release func(), ok bool) {
+	if slots < 1 {
+		slots = 1
+	}
+	if slots > 2 {
 		slots = 2
 	}
 	key := backupArgon2SessionKey(cfg, r)
@@ -514,6 +542,74 @@ func backupPassphraseTooLong(passphrase string) bool {
 	return utf8.RuneCountInString(passphrase) > maxBackupPassphraseRunes
 }
 
+// commonPassphraseWords is the dictionary the common-pattern
+// check matches (exact, reversed, inserted, edit-1). Frontend
+// mirror: copy this list exactly, in order.
+var commonPassphraseWords = []string{
+	"password", "passwd", "qwerty", "letmein", "welcome",
+	"admin", "changeme", "xarcvault", "xarchive",
+	"123456", "654321", "123456789", "987654321", "abc123",
+	"iloveyou", "monkey", "dragon", "football", "sunshine",
+	"master", "shadow", "hello", "jakarta", "bismillah",
+	"indonesia", "superman", "batman", "princess", "qwertyuiop",
+	"asdfghjkl", "zxcvbnm", "abcdef", "fedcba",
+	// Months and weekdays (January2025! and friends).
+	"january", "february", "march", "april", "august", "september", "october", "november",
+	"december", "januari", "februari", "maret", "agustus", "oktober", "desember",
+	"monday", "tuesday", "wednesday", "thursday", "friday",
+	"saturday", "sunday", "senin", "selasa", "kamis",
+	"jumat", "sabtu", "minggu",
+	// Common names.
+	"michael", "jordan", "james", "robert", "david",
+	"william", "richard", "joseph", "thomas", "charles",
+	"daniel", "matthew", "anthony", "donald", "steven",
+	"andrew", "joshua", "kevin", "brian", "george", "edward",
+	"ronald", "timothy", "jason", "jeffrey", "jacob",
+	"nicholas", "jonathan", "stephen", "larry",
+	"justin", "scott", "frank", "brandon", "benjamin",
+	"samuel", "gregory", "alexander", "patrick", "dennis", "jerry", "tyler", "aaron", "nathan",
+	"henry", "douglas", "zachary", "ethan", "jeremy", "harold", "keith", "christian",
+	"roger", "terry", "austin", "gerald", "jordan", "bryan", "billy", "bruce", "albert", "willie",
+	"wayne", "elijah", "randy", "patricia", "jennifer", "linda", "elizabeth", "barbara",
+	"susan", "jessica", "sarah", "karen", "nancy", "betty", "margaret", "sandra", "ashley", "kimberly",
+	"emily", "michelle", "amanda", "melissa", "deborah",
+	"stephanie", "rebecca", "sharon", "laura", "cynthia",
+	"kathleen", "angela", "shirley", "brenda",
+	"pamela", "nicole", "helen", "samantha",
+	"katherine", "christine", "debra", "rachel", "carolyn",
+	"janet", "maria", "olivia", "heather", "diane", "julie",
+	"joyce", "victoria", "kelly", "christina", "lauren",
+	"evelyn", "judith", "andrea", "hannah", "megan",
+	"cheryl", "jacqueline", "martha", "madison", "teresa",
+	"gloria", "janice", "grace", "julia", "theresa", "beverly", "denise", "marilyn",
+	"amber", "danielle", "abigail", "brittany", "diana",
+	"natalie", "sophia", "alexis", "kayla",
+	// Indonesian names / cities / words.
+	"bambang", "slamet", "sutrisno",
+	"supardi", "suparman", "suryadi", "wahyudi", "hidayat",
+	"nugroho", "pratama", "saputra", "saputri", "lestari",
+	"rahmawati", "fitriani", "anggraini", "puspita", "yanti", "surabaya", "bandung", "medan", "semarang", "makassar",
+	"palembang", "tangerang", "depok", "bekasi", "bogor",
+	"yogyakarta", "jogja", "malang", "batam",
+	"pekanbaru", "denpasar", "lombok", "garuda",
+	"merdeka", "pancasila", "nusantara", "archipelago",
+	"sayang", "cinta", "kasih", "selamat", "bahagia",
+	"sejahtera", "makmur", "sentosa", "abadi", // Brands / platforms / dictionary staples.
+	"facebook", "google", "youtube", "instagram", "twitter",
+	"tiktok", "whatsapp", "telegram", "netflix", "amazon",
+	"apple", "microsoft", "samsung", "tokopedia", "shopee",
+	"gojek", "computer", "internet", "freedom",
+	"liberty", "victory", "champion", "warrior", "hunter",
+	"killer", "golden", "silver", "diamond", "crystal",
+	"thunder", "lightning", "storm", "ocean", "river",
+	"mountain", "forest", "garden", "flower", "rainbow",
+	"sunset", "sunrise", "winter", "summer", "autumn",
+	"spring", "season", "holiday", "birthday", "family",
+	"friend", "forever", "always", "never", "secret",
+	"private", "public", "access", "system", "server",
+	"network", "security",
+}
+
 // backupPassphraseWeak reports whether an export passphrase meets
 // the length floor but is trivially guessable. The envelope is
 // only as strong as this passphrase against offline guessing, so
@@ -564,8 +660,9 @@ func backupPassphraseTooLong(passphrase string) bool {
 //     (maxBackupPassphraseRunes, before the O(n^2) scans in
 //     step 3), or trimming whitespace changes the string.
 //  2. Invisible padding: weak if any rune is in Unicode
-//     category Cf, in U+FE00-U+FE0F, in U+E0100-U+E01EF, or
-//     is U+00AD, U+2028, U+2029, U+115F, U+1160, U+3164 or
+//     category Cf, in U+FE00-U+FE0F, in U+E0100-U+E01EF,
+//     in U+180B-U+180D, or is U+00AD, U+2028, U+2029,
+//     U+115F, U+1160, U+3164 or
 //     U+FFA0 — except U+200C/U+200D, which are allowed iff the
 //     previous rune is a letter or mark (categories L*/M*) and
 //     the next rune is a letter (L*); at either end or next to
@@ -580,7 +677,7 @@ func backupPassphraseTooLong(passphrase string) bool {
 //     entries included), then leet-fold @/4->a, 0->o, 1/!/|->i,
 //     3->e, 5/$->s, 7->t, 8->b, keeping only letters and digits
 //     and dropping everything else.
-//  5. Common patterns: for each word in the common list below
+//  5. Common patterns: for each word in commonPassphraseWords
 //     (copy it exactly), weak if normalized contains the word,
 //     its reverse, either as a subsequence with at most 2 extra
 //     runes inserted inside the span, or — only for all-letter
@@ -592,14 +689,25 @@ func backupPassphraseTooLong(passphrase string) bool {
 //     the normalized rune count AND at least 20 normalized
 //     runes lie outside the word (normalized count minus
 //     len(word) >= 20), whichever variant matched.
+//     5b. Word+year shape (isWordYearShape, original runes):
+//     weak if n < 28 and the passphrase is 5+ letters, then
+//     2-4 digits (4 digits must be a year 1900-2099), then at
+//     most 3 tail runes. Word sequences (isWordSequence /
+//     wordSequences, copy exactly): weak if n < 28 and
+//     normalized contains 3+ consecutive sequence words
+//     concatenated. All-words phrases: weak if n < 24 and the
+//     passphrase is 2-3 whitespace-separated all-letter fields.
 //  6. Core+reverse: weak if normalized, after trimming a
 //     total of at most 4 runes from its two ends combined, is
 //     a palindrome of length >= 12 (a core of 6+ runes followed
 //     by its reverse, optionally with one middle rune).
-//  7. Classes (lower/upper/digit/other by Unicode category of
-//     the NFC runes) and word count (whitespace-separated
-//     fields): weak if (n < 16 and classes < 3) or (n < 24 and
-//     classes < 2) or (n >= 24 and classes < 2 and words < 4).
+//  7. Classes (lower/upper/digit/caseless-Lo/other by Unicode
+//     category of the NFC runes; Lo is its own class) and
+//     word count: weak if (n < 16 and classes < 3, unless
+//     caseless with n >= 12 and distinct >= 10) or (n < 24
+//     and classes < 2) or (n >= 24 and classes < 2 and
+//     words < 4) — the last two waived when n >= 24 and
+//     distinct runes >= 12 (longVaried).
 //  8. Sequences/walks on folded, limit L = 4 if n < 20, 6 if
 //     20 <= n < 32, 8 if n >= 32: weak if the longest constant-
 //     step run (step magnitude 1-4, either direction) >= L, or
@@ -655,6 +763,7 @@ func backupPassphraseWeak(passphrase string) bool {
 		if unicode.In(r, unicode.Cf) || (r >= 0xFE00 && r <= 0xFE0F) ||
 			(r >= 0xE0100 && r <= 0xE01EF) ||
 			r == 0x00AD || r == 0x2028 || r == 0x2029 ||
+			(r >= 0x180B && r <= 0x180D) ||
 			r == 0x115F || r == 0x1160 || r == 0x3164 || r == 0xFFA0 {
 			return true
 		}
@@ -693,15 +802,12 @@ func backupPassphraseWeak(passphrase string) bool {
 	}
 	// Common patterns on the leet/separator-folded form.
 	normalized := foldPassphraseForCommonCheck(passphrase)
-	for _, common := range []string{
-		"password", "passwd", "qwerty", "letmein", "welcome",
-		"admin", "changeme", "xarcvault", "xarchive",
-		"123456", "654321", "123456789", "987654321", "abc123",
-		"iloveyou", "monkey", "dragon", "football", "sunshine",
-		"master", "shadow", "hello", "jakarta", "bismillah",
-		"indonesia", "superman", "batman", "princess", "qwertyuiop",
-		"asdfghjkl", "zxcvbnm", "abcdef", "fedcba",
-	} {
+	for _, common := range commonPassphraseWords {
+		// (list below: base words, months/weekdays, common
+		// names, brands, dictionary staples, Indonesian
+		// cities/words — a dictionary word plus a year or a
+		// digit tail is the same guess; see also the
+		// word+year and word-sequence checks after this loop)
 		revRunes := []rune(common)
 		for i, j := 0, len(revRunes)-1; i < j; i, j = i+1, j-1 {
 			revRunes[i], revRunes[j] = revRunes[j], revRunes[i]
@@ -742,6 +848,44 @@ func backupPassphraseWeak(passphrase string) bool {
 		}
 		return true
 	}
+	// Dictionary word + year/digit tail, generically: a
+	// single alphabetic core (any word, listed or not)
+	// followed by a year (19xx/20xx) or a short digit run
+	// and at most a few symbol/letter tail runes is the
+	// classic guessable shape ("January2025!",
+	// "garuda2024!Kx", "Computer123!"), however the core is
+	// spelled. Judged on the original runes so a random
+	// mixed passphrase that merely contains a year is not
+	// condemned. Waiver: n >= 28 with substantial material
+	// beyond the shape is a sentence, not this pattern.
+	if n < 28 && isWordYearShape(runes) {
+		return true
+	}
+	// Word sequences: counting words, NATO alphabet, months
+	// or weekdays in order (separators dropped in the
+	// normalized form) are sequences, not passphrases, at
+	// any length short of the waiver.
+	if n < 28 && isWordSequence(normalized) {
+		return true
+	}
+	// All-words phrases need enough words: three short
+	// dictionary words ("correct horse battery", 21 runes)
+	// are too few; four or more (the classic diceware shape),
+	// or a longer 3-word phrase, pass
+	// this check and are judged by the rest.
+	if fields := strings.Fields(passphrase); n < 24 && len(fields) >= 2 && len(fields) <= 3 {
+		allWords := true
+		for _, f := range fields {
+			for _, r := range f {
+				if !unicode.IsLetter(r) {
+					allWords = false
+				}
+			}
+		}
+		if allWords {
+			return true
+		}
+	}
 	// Core+reverse: a random-looking core followed by its own
 	// reverse doubles the length (and the sample entropy) with
 	// no extra guesswork. On the normalized form, so separators
@@ -752,8 +896,13 @@ func backupPassphraseWeak(passphrase string) bool {
 	if isCorePlusReverse(normalized) {
 		return true
 	}
-	// Character classes, length-scaled.
-	var lower, upper, digit, symbol bool
+	// Character classes, length-scaled. Caseless letters
+	// (category Lo: CJK, Arabic, Hebrew, Thai, Hangul, ...)
+	// are their own letter class, not "symbol": a Mandarin
+	// or Arabic passphrase is text, and lumping it with
+	// punctuation false-rejected every such passphrase
+	// under 24 runes (and spaceless ones at any length).
+	var lower, upper, digit, symbol, caseless bool
 	for _, r := range runes {
 		switch {
 		case unicode.IsLower(r):
@@ -762,23 +911,35 @@ func backupPassphraseWeak(passphrase string) bool {
 			upper = true
 		case unicode.IsDigit(r):
 			digit = true
+		case unicode.In(r, unicode.Lo):
+			caseless = true
 		default:
 			symbol = true
 		}
 	}
 	classes := 0
-	for _, present := range []bool{lower, upper, digit, symbol} {
+	for _, present := range []bool{lower, upper, digit, symbol, caseless} {
 		if present {
 			classes++
 		}
 	}
 	words := len(strings.Fields(passphrase))
+	// A long passphrase with many distinct runes carries its
+	// strength in length+variety even in one class and with
+	// no spaces (a 37-rune Mandarin sentence, a long
+	// spaceless phrase): distinct count is judged here,
+	// entropy below still applies.
+	distinctRunes := map[rune]bool{}
+	for _, r := range runes {
+		distinctRunes[r] = true
+	}
+	longVaried := n >= 24 && len(distinctRunes) >= 12
 	switch {
-	case n < 16 && classes < 3:
+	case n < 16 && classes < 3 && !(caseless && n >= 12 && len(distinctRunes) >= 10):
 		return true
-	case n < 24 && classes < 2:
+	case n < 24 && classes < 2 && !longVaried:
 		return true
-	case n >= 24 && classes < 2 && words < 4:
+	case n >= 24 && classes < 2 && words < 4 && !longVaried:
 		return true
 	}
 	// Sequence runs, length-scaled: a 4-run condemns a short
@@ -835,6 +996,63 @@ func backupPassphraseWeak(passphrase string) bool {
 		entropyFloor = 36
 	}
 	return entropyPerRune*float64(n) < entropyFloor
+}
+
+// isWordYearShape reports the single-word + year/digits +
+// tiny-tail shape on the original runes: letters (5+), then a
+// year 19xx/20xx or 2-4 digits, then at most 3 tail runes of
+// symbols/letters. Frontend mirror: same judgement.
+func isWordYearShape(runes []rune) bool {
+	i := 0
+	for i < len(runes) && unicode.IsLetter(runes[i]) {
+		i++
+	}
+	if i < 5 || i == len(runes) {
+		return false
+	}
+	j := i
+	for j < len(runes) && unicode.IsDigit(runes[j]) {
+		j++
+	}
+	digits := j - i
+	if digits < 2 || digits > 4 {
+		return false
+	}
+	if digits == 4 {
+		year := 0
+		for _, r := range runes[i:j] {
+			year = year*10 + int(r-'0')
+		}
+		if year < 1900 || year > 2099 {
+			return false
+		}
+	}
+	return len(runes)-j <= 3
+}
+
+// wordSequences are ordered word lists whose consecutive runs
+// (3+ words, separators dropped) are weak. Frontend mirror:
+// copy exactly.
+var wordSequences = [][]string{
+	{"zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"},
+	{"alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliett", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra", "tango", "uniform", "victor", "whiskey", "xray", "yankee", "zulu"},
+	{"january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"},
+	{"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"},
+	{"satu", "dua", "tiga", "empat", "lima", "enam", "tujuh", "delapan", "sembilan", "sepuluh"},
+}
+
+// isWordSequence reports whether normalized contains 3+
+// consecutive words from any wordSequences list concatenated.
+func isWordSequence(normalized string) bool {
+	for _, seq := range wordSequences {
+		for start := 0; start+2 < len(seq); start++ {
+			joined := seq[start] + seq[start+1] + seq[start+2]
+			if strings.Contains(normalized, joined) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // foldPassphraseForCommonCheck lowercases, maps common leet
@@ -3673,7 +3891,14 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// backupArgon2Sem — a session holder without step-up
 		// proof must not be able to burn KDF work at will.
 		// Plaintext backups import exactly as before.
-		encrypted := isEncryptedBackupEnvelope(data)
+		// Single-pass envelope detection: try the full header
+		// parse first (it also decodes the ciphertext once);
+		// only a parse failure pays the format-marker probe
+		// that distinguishes a malformed envelope from a
+		// plaintext backup. The old order probed (full JSON
+		// scan) and then parsed again.
+		parsedEnv, envParseErr := parseBackupEnvelopeHeader(data)
+		encrypted := envParseErr == nil || isEncryptedBackupEnvelope(data)
 		envelopePassphrase := ""
 		var parsedEnvelope *backupEnvelope
 		var backup backupFile
@@ -3739,7 +3964,7 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 				writeErr(w, http.StatusBadRequest, "Invalid backup: "+err.Error()+".")
 				return
 			}
-			env, herr := parseBackupEnvelopeHeader(data)
+			env, herr := parsedEnv, envParseErr
 			if herr != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]interface{}{
 					"detail": "Could not decrypt this backup: wrong passphrase or corrupted file. Nothing was changed.",
@@ -3776,7 +4001,7 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 				return
 			}
 			proof, haveProof = p, true
-			release, ok := acquireBackupArgon2(cfg, r, parsedEnvelope.KDF.MemoryKiB)
+			release, ok := acquireBackupArgon2KDF(cfg, r, parsedEnvelope.KDF.Time, parsedEnvelope.KDF.MemoryKiB, parsedEnvelope.KDF.Parallelism)
 			if !ok {
 				writeBackupBusy(w)
 				return
@@ -3830,6 +4055,17 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 			proof, haveProof = p, true
 		}
+		// accountGrantMu first (lock order grantMu ->
+		// writeMu -> tokenMu, as in DeleteAccount/callback):
+		// installing restored tokens while a delete revoke
+		// is in flight could restore the very token being
+		// revoked, under a successful import.
+		unlockGrant, grantOK := lockAccountGrantMuContext(r.Context())
+		if !grantOK {
+			writeBackupBusy(w)
+			return
+		}
+		defer unlockGrant()
 		unlockWrites, lockErr := cfg.LockWritesContext(r.Context())
 		if lockErr != nil {
 			writeBackupBusy(w)

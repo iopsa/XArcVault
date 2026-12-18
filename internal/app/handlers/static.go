@@ -92,23 +92,113 @@ func panelGate(cfg *config.Config, w http.ResponseWriter, r *http.Request) bool 
 // path+size+mtime: app.js is ~229KB raw, ~62KB gzipped, and the
 // origin served it uncompressed (Cloudflare may compress at the
 // edge, direct/LAN access paid full size on every cold load).
-var gzipCache sync.Map // string -> []byte
+//
+// Bounded (entries + total bytes, FIFO eviction): keys embed
+// mtime, so every deploy that touches an asset would otherwise
+// pin the previous generation's bytes forever. Compression is
+// singleflight per key: the static routes are unauthenticated
+// and flood-exempt, so a cold-cache burst must not fan out into
+// N parallel BestCompression runs of app.js.
+const (
+	gzipCacheMaxEntries = 16
+	gzipCacheMaxBytes   = 2 << 20
+)
 
-func gzippedStatic(path string, info os.FileInfo) ([]byte, bool) {
+type gzipCall struct {
+	done chan struct{}
+	data []byte
+	ok   bool
+}
+
+type gzipCacheT struct {
+	mu       sync.Mutex
+	entries  map[string][]byte
+	order    []string // FIFO insertion order of entries keys
+	bytes    int
+	inflight map[string]*gzipCall
+}
+
+var gzipCache = &gzipCacheT{
+	entries:  make(map[string][]byte),
+	inflight: make(map[string]*gzipCall),
+}
+
+// compressibleStaticExt reports whether path's type is worth
+// gzip-encoding at the origin.
+func compressibleStaticExt(path string) bool {
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".js", ".css", ".html", ".svg":
-	default:
+		return true
+	}
+	return false
+}
+
+func gzippedStatic(path string, info os.FileInfo) ([]byte, bool) {
+	if !compressibleStaticExt(path) {
 		return nil, false
 	}
 	key := fmt.Sprintf("%s|%d|%d", path, info.Size(), info.ModTime().UnixNano())
-	if hit, ok := gzipCache.Load(key); ok {
-		return hit.([]byte), true
+	gzipCache.mu.Lock()
+	if hit, ok := gzipCache.entries[key]; ok {
+		gzipCache.mu.Unlock()
+		return hit, true
 	}
+	if call, ok := gzipCache.inflight[key]; ok {
+		// Another goroutine is compressing this exact asset;
+		// wait for its result instead of duplicating the work.
+		gzipCache.mu.Unlock()
+		<-call.done
+		return call.data, call.ok
+	}
+	call := &gzipCall{done: make(chan struct{})}
+	gzipCache.inflight[key] = call
+	gzipCache.mu.Unlock()
+
+	data, ok := compressStaticFile(path)
+
+	gzipCache.mu.Lock()
+	delete(gzipCache.inflight, key)
+	if ok {
+		gzipCache.storeLocked(key, data)
+	}
+	call.data, call.ok = data, ok
+	close(call.done)
+	gzipCache.mu.Unlock()
+	return data, ok
+}
+
+// storeLocked inserts data under key, evicting oldest entries
+// until both bounds hold. A single entry larger than the byte
+// bound is served but never retained. Caller holds mu.
+func (c *gzipCacheT) storeLocked(key string, data []byte) {
+	if len(data) > gzipCacheMaxBytes {
+		return
+	}
+	if old, ok := c.entries[key]; ok {
+		c.bytes -= len(old)
+	} else {
+		c.order = append(c.order, key)
+	}
+	c.entries[key] = data
+	c.bytes += len(data)
+	for len(c.order) > 0 &&
+		(len(c.entries) > gzipCacheMaxEntries || c.bytes > gzipCacheMaxBytes) {
+		oldest := c.order[0]
+		c.order = c.order[1:]
+		if evicted, ok := c.entries[oldest]; ok {
+			delete(c.entries, oldest)
+			c.bytes -= len(evicted)
+		}
+	}
+}
+
+func compressStaticFile(path string) ([]byte, bool) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, false
 	}
 	var buf bytes.Buffer
+	buf.Grow(len(data) / 3)
 	zw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
 	if err != nil {
 		return nil, false
@@ -122,9 +212,17 @@ func gzippedStatic(path string, info os.FileInfo) ([]byte, bool) {
 	if buf.Len() >= len(data) {
 		return nil, false
 	}
-	gzipCache.Store(key, buf.Bytes())
 	return buf.Bytes(), true
 }
+
+// acceptEncodingScanBudget bounds how much of Accept-Encoding
+// acceptsGzip examines. Real browsers send ~50 bytes; the static
+// routes are unauthenticated and flood-exempt, and the server
+// accepts up to 64KiB of headers, so an unbounded parse (with a
+// Split allocation per token) was free CPU/memory churn per
+// request. Work is capped at this many bytes no matter how
+// large the header is.
+const acceptEncodingScanBudget = 1024
 
 // acceptsGzip parses Accept-Encoding properly: coding tokens are
 // case-insensitive, q-values decide acceptability (q=0, q=0.0 and
@@ -134,45 +232,83 @@ func gzippedStatic(path string, info os.FileInfo) ([]byte, bool) {
 // repeated headers are combined. A token with an unparseable or
 // out-of-range q is treated as refused — never guess an encoding
 // the client may not decode.
+//
+// The first explicit gzip/x-gzip token decides the answer, so
+// it returns immediately without scanning the rest. A wildcard
+// verdict is only trusted when the whole header fit in the scan
+// budget: an explicit refusal could hide past the cutoff, and
+// plain is always a safe answer. The scan itself is
+// allocation-free (substring views + EqualFold, no Split).
 func acceptsGzip(r *http.Request) bool {
-	var explicit, wildcard *float64
-	for _, header := range r.Header.Values("Accept-Encoding") {
-		for _, part := range strings.Split(header, ",") {
-			fields := strings.Split(part, ";")
-			token := strings.ToLower(strings.TrimSpace(fields[0]))
-			if token != "gzip" && token != "x-gzip" && token != "*" {
+	budget := acceptEncodingScanBudget
+	wildcardQ := -1.0 // first "*" q; -1 = none seen
+	headers := r.Header.Values("Accept-Encoding")
+	for hi, header := range headers {
+		truncated := false
+		if len(header) > budget {
+			header = header[:budget]
+			truncated = true
+		}
+		budget -= len(header)
+		for len(header) > 0 {
+			part := header
+			if i := strings.IndexByte(header, ','); i >= 0 {
+				part, header = header[:i], header[i+1:]
+			} else {
+				header = ""
+			}
+			token, params := part, ""
+			if i := strings.IndexByte(part, ';'); i >= 0 {
+				token, params = part[:i], part[i+1:]
+			}
+			token = strings.TrimSpace(token)
+			isExplicit := strings.EqualFold(token, "gzip") ||
+				strings.EqualFold(token, "x-gzip")
+			if !isExplicit && token != "*" {
 				continue
 			}
-			q := 1.0
-			valid := true
-			for _, param := range fields[1:] {
-				name, value, found := strings.Cut(strings.TrimSpace(param), "=")
-				if !found || !strings.EqualFold(strings.TrimSpace(name), "q") {
-					continue
-				}
-				parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
-				if err != nil || parsed < 0 || parsed > 1 {
-					valid = false
-					break
-				}
-				q = parsed
+			q := acceptEncodingQ(params)
+			if isExplicit {
+				return q > 0
 			}
-			if !valid {
-				q = 0
-			}
-			if token == "*" {
-				if wildcard == nil {
-					wildcard = &q
-				}
-			} else if explicit == nil {
-				explicit = &q
+			if wildcardQ < 0 {
+				wildcardQ = q
 			}
 		}
+		if truncated || (budget <= 0 && hi < len(headers)-1) {
+			// Unexamined header remains: a later explicit
+			// refusal could override the wildcard, so do
+			// not guess an encoding.
+			return false
+		}
 	}
-	if explicit != nil {
-		return *explicit > 0
+	return wildcardQ > 0
+}
+
+// acceptEncodingQ extracts the q-value from one token's
+// ";name=value" parameter tail. No q parameter means q=1; an
+// unparseable or out-of-range q means refused (0), matching the
+// previous parser (including last-q-wins, invalid-q-breaks).
+func acceptEncodingQ(params string) float64 {
+	q := 1.0
+	for len(params) > 0 {
+		param := params
+		if i := strings.IndexByte(params, ';'); i >= 0 {
+			param, params = params[:i], params[i+1:]
+		} else {
+			params = ""
+		}
+		name, value, found := strings.Cut(strings.TrimSpace(param), "=")
+		if !found || !strings.EqualFold(strings.TrimSpace(name), "q") {
+			continue
+		}
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+		if err != nil || parsed < 0 || parsed > 1 {
+			return 0
+		}
+		q = parsed
 	}
-	return wildcard != nil && *wildcard > 0
+	return q
 }
 
 // assetCacheControl is the Cache-Control for app.js/style.css/
@@ -220,13 +356,18 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 		http.NotFound(w, r)
 		return
 	}
-	gzipped := false
-	var gzData []byte
-	if r.Header.Get("Range") == "" && acceptsGzip(r) {
-		gzData, gzipped = gzippedStatic(path, info)
-	}
+	// Decide the variant (and its ETag) from the request alone
+	// and answer If-None-Match BEFORE compressing: a
+	// revalidation hit previously still paid a cold-cache
+	// BestCompression of app.js just to learn the ETag it was
+	// about to 304. The one case this cannot 304 is a plain
+	// ETag presented by a gzip-accepting client for an asset
+	// that turns out incompressible — it falls through to a
+	// plain 200 below, which is correct, just uncached.
+	wantGzip := r.Header.Get("Range") == "" && acceptsGzip(r) &&
+		compressibleStaticExt(path)
 	etag := fmt.Sprintf("\"%x-%x\"", info.Size(), info.ModTime().UnixNano())
-	if gzipped {
+	if wantGzip {
 		etag = fmt.Sprintf("\"%x-%x-gzip\"", info.Size(), info.ModTime().UnixNano())
 	}
 	h := w.Header()
@@ -240,6 +381,17 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 				w.WriteHeader(http.StatusNotModified)
 				return
 			}
+		}
+	}
+	gzipped := false
+	var gzData []byte
+	if wantGzip {
+		gzData, gzipped = gzippedStatic(path, info)
+		if !gzipped {
+			// Incompressible/unreadable: the plain variant
+			// is what ServeContent sends, so its ETag is
+			// the one the response must carry.
+			h.Set("ETag", fmt.Sprintf("\"%x-%x\"", info.Size(), info.ModTime().UnixNano()))
 		}
 	}
 	// Static assets are small panel files, never long streams, so a
@@ -323,8 +475,15 @@ func Health(cfg *config.Config, pool *drive.Pool) http.Handler {
 		accounts := pool.Size()
 		needingReconnect := pool.AccountsNeedingReconnect()
 		rootConfigured := cfg.RootFolderID() != "" && cfg.RootFolderID() != rootPlaceholder
+		// A dirty reload (last pool Load failed or installed a
+		// degraded snapshot, retry pending) is degraded state
+		// the dashboard/monitor should see, not only the
+		// server log. Authenticated detail only, like the
+		// account counts.
+		loadStatus := pool.LoadStatus()
+		reloadDirty := loadStatus.ReloadDirty
 		status := "ok"
-		if accounts == 0 || !rootConfigured || needingReconnect > 0 {
+		if accounts == 0 || !rootConfigured || needingReconnect > 0 || reloadDirty {
 			status = "degraded"
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -332,6 +491,8 @@ func Health(cfg *config.Config, pool *drive.Pool) http.Handler {
 			"accounts":                   accounts,
 			"accounts_needing_reconnect": needingReconnect,
 			"root_configured":            rootConfigured,
+			"reload_dirty":               reloadDirty,
+			"pool_reload_degraded":       loadStatus.Degraded,
 			"memory_bytes":               processRSSBytes(),
 			"journal_pending":            cfg.JournalPending(),
 			"journal_cleanup_pending":    cfg.JournalCleanupPending(),

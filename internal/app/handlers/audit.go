@@ -61,11 +61,39 @@ func auditLog(cfg *config.Config, event, detail string) {
 	auditLogEntry(cfg, event, detail, "")
 }
 
+// Audit filesystem state cached under auditMu: every audit line
+// used to pay MkdirAll (a stat per path component), a Stat for
+// the rotation check, and an f.Stat for the mode check. The
+// credentials dir, the log size, and the mode verdict only
+// change through this package (rotation, clear) or a write
+// error, so they are cached and invalidated at exactly those
+// points. An open that fails ENOENT (dir removed externally)
+// invalidates the dir cache and retries once through MkdirAll.
+var (
+	auditDirEnsured  string
+	auditSizeKnown   bool
+	auditSize        int64
+	auditModeChecked bool
+)
+
+// resetAuditCacheLocked forgets the cached size/mode state.
+// Caller holds auditMu.
+func resetAuditCacheLocked() {
+	auditSizeKnown = false
+	auditSize = 0
+	auditModeChecked = false
+}
+
 func auditLogEntry(cfg *config.Config, event, detail, ip string) {
 	auditMu.Lock()
 	defer auditMu.Unlock()
-	if err := os.MkdirAll(cfg.CredentialsDir(), 0o700); err != nil {
-		return
+	dir := cfg.CredentialsDir()
+	if dir != auditDirEnsured {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return
+		}
+		auditDirEnsured = dir
+		resetAuditCacheLocked()
 	}
 	line, err := json.Marshal(auditEntry{
 		Time:   time.Now().UTC().Format(time.RFC3339),
@@ -79,17 +107,42 @@ func auditLogEntry(cfg *config.Config, event, detail, ip string) {
 	line = append(line, '\n')
 	rotateAuditIfNeeded(cfg, int64(len(line)))
 	f, err := os.OpenFile(auditPath(cfg), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		// The ensured dir vanished externally: recreate it
+		// and retry once instead of dropping audit lines
+		// until restart.
+		auditDirEnsured = ""
+		resetAuditCacheLocked()
+		if merr := os.MkdirAll(dir, 0o700); merr == nil {
+			auditDirEnsured = dir
+			f, err = os.OpenFile(auditPath(cfg), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		}
+	}
 	if err != nil {
 		log.Printf("audit log open failed: %v", err)
 		return
 	}
 	defer f.Close()
-	// Tighten a pre-existing audit.log that predates 0600 handling.
-	if info, serr := f.Stat(); serr == nil && info.Mode().Perm()&0o077 != 0 {
-		_ = f.Chmod(0o600)
+	if !auditModeChecked {
+		// Tighten a pre-existing audit.log that predates 0600
+		// handling. Once per file generation: rotation/clear
+		// reset the flag, and replacing the file requires
+		// write access to the 0700 credentials dir.
+		auditModeChecked = true
+		if info, serr := f.Stat(); serr == nil && info.Mode().Perm()&0o077 != 0 {
+			_ = f.Chmod(0o600)
+		}
 	}
-	if _, werr := f.Write(line); werr != nil {
+	n, werr := f.Write(line)
+	if werr != nil {
 		log.Printf("audit log write failed: %v", werr)
+		// Partial write: the true size is unknown, re-stat
+		// on the next rotation check.
+		auditSizeKnown = false
+		return
+	}
+	if auditSizeKnown {
+		auditSize += int64(n)
 	}
 }
 
@@ -102,8 +155,17 @@ func rotateAuditIfNeeded(cfg *config.Config, nextBytes int64) {
 		// state in one file until restart resolves it.
 		return
 	}
-	info, err := os.Stat(auditPath(cfg))
-	if err != nil || info.Size()+nextBytes <= auditMaxBytes {
+	if !auditSizeKnown {
+		// First write of this generation (or after a write
+		// error): one Stat seeds the cached size that
+		// auditLogEntry then maintains incrementally.
+		auditSize = 0
+		if info, err := os.Stat(auditPath(cfg)); err == nil {
+			auditSize = info.Size()
+		}
+		auditSizeKnown = true
+	}
+	if auditSize+nextBytes <= auditMaxBytes {
 		return
 	}
 	rotated := auditPath(cfg) + ".1"
@@ -114,10 +176,16 @@ func rotateAuditIfNeeded(cfg *config.Config, nextBytes int64) {
 		log.Printf("audit log rotation failed (%v); truncating", err)
 		if terr := os.Truncate(auditPath(cfg), 0); terr != nil {
 			log.Printf("audit log truncate failed: %v", terr)
+			auditSizeKnown = false
+			return
 		}
+		auditSize = 0
+		auditModeChecked = false
 		return
 	}
 	_ = os.Chmod(rotated, 0o600)
+	auditSize = 0
+	auditModeChecked = false
 }
 
 // auditTailEntries returns the last `want` valid entries of one
@@ -241,6 +309,8 @@ func ClearAuditTrail(cfg *config.Config) http.Handler {
 				clearErr = err
 			}
 		}
+		// The cached size/mode describe the removed files.
+		resetAuditCacheLocked()
 		auditMu.Unlock()
 		if clearErr != nil {
 			log.Printf("clearing audit log: %v", clearErr)
@@ -259,9 +329,24 @@ func ClearAuditTrail(cfg *config.Config) http.Handler {
 // the entry in the panel/log. Filenames keep Cf (ZWJ is
 // legitimate there), so this is audit-only.
 func stripAuditUnsafe(s string) string {
-	var sb strings.Builder
+	unsafe := func(r rune) bool {
+		return r < 0x20 || (r >= 0x7f && r <= 0x9f) || unicode.In(r, unicode.Cf)
+	}
+	// Fast path: ordinary details rebuild nothing.
+	needs := false
 	for _, r := range s {
-		if r < 0x20 || (r >= 0x7f && r <= 0x9f) || unicode.In(r, unicode.Cf) {
+		if unsafe(r) {
+			needs = true
+			break
+		}
+	}
+	if !needs {
+		return s
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for _, r := range s {
+		if unsafe(r) {
 			continue
 		}
 		sb.WriteRune(r)

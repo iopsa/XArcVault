@@ -343,6 +343,16 @@ let storageQuotaRefreshQueued = false;
 // load was in flight): opening the tab must not coalesce into a
 // pre-change load and show stale cards/banner (round 6).
 let storageQuotaDirty = false;
+// Dirty-intent generation: a quota probe only clears the dirty
+// flag on success, and only for intents recorded before it
+// started — a change landing mid-probe (or a failed probe)
+// keeps the flag so the next Storage entry retries instead of
+// serving pre-change cards inside the TTL (round 7).
+let storageQuotaDirtySeq = 0;
+function markStorageQuotaDirty() {
+  storageQuotaDirty = true;
+  storageQuotaDirtySeq++;
+}
 // Last successful quota probe, for the Storage-tab TTL: toggling
 // Files<->Storage inside the TTL reuses the cards instead of
 // re-probing every account.
@@ -362,6 +372,13 @@ let accountHealthBannerDetailed = false;
 let accountHealthBannerGen = 0;
 let accountHealthBannerNextGen = 0;
 let accountHealthBannerDetailedKey = null;
+// When the detailed (email) banner was last verified by a quota
+// probe. The health poll only carries a count, so a same-count
+// detailed banner can silently name the wrong account after an
+// identity swap (A heals, B dies): trust it only briefly, then
+// downgrade to the generic count banner and revalidate (round 7).
+let accountHealthBannerDetailedAt = 0;
+const ACCOUNT_HEALTH_DETAILED_TRUST_MS = 90000;
 // In-flight directory/move fetches, aborted when superseded so a
 // stale listing is neither downloaded nor parsed (round 6).
 let directoryAbortController = null;
@@ -369,6 +386,14 @@ let moveAbortController = null;
 // Move picker rows (delegation + chunked render, round 6).
 let moveFolderRows = [];
 let moveFolderRendered = 0;
+// Move picker load state (round 7): Move-here is disabled while
+// a picker load is pending or after it failed, so a click can
+// never move into the previously displayed folder while the
+// title/history already describe the target. moveRetryTarget
+// remembers the failed destination for the Retry row.
+let movePickerPending = false;
+let movePickerFailed = false;
+let moveRetryTarget = null; // {folderId, history}
 let moveShowMoreRow = null;
 let moveSeq = 0;
 let previewSeq = 0;
@@ -583,6 +608,7 @@ function resetAuthedUi() {
   accountHealthBannerCount = null;
   accountHealthBannerDetailed = false;
   accountHealthBannerDetailedKey = null;
+  accountHealthBannerDetailedAt = 0;
   // Invalidate banner generations so a dead session's in-flight
   // health/quota response can never render into the next one.
   accountHealthBannerGen = ++accountHealthBannerNextGen;
@@ -592,6 +618,9 @@ function resetAuthedUi() {
   moveAbortController = null;
   moveFolderRows = [];
   moveFolderRendered = 0;
+  movePickerPending = false;
+  movePickerFailed = false;
+  moveRetryTarget = null;
   moveSeq++;
   previewSeq++;
   settingsSeq++;
@@ -1659,6 +1688,7 @@ function checkAuthStatus() {
     accountHealthBannerCount = null;
     accountHealthBannerDetailed = false;
     accountHealthBannerDetailedKey = null;
+    accountHealthBannerDetailedAt = 0;
     const banner = document.getElementById("account-health-banner");
     if (banner) { banner.replaceChildren(); banner.classList.add("hidden"); }
     const summary = document.getElementById("pool-summary");
@@ -2045,7 +2075,9 @@ async function openSettingsModal(initialFocusId = "setting-root-folder") {
 
 // Pool warnings a save response may carry: pool_reload_failed
 // (credentials stored but the live pool still runs the old
-// clients) and reconnect_required_accounts (accounts whose stored
+// clients), pool_reload_degraded (snapshot swapped but an
+// account failed to load; retry pending), and
+// reconnect_required_accounts (accounts whose stored
 // grant no longer matches the configured client and must
 // reconnect). The backend returns them on every save while the
 // condition holds, so the toasts carry fixed ids — a repeat save
@@ -2053,6 +2085,7 @@ async function openSettingsModal(initialFocusId = "setting-root-folder") {
 // and a save without the warning dismisses the stale toast.
 const POOL_WARNING_TOAST_IDS = {
   reloadFailed: "pool-reload-failed-toast",
+  degraded: "pool-reload-degraded-toast",
   reconnect: "pool-reconnect-required-toast",
   reconnectUnknown: "pool-reconnect-unknown-toast"
 };
@@ -2070,6 +2103,15 @@ function poolReloadWarnings(data) {
     warnings.push({
       id: POOL_WARNING_TOAST_IDS.reloadFailed,
       message: "Saved, but the storage pool could not reload, so connected accounts may still use the previous credentials. Save again to retry, or restart the panel.",
+      items: []
+    });
+  }
+  if (data.pool_reload_degraded) {
+    warnings.push({
+      id: POOL_WARNING_TOAST_IDS.degraded,
+      message: typeof data.warning === "string" && data.warning
+        ? data.warning
+        : "Saved, but the storage pool reload was degraded: another account failed to load and a reload retry is pending. Check the storage pool / server log.",
       items: []
     });
   }
@@ -2321,7 +2363,7 @@ async function handleSaveSettings(event) {
       // Includes the forced-change save: the banner/RAM pill
       // refresh from health, full quota waits for the Storage tab
       // (dirty, so opening it probes instead of reusing stale).
-      storageQuotaDirty = true;
+      markStorageQuotaDirty();
       updateRamPill(true);
     }
   } catch (err) {
@@ -2755,41 +2797,79 @@ function handleDirectoryListClick(event) {
 function renderDirectory(preserve = null) {
   const directoryList = document.getElementById("directory-list");
   if (!directoryList || !currentListing) return;
+  const listing = currentListing;
+  listing.renderToken = (listing.renderToken || 0) + 1;
+  const renderToken = listing.renderToken;
   directoryList.replaceChildren();
-  if (!currentListing.isRoot) directoryList.appendChild(createAdminParentRow());
-  if (currentListing.files.length === 0) {
+  if (!listing.isRoot) directoryList.appendChild(createAdminParentRow());
+  if (listing.files.length === 0) {
     directoryList.appendChild(createArchiveState("This directory is empty"));
   } else {
-    currentListing.rendered = 0;
-    currentListing.section = null;
+    listing.rendered = 0;
+    listing.section = null;
     // Computed once per listing, not per chunk.
-    currentListing.mixed = currentListing.files.some((f) => f.is_folder) &&
-      currentListing.files.some((f) => !f.is_folder);
+    listing.mixed = listing.files.some((f) => f.is_folder) &&
+      listing.files.some((f) => !f.is_folder);
     appendDirectoryChunk();
-    // Same-folder reload (round 6): restore how many rows were
-    // shown, so scroll depth after Show-more survives the
-    // post-operation reload instead of clamping to 200 rows.
-    if (preserve?.rendered > currentListing.rendered) {
-      const target = Math.min(preserve.rendered, currentListing.files.length);
-      while (currentListing.rendered < target) appendDirectoryChunk();
+  }
+  const restoreFocusScroll = () => {
+    preserve?.cleanup?.();
+    if (!preserve || currentListing !== listing) return;
+    // Conditional restore (round 7): never steal focus/scroll
+    // from a user who moved on during the load — another tab,
+    // another control, or a deliberate scroll.
+    const filesVisible = !document.getElementById("file-manager-pane")
+      ?.classList.contains("hidden");
+    if (!filesVisible || preserve.interacted) return;
+    const active = document.activeElement;
+    const focusFree = !active || active === document.body ||
+      directoryList.contains(active);
+    if (preserve.focusAction && focusFree) {
+      let target = null;
+      if (preserve.sameFolder) {
+        const selector = preserve.focusId
+          ? 'button[data-action="' + preserve.focusAction + '"][data-id="' +
+            CSS.escape(preserve.focusId) + '"]'
+          : 'button[data-action="' + preserve.focusAction + '"]';
+        target = directoryList.querySelector(selector);
+      }
+      // Navigation / retry / deleted item: land on the parent
+      // row or first row action instead of <body>.
+      target = target ||
+        directoryList.querySelector('button[data-action="parent"]') ||
+        directoryList.querySelector(".directory-row button, .show-more-row button");
+      target?.focus({ preventScroll: true });
     }
+    if (preserve.sameFolder && preserve.scrollY != null) {
+      // No deliberate scroll intent was recorded during the
+      // load (interacted checked above), so any scroll delta is
+      // the list collapsing/expanding under replaceChildren:
+      // restore the depth the admin was at.
+      window.scrollTo(0, preserve.scrollY);
+    }
+  };
+  // Same-folder reload: restore how many rows were shown, so
+  // scroll depth after Show-more survives. Huge restores are
+  // chunked across animation frames instead of building
+  // thousands of rows in one synchronous pass (round 7 perf);
+  // focus/scroll restore waits for the rows to exist.
+  const target = preserve?.sameFolder
+    ? Math.min(preserve.rendered || 0, listing.files.length) : 0;
+  if (target <= listing.rendered + DIRECTORY_RENDER_PAGE) {
+    while (listing.rendered < target) appendDirectoryChunk();
+    restoreFocusScroll();
+    return;
   }
-  if (!preserve) return;
-  // Restore focus to the same action/item it was on before the
-  // reload (the old button was destroyed by replaceChildren, and
-  // inert during the load dropped focus to <body>). A deleted
-  // item falls back to the parent row / first row action.
-  if (preserve.focusAction) {
-    const selector = preserve.focusId
-      ? 'button[data-action="' + preserve.focusAction + '"][data-id="' +
-        CSS.escape(preserve.focusId) + '"]'
-      : 'button[data-action="' + preserve.focusAction + '"]';
-    const target = directoryList.querySelector(selector) ||
-      directoryList.querySelector('button[data-action="parent"]') ||
-      directoryList.querySelector(".directory-row button, .show-more-row button");
-    target?.focus({ preventScroll: true });
-  }
-  if (preserve.scrollY != null) window.scrollTo(0, preserve.scrollY);
+  const step = () => {
+    if (currentListing !== listing || listing.renderToken !== renderToken) return;
+    // Two chunks per frame: fast enough to feel instant, slow
+    // enough to keep input/scroll responsive.
+    appendDirectoryChunk();
+    if (listing.rendered < target) appendDirectoryChunk();
+    if (listing.rendered < target) requestAnimationFrame(step);
+    else restoreFocusScroll();
+  };
+  requestAnimationFrame(step);
 }
 
 async function loadDirectory(folderId = null) {
@@ -2830,18 +2910,40 @@ async function loadDirectory(folderId = null) {
   // Capture focus/scroll/rendered-count for a same-folder reload
   // BEFORE inert drops focus; renderDirectory restores them.
   const activeButton = document.activeElement?.closest?.("button[data-action]");
-  const preserve = currentListing &&
+  const focusInList = !!(activeButton && directoryList.contains(activeButton));
+  const sameFolder = !!currentListing &&
     ((folderId || null) === displayedFolderId ||
-     (!folderId && currentListing.isRoot && displayedFolderHistory.length === 0))
+     (!folderId && currentListing.isRoot && displayedFolderHistory.length === 0));
+  const preserve = (sameFolder || focusInList)
     ? {
-        rendered: currentListing.rendered || 0,
+        sameFolder,
+        rendered: currentListing?.rendered || 0,
         scrollY: window.scrollY,
-        focusAction: activeButton && directoryList.contains(activeButton)
-          ? activeButton.dataset.action : null,
-        focusId: activeButton && directoryList.contains(activeButton)
-          ? activeButton.dataset.id || null : null
+        focusAction: focusInList ? activeButton.dataset.action : null,
+        focusId: focusInList ? activeButton.dataset.id || null : null,
+        // Set by deliberate scroll/tab intent during the load;
+        // restore then leaves focus/scroll alone (round 7).
+        interacted: false
       }
     : null;
+  if (preserve) {
+    const markInteracted = () => { preserve.interacted = true; };
+    window.addEventListener("wheel", markInteracted, { passive: true });
+    window.addEventListener("touchmove", markInteracted, { passive: true });
+    window.addEventListener("pointerdown", markInteracted, true);
+    document.addEventListener("keydown", markInteracted, true);
+    // Listeners live until restoreFocusScroll runs (chunked
+    // rAF restore can outlive the load's finally); the timeout
+    // is the backstop for superseded loads.
+    preserve.cleanup = () => {
+      window.removeEventListener("wheel", markInteracted);
+      window.removeEventListener("touchmove", markInteracted);
+      window.removeEventListener("pointerdown", markInteracted, true);
+      document.removeEventListener("keydown", markInteracted, true);
+      preserve.cleanup = null;
+    };
+    setTimeout(() => preserve.cleanup?.(), 10000);
+  }
   // Keep the previous listing on screen (aria-busy) while the
   // reload runs: replacing it with a placeholder flickered and
   // lost scroll position/focus on every post-operation reload.
@@ -2947,6 +3049,15 @@ async function loadDirectory(folderId = null) {
       directoryList.appendChild(createDirectoryRetryRow(message, folderId));
       itemCount.textContent = "LOAD ERROR";
     }
+    // Keyboard user whose focus was in the list (or dropped to
+    // <body> by inert) lands on Retry, not the top of the page.
+    if (preserve?.focusAction && !preserve.interacted &&
+        (!document.activeElement || document.activeElement === document.body ||
+         directoryList.contains(document.activeElement))) {
+      directoryList.querySelector(".load-error-row button")
+        ?.focus({ preventScroll: true });
+    }
+    preserve?.cleanup?.();
   } finally {
     if (seq === directorySeq) {
       pendingFolderId = null;
@@ -3902,16 +4013,28 @@ async function handleRenameSubmit(event) {
   }
 }
 
+function syncMovePickerButtons() {
+  const hereBtn = document.getElementById("move-here-btn");
+  if (hereBtn) {
+    hereBtn.disabled = movePickerPending || movePickerFailed || !moveFolderId;
+  }
+  const upBtn = document.getElementById("move-up-btn");
+  if (upBtn) {
+    upBtn.disabled = movePickerPending || moveFolderHistory.length === 0;
+  }
+}
+
 function closeMoveModal() {
   moveSeq++;
   moveAbortController?.abort();
   moveAbortController = null;
+  movePickerPending = false;
+  movePickerFailed = false;
+  moveRetryTarget = null;
   closeGlassModal("move-modal");
   const btn = document.getElementById("move-here-btn");
-  if (btn) {
-    btn.disabled = false;
-    btn.textContent = "Move here";
-  }
+  if (btn) btn.textContent = "Move here";
+  syncMovePickerButtons();
 }
 
 function showMoveModal(file) {
@@ -3920,6 +4043,8 @@ function showMoveModal(file) {
   moveTargetName = file.name || "";
   moveFolderHistory = [];
   moveFolderId = null;
+  movePickerFailed = false;
+  moveRetryTarget = null;
   document.getElementById("move-modal-title").textContent = "Move '" + file.name + "'";
   openGlassModal("move-modal");
   loadMoveFolder(null);
@@ -3987,6 +4112,12 @@ function handleMoveFolderListClick(event) {
     }
     return;
   }
+  if (button.dataset.action === "move-retry") {
+    if (!moveRetryTarget) return;
+    moveFolderHistory = moveRetryTarget.history.map((entry) => ({ ...entry }));
+    loadMoveFolder(moveRetryTarget.folderId);
+    return;
+  }
   if (button.dataset.action !== "move-open") return;
   const folder = moveFolderRows[Number(button.dataset.index)];
   if (!folder || String(folder.id) !== button.dataset.id) return;
@@ -3998,22 +4129,40 @@ async function loadMoveFolder(folderId) {
   const seq = ++moveSeq;
   const list = document.getElementById("move-folder-list");
   const title = document.getElementById("move-folder-title");
-  const upBtn = document.getElementById("move-up-btn");
+  // Displayed destination before this load: on failure the
+  // picker restores it (title/history/rows) instead of leaving
+  // history describing the failed folder while Move-here still
+  // targets the previous one (round 7).
+  const displayed = {
+    folderId: moveFolderId,
+    history: moveFolderHistory.map((entry) => ({ ...entry })),
+    title: title.textContent,
+    hadRows: !!list.querySelector(".move-folder-row")
+  };
+  const targetHistory = moveFolderHistory.map((entry) => ({ ...entry }));
+  // Keyboard navigation focus: inert drops it to <body>; after
+  // the load, restore it into the list (or to Retry on failure)
+  // instead of leaving it outside the modal.
+  const focusWasInList = list.contains(document.activeElement);
   moveAbortController?.abort();
   const abortController = new AbortController();
   moveAbortController = abortController;
-  if (!list.querySelector(".move-folder-row")) {
+  movePickerPending = true;
+  movePickerFailed = false;
+  syncMovePickerButtons();
+  if (!displayed.hadRows) {
     list.replaceChildren(createArchiveState("Reading folders..."));
   }
   list.setAttribute("aria-busy", "true");
   list.inert = true;
-  if (upBtn) upBtn.disabled = true;
   try {
     let data;
     // Reuse the displayed listing when the picker opens on the
-    // folder already on screen (complete listings only): no
-    // refetch of a files page just to filter folders out of it.
+    // folder already on screen (complete listings only, and not
+    // while that listing is itself being replaced): no refetch
+    // of a files page just to filter folders out of it.
     if (currentListing && !currentListing.truncated && !directoryLoadFailed &&
+        !pendingFolderLoad &&
         ((folderId || null) === displayedFolderId ||
          (!folderId && currentListing.isRoot && displayedFolderHistory.length === 0))) {
       data = {
@@ -4036,9 +4185,9 @@ async function loadMoveFolder(folderId) {
     if (seq !== moveSeq) return;
 
     moveFolderId = data.current_folder || null;
+    moveRetryTarget = null;
     const path = moveFolderHistory.map((entry) => entry.name).join(" / ");
     title.textContent = path ? "Move to: " + path : "Move to: Root";
-    if (upBtn) upBtn.disabled = moveFolderHistory.length === 0;
 
     moveShowMoreRow = null;
     moveFolderRows = (Array.isArray(data.files) ? data.files : []).filter(
@@ -4051,30 +4200,69 @@ async function loadMoveFolder(folderId) {
       empty.className = "move-folder-empty";
       empty.textContent = "No subfolders here";
       list.appendChild(empty);
-      return;
+    } else {
+      appendMoveChunk();
     }
-    appendMoveChunk();
+    movePickerPending = false;
+    syncMovePickerButtons();
+    if (focusWasInList) {
+      const target = list.querySelector(".move-folder-row button") ||
+        document.getElementById("move-up-btn");
+      if (target && !target.disabled) target.focus({ preventScroll: true });
+      else document.getElementById("move-cancel-btn")?.focus({ preventScroll: true });
+    }
   } catch (err) {
     if (seq === moveSeq && err?.name !== "AbortError") {
-      list.replaceChildren(createArchiveState(err.message || "Failed to read folders.", true));
+      // Failure keep (round 7): restore the displayed
+      // destination and its rows, offer Retry for the folder
+      // that failed, and keep Move-here disabled until a load
+      // succeeds — the picker must not dead-end on an error
+      // state with Up stuck disabled.
+      movePickerFailed = true;
+      moveRetryTarget = { folderId: folderId || null, history: targetHistory };
+      moveFolderId = displayed.folderId;
+      moveFolderHistory = displayed.history;
+      title.textContent = displayed.title;
+      list.querySelector(".load-error-row")?.remove();
+      const retryRow = createDirectoryRetryRow(
+        err.message || "Failed to read folders.", folderId);
+      retryRow.querySelector("button").dataset.action = "move-retry";
+      if (displayed.hadRows) {
+        list.prepend(retryRow);
+      } else {
+        list.replaceChildren(retryRow);
+      }
+      if (focusWasInList) {
+        retryRow.querySelector("button")?.focus({ preventScroll: true });
+      }
     }
   } finally {
     if (seq === moveSeq) {
       if (moveAbortController === abortController) moveAbortController = null;
+      movePickerPending = false;
       list.inert = false;
       list.setAttribute("aria-busy", "false");
+      syncMovePickerButtons();
     }
   }
 }
 
 function handleMoveUp() {
-  if (moveFolderHistory.length === 0) return;
+  if (movePickerPending || moveFolderHistory.length === 0) return;
   if (document.getElementById("move-folder-list")?.getAttribute("aria-busy") === "true") return;
   const parent = moveFolderHistory.pop();
   loadMoveFolder(parent.id);
 }
 
 async function handleMoveHere() {
+  // Pending/failed picker guard (round 7): the displayed
+  // destination is not the one history describes until a load
+  // succeeds, so moving now could land in the wrong folder.
+  if (movePickerPending || movePickerFailed ||
+      document.getElementById("move-folder-list")?.getAttribute("aria-busy") === "true") {
+    toast("Wait for the destination folder to finish loading.", "info");
+    return;
+  }
   if (!moveFolderId) {
     toast("Choose a destination folder first.", "error");
     return;
@@ -4129,8 +4317,8 @@ async function handleMoveHere() {
       toast(err.message || "Failed to move item.", "error");
     }
     if (btn && modalCurrent()) {
-      btn.disabled = false;
       btn.textContent = "Move here";
+      syncMovePickerButtons();
     }
   }
 }
@@ -4751,34 +4939,45 @@ function switchMainTab(tab) {
   }
 }
 
+// Returns true when the render was accepted. A quota probe that
+// started before the last accepted banner render is stale as a
+// whole — its identity list may predate a health poll that
+// already moved on — so there is no same-count "upgrade"
+// exception anymore: that exception installed a dead account's
+// identity over a newer generic banner after an identity swap
+// (round 7). The caller discards the probe and reruns.
 function renderAccountHealthBanner(data, gen = ++accountHealthBannerNextGen) {
   const banner = document.getElementById("account-health-banner");
-  if (!banner) return;
+  if (!banner) return false;
   const dead = (Array.isArray(data) ? data : []).filter((q) => q.health === "reconnect_required");
-  // Ordering (round 6): a quota probe that started before the
-  // last accepted banner render must not overwrite it — unless
-  // it merely upgrades a same-count generic banner to detailed.
-  const detailedKey = dead.map((q) => q.email).join("\n");
-  if (gen < accountHealthBannerGen &&
-      !(dead.length > 0 && dead.length === accountHealthBannerCount &&
-        !accountHealthBannerDetailed)) {
-    return;
-  }
-  if (gen >= accountHealthBannerGen) accountHealthBannerGen = gen;
-  // Same detailed banner already shown: keep DOM/focus as-is.
+  const detailedKey = dead.map((q) => q.email).sort().join("\n");
+  if (gen < accountHealthBannerGen) return false;
+  accountHealthBannerGen = gen;
+  // Same detailed banner already shown: keep DOM/focus as-is,
+  // but refresh its trust timestamp — this probe re-verified
+  // the identities just now.
   if (dead.length > 0 && accountHealthBannerDetailed &&
       detailedKey === accountHealthBannerDetailedKey &&
       !banner.classList.contains("hidden")) {
     accountHealthBannerCount = dead.length;
-    return;
+    accountHealthBannerDetailedAt = Date.now();
+    return true;
   }
   accountHealthBannerCount = dead.length;
   accountHealthBannerDetailed = dead.length > 0;
   accountHealthBannerDetailedKey = dead.length > 0 ? detailedKey : null;
+  accountHealthBannerDetailedAt = dead.length > 0 ? Date.now() : 0;
   banner.replaceChildren();
   if (dead.length === 0 || !isAuthenticated) {
     banner.classList.add("hidden");
-    return;
+    if (dead.length === 0 && isAuthenticated) {
+      // Recovery verified by a full probe: persistent pool
+      // warnings about reconnect/degraded state are stale.
+      dismissToastById(POOL_WARNING_TOAST_IDS.reconnect);
+      dismissToastById(POOL_WARNING_TOAST_IDS.reconnectUnknown);
+      dismissToastById("pool-reload-degraded-toast");
+    }
+    return true;
   }
   const text = document.createElement("span");
   text.textContent = "Reconnect required: " + dead.map((q) => q.email).join(", ") +
@@ -4790,13 +4989,13 @@ function renderAccountHealthBanner(data, gen = ++accountHealthBannerNextGen) {
   btn.addEventListener("click", () => connectGoogleDrive(dead.length === 1 ? dead[0].email : null));
   banner.append(text, btn);
   banner.classList.remove("hidden");
+  return true;
 }
 
 // Banner from the health poll's accounts_needing_reconnect count:
 // no emails are available without a quota probe, so the action
 // opens the Storage tab, whose load renders the detailed banner
-// with per-account Reconnect buttons. A detailed banner for the
-// same count is kept as-is.
+// with per-account Reconnect buttons.
 function renderAccountHealthBannerFromHealth(count, gen = ++accountHealthBannerNextGen) {
   const banner = document.getElementById("account-health-banner");
   if (!banner || !isAuthenticated || mustChangePassword) return;
@@ -4805,16 +5004,48 @@ function renderAccountHealthBannerFromHealth(count, gen = ++accountHealthBannerN
   if (gen < accountHealthBannerGen) return;
   accountHealthBannerGen = gen;
   const n = Math.max(0, Math.floor(Number(count) || 0));
-  // Same count: detailed banner stays, and an already-shown
-  // generic banner is NOT rebuilt every 30s poll (that churned
-  // DOM, dropped Review-button focus, and re-announced the
-  // role=alert banner).
-  if (n === accountHealthBannerCount &&
-      (n === 0 || accountHealthBannerDetailed ||
-       (!banner.classList.contains("hidden") && banner.childElementCount > 0))) return;
+  const prevCount = accountHealthBannerCount;
+  const countChanged = prevCount !== null && n !== prevCount;
+  if (n === 0) {
+    // Recovery: reconnect warnings are stale whatever the
+    // previous count was.
+    dismissToastById(POOL_WARNING_TOAST_IDS.reconnect);
+    dismissToastById(POOL_WARNING_TOAST_IDS.reconnectUnknown);
+  }
+  if (countChanged) {
+    // Pool health changed under the cached cards: the TTL must
+    // not defeat the banner's own Review action, and a visible
+    // Storage pane reloads now instead of at the next tab
+    // round-trip (round 7).
+    markStorageQuotaDirty();
+    storageQuotaLoadedAt = 0;
+    if (!document.getElementById("storage-pool-pane")?.classList.contains("hidden")) {
+      loadStoragePoolQuota(true);
+    }
+  }
+  if (n === prevCount) {
+    if (n === 0) return; // already hidden
+    if (accountHealthBannerDetailed) {
+      // Same count is not same identity: trust the detailed
+      // banner only briefly after its verifying probe, then
+      // downgrade to generic + revalidate (round 7).
+      if (Date.now() - accountHealthBannerDetailedAt <
+          ACCOUNT_HEALTH_DETAILED_TRUST_MS) return;
+      markStorageQuotaDirty();
+      storageQuotaLoadedAt = 0;
+      if (!document.getElementById("storage-pool-pane")?.classList.contains("hidden")) {
+        loadStoragePoolQuota(true);
+      }
+      // Fall through: render the generic count banner below.
+    } else if (!banner.classList.contains("hidden") &&
+        banner.childElementCount > 0) {
+      return; // generic banner already shown; don't rebuild it
+    }
+  }
   accountHealthBannerCount = n;
   accountHealthBannerDetailed = false;
   accountHealthBannerDetailedKey = null;
+  accountHealthBannerDetailedAt = 0;
   banner.replaceChildren();
   if (n === 0) {
     banner.classList.add("hidden");
@@ -4844,7 +5075,7 @@ function refreshAccountHealthOrQuota(refresh = false) {
     // Record the intent: opening Storage later must probe fresh
     // (or queue a rerun behind an in-flight pre-change load),
     // not coalesce into stale cards/banner.
-    if (refresh) storageQuotaDirty = true;
+    if (refresh) markStorageQuotaDirty();
     updateRamPill(true);
   }
 }
@@ -4907,19 +5138,31 @@ function loadStoragePoolQuota(refresh = false) {
   if (storageQuotaInFlight && storageQuotaInFlight.epoch === authEpoch) {
     // A refresh intent (or dirty flag from while hidden) during
     // an in-flight pre-change load queues exactly one rerun.
+    // The dirty flag itself is NOT cleared here: only a
+    // successful probe that started after the intent clears it
+    // (round 7), so a failed rerun still retries on next entry.
+    if (refresh) markStorageQuotaDirty();
     if (refresh || storageQuotaDirty) {
       storageQuotaRefreshQueued = true;
-      storageQuotaDirty = false;
     }
     return storageQuotaInFlight.promise;
   }
-  storageQuotaDirty = false;
+  if (refresh) markStorageQuotaDirty();
   const epoch = authEpoch;
   const promise = (async () => {
     try {
+      let staleReruns = 0;
       do {
         storageQuotaRefreshQueued = false;
-        await loadStoragePoolQuotaOnce();
+        const result = await loadStoragePoolQuotaOnce();
+        // Probe discarded as banner-stale (a newer health render
+        // landed mid-probe): rerun for a consistent banner +
+        // cards + TTL, bounded so a health-poll storm cannot
+        // loop probes forever.
+        if (result === "stale" && staleReruns < 2) {
+          staleReruns++;
+          storageQuotaRefreshQueued = true;
+        }
       } while (storageQuotaRefreshQueued && authEpochCurrent(epoch) && isAuthenticated);
     } finally {
       if (storageQuotaInFlight?.promise === promise) {
@@ -4937,6 +5180,10 @@ async function loadStoragePoolQuotaOnce() {
   const seq = ++storageSeq;
   const bannerGen = ++accountHealthBannerNextGen;
   const epoch = authEpoch;
+  // Dirty intents this probe can satisfy: recorded up to now.
+  // Intents landing during the probe keep the flag (and queue
+  // a rerun via the wrapper); failure keeps/sets it too.
+  const dirtySeqAtStart = storageQuotaDirtySeq;
   // No loading churn when cards are already on screen: keep them
   // (aria-busy) until the fresh probe lands.
   const hasCards = !!quotaContainer?.querySelector(".quota-card");
@@ -4957,8 +5204,20 @@ async function loadStoragePoolQuotaOnce() {
     const data = await res.json();
     if (seq !== storageSeq || !isAuthenticated) return;
     const rows = Array.isArray(data) ? data : [];
+    // Banner-stale probe (round 7): a newer health render landed
+    // while this probe ran, so its identities/cards may already
+    // be wrong. Discard the whole result — no TTL stamp, no
+    // cards — and let the wrapper rerun, instead of accepting
+    // cards whose banner was dropped.
+    if (bannerGen < accountHealthBannerGen) {
+      markStorageQuotaDirty();
+      return "stale";
+    }
     storageQuotaLoadedAt = Date.now();
     storageQuotaLoadedEpoch = epoch;
+    if (storageQuotaDirtySeq === dirtySeqAtStart) {
+      storageQuotaDirty = false;
+    }
     quotaContainer.replaceChildren();
     renderAccountHealthBanner(rows, bannerGen);
     renderPoolSummary(rows);
@@ -5046,6 +5305,9 @@ async function loadStoragePoolQuotaOnce() {
     quotaContainer.appendChild(cardsFragment);
   } catch (err) {
     if (seq === storageSeq) {
+      // Failed probe: cards (if any) are pre-change and the TTL
+      // must not suppress the retry on next Storage entry.
+      markStorageQuotaDirty();
       if (hasCards) {
         // Keep the stale cards rather than blanking the pane on
         // a transient probe failure; say so in a toast.
@@ -5641,14 +5903,17 @@ function resolveBackupPassphrase(value) {
 
 // backupPassphraseWeak mirrors the backend rule EXACTLY
 // (handlers/backup.go backupPassphraseWeak + helpers, same order,
-// round 6 M8 spec): NFC, invisible/padding (ZWNJ/ZWJ allowed
+// round 6 M8 + round 7 spec): NFC, invisible/padding (ZWNJ/ZWJ allowed
 // between letters), exact + near repetition (unit >= 4,
 // mismatches <= max(1, n/10)), common list on the NFKC +
 // homoglyph (small capitals included) + leet/separator-folded
 // form including reversed words, <=2-insertion subsequences
 // either direction, and edit-distance-1 (substitution/deletion)
 // for alphabetic words of 6+ letters, with the >=28-rune waiver,
-// core+reverse palindrome, length-scaled classes, sequence
+// step 5b word+year shape / word sequences / 2-3 all-word
+// phrases, core+reverse palindrome, length-scaled classes
+// (caseless Lo its own class, caseless + longVaried waivers),
+// sequence
 // (step 1-4) + keyboard row/column runs at limits 4/6/8,
 // keyboard-graph walk (main + numpad adjacency and column/row
 // jumps) at limit 6 (n < 20) / 8, distinct >= 6, entropy >= 40
@@ -5679,7 +5944,12 @@ function foldPassphraseForCommonCheck(passphrase) {
   let out = "";
   // NFKC first: fullwidth/compatibility forms fold to ASCII.
   // Then homoglyphs NFKC leaves alone map to the Latin letter.
-  for (let r of passphrase.normalize("NFKC").toLowerCase()) {
+  // Lowercase PER RUNE like Go strings.ToLower: whole-string
+  // JS toLowerCase is context-sensitive (final Sigma -> ς),
+  // which broke core+reverse detection for Greek passphrases
+  // the backend rejects (round 7).
+  for (let r of passphrase.normalize("NFKC")) {
+    r = r === "\u0130" ? "i" : [...r.toLowerCase()][0];
     if (HOMOGLYPH_FOLD[r]) r = HOMOGLYPH_FOLD[r];
     switch (r) {
       case "@": case "4": out += "a"; break;
@@ -5871,6 +6141,50 @@ function longestKeyboardWalk(folded) {
   return best;
 }
 
+
+// Word sequences (round 7): counting words, NATO alphabet,
+// months/weekdays in order are sequences, not passphrases.
+// Mirrors wordSequences/isWordSequence in handlers/backup.go,
+// copied exactly.
+const WORD_SEQUENCES = [
+  ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"],
+  ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliett", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra", "tango", "uniform", "victor", "whiskey", "xray", "yankee", "zulu"],
+  ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"],
+  ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"],
+  ["satu", "dua", "tiga", "empat", "lima", "enam", "tujuh", "delapan", "sembilan", "sepuluh"]
+];
+
+function isWordSequence(normalized) {
+  for (const seq of WORD_SEQUENCES) {
+    for (let start = 0; start + 2 < seq.length; start++) {
+      if (normalized.includes(seq[start] + seq[start + 1] + seq[start + 2])) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// isWordYearShape (round 7): letters (5+), then a year
+// 1900-2099 or 2-4 digits, then at most 3 tail runes, judged
+// on the original runes. Mirrors isWordYearShape in
+// handlers/backup.go.
+function isWordYearShape(runes) {
+  let i = 0;
+  while (i < runes.length && /\p{L}/u.test(runes[i])) i++;
+  if (i < 5 || i === runes.length) return false;
+  let j = i;
+  while (j < runes.length && /\p{Nd}/u.test(runes[j])) j++;
+  const digits = j - i;
+  if (digits < 2 || digits > 4) return false;
+  if (digits === 4) {
+    let year = 0;
+    for (let k = i; k < j; k++) year = year * 10 + (runes[k].codePointAt(0) - 48);
+    if (year < 1900 || year > 2099) return false;
+  }
+  return runes.length - j <= 3;
+}
+
 function backupPassphraseWeak(passphrase) {
   passphrase = passphrase.normalize("NFC");
   const runes = [...passphrase];
@@ -5906,6 +6220,8 @@ function backupPassphraseWeak(passphrase) {
     }
     if (/\p{Cf}/u.test(r) || (cp >= 0xfe00 && cp <= 0xfe0f) ||
         (cp >= 0xe0100 && cp <= 0xe01ef) ||
+        // U+180B-180D Mongolian separators: kept strict here;
+        // backend invisible list is being aligned to match.
         (cp >= 0x180b && cp <= 0x180d) ||
         cp === 0x115f || cp === 0x1160 || cp === 0x3164 ||
         cp === 0xffa0 ||
@@ -5944,13 +6260,56 @@ function backupPassphraseWeak(passphrase) {
   // two inserted characters.
   const normalized = foldPassphraseForCommonCheck(passphrase);
   const normalizedRunes = [...normalized].length;
-  const common = ["password", "passwd", "qwerty", "letmein", "welcome",
-    "admin", "changeme", "xarcvault", "xarchive",
-    "123456", "654321", "123456789", "987654321", "abc123",
-    "iloveyou", "monkey", "dragon", "football", "sunshine",
-    "master", "shadow", "hello", "jakarta", "bismillah",
-    "indonesia", "superman", "batman", "princess", "qwertyuiop",
-    "asdfghjkl", "zxcvbnm", "abcdef", "fedcba"];
+  const common = [
+    "password", "passwd", "qwerty", "letmein", "welcome", "admin",
+    "changeme", "xarcvault", "xarchive", "123456", "654321", "123456789",
+    "987654321", "abc123", "iloveyou", "monkey", "dragon", "football",
+    "sunshine", "master", "shadow", "hello", "jakarta", "bismillah",
+    "indonesia", "superman", "batman", "princess", "qwertyuiop", "asdfghjkl",
+    "zxcvbnm", "abcdef", "fedcba", "january", "february", "march", "april",
+    "august", "september", "october", "november", "december", "januari",
+    "februari", "maret", "agustus", "oktober", "desember", "monday",
+    "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "senin", "selasa", "kamis", "jumat", "sabtu", "minggu", "michael",
+    "jordan", "james", "robert", "david", "william", "richard", "joseph",
+    "thomas", "charles", "daniel", "matthew", "anthony", "donald", "steven",
+    "andrew", "joshua", "kevin", "brian", "george", "edward", "ronald",
+    "timothy", "jason", "jeffrey", "jacob", "nicholas", "jonathan",
+    "stephen", "larry", "justin", "scott", "frank", "brandon", "benjamin",
+    "samuel", "gregory", "alexander", "patrick", "dennis", "jerry", "tyler",
+    "aaron", "nathan", "henry", "douglas", "zachary", "ethan", "jeremy",
+    "harold", "keith", "christian", "roger", "terry", "austin", "gerald",
+    "jordan", "bryan", "billy", "bruce", "albert", "willie", "wayne",
+    "elijah", "randy", "patricia", "jennifer", "linda", "elizabeth",
+    "barbara", "susan", "jessica", "sarah", "karen", "nancy", "betty",
+    "margaret", "sandra", "ashley", "kimberly", "emily", "michelle",
+    "amanda", "melissa", "deborah", "stephanie", "rebecca", "sharon",
+    "laura", "cynthia", "kathleen", "angela", "shirley", "brenda", "pamela",
+    "nicole", "helen", "samantha", "katherine", "christine", "debra",
+    "rachel", "carolyn", "janet", "maria", "olivia", "heather", "diane",
+    "julie", "joyce", "victoria", "kelly", "christina", "lauren", "evelyn",
+    "judith", "andrea", "hannah", "megan", "cheryl", "jacqueline", "martha",
+    "madison", "teresa", "gloria", "janice", "grace", "julia", "theresa",
+    "beverly", "denise", "marilyn", "amber", "danielle", "abigail",
+    "brittany", "diana", "natalie", "sophia", "alexis", "kayla", "bambang",
+    "slamet", "sutrisno", "supardi", "suparman", "suryadi", "wahyudi",
+    "hidayat", "nugroho", "pratama", "saputra", "saputri", "lestari",
+    "rahmawati", "fitriani", "anggraini", "puspita", "yanti", "surabaya",
+    "bandung", "medan", "semarang", "makassar", "palembang", "tangerang",
+    "depok", "bekasi", "bogor", "yogyakarta", "jogja", "malang", "batam",
+    "pekanbaru", "denpasar", "lombok", "garuda", "merdeka", "pancasila",
+    "nusantara", "archipelago", "sayang", "cinta", "kasih", "selamat",
+    "bahagia", "sejahtera", "makmur", "sentosa", "abadi", "facebook",
+    "google", "youtube", "instagram", "twitter", "tiktok", "whatsapp",
+    "telegram", "netflix", "amazon", "apple", "microsoft", "samsung",
+    "tokopedia", "shopee", "gojek", "computer", "internet", "freedom",
+    "liberty", "victory", "champion", "warrior", "hunter", "killer",
+    "golden", "silver", "diamond", "crystal", "thunder", "lightning",
+    "storm", "ocean", "river", "mountain", "forest", "garden", "flower",
+    "rainbow", "sunset", "sunrise", "winter", "summer", "autumn", "spring",
+    "season", "holiday", "birthday", "family", "friend", "forever", "always",
+    "never", "secret", "private", "public", "access", "system", "server",
+    "network", "security"];
   for (const word of common) {
     const reversed = [...word].reverse().join("");
     let matched = normalized.includes(word) ||
@@ -5972,24 +6331,50 @@ function backupPassphraseWeak(passphrase) {
     }
     return true;
   }
+  // Step 5b (round 7): dictionary word + year/digit tail
+  // generically (any core word, listed or not), word
+  // sequences, and 2-3 all-letter-word phrases under 24 runes.
+  if (n < 28 && isWordYearShape(runes)) return true;
+  if (n < 28 && isWordSequence(normalized)) return true;
+  if (n < 24) {
+    const fields = passphrase.split(
+      /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/u)
+      .filter(Boolean);
+    if (fields.length >= 2 && fields.length <= 3 &&
+        fields.every((f) => [...f].every((r) => /\p{L}/u.test(r)))) {
+      return true;
+    }
+  }
   // Core+reverse palindrome on the normalized form.
   if (isCorePlusReverse(normalized)) return true;
   // Character classes, length-scaled (Go unicode.IsLower/IsUpper/
-  // IsDigit = Ll/Lu/Nd; everything else counts as symbol).
-  let lower = false, upper = false, digit = false, symbol = false;
+  // IsDigit = Ll/Lu/Nd; caseless Lo letters — CJK, Arabic,
+  // Hebrew, Thai, Hangul — are their own class, not symbol;
+  // everything else counts as symbol).
+  let lower = false, upper = false, digit = false, symbol = false,
+    caseless = false;
   for (const r of runes) {
     if (/\p{Ll}/u.test(r)) lower = true;
     else if (/\p{Lu}/u.test(r)) upper = true;
     else if (/\p{Nd}/u.test(r)) digit = true;
+    else if (/\p{Lo}/u.test(r)) caseless = true;
     else symbol = true;
   }
-  const classes = [lower, upper, digit, symbol].filter(Boolean).length;
+  const classes = [lower, upper, digit, symbol, caseless]
+    .filter(Boolean).length;
   const words = passphrase.split(
     /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/u)
     .filter(Boolean).length;
-  if (n < 16 && classes < 3) return true;
-  if (n >= 16 && n < 24 && classes < 2) return true;
-  if (n >= 24 && classes < 2 && words < 4) return true;
+  // A long passphrase with many distinct runes carries its
+  // strength in length+variety even in one class and with no
+  // spaces (a 37-rune Mandarin sentence, a long spaceless
+  // phrase); entropy below still applies.
+  const distinctRunes = new Set(runes).size;
+  const longVaried = n >= 24 && distinctRunes >= 12;
+  if (n < 16 && classes < 3 &&
+      !(caseless && n >= 12 && distinctRunes >= 10)) return true;
+  if (n < 24 && classes < 2 && !longVaried) return true;
+  if (n >= 24 && classes < 2 && words < 4 && !longVaried) return true;
   // Sequence runs, length-scaled.
   let seqLimit = 4;
   if (n >= 20) seqLimit = 6;
@@ -6098,10 +6483,15 @@ async function handleBackupExport() {
     // whether or not it parses. Warning headers, if a backend
     // ever sends them, are merged in too.
     let exportWarnings = backupWarningsFrom(null, res.headers);
-    try {
-      const parsed = JSON.parse(await blob.text());
-      exportWarnings = backupWarningsFrom(parsed, res.headers);
-    } catch (error) { /* unparseable body: download as-is */ }
+    // Encrypted envelope: warnings cannot exist in the
+    // ciphertext plaintext, so skip reading/parsing the whole
+    // blob (up to 5 MiB) just to harvest them (round 7 perf).
+    if (!passphrase) {
+      try {
+        const parsed = JSON.parse(await blob.text());
+        exportWarnings = backupWarningsFrom(parsed, res.headers);
+      } catch (error) { /* unparseable body: download as-is */ }
+    }
     if (!authEpochCurrent(epoch)) return;
     showBackupWarningsToast("Backup export warning", exportWarnings);
     const disposition = res.headers.get("Content-Disposition") || "";

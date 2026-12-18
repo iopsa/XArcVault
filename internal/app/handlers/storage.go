@@ -1,6 +1,9 @@
 package handlers
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,6 +46,79 @@ func StorageStatus(cfg *config.Config, pool *drive.Pool) http.Handler {
 // stores after the revoke completed (live grant). Lock order:
 // accountGrantMu -> LockWrites -> tokenMu, everywhere.
 var accountGrantMu sync.Mutex
+
+// revokedGrantTokens remembers hashes of grant tokens a
+// DeleteAccount revoke just killed, for a short window. The
+// grantMu alone serializes store-vs-revoke, but a reconnect
+// EXCHANGE that ran concurrently can return the very refresh
+// token being revoked (Google reissues the same token for a
+// still-live grant) and store it after the revoke completes —
+// a pooled-but-dead grant reported as success. The callback
+// checks this denylist under accountGrantMu before storing;
+// import takes accountGrantMu so it cannot install tokens
+// mid-revoke either. Hashes only, never the tokens; entries
+// expire so a deliberate reconnect after the window (which
+// mints a fresh token once the old grant is gone) is unaffected.
+var revokedGrantTokens = struct {
+	sync.Mutex
+	byHash map[string]time.Time
+}{byHash: map[string]time.Time{}}
+
+const revokedGrantTokenTTL = 15 * time.Minute
+
+func grantTokenHash(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+func rememberRevokedGrantTokens(tokens ...string) {
+	now := time.Now()
+	revokedGrantTokens.Lock()
+	defer revokedGrantTokens.Unlock()
+	for hash, exp := range revokedGrantTokens.byHash {
+		if now.After(exp) {
+			delete(revokedGrantTokens.byHash, hash)
+		}
+	}
+	for _, token := range tokens {
+		if token != "" {
+			revokedGrantTokens.byHash[grantTokenHash(token)] = now.Add(revokedGrantTokenTTL)
+		}
+	}
+}
+
+func grantTokenRecentlyRevoked(tokens ...string) bool {
+	now := time.Now()
+	revokedGrantTokens.Lock()
+	defer revokedGrantTokens.Unlock()
+	for _, token := range tokens {
+		if token == "" {
+			continue
+		}
+		if exp, ok := revokedGrantTokens.byHash[grantTokenHash(token)]; ok && now.Before(exp) {
+			return true
+		}
+	}
+	return false
+}
+
+// lockAccountGrantMuContext takes accountGrantMu, honouring
+// ctx while waiting (backup import: a delete revoke can hold
+// it for the Google revoke timeout, and a disconnected import
+// must not queue behind it). Lock order stays
+// accountGrantMu -> LockWrites -> tokenMu.
+func lockAccountGrantMuContext(ctx context.Context) (func(), bool) {
+	for {
+		if accountGrantMu.TryLock() {
+			return accountGrantMu.Unlock, true
+		}
+		select {
+		case <-ctx.Done():
+			return nil, false
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
+}
 
 // DeleteAccount mirrors DELETE /api/storage/accounts/:email:
 // removes only the locally stored credentials, never the Google
@@ -203,6 +279,14 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// same refresh token. Grants revoke in parallel;
 		// identical tokens revoked once.
 		unlockWrites()
+		// Denylist the captured tokens BEFORE revoking, still
+		// under accountGrantMu: a reconnect exchange running
+		// concurrently may return this same refresh token,
+		// and its store (serialized after this revoke) must
+		// refuse it instead of pooling a dead grant.
+		for _, g := range grants {
+			rememberRevokedGrantTokens(g.refresh, g.access)
+		}
 		revoked := map[string]bool{}
 		var revokeWG sync.WaitGroup
 		for _, g := range grants {

@@ -46,6 +46,15 @@ const (
 	parallelScanLimit = 8
 )
 
+// maxCredentialsFiles caps how many service-account candidate
+// files one Load parses/builds: a credentials dir stuffed with
+// thousands of .json files (planted or accidental) must not turn
+// every reload into unbounded file reads and client builds.
+// Candidates past the cap (sorted order, deterministic) are
+// skipped as degraded so the operator sees it. A var so tests
+// can shrink it.
+var maxCredentialsFiles = 512
+
 // Sentinel errors mirroring the thrown error messages in the original Node version.
 var (
 	ErrNoAccounts  = fmt.Errorf("No Google Drive account is connected. Connect one in the admin panel.")
@@ -363,9 +372,22 @@ type Pool struct {
 	// generation, and a fetch that started before the bump must not store
 	// its (now stale) verdict afterwards. This extends the find-cache
 	// generation pattern to every pool cache.
+	// cacheEpoch is bumped at the END of ClearCaches (which Load
+	// runs inside the swap lock on a changed snapshot): a cache
+	// hit read before the clear but returned after it is detected
+	// by the epoch change and re-read instead of serving
+	// old-grant state after the swap.
+	cacheEpoch atomic.Uint64
+
 	ancestryMu  sync.Mutex
 	ancestry    map[accountNodeKey]ancestryEntry
-	ancestryGen uint64
+	ancestryGen uint64 // clear generation only (ClearCaches)
+	// Per-file delete tombstones (see cache.go): AncestryDelete
+	// scopes to the deleted file instead of bumping ancestryGen
+	// and killing every in-flight walk pool-wide.
+	ancestryDeletes deleteTombstones[string]
+	// ancestryCalls is the checkWithin singleflight.
+	ancestryCalls map[ancestryCallKey]*ancestryCall
 	// Per-key fetch sequencing (see cache.go): ancestrySeq[id] is
 	// the sequence of the latest-started walk touching id; a walk
 	// that started earlier must not overwrite its verdict or reset
@@ -377,7 +399,14 @@ type Pool struct {
 
 	metaMu  sync.Mutex
 	meta    map[accountNodeKey]metaEntry
-	metaGen uint64
+	metaGen uint64 // clear generation only (ClearCaches)
+	// Per-file delete tombstones for the parents cache, same
+	// scoping as ancestryDeletes.
+	metaDeletes deleteTombstones[string]
+	// nodeCalls is the cachedNode fetch singleflight (own mutex:
+	// registration/completion never nest inside metaMu/nodeMetaMu).
+	nodeCallMu sync.Mutex
+	nodeCalls  map[nodeCallKey]*nodeCall
 	// Per-key fetch sequencing for the parents cache, same scheme
 	// as ancestrySeq.
 	metaSeq        map[accountNodeKey]uint64
@@ -396,6 +425,16 @@ type Pool struct {
 	// concurrent quotaFor cache misses for one account share one
 	// Google probe instead of stampeding About.Get.
 	quotaCalls map[quotaCallKey]*quotaCall
+	// quotaProbeSeq is the per-account probe sequence (only the
+	// latest-started probe may store), guarded by quotaMu like
+	// every other quota map. It used to live in a package-global
+	// map under its own mutex, which forced InvalidateQuota to
+	// snapshot sequences outside quotaMu and race probe starts
+	// against the coalescing decision. Sequence values come from
+	// the monotonic counter, so pruning the map can only drop
+	// in-flight stores, never resurrect a stale one.
+	quotaProbeSeq        map[string]uint64
+	quotaProbeSeqCounter uint64
 	// quotaInvalidateAt coalesces redundant per-account quota
 	// invalidations (concurrent chunked uploads invalidating the
 	// same scanned set): email -> last invalidation + probe seq.
@@ -408,6 +447,10 @@ type Pool struct {
 	pendingDeductions map[string][]pendingQuotaDeduction
 
 	tokenMu sync.Mutex // serializes oauth_tokens.json mutations
+	// journalRotationLogAt throttles the journal-pending rotation
+	// log to once per backoff window per account (see auth.go).
+	journalRotationLogMu sync.Mutex
+	journalRotationLogAt map[string]time.Time
 	// tokenStoreGen is bumped after every successful token-store
 	// write through this pool (MutateTokens, ReplaceTokensRaw,
 	// RemoveTokensFile — including refresh-token rotation
@@ -451,9 +494,12 @@ func NewPool(cfg *config.Config) *Pool {
 		statusRoundSem:    make(chan struct{}, maxStorageStatusRounds),
 		ancestry:          map[accountNodeKey]ancestryEntry{},
 		ancestrySeq:       map[accountNodeKey]uint64{},
+		ancestryCalls:     map[ancestryCallKey]*ancestryCall{},
 		meta:              map[accountNodeKey]metaEntry{},
 		metaSeq:           map[accountNodeKey]uint64{},
+		nodeCalls:         map[nodeCallKey]*nodeCall{},
 		quota:             map[string]quotaEntry{},
+		quotaProbeSeq:     map[string]uint64{},
 		quotaAcctGen:      map[string]uint64{},
 		quotaCalls:        map[quotaCallKey]*quotaCall{},
 		quotaInvalidateAt: map[string]quotaInvalidateMark{},
@@ -495,6 +541,36 @@ func NewPool(cfg *config.Config) *Pool {
 // pool reload on a no-change re-save.
 func (p *Pool) ReloadDirty() bool { return p.reloadDirty.Load() }
 
+// PoolLoadStatus is the handler-facing load/degraded state.
+type PoolLoadStatus struct {
+	// ReloadDirty mirrors ReloadDirty: the last Load did not
+	// complete cleanly (hard failure or degraded snapshot).
+	ReloadDirty bool
+	// Degraded reports that the INSTALLED snapshot is a degraded
+	// one (some accounts/files were skipped) and no clean Load
+	// has replaced it since. A cancelled/hard-failed Load that
+	// retained the degraded snapshot keeps Degraded true; only a
+	// successful clean swap clears it.
+	Degraded bool
+	// LastDegradedLoadAt is when the installed degraded snapshot
+	// was loaded; zero when Degraded is false.
+	LastDegradedLoadAt time.Time
+}
+
+// LoadStatus returns the current PoolLoadStatus.
+func (p *Pool) LoadStatus() PoolLoadStatus {
+	p.refreshMu.Lock()
+	lastDegraded := p.lastDegradedRefresh
+	p.refreshMu.Unlock()
+	dirty := p.reloadDirty.Load()
+	st := PoolLoadStatus{ReloadDirty: dirty}
+	if dirty && !lastDegraded.IsZero() {
+		st.Degraded = true
+		st.LastDegradedLoadAt = lastDegraded
+	}
+	return st
+}
+
 func (p *Pool) Load(ctx context.Context) error {
 	// Bounded lock wait: the detached reload budget (90s) must
 	// bound the whole call, including queueing behind a stuck
@@ -521,17 +597,26 @@ func (p *Pool) Load(ctx context.Context) error {
 // ReloadThrottled's anti-thrash cooldown: a degraded Load DID
 // install its snapshot, so repeat throttled reloads are
 // suppressed for refreshCooldown (unless the token store
-// changes); a clean or hard-failed Load clears the mark, so a
-// later dirty state is never suppressed by a stale degraded
-// verdict from a different failure.
+// changes). Only a successful CLEAN swap clears the mark: a
+// cancelled or hard-failed Load installs nothing, so the
+// degraded snapshot is still the live one and its suppression
+// (and LoadStatus degraded surfacing) must survive it —
+// clearing on any non-degraded error let one cancelled reload
+// re-arm the degraded-repeat thrash and report the pool as
+// merely dirty while the degraded snapshot was still serving.
 func (p *Pool) recordLoadOutcome(err error) {
 	p.refreshMu.Lock()
 	defer p.refreshMu.Unlock()
-	if errors.Is(err, ErrPoolLoadDegraded) {
+	switch {
+	case errors.Is(err, ErrPoolLoadDegraded):
 		p.lastDegradedRefresh = time.Now()
 		p.degradedStoreGen = p.tokenStoreGen.Load()
-	} else {
+	case err == nil:
 		p.lastDegradedRefresh = time.Time{}
+	default:
+		// Hard failure / cancellation: previous snapshot (possibly
+		// the degraded one) retained; keep its mark and timestamp
+		// (the cooldown is not extended by the failure).
 	}
 }
 
@@ -667,9 +752,26 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 			// the client made the pooled credential depend on
 			// scan order with no trace of the shadowed file.
 			saSource := map[string]string{}
+			candidates := 0
 			for _, entry := range entries {
 				name := entry.Name()
 				if entry.IsDir() || !IsServiceAccountCandidateFilename(name) {
+					continue
+				}
+				// Caller gone mid-scan: stop parsing/building
+				// instead of finishing a snapshot nobody will
+				// swap in (the pre-swap ctx check caught it only
+				// after the whole scan).
+				if err := ctx.Err(); err != nil {
+					cancel()
+					return err
+				}
+				candidates++
+				if candidates > maxCredentialsFiles {
+					if candidates == maxCredentialsFiles+1 {
+						log.Printf("Credentials directory has more than %d service-account candidate files; ignoring the rest (sorted order) — remove stray .json files from credentials/", maxCredentialsFiles)
+						partial = append(partial, fmt.Sprintf("more than %d service account files in credentials directory; extras ignored", maxCredentialsFiles))
+					}
 					continue
 				}
 				cand := p.parseServiceAccountCandidate(filepath.Join(dir, name))
@@ -732,6 +834,10 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 		// degraded load (no pooled account was lost, and the
 		// dirty flag would never clear until hand-edited).
 		for _, acct := range normalizedTokenAccounts(tokens) {
+			if err := ctx.Err(); err != nil {
+				cancel()
+				return err
+			}
 			built := false
 			degenerate := false
 			for _, rec := range acct.records {
@@ -881,19 +987,27 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 			}
 		}
 		p.healthMu.Unlock()
+		// Account set changed (connect/reconnect/remove): cached
+		// quotas, ancestry verdicts and lookups may reference dead
+		// or removed clients. ClearCaches runs INSIDE the swap
+		// lock (tokenMu -> mu -> cache mutexes; no cache path takes
+		// mu/tokenMu), before the new snapshot becomes visible to
+		// client acquisition: clearing after the unlock left a
+		// window where new-grant callers were served old-grant
+		// cache entries and joined old-grant singleflight probes/
+		// walks. ClearCaches also detaches any in-flight
+		// StorageStatus round and bumps cacheEpoch, so a hit read
+		// just before the clear is re-read, not returned. An
+		// identical snapshot (same emails/kinds/grant fingerprints
+		// — the common degraded repeat and no-change reload) keeps
+		// every cache: clearing forced a pool-wide quota re-probe
+		// and lookup re-scan for a snapshot that did not change.
+		if !snapshotIdentical {
+			p.ClearCaches()
+		}
 		p.mu.Unlock()
 		p.tokenMu.Unlock()
 		break
-	}
-	// Account set changed (connect/reconnect/remove): cached quotas,
-	// ancestry verdicts and lookups may reference dead or removed clients.
-	// ClearCaches also detaches any in-flight StorageStatus round.
-	// An identical snapshot (same emails/kinds/grant fingerprints —
-	// the common degraded repeat and no-change reload) keeps every
-	// cache: clearing forced a pool-wide quota re-probe and lookup
-	// re-scan for a snapshot that did not change.
-	if !snapshotIdentical {
-		p.ClearCaches()
 	}
 
 	// Migrate a legacy plaintext token store in place (no-op once
@@ -935,9 +1049,9 @@ var loadAfterTokensReadHook func()
 // a degenerate record), for the changed-grant health heal in Load.
 // The fingerprint, never the token, is what the pool retains.
 func oauthTokenFingerprint(rec TokenRecord) string {
-	seed := rec.RefreshToken
+	seed := seedRefreshToken(rec)
 	if seed == "" {
-		seed = rec.Token
+		seed = seedAccessToken(rec)
 	}
 	if seed == "" {
 		return ""
@@ -1272,15 +1386,34 @@ func (p *Pool) ReconnectRequiredAccounts() ([]string, error) {
 	return out, nil
 }
 
+// seedRefreshToken / seedAccessToken are the one trimming rule
+// for stored OAuth tokens: whitespace/U+FEFF padding (a
+// hand-edited store) is stripped, exactly like client_id
+// (oauthClientID). Google-issued tokens carry no such padding,
+// so this only repairs hand edits. Degenerate detection,
+// client seeding, grant fingerprinting and the rotation CAS
+// all judge the SAME trimmed value: previously degenerate
+// detection trimmed but seeding did not, so a whitespace-only
+// refresh token beside a real access token pooled a client
+// seeded with "   " (and the access token was never seeded),
+// and a padded real refresh token was sent to Google verbatim.
+func seedRefreshToken(rec TokenRecord) string {
+	return config.TrimIdentifier(rec.RefreshToken)
+}
+
+func seedAccessToken(rec TokenRecord) string {
+	return config.TrimIdentifier(rec.Token)
+}
+
 // isDegenerateTokenRecord reports whether a record carries no
 // usable credential at all: neither a refresh token nor an
-// access token (whitespace-only counts as absent). Such a
+// access token (whitespace/U+FEFF-only counts as absent). Such a
 // record can never authenticate; Load skips it as degraded
 // instead of pooling a permanently failing account. A record
 // with only an access token is NOT degenerate (best-effort
 // until it expires, as before).
 func isDegenerateTokenRecord(rec TokenRecord) bool {
-	return strings.TrimSpace(rec.RefreshToken) == "" && strings.TrimSpace(rec.Token) == ""
+	return seedRefreshToken(rec) == "" && seedAccessToken(rec) == ""
 }
 
 // loadOAuthClient builds an auto-refreshing OAuth2 Drive client (parity with
@@ -1301,10 +1434,12 @@ func (p *Pool) loadOAuthClient(ctx context.Context, email string, rec TokenRecor
 	// no expiry metadata, so oauth2 would treat it as never-expiring and hit
 	// Drive with a dead token (Node auto-refreshes on 401; we refresh
 	// proactively and then cache until expiry).
-	tok := &oauth2.Token{RefreshToken: rec.RefreshToken}
-	if rec.RefreshToken == "" && rec.Token != "" {
-		// Degenerate store entry: best-effort with the bare access token.
-		tok.AccessToken = rec.Token
+	refreshToken := seedRefreshToken(rec)
+	tok := &oauth2.Token{RefreshToken: refreshToken}
+	if refreshToken == "" {
+		// Access-token-only entry: best-effort with the bare
+		// access token (trimmed the same way).
+		tok.AccessToken = seedAccessToken(rec)
 	}
 	// Background-lifetime for the token source (it captures the ctx
 	// for future refreshes; the HTTP client inside bounds each
@@ -1314,7 +1449,7 @@ func (p *Pool) loadOAuthClient(ctx context.Context, email string, rec TokenRecor
 		pool:    p,
 		email:   email,
 		inner:   conf.TokenSource(OAuthHTTPContext(), tok),
-		current: rec.RefreshToken,
+		current: refreshToken,
 	}
 	svc, err := gdrive.NewService(ctx, option.WithTokenSource(source))
 	if err != nil {

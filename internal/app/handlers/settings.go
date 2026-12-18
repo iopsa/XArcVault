@@ -489,8 +489,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// revocation, or a credential rotation while this save
 		// queued/verified must refuse here (503/401/403), not
 		// apply over the new state or fail as a generic 500
-		// from the persist gate. Must-change is not rechecked
-		// as a block: this route is the forced-change exit.
+		// from the persist gate.
 		if journalPendingBlock(cfg, w) {
 			unlockWrites()
 			return
@@ -504,7 +503,42 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			unlockWrites()
 			return
 		}
-		sv, err := cfg.ApplySettingsCASVersionedLocked(prev, next, credentialChange, version, totpCounter, consumeTOTP, totpSecretHash)
+		// Must-change flip recheck, judged fresh under the
+		// lock: the pinning decision above used the
+		// entry-time state, but a legacy ChangeMe login can
+		// flip the gate while this save queued/verified
+		// (without touching Settings, so the CAS still
+		// passes). This route is the forced-change exit, so
+		// a password-only save still applies; any
+		// non-password change refuses exactly as if the
+		// gate had been up at entry.
+		if mustChangeEffective(cfg) && !mustChange {
+			for _, name := range changed {
+				if name != "admin_password" {
+					unlockWrites()
+					writeJSON(w, http.StatusForbidden, map[string]interface{}{
+						"detail":               "Change the default password first; other settings can be changed afterwards.",
+						"code":                 "must_change_password",
+						"must_change_password": true,
+					})
+					return
+				}
+			}
+			if password == "" {
+				unlockWrites()
+				writeJSON(w, http.StatusForbidden, map[string]interface{}{
+					"detail":               "Set a new admin password (not the default) to continue.",
+					"code":                 "must_change_password",
+					"must_change_password": true,
+				})
+				return
+			}
+		}
+		// The plaintext password was already rejected if it
+		// was the public default (above, before hashing), so
+		// the config layer need not bcrypt-compare the fresh
+		// hash against the default a third time.
+		sv, err := cfg.ApplySettingsCASVersionedLockedTrustedPassword(prev, next, credentialChange, version, totpCounter, consumeTOTP, totpSecretHash)
 		if errors.Is(err, config.ErrSettingsConflict) {
 			unlockWrites()
 			writeJSON(w, http.StatusConflict, map[string]interface{}{
@@ -566,6 +600,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// UpdateOAuthCredentials): pooled clients captured the old
 		// secret at Load time.
 		poolReloadFailed := false
+		poolReloadDegraded := false
 		reconnect := []string{}
 		reconnectUnknown := false
 		if pool != nil {
@@ -577,10 +612,15 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 				}
 			}
 			if needsReload {
-				if err := reloadPoolAfterMutation(r.Context(), pool); err != nil {
-					log.Printf("pool reload after settings credential change failed: %v", err)
-					poolReloadFailed = true
+				// Degraded (snapshot swapped, another
+				// account broken) is labelled distinctly
+				// from failed (old snapshot still pooled):
+				// see poolReloadOutcome.
+				err := reloadPoolAfterMutation(r.Context(), pool)
+				if err != nil {
+					log.Printf("pool reload after settings credential change: %v", err)
 				}
+				poolReloadFailed, poolReloadDegraded = poolReloadOutcome(err, pool)
 			}
 			// Only on credential change / dirty-retry reload:
 			// ReconnectRequiredAccounts decrypts the whole token
@@ -607,7 +647,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		reloadRequired := prev.BackendURL != applied.BackendURL ||
 			prev.AuthURL != applied.AuthURL
 		w.Header().Set("ETag", `"`+newVersion+`"`)
-		writeJSON(w, http.StatusOK, map[string]interface{}{
+		resp := map[string]interface{}{
 			"status":           "ok",
 			"root_changed":     rootChanged,
 			"reload_required":  reloadRequired,
@@ -619,8 +659,13 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// rather than applied (never in changed_fields).
 			"discarded_env_locked_fields": discarded,
 			"pool_reload_failed":          poolReloadFailed,
+			"pool_reload_degraded":        poolReloadDegraded,
 			"reconnect_required_accounts": reconnect,
 			"reconnect_required_unknown":  reconnectUnknown,
-		})
+		}
+		if poolReloadDegraded {
+			resp["warning"] = poolReloadDegradedWarning
+		}
+		writeJSON(w, http.StatusOK, resp)
 	})
 }

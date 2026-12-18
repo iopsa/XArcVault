@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"xarcvault/internal/app/drive"
@@ -30,4 +31,29 @@ func reloadPoolAfterMutation(ctx context.Context, pool *drive.Pool) error {
 	loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 	defer cancel()
 	return pool.Load(loadCtx)
+}
+
+// poolReloadDegradedWarning is the caller-facing text for a
+// degraded reload, shared by every mutation response that
+// surfaces one (DeleteAccount wording).
+const poolReloadDegradedWarning = "The storage pool reload was degraded: another account failed to load and a reload retry is pending. Check the storage pool / server log."
+
+// poolReloadOutcome classifies a reloadPoolAfterMutation result
+// for response surfacing. A degraded load (ErrPoolLoadDegraded)
+// DID swap the snapshot in — the mutation is live in the pool,
+// some other account failed to load and reloadDirty stays set
+// for the retry — so it must not be labelled pool_reload_failed
+// (which tells the admin the pool still runs the old clients
+// and to save again/restart). Only a hard failure, where the
+// old snapshot is still pooled, is "failed". A nil error with
+// the pool still dirty (a concurrent load failed meanwhile) is
+// degraded, matching DeleteAccount.
+func poolReloadOutcome(err error, pool *drive.Pool) (failed, degraded bool) {
+	if err != nil && !errors.Is(err, drive.ErrPoolLoadDegraded) {
+		return true, false
+	}
+	if errors.Is(err, drive.ErrPoolLoadDegraded) || (pool != nil && pool.ReloadDirty()) {
+		return false, true
+	}
+	return false, false
 }

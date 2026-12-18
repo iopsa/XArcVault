@@ -155,8 +155,15 @@ func TestModalCompletionGenerationGuardFrontendWiring(t *testing.T) {
 			// The error path re-enables the button only for its
 			// own generation, never a newer submit's.
 			"if (btn && modalCurrent()) {",
-			"btn.disabled = false;",
 		)
+		// Round 7: the move button's enabled state is owned by
+		// syncMovePickerButtons (pending/failed picker guard), so
+		// its error path re-syncs instead of force-enabling.
+		if m.name == "move" {
+			wantAll21(t, m.name+" handler", handler, "syncMovePickerButtons();")
+		} else {
+			wantAll21(t, m.name+" handler", handler, "btn.disabled = false;")
+		}
 		// No unguarded close: the guarded call is the only one.
 		if strings.Count(handler, m.closeCall) != 1 ||
 			strings.Count(handler, "if (modalCurrent()) "+m.closeCall) != 1 {

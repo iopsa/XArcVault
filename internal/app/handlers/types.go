@@ -11,25 +11,32 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"xarcvault/internal/app/config"
 	"xarcvault/internal/app/middleware"
 )
 
-var (
-	driveIDRe     = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)       // the original Node version isValidDriveId
-	rangeRe       = regexp.MustCompile(`^bytes=(\d*)-(\d*)$`)    // the original Node version parseRange
-	encodeNonSafe = regexp.MustCompile(`[^A-Za-z0-9\-_.!~*'()]`) // encodeURIComponent equivalent
-)
-
 const rootPlaceholder = "YOUR_SHARED_ROOT_FOLDER_ID_HERE"
 
 // isValidDriveID implements isValidDriveId (length<=256, URL-safe).
+// A byte scan instead of a regexp: this runs on every file/folder
+// request and the alphabet is plain ASCII.
 func isValidDriveID(id string) bool {
-	return id != "" && len(id) <= 256 && driveIDRe.MatchString(id)
+	if id == "" || len(id) > 256 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // escapeDriveQueryValue implements escapeDriveQueryValue.
@@ -38,27 +45,55 @@ func escapeDriveQueryValue(v string) string {
 	return strings.ReplaceAll(s, `'`, `\'`)
 }
 
+// htmlEscaper is built once: strings.NewReplacer compiles a trie
+// on every call, and escapeHTML runs on unauthenticated error
+// pages (Express 404, OAuth callback).
+var htmlEscaper = strings.NewReplacer(
+	`&`, `&amp;`,
+	`<`, `&lt;`,
+	`>`, `&gt;`,
+	`"`, `&quot;`,
+	`'`, `&#39;`,
+)
+
 // escapeHTML implements escapeHtml (OAuth callback pages).
 func escapeHTML(v string) string {
-	return strings.NewReplacer(
-		`&`, `&amp;`,
-		`<`, `&lt;`,
-		`>`, `&gt;`,
-		`"`, `&quot;`,
-		`'`, `&#39;`,
-	).Replace(v)
+	return htmlEscaper.Replace(v)
 }
 
-// encodeURIComponent mirrors the JS builtin used by contentDisposition.
+// encodeURIComponent mirrors the JS builtin used by contentDisposition:
+// [A-Za-z0-9\-_.!~*'()] pass through, every other byte is %XX.
+// Byte scan with a no-allocation fast path for already-safe names
+// (the common case) instead of a regexp replace.
 func encodeURIComponent(s string) string {
-	return encodeNonSafe.ReplaceAllStringFunc(s, func(c string) string {
-		out := make([]byte, 0, len(c)*3)
-		for i := 0; i < len(c); i++ {
-			b := c[i]
-			out = append(out, '%', upperHex(b>>4), upperHex(b&0xF))
+	safe := func(c byte) bool {
+		return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' ||
+			c == '-' || c == '_' || c == '.' || c == '!' ||
+			c == '~' || c == '*' || c == '\'' || c == '(' || c == ')'
+	}
+	needs := false
+	for i := 0; i < len(s); i++ {
+		if !safe(s[i]) {
+			needs = true
+			break
 		}
-		return string(out)
-	})
+	}
+	if !needs {
+		return s
+	}
+	var sb strings.Builder
+	sb.Grow(len(s) + 16)
+	for i := 0; i < len(s); i++ {
+		if safe(s[i]) {
+			sb.WriteByte(s[i])
+		} else {
+			sb.WriteByte('%')
+			sb.WriteByte(upperHex(s[i] >> 4))
+			sb.WriteByte(upperHex(s[i] & 0xF))
+		}
+	}
+	return sb.String()
 }
 
 func upperHex(b byte) byte {
@@ -68,12 +103,14 @@ func upperHex(b byte) byte {
 	return 'A' + b - 10
 }
 
+var formatBytesUnits = []string{"B", "KB", "MB", "GB", "TB"}
+
 // formatBytes implements formatBytesServer (binary units, 1 decimal).
 func formatBytes(n int64) string {
 	if n <= 0 {
 		return "unlimited"
 	}
-	units := []string{"B", "KB", "MB", "GB", "TB"}
+	units := formatBytesUnits
 	f := float64(n)
 	i := 0
 	for f >= 1024 && i < len(units)-1 {
@@ -96,6 +133,15 @@ func contentDisposition(filename string) string {
 	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, sb.String(), encodeURIComponent(filename))
 }
 
+func allDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // byteRange mirrors parseRange(); prev=true when a header was provided.
 type byteRange struct {
 	start, end int64
@@ -111,12 +157,19 @@ func parseRange(header string, total int64) (rng byteRange, present, invalid boo
 		invalid = true
 		return
 	}
-	m := rangeRe.FindStringSubmatch(strings.TrimSpace(header))
-	if m == nil {
+	// ^bytes=(\d*)-(\d*)$ as a byte scan (no regexp, no
+	// submatch allocations on every range download).
+	trimmed := strings.TrimSpace(header)
+	rest, ok := strings.CutPrefix(trimmed, "bytes=")
+	if !ok {
 		invalid = true
 		return
 	}
-	rawStart, rawEnd := m[1], m[2]
+	rawStart, rawEnd, ok := strings.Cut(rest, "-")
+	if !ok || !allDigits(rawStart) || !allDigits(rawEnd) {
+		invalid = true
+		return
+	}
 	if rawStart == "" && rawEnd == "" {
 		invalid = true
 		return
@@ -171,8 +224,17 @@ func randomHex(n int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
+// jsonWriteTimeout bounds writing one JSON response. The server
+// has no global WriteTimeout (it would kill multi-GB transfers),
+// so without a per-write deadline a client that stops reading
+// pins the handler goroutine and connection forever on even a
+// tiny error body (M9). Every writeJSON payload is small (the
+// largest is the 100-entry audit trail); 30s is ample.
+const jsonWriteTimeout = 30 * time.Second
+
 // writeJSON mirrors res.json (Content-Type set by Express).
 func writeJSON(w http.ResponseWriter, status int, payload interface{}) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(jsonWriteTimeout))
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
@@ -244,7 +306,20 @@ func sanitizeName(name string) string {
 
 // stripControl removes C0 + DEL control characters.
 func stripControl(s string) string {
+	// Fast path: most names/details carry no controls; return
+	// the string untouched instead of rebuilding it rune by rune.
+	needs := false
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			needs = true
+			break
+		}
+	}
+	if !needs {
+		return s
+	}
 	var sb strings.Builder
+	sb.Grow(len(s))
 	for _, r := range s {
 		if r < 0x20 || r == 0x7f {
 			continue
@@ -255,13 +330,18 @@ func stripControl(s string) string {
 }
 
 // truncateRunes caps s at n runes (audit details, usernames).
+// Scans rune boundaries instead of materializing []rune(s) —
+// audit details run through here on every log line.
 func truncateRunes(s string, n int) string {
 	if n <= 0 {
 		return ""
 	}
-	r := []rune(s)
-	if len(r) <= n {
-		return s
+	count := 0
+	for i := range s {
+		if count == n {
+			return s[:i]
+		}
+		count++
 	}
-	return string(r[:n])
+	return s
 }

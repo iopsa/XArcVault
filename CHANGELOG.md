@@ -3,6 +3,14 @@
 ## Unreleased
 
 ### Fixed
+- Audit round 7: reconnect banner identity cannot go stale on
+  same-count swaps and health changes invalidate the quota TTL;
+  move picker destination guarded while loading/failed with
+  keep+retry; quota singleflight detached from leader deadline;
+  pool swap clears caches under the lock; marker classification,
+  landed-rename fingerprint adoption, revoked-token denylist,
+  settings/OAuth must-change rechecks; passphrase dictionary+
+  year/sequences rejected, Lo-script passphrases accepted.
 - Audit round 6: stale directory rows inert during reload;
   ciphertext reuse never preserves plaintext/legacy secrets;
   degraded pool loads usable without cache thrash; ancestry
@@ -12,6 +20,10 @@
   ordering, quota dirty flag, focus/scroll preservation.
 
 ### Performance
+- Singleflight for FindFile/ancestry/node/quota probes, cache
+  eviction instead of wholesale resets, pooled listing/upload
+  buffers, bounded static gzip cache, allocation-free
+  Accept-Encoding parsing, fewer bcrypt/persist operations.
 - Pool Load reuses unchanged clients and decrypts once; quota
   probes singleflighted; FindFile primary-first; per-account
   invalidation; versioned assets immutable-cached; large

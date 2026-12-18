@@ -185,10 +185,15 @@ func TOTPDisable(cfg *config.Config) http.Handler {
 			writeErr(w, http.StatusConflict, "Two-factor authentication is not enabled.")
 			return
 		}
-		if !proof.confirmLocked(cfg, w, r) || !requireSessionStillValid(cfg, w, r) {
+		if !proof.confirmLockedNoConsume(cfg, w, r) {
 			return
 		}
-		sv, err := cfg.DisableTOTPLocked()
+		// Counter validated + cleared in the disable's single
+		// persist, not consumed in a separate rewrite first.
+		sv, err := cfg.DisableTOTPWithTOTPLocked(proof.counter, proof.consume, proof.secretHash)
+		if writeCombinedTOTPError(cfg, w, r, err) {
+			return
+		}
 		if errors.Is(err, config.ErrTOTPNotEnabled) {
 			writeErr(w, http.StatusConflict, "Two-factor authentication is not enabled.")
 			return

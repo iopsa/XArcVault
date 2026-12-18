@@ -103,9 +103,18 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
+		// One total budget for the ancestry check + the whole
+		// pagination loop (M9): per-page 30s timeouts alone let
+		// a 10-page listing pin the handler for ~5 minutes of
+		// stacked Drive calls. 90s covers a slow 10k-entry
+		// folder while bounding the worst case; the per-page
+		// timeout below still caps any single call.
+		listCtx, listCancel := context.WithTimeout(r.Context(), listFilesBudget)
+		defer listCancel()
+
 		// The folder must be inside the archive subtree, not trashed, and
 		// actually a folder.
-		if status, detail, ok := checkDestFolder(r.Context(), cfg, pool, client, target, stamp); !ok {
+		if status, detail, ok := checkDestFolder(listCtx, cfg, pool, client, target, stamp); !ok {
 			if status == http.StatusForbidden {
 				detail = "Folder is outside the archive."
 			}
@@ -117,7 +126,15 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// Pagination: the original Node version returned only the first 1000 entries of a
 		// folder. Continue nextPageToken up to 10 pages (10.000 file).
 		const maxPages = 10
-		items := make([]fileItem, 0, 1000)
+		// Pooled item slice + pointer arena: a fresh
+		// make([]fileItem, 0, 1000) is ~88KB allocated (and
+		// zeroed) per request even for a 3-file folder, and
+		// each fileItem's pointer fields escaped individually
+		// (up to 4 allocs/file). The arena backs those
+		// pointers from two reused slices instead.
+		bufs := listBuffersPool.Get().(*listBuffers)
+		defer putListBuffers(bufs)
+		items := bufs.items[:0]
 		pageToken := ""
 		truncated := false
 		for page := 0; page < maxPages; page++ {
@@ -129,17 +146,18 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			if pageToken != "" {
 				call = call.PageToken(pageToken)
 			}
-			pageCtx, pageCancel := context.WithTimeout(r.Context(), 30*time.Second)
+			pageCtx, pageCancel := context.WithTimeout(listCtx, 30*time.Second)
 			res, err := call.Context(pageCtx).Do()
 			pageCancel()
 			if err != nil {
+				bufs.items = items
 				pool.HandleAuthError(stamp, err)
 				log.Printf("Failed to list folder %s: %v", target, err)
 				writeErr(w, http.StatusInternalServerError, "Failed to load files.")
 				return
 			}
 			for _, f := range res.Files {
-				items = append(items, toFileItem(f))
+				items = append(items, bufs.toFileItem(f))
 			}
 			if res.NextPageToken == "" {
 				break
@@ -149,6 +167,7 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 				truncated = true
 			}
 		}
+		bufs.items = items
 		current := target
 		writeFilesJSON(w, r, filesListResponse{
 			CurrentFolder: current,
@@ -157,6 +176,51 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			Truncated:     truncated,
 		})
 	})
+}
+
+// listFilesBudget is the total upstream budget for one listing
+// (ancestry check + all pages). A var so tests can shrink it.
+var listFilesBudget = 90 * time.Second
+
+// listBuffers is the reusable scratch for one listing: the item
+// slice plus the arena backing fileItem's pointer fields.
+type listBuffers struct {
+	items []fileItem
+	sizes []int64
+	strs  []string
+}
+
+var listBuffersPool = sync.Pool{
+	New: func() interface{} {
+		return &listBuffers{items: make([]fileItem, 0, 1000)}
+	},
+}
+
+// putListBuffers clears references (so pooled buffers never pin
+// a previous listing's strings) and returns bufs to the pool,
+// unless a huge folder grew it far past the common case —
+// retaining a 10k-entry arena per P would cost more memory
+// than the allocations it saves.
+func putListBuffers(bufs *listBuffers) {
+	if cap(bufs.items) > 2048 || cap(bufs.strs) > 8192 {
+		return
+	}
+	clear(bufs.items)
+	bufs.items = bufs.items[:0]
+	clear(bufs.strs)
+	bufs.strs = bufs.strs[:0]
+	bufs.sizes = bufs.sizes[:0]
+	listBuffersPool.Put(bufs)
+}
+
+func (b *listBuffers) ptrSize(v int64) *int64 {
+	b.sizes = append(b.sizes, v)
+	return &b.sizes[len(b.sizes)-1]
+}
+
+func (b *listBuffers) ptrString(s string) *string {
+	b.strs = append(b.strs, s)
+	return &b.strs[len(b.strs)-1]
 }
 
 // filesJSONGzipMinBytes is the smallest listing worth gzipping:
@@ -170,6 +234,31 @@ var filesGzipWriterPool = sync.Pool{
 	},
 }
 
+// filesBufPool recycles the JSON and gzip scratch buffers: a
+// listing re-marshals on every folder navigation, and a fresh
+// bytes.Buffer per request re-grows from zero each time.
+// Buffers grown past filesBufPoolMaxCap (a 10k-entry listing)
+// are dropped instead of retained.
+const filesBufPoolMaxCap = 512 << 10
+
+var filesBufPool = sync.Pool{
+	New: func() interface{} { return new(bytes.Buffer) },
+}
+
+func getFilesBuf() *bytes.Buffer {
+	buf := filesBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+func putFilesBuf(buf *bytes.Buffer) {
+	if buf.Cap() > filesBufPoolMaxCap {
+		return
+	}
+	buf.Reset()
+	filesBufPool.Put(buf)
+}
+
 // writeFilesJSON writes a ListFiles success envelope, gzip-encoded
 // when the client accepts it and the payload is large enough (a
 // 10k-entry listing is ~1-2MB of highly repetitive JSON; the panel
@@ -180,28 +269,42 @@ var filesGzipWriterPool = sync.Pool{
 // variants so a cache never serves one encoding to a client that
 // asked for the other.
 func writeFilesJSON(w http.ResponseWriter, r *http.Request, payload interface{}) {
-	data, err := json.Marshal(payload)
-	if err != nil {
+	// Per-write deadline (M9): a 10k-entry listing is the
+	// largest JSON body the panel serves, and a client that
+	// stops reading must not pin the handler. 60s (vs
+	// writeJSON's 30s) for the bigger body on a slow link.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(60 * time.Second))
+	buf := getFilesBuf()
+	defer putFilesBuf(buf)
+	if resp, ok := payload.(filesListResponse); ok {
+		// ~160 bytes of JSON per entry; pre-growing avoids
+		// repeated doubling copies while encoding.
+		buf.Grow(128 + len(resp.Files)*160)
+	}
+	// Encoder.Encode appends the newline Marshal+append used
+	// to add, with the same HTML escaping.
+	if err := json.NewEncoder(buf).Encode(payload); err != nil {
 		writeJSON(w, http.StatusOK, payload)
 		return
 	}
-	data = append(data, '\n')
+	data := buf.Bytes()
 	h := w.Header()
 	h.Set("Content-Type", "application/json; charset=utf-8")
 	h.Add("Vary", "Accept-Encoding")
 	if len(data) >= filesJSONGzipMinBytes && acceptsGzip(r) {
-		var buf bytes.Buffer
-		buf.Grow(len(data) / 4)
+		gz := getFilesBuf()
+		defer putFilesBuf(gz)
+		gz.Grow(len(data) / 4)
 		zw := filesGzipWriterPool.Get().(*gzip.Writer)
-		zw.Reset(&buf)
+		zw.Reset(gz)
 		_, werr := zw.Write(data)
 		cerr := zw.Close()
 		filesGzipWriterPool.Put(zw)
-		if werr == nil && cerr == nil && buf.Len() < len(data) {
+		if werr == nil && cerr == nil && gz.Len() < len(data) {
 			h.Set("Content-Encoding", "gzip")
-			h.Set("Content-Length", strconv.Itoa(buf.Len()))
+			h.Set("Content-Length", strconv.Itoa(gz.Len()))
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(buf.Bytes())
+			_, _ = w.Write(gz.Bytes())
 			return
 		}
 	}
@@ -212,6 +315,16 @@ func writeFilesJSON(w http.ResponseWriter, r *http.Request, payload interface{})
 
 // toFileItem mirrors the map in the original implementation.
 func toFileItem(f *gdrive.File) fileItem {
+	return (&listBuffers{}).toFileItem(f)
+}
+
+// toFileItem builds one listing row, backing the pointer fields
+// from the arena slices instead of escaping a fresh variable per
+// field per file. Arena growth may reallocate the backing array;
+// pointers already handed out keep reading their (copied) value
+// from the old array, which stays alive until the listing is
+// marshaled and the buffers are cleared.
+func (b *listBuffers) toFileItem(f *gdrive.File) fileItem {
 	isFolder := f.MimeType == drive.FolderMimeType
 	item := fileItem{
 		ID:       f.Id,
@@ -220,12 +333,10 @@ func toFileItem(f *gdrive.File) fileItem {
 		MimeType: f.MimeType,
 	}
 	if !isFolder && f.Size > 0 {
-		size := f.Size
-		item.Size = &size
+		item.Size = b.ptrSize(f.Size)
 	}
 	if f.ModifiedTime != "" {
-		mt := f.ModifiedTime
-		item.ModifiedTime = &mt
+		item.ModifiedTime = b.ptrString(f.ModifiedTime)
 	}
 	if !isFolder && f.Id != "" && isDownloadableMime(f.MimeType) {
 		// Google Workspace native types that files.export cannot
@@ -233,15 +344,13 @@ func toFileItem(f *gdrive.File) fileItem {
 		// offering one would only lead to a failed media download
 		// (L11). Exportable native types and shortcuts keep theirs;
 		// Download resolves/exports them.
-		dl := "/api/download/" + f.Id
-		item.DownloadURL = &dl
+		item.DownloadURL = b.ptrString("/api/download/" + f.Id)
 	}
 	if len(f.Owners) > 0 && f.Owners[0] != nil && f.Owners[0].EmailAddress != "" {
 		// Canonical (lowercased) so the panel can match the owner
 		// against pooled account emails regardless of the casing
 		// Drive reports.
-		owner := drive.NormalizeAccountEmail(f.Owners[0].EmailAddress)
-		item.Owner = &owner
+		item.Owner = b.ptrString(drive.NormalizeAccountEmail(f.Owners[0].EmailAddress))
 	}
 	return item
 }

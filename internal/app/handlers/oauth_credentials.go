@@ -75,10 +75,15 @@ func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 		if redirectURI != prev.RedirectURI {
 			changed = append(changed, "redirect_uri")
 		}
-		if !proof.confirmLocked(cfg, w, r) || !requireSessionStillValid(cfg, w, r) {
+		if !proof.confirmLockedNoConsume(cfg, w, r) {
 			return
 		}
-		if err := cfg.ApplyOAuthCredentialsLocked(clientID, clientSecret, redirectURI); err != nil {
+		// Counter consumption folds into the apply's single
+		// persist instead of a separate consume rewrite.
+		if err := cfg.ApplyOAuthCredentialsWithTOTPLocked(clientID, clientSecret, redirectURI, proof.counter, proof.consume, proof.secretHash); err != nil {
+			if writeCombinedTOTPError(cfg, w, r, err) {
+				return
+			}
 			log.Printf("writing OAuth credentials: %v", err)
 			writeErr(w, http.StatusInternalServerError, "Failed to write the config file.")
 			return
@@ -94,6 +99,7 @@ func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// after releasing the write lock; a reload failure is logged
 		// and reported but does not undo the stored credentials.
 		reloadFailed := false
+		reloadDegraded := false
 		needsReload := false
 		for _, name := range changed {
 			if name == "client_id" || name == "client_secret" {
@@ -110,10 +116,14 @@ func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 		unlockWrites()
 		locked = false
 		if needsReload && pool != nil {
-			if err := reloadPoolAfterMutation(r.Context(), pool); err != nil {
-				log.Printf("pool reload after OAuth credential change failed: %v", err)
-				reloadFailed = true
+			// Degraded (snapshot swapped, another account
+			// broken) is labelled distinctly from failed
+			// (old snapshot still pooled): poolReloadOutcome.
+			err := reloadPoolAfterMutation(r.Context(), pool)
+			if err != nil {
+				log.Printf("pool reload after OAuth credential change: %v", err)
 			}
+			reloadFailed, reloadDegraded = poolReloadOutcome(err, pool)
 		}
 		// Accounts still bound to a different client ID are not
 		// reached by the rotation; name them so the panel can
@@ -132,11 +142,16 @@ func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 				reconnect = list
 			}
 		}
-		writeJSON(w, http.StatusOK, map[string]interface{}{
+		resp := map[string]interface{}{
 			"status":                      "ok",
 			"pool_reload_failed":          reloadFailed,
+			"pool_reload_degraded":        reloadDegraded,
 			"reconnect_required_accounts": reconnect,
 			"reconnect_required_unknown":  reconnectUnknown,
-		})
+		}
+		if reloadDegraded {
+			resp["warning"] = poolReloadDegradedWarning
+		}
+		writeJSON(w, http.StatusOK, resp)
 	})
 }

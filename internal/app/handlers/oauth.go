@@ -138,10 +138,22 @@ func OAuthLogin(cfg *config.Config, pool *drive.Pool) http.Handler {
 			writeErr(w, http.StatusUnauthorized, "Invalid token credentials")
 			return
 		}
-		if _, _, _, ok := verifyStepUpMode(cfg, w, r, nil, stepUpBoth, false); !ok {
+		// Deferred proof: verified against a snapshot now,
+		// confirmed under LockWrites below — journal state,
+		// session revocation/expiry, must-change flip and
+		// credential generation rechecked there, TOTP
+		// consumed only then. The old immediate-consume
+		// verify burned the code inside the bcrypt/lock
+		// queue and still minted state for a session revoked
+		// (or gated) while it waited.
+		proof, ok := verifyStepUpDeferred(cfg, w, r, nil, stepUpBoth)
+		if !ok {
 			return
 		}
-		if journalPendingBlock(cfg, w) {
+		unlockWrites := cfg.LockWrites()
+		confirmed := proof.confirmLocked(cfg, w, r)
+		unlockWrites()
+		if !confirmed {
 			return
 		}
 		state, err := randomHex(24)

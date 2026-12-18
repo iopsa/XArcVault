@@ -2033,11 +2033,25 @@ func writeFileAtomicSync(path string, data []byte) error {
 	// fsynced; a failure here means the new file may vanish (or
 	// the old one reappear) after a crash, so propagate it
 	// instead of reporting a durable write that is not.
-	if err := syncDir(dir); err != nil {
-		return fmt.Errorf("fsyncing directory %s after writing %s: %w", dir, filepath.Base(path), err)
+	if err := configSyncDirFn(dir); err != nil {
+		// The rename LANDED; only its crash-durability is in
+		// doubt. Callers tracking a fingerprint of the file
+		// must adopt the new content (see persistLockedMode)
+		// or every later write refuses its own landed write
+		// as an external change.
+		return fmt.Errorf("%w: fsyncing directory %s after writing %s: %v", errRenameLandedSyncFailed, dir, filepath.Base(path), err)
 	}
 	return nil
 }
+
+// errRenameLandedSyncFailed marks a writeFileAtomicSync failure
+// AFTER the rename landed (directory fsync): the new content is
+// live on disk, it just may not survive a crash.
+var errRenameLandedSyncFailed = errors.New("atomic write renamed into place but directory fsync failed")
+
+// configSyncDirFn is the directory-fsync seam for
+// writeFileAtomicSync (tests inject a post-rename failure).
+var configSyncDirFn = syncDir
 
 // syncDir fsyncs a directory so a rename/removal inside it is
 // crash-durable. Windows has no directory fsync; the rename
@@ -2853,7 +2867,7 @@ func (c *Config) setSettingsLocked(s Settings) {
 func (c *Config) ApplySettings(s Settings) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	_, err := c.applySettingsLocked(nil, s, false, "", 0, false, "")
+	_, err := c.applySettingsLocked(nil, s, false, "", 0, false, "", false)
 	return err
 }
 
@@ -2867,7 +2881,7 @@ func (c *Config) ApplySettings(s Settings) error {
 func (c *Config) ApplySettingsCAS(prev, next Settings, bumpSessionVersion bool) (int64, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	return c.applySettingsLocked(&prev, next, bumpSessionVersion, "", 0, false, "")
+	return c.applySettingsLocked(&prev, next, bumpSessionVersion, "", 0, false, "", false)
 }
 
 // ApplySettingsCASVersioned is ApplySettingsCAS plus the form-load
@@ -2880,7 +2894,7 @@ func (c *Config) ApplySettingsCAS(prev, next Settings, bumpSessionVersion bool) 
 func (c *Config) ApplySettingsCASVersioned(prev, next Settings, bumpSessionVersion bool, expectedVersion string, totpCounter int64, consumeTOTP bool, totpSecretHash string) (int64, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	return c.applySettingsLocked(&prev, next, bumpSessionVersion, expectedVersion, totpCounter, consumeTOTP, totpSecretHash)
+	return c.applySettingsLocked(&prev, next, bumpSessionVersion, expectedVersion, totpCounter, consumeTOTP, totpSecretHash, false)
 }
 
 // ApplySettingsCASVersionedLocked is ApplySettingsCASVersioned for a
@@ -2889,7 +2903,22 @@ func (c *Config) ApplySettingsCASVersioned(prev, next Settings, bumpSessionVersi
 // reissue: no credential change can interleave between the apply
 // and signing the replacement cookie).
 func (c *Config) ApplySettingsCASVersionedLocked(prev, next Settings, bumpSessionVersion bool, expectedVersion string, totpCounter int64, consumeTOTP bool, totpSecretHash string) (int64, error) {
-	return c.applySettingsLocked(&prev, next, bumpSessionVersion, expectedVersion, totpCounter, consumeTOTP, totpSecretHash)
+	return c.applySettingsLocked(&prev, next, bumpSessionVersion, expectedVersion, totpCounter, consumeTOTP, totpSecretHash, false)
+}
+
+// ApplySettingsCASVersionedLockedTrustedPassword is
+// ApplySettingsCASVersionedLocked for a caller that already
+// verified the PLAINTEXT new password is not the public
+// default (the settings handler rejects it before hashing):
+// the changed-hash default check is a bcrypt compare against
+// a fresh salted hash, which by construction always misses
+// the IsDefaultAdminPasswordHash cache and costs a third
+// bcrypt operation per password change for a verdict the
+// plaintext check already gave. Only pass a hash this process
+// just minted from a plaintext-checked password; every other
+// caller keeps the checked variant.
+func (c *Config) ApplySettingsCASVersionedLockedTrustedPassword(prev, next Settings, bumpSessionVersion bool, expectedVersion string, totpCounter int64, consumeTOTP bool, totpSecretHash string) (int64, error) {
+	return c.applySettingsLocked(&prev, next, bumpSessionVersion, expectedVersion, totpCounter, consumeTOTP, totpSecretHash, true)
 }
 
 // applyPrecheckLocked is the conflict/replay judgement of
@@ -2918,7 +2947,7 @@ func (c *Config) applyPrecheckLocked(prev *Settings, expectedVersion string, tot
 }
 
 // applySettingsLocked assumes writeMu is held.
-func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool, expectedVersion string, totpCounter int64, consumeTOTP bool, totpSecretHash string) (int64, error) {
+func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool, expectedVersion string, totpCounter int64, consumeTOTP bool, totpSecretHash string, trustedPasswordHash bool) (int64, error) {
 	// Conflict/replay precheck first (read lock): writeMu is
 	// held, so no other mutator can change the settings, TOTP
 	// secret/counter or session version between this check and
@@ -2938,7 +2967,8 @@ func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool, e
 	// is held, so the current hash cannot change between this
 	// read and the apply; the changed-hash judgement below
 	// reuses this result.
-	nextIsDefault := next.AdminPasswordHash != curHashForDefaultCheck &&
+	nextIsDefault := !trustedPasswordHash &&
+		next.AdminPasswordHash != curHashForDefaultCheck &&
 		IsDefaultAdminPasswordHash(next.AdminPasswordHash)
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -3283,6 +3313,23 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 	}
 	out = append(out, '\n')
 	if err := writeFileAtomicSync(c.path, out); err != nil {
+		if errors.Is(err, errRenameLandedSyncFailed) {
+			// The rename landed: adopt the fingerprint (and
+			// the must-change promotion / warning discharge
+			// below) before reporting the durability
+			// failure, or the next persist sees its own
+			// landed write as an external change and refuses
+			// every write from then on. The caller still
+			// gets the error and rolls back in-memory state;
+			// its rollback persist then rewrites the old
+			// state over the landed file deliberately.
+			c.fileHash, c.fileExists = configFileHash(out), true
+			c.fileCanonical = rawCanonical
+			if c.mustChangePasswordOverride {
+				c.mustChangePassword = true
+			}
+			c.clearWarningsLocked("config_secrets_reseal")
+		}
 		return err
 	}
 	c.fileHash, c.fileExists = configFileHash(out), true
@@ -3525,8 +3572,27 @@ func (c *Config) ApplyOAuthCredentials(clientID, clientSecret, redirectURI strin
 // step-up verification and the apply, so the proof and the state it
 // authorizes cannot be separated by a concurrent credential change).
 func (c *Config) ApplyOAuthCredentialsLocked(clientID, clientSecret, redirectURI string) error {
+	return c.ApplyOAuthCredentialsWithTOTPLocked(clientID, clientSecret, redirectURI, 0, false, "")
+}
+
+// ApplyOAuthCredentialsWithTOTPLocked is
+// ApplyOAuthCredentialsLocked plus deferred step-up TOTP
+// consumption in the SAME persist: the handler's confirm used
+// to consume the counter (one full config rewrite) and the
+// apply then persisted again. The counter is validated
+// against the live secret and only lands if the apply
+// persists; a replay refuses before anything changes.
+func (c *Config) ApplyOAuthCredentialsWithTOTPLocked(clientID, clientSecret, redirectURI string, totpCounter int64, consumeTOTP bool, totpSecretHash string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := c.validateTOTPConsumeLocked(totpCounter, consumeTOTP, totpSecretHash); err != nil {
+		return err
+	}
+	prevCounter := c.totpLastCounter
+	if consumeTOTP {
+		c.totpLastCounter = totpCounter
+	}
+	rollbackCounter := func() { c.totpLastCounter = prevCounter }
 
 	prev := Settings{
 		ClientID:     c.clientID,
@@ -3537,7 +3603,7 @@ func (c *Config) ApplyOAuthCredentialsLocked(clientID, clientSecret, redirectURI
 		clientSecret = c.clientSecret
 	}
 	if clientID == c.clientID && clientSecret == c.clientSecret &&
-		redirectURI == c.redirectURI {
+		redirectURI == c.redirectURI && !consumeTOTP {
 		// No-op save: skip the persist rewrite, unless the
 		// file still owes a repair (legacy secret reseal,
 		// must-change durability, denylist prune, 0600
@@ -3562,6 +3628,7 @@ func (c *Config) ApplyOAuthCredentialsLocked(clientID, clientSecret, redirectURI
 		c.clientID = prev.ClientID
 		c.clientSecret = prev.ClientSecret
 		c.redirectURI = prev.RedirectURI
+		rollbackCounter()
 		return err
 	}
 	return nil
@@ -3592,17 +3659,51 @@ func (c *Config) BumpSessionVersionLocked() (int64, error) {
 
 // bumpSessionVersionLocked assumes writeMu is held.
 func (c *Config) bumpSessionVersionLocked() (int64, error) {
+	return c.BumpSessionVersionWithTOTPLocked(0, false, "")
+}
+
+// BumpSessionVersionWithTOTPLocked is BumpSessionVersionLocked
+// plus deferred step-up TOTP consumption in the SAME persist
+// (revoke-sessions used to pay two full config rewrites: one
+// consuming the counter, one bumping the version).
+func (c *Config) BumpSessionVersionWithTOTPLocked(totpCounter int64, consumeTOTP bool, totpSecretHash string) (int64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	prevSV, prevSecret := c.sessionVersion, c.secretKey
+	if err := c.validateTOTPConsumeLocked(totpCounter, consumeTOTP, totpSecretHash); err != nil {
+		return c.sessionVersion, err
+	}
+	prevSV, prevSecret, prevCounter := c.sessionVersion, c.secretKey, c.totpLastCounter
+	if consumeTOTP {
+		c.totpLastCounter = totpCounter
+	}
 	if err := c.bumpSVLocked(); err != nil {
+		c.totpLastCounter = prevCounter
 		return 0, err
 	}
 	if err := c.persistLocked(); err != nil {
-		c.sessionVersion, c.secretKey = prevSV, prevSecret
+		c.sessionVersion, c.secretKey, c.totpLastCounter = prevSV, prevSecret, prevCounter
 		return 0, err
 	}
 	return c.sessionVersion, nil
+}
+
+// validateTOTPConsumeLocked judges a deferred TOTP consumption
+// against the live secret without persisting: the combined
+// mutators above fold the counter into their own single
+// persist. Caller holds c.mu and writeMu.
+func (c *Config) validateTOTPConsumeLocked(counter int64, consume bool, expectedSecretHash string) error {
+	if !consume {
+		return nil
+	}
+	if c.journalPending {
+		return ErrJournalPending
+	}
+	if c.totpSecret == "" || expectedSecretHash == "" ||
+		TOTPSecretHash(c.totpSecret) != expectedSecretHash ||
+		counter <= c.totpLastCounter {
+		return ErrTOTPReplay
+	}
+	return nil
 }
 
 // IsTokenRevoked reports whether a session token's jti is on the
@@ -3938,10 +4039,23 @@ func (c *Config) DisableTOTP() (int64, error) {
 // DisableTOTPLocked is DisableTOTP for a caller already holding
 // LockWrites (step-up verified inside the same lock).
 func (c *Config) DisableTOTPLocked() (int64, error) {
+	return c.DisableTOTPWithTOTPLocked(0, false, "")
+}
+
+// DisableTOTPWithTOTPLocked is DisableTOTPLocked plus deferred
+// step-up TOTP consumption validated in the same critical
+// section and single persist: the counter the proof proved is
+// checked fresh against the secret being disabled, then the
+// secret+counter clear together — no separate consume persist
+// before the disable persist.
+func (c *Config) DisableTOTPWithTOTPLocked(totpCounter int64, consumeTOTP bool, totpSecretHash string) (int64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.totpSecret == "" {
 		return c.sessionVersion, ErrTOTPNotEnabled
+	}
+	if err := c.validateTOTPConsumeLocked(totpCounter, consumeTOTP, totpSecretHash); err != nil {
+		return c.sessionVersion, err
 	}
 	prevSecret, prevCounter, prevSV, prevKey := c.totpSecret, c.totpLastCounter, c.sessionVersion, c.secretKey
 	c.totpSecret = ""
