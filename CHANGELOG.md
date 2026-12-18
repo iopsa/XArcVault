@@ -8,6 +8,8 @@
   the "Index of /" heading.
 
 ### Fixed
+- Directory header columns now align with row data: OWNER and
+  ACTION tracks are fixed-width instead of content-sized per grid.
 - Refresh no longer flashes the login page when the session is
   still valid (last-known-authenticated paint hint, always
   re-verified), and the dark-mode toggle thumb starts in the

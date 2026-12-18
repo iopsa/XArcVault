@@ -155,7 +155,11 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
 
 /* Directory: viewer table look */
 .directory-frame{margin-top:8px}
-.directory-head,.directory-row{display:grid;grid-template-columns:40px minmax(0,1fr) 112px 76px minmax(110px,190px) auto;align-items:center;column-gap:10px}
+/* Fixed OWNER/ACTION tracks: header and rows are separate grids, so
+   auto/minmax tracks sized from content (ACTION text vs four action
+   buttons) shifted every column between header and rows. */
+.directory-head,.directory-row{display:grid;grid-template-columns:40px minmax(0,1fr) 112px 76px 160px 304px;align-items:center;column-gap:10px}
+.directory-head span:last-child{text-align:right}
 .directory-head{font:11px ui-monospace,Menlo,monospace;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);padding:14px 8px 8px}
 .directory-row{padding:11px 8px;border-top:1px solid var(--line);content-visibility:auto;contain-intrinsic-size:auto 54px}
 .directory-list[aria-busy="true"] .directory-row{opacity:.65;pointer-events:none}
@@ -254,11 +258,12 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
   .date-cell,.size-cell,.owner-cell{font-size:14px}
   .file-icon svg{width:23px;height:23px}
   .directory-row{padding:15px 10px;contain-intrinsic-size:auto 65px}
+  .directory-head,.directory-row{grid-template-columns:40px minmax(0,1fr) 112px 76px 190px 360px}
   .row-action-btn,.btn-delete{font-size:12.5px;padding:7px 16px;height:34px}
 }
 @media (max-width:860px){
   .admin-grid{grid-template-columns:1fr}
-  .directory-head,.directory-row{grid-template-columns:34px minmax(0,1fr) 76px auto}
+  .directory-head,.directory-row{grid-template-columns:34px minmax(0,1fr) 76px 304px}
   .directory-head span:nth-child(3),.directory-head span:nth-child(5),.date-cell,.owner-cell{display:none}
 }
 @media (max-width:640px){
