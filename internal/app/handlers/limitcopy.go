@@ -2,7 +2,11 @@ package handlers
 
 import (
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"runtime"
+	"syscall"
 	"time"
 )
 
@@ -13,7 +17,39 @@ var (
 	errReserveFailed = errors.New("storage reservation failed")
 	errDiskFull      = errors.New("not enough local disk space to stage this upload")
 	errIdleTimeout   = errors.New("transfer stalled: no progress within the idle deadline")
+	// errStagingWrite wraps a failure writing the staging temp file
+	// (as opposed to reading the client's multipart body): a server-side
+	// fault, so handlers map it to 507/500, never the 400 used for a
+	// malformed/aborted client upload (L9).
+	errStagingWrite = errors.New("failed to write the staging file")
 )
+
+// isDiskFullErr reports whether err is an out-of-space / quota-exceeded
+// write failure (ENOSPC/EDQUOT, plus the Windows ERROR_DISK_FULL /
+// ERROR_HANDLE_DISK_FULL codes, which do not surface as ENOSPC there).
+func isDiskFullErr(err error) bool {
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+		return true
+	}
+	var errno syscall.Errno
+	if runtime.GOOS == "windows" && errors.As(err, &errno) && (errno == 112 || errno == 39) {
+		return true
+	}
+	return false
+}
+
+// stagingWriteStatus maps a staging failure to its HTTP status: 507 for
+// out-of-space, 500 for any other staging write fault (EIO etc.), and
+// ok=false when err is not a staging failure at all.
+func stagingWriteStatus(err error) (status int, ok bool) {
+	if isDiskFullErr(err) || errors.Is(err, errDiskFull) {
+		return http.StatusInsufficientStorage, true
+	}
+	if errors.Is(err, errStagingWrite) {
+		return http.StatusInternalServerError, true
+	}
+	return 0, false
+}
 
 // stagingSink writes the upload part to the temp file, enforcing the byte
 // limit and asking ensure(target) to grow the quota reservation / verify
@@ -38,7 +74,7 @@ func (s *stagingSink) Write(p []byte) (int, error) {
 				}
 			}
 			if _, err := s.dst.Write(p[:allowed]); err != nil {
-				return int(allowed), err
+				return int(allowed), fmt.Errorf("%w: %w", errStagingWrite, err)
 			}
 			s.written = s.limit
 		}
@@ -51,6 +87,9 @@ func (s *stagingSink) Write(p []byte) (int, error) {
 	}
 	wn, err := s.dst.Write(p)
 	s.written += int64(wn)
+	if err != nil {
+		err = fmt.Errorf("%w: %w", errStagingWrite, err)
+	}
 	return wn, err
 }
 

@@ -76,7 +76,6 @@ func (p *Pool) ClientByEmailStamped(email string) (*gdrive.Service, HealthStamp)
 // can pool a fake Drive service without credential files on disk.
 func (p *Pool) SetClient(email string, svc *gdrive.Service) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.clients == nil {
 		p.clients = map[string]*gdrive.Service{}
 	}
@@ -84,6 +83,11 @@ func (p *Pool) SetClient(email string, svc *gdrive.Service) {
 		p.emails = append(p.emails, email)
 	}
 	p.clients[email] = svc
+	p.mu.Unlock()
+	// Pool accounts changed: no in-flight StorageStatus round or
+	// cached quota from the previous client set may be served.
+	p.InvalidateQuota(email)
+	p.invalidateStorageStatus()
 }
 
 // getPrimary returns the client (and its email) for

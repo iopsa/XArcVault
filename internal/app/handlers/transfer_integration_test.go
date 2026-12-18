@@ -372,6 +372,7 @@ func TestSetSessionCookieHostPrefix(t *testing.T) {
 	cfg := testConfig(t)
 	cookies := func(secure bool) map[string]*http.Cookie {
 		req := httptest.NewRequest("POST", "/api/auth/login", nil)
+		req.Host = "127.0.0.1:3098" // loopback dev host; non-loopback forces Secure
 		req.RemoteAddr = "127.0.0.1:1234"
 		if secure {
 			req.Header.Set("X-Forwarded-Proto", "https")

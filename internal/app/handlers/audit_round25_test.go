@@ -75,9 +75,12 @@ func TestCheckBackupRawKeysRevokedJTIs(t *testing.T) {
 		"null denylist":   `{"version":1,"config":{"revoked_jtis":null},"tokens":{}}`,
 		"array denylist":  `{"version":1,"config":{"revoked_jtis":[]},"tokens":{}}`,
 		"number denylist": `{"version":1,"config":{"revoked_jtis":42},"tokens":{}}`,
-		// Other nested config values still travel verbatim as
-		// unknown keys; only the denylist is map-decoded.
-		"unknown nested config object": `{"version":1,"config":{"future_setting":{"a":1,"a":2}},"tokens":{}}`,
+		// Unknown nested config values without duplicates still
+		// travel verbatim. (A duplicate inside one is now
+		// refused: the scan is recursive for all config values,
+		// since unknown keys round-trip through the config
+		// persist map decode — see TestBackupRecursiveDuplicateKeys.)
+		"unknown nested config object": `{"version":1,"config":{"future_setting":{"a":1,"b":2}},"tokens":{}}`,
 	}
 	for name, body := range ok {
 		t.Run(name, func(t *testing.T) {

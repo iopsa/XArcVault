@@ -2,14 +2,19 @@ package handlers
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"math"
 	"net/http"
 	"os"
@@ -19,6 +24,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/crypto/argon2"
 
 	"xarcvault/internal/app/config"
 	"xarcvault/internal/app/crypto"
@@ -34,10 +41,25 @@ import (
 // directions additionally require step-up proof (see login.go),
 // verified inside the config+token write locks so credentials cannot
 // change between proof and snapshot/replacement: export takes it from
-// the X-Step-Up-Password / X-Step-Up-Totp headers, import from those
+// the X-Step-Up-Password-B64 / X-Step-Up-Totp headers, import from those
 // headers or step_up_password / step_up_totp fields alongside the
 // backup object. Export validates the assembled backup with the same
 // validator import uses and refuses to hand out an unrestorable file.
+//
+// Passphrase-encrypted backups: export with an
+// X-Backup-Passphrase-B64 header (GET /api/admin/backup, same route
+// and step-up proof) returns a versioned envelope
+// (argon2id -> AES-256-GCM) instead of the plaintext JSON;
+// import detects the envelope and takes the passphrase from the
+// same header. Plaintext export/import are unchanged. An
+// env-only token encryption key may be exported ONLY encrypted:
+// the key is then inside the envelope, never in a plaintext file.
+//
+// Import crash-atomicity: before mutating, import writes a
+// journal with the pre-import config/token/service-account
+// bytes (config.ImportJournal); a crash mid-import is rolled
+// back at next startup, a verified import marks the journal
+// committed and deletes it plus the .bak copies.
 
 type backupFile struct {
 	Version    int                        `json:"version"`
@@ -65,6 +87,199 @@ type backupFile struct {
 }
 
 const backupWarning = "SENSITIVE: this file contains the keys that decrypt every stored secret. Store it like a password."
+
+// ---- Passphrase-encrypted backup envelope ----
+//
+// Wire format (JSON, versioned):
+//
+//	{"format":"xarcvault-backup-encrypted","version":1,
+//	 "kdf":{"name":"argon2id","time":3,"memory_kib":65536,
+//	        "parallelism":4,"salt":"<base64 16 bytes>"},
+//	 "cipher":{"name":"aes-256-gcm","nonce":"<base64 12 bytes>"},
+//	 "ciphertext":"<base64>"}
+//
+// The plaintext is the exact version-1 backup JSON. KDF
+// parameters travel in the envelope so they can be raised later;
+// import bounds them before deriving (a crafted envelope must
+// not be able to demand gigabytes / minutes of argon2). The
+// header fields are bound as GCM additional data, so tampering
+// with format/version/kdf/cipher parameters fails decryption
+// exactly like a wrong passphrase: one clean 400, no state change.
+const (
+	backupEnvelopeFormat  = "xarcvault-backup-encrypted"
+	backupEnvelopeVersion = 1
+	// minBackupPassphraseBytes is the export-side floor. Import
+	// accepts any non-empty passphrase (it either decrypts or
+	// it does not).
+	minBackupPassphraseBytes = 12
+	backupPassphraseHeader   = "X-Backup-Passphrase-B64"
+)
+
+type backupEnvelope struct {
+	Format  string `json:"format"`
+	Version int    `json:"version"`
+	KDF     struct {
+		Name        string `json:"name"`
+		Time        uint32 `json:"time"`
+		MemoryKiB   uint32 `json:"memory_kib"`
+		Parallelism uint8  `json:"parallelism"`
+		Salt        string `json:"salt"`
+	} `json:"kdf"`
+	Cipher struct {
+		Name  string `json:"name"`
+		Nonce string `json:"nonce"`
+	} `json:"cipher"`
+	Ciphertext string `json:"ciphertext"`
+}
+
+func (e *backupEnvelope) aad() []byte {
+	return []byte(fmt.Sprintf("%s:v%d:%s:t=%d,m=%d,p=%d,salt=%s:%s:nonce=%s",
+		e.Format, e.Version, e.KDF.Name, e.KDF.Time, e.KDF.MemoryKiB,
+		e.KDF.Parallelism, e.KDF.Salt, e.Cipher.Name, e.Cipher.Nonce))
+}
+
+func (e *backupEnvelope) deriveKey(passphrase string) ([]byte, []byte, error) {
+	if e.Format != backupEnvelopeFormat || e.Version != backupEnvelopeVersion {
+		return nil, nil, fmt.Errorf("unsupported encrypted backup format/version")
+	}
+	if e.KDF.Name != "argon2id" || e.Cipher.Name != "aes-256-gcm" {
+		return nil, nil, fmt.Errorf("unsupported encrypted backup kdf/cipher")
+	}
+	// Bounds before deriving: export uses t=3, m=64MiB, p=4.
+	if e.KDF.Time < 1 || e.KDF.Time > 10 ||
+		e.KDF.MemoryKiB < 8<<10 || e.KDF.MemoryKiB > 256<<10 ||
+		e.KDF.Parallelism < 1 || e.KDF.Parallelism > 16 {
+		return nil, nil, fmt.Errorf("encrypted backup kdf parameters out of range")
+	}
+	salt, err := base64.StdEncoding.DecodeString(e.KDF.Salt)
+	if err != nil || len(salt) < 16 || len(salt) > 64 {
+		return nil, nil, fmt.Errorf("encrypted backup salt is invalid")
+	}
+	nonce, err := base64.StdEncoding.DecodeString(e.Cipher.Nonce)
+	if err != nil || len(nonce) != 12 {
+		return nil, nil, fmt.Errorf("encrypted backup nonce is invalid")
+	}
+	key := argon2.IDKey([]byte(passphrase), salt, e.KDF.Time, e.KDF.MemoryKiB, e.KDF.Parallelism, 32)
+	return key, nonce, nil
+}
+
+// encryptBackupEnvelope seals plaintext backup JSON under passphrase.
+func encryptBackupEnvelope(plaintext []byte, passphrase string) ([]byte, error) {
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, 12)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	var env backupEnvelope
+	env.Format = backupEnvelopeFormat
+	env.Version = backupEnvelopeVersion
+	env.KDF.Name = "argon2id"
+	env.KDF.Time = 3
+	env.KDF.MemoryKiB = 64 << 10
+	env.KDF.Parallelism = 4
+	env.KDF.Salt = base64.StdEncoding.EncodeToString(salt)
+	env.Cipher.Name = "aes-256-gcm"
+	env.Cipher.Nonce = base64.StdEncoding.EncodeToString(nonce)
+	key, _, err := env.deriveKey(passphrase)
+	if err != nil {
+		return nil, err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	env.Ciphertext = base64.StdEncoding.EncodeToString(
+		gcm.Seal(nil, nonce, plaintext, env.aad()))
+	out, err := json.MarshalIndent(env, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
+}
+
+var errBackupDecryption = errors.New("backup decryption failed")
+
+// decryptBackupEnvelope opens an envelope. Every failure —
+// wrong passphrase, tampered parameters/ciphertext, malformed
+// envelope — is errBackupDecryption (details stay server-side),
+// so the client gets one clean 400 and nothing distinguishes a
+// wrong passphrase from corruption.
+func decryptBackupEnvelope(data []byte, passphrase string) ([]byte, error) {
+	var env backupEnvelope
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&env); err != nil {
+		return nil, errBackupDecryption
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errBackupDecryption
+	}
+	key, nonce, err := env.deriveKey(passphrase)
+	if err != nil {
+		return nil, errBackupDecryption
+	}
+	ciphertext, err := base64.StdEncoding.DecodeString(env.Ciphertext)
+	if err != nil || len(ciphertext) == 0 {
+		return nil, errBackupDecryption
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, errBackupDecryption
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, errBackupDecryption
+	}
+	plaintext, err := gcm.Open(nil, nonce, ciphertext, env.aad())
+	if err != nil {
+		return nil, errBackupDecryption
+	}
+	if len(plaintext) > maxBackupBytes {
+		return nil, errBackupDecryption
+	}
+	return plaintext, nil
+}
+
+// isEncryptedBackupEnvelope reports whether data is an encrypted
+// envelope (vs a plaintext version-1 backup). Only the format
+// marker is probed; full validation happens in decrypt.
+func isEncryptedBackupEnvelope(data []byte) bool {
+	var probe struct {
+		Format string `json:"format"`
+	}
+	return json.Unmarshal(data, &probe) == nil && probe.Format == backupEnvelopeFormat
+}
+
+// backupPassphraseFromHeader reads the passphrase proof header:
+// base64 of the UTF-8 passphrase bytes, the same convention as
+// X-Step-Up-Password-B64 (a raw passphrase header would be
+// captured verbatim by header-logging intermediaries, and
+// browser fetch cannot send non-Latin1 header values at all).
+// present=false means no header (plaintext export / passphrase
+// not yet supplied); valid=false means present but undecodable
+// or empty.
+func backupPassphraseFromHeader(r *http.Request) (passphrase string, present, valid bool) {
+	encoded := r.Header.Get(backupPassphraseHeader)
+	if encoded == "" {
+		return "", false, true
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding, base64.RawStdEncoding,
+		base64.URLEncoding, base64.RawURLEncoding,
+	} {
+		if decoded, err := enc.DecodeString(encoded); err == nil && len(decoded) > 0 {
+			return string(decoded), true, true
+		}
+	}
+	return "", true, false
+}
 
 // maxBackupBytes is the one backup size limit, shared by import
 // (request body cap) and export (refuse to hand out a file import
@@ -426,7 +641,7 @@ var (
 		"client_secret", "redirect_uri", "admin_password_hash",
 		"admin_username", "totp_secret", "root_folder_id",
 		"primary_download_account", "backend_url", "auth_url",
-		"admin_domain_only", "account_storage_cap_bytes",
+		"admin_domain_only", "account_storage_cap_bytes", "must_change_password",
 		"session_version", "totp_last_counter", "revoked_jtis",
 	}
 	// backupTokenRecordFields are drive.TokenRecord's JSON tags.
@@ -523,9 +738,16 @@ func foldBackupTopLevelKey(key string) string {
 // The top level, the keys of the "config", "tokens" and
 // "service_accounts" objects, the keys inside each token
 // record and service-account credential object, and the jti
-// keys inside "revoked_jtis" are checked. Values below those
-// levels travel as json.RawMessage, byte-for-byte, so their
-// keys are preserved exactly and are not checked. A literal U+FFFD key, a
+// keys inside "revoked_jtis" are checked — and so is EVERY
+// nested object/array below them, including unknown config
+// values: an unknown nested value is preserved as
+// json.RawMessage on import, but the config loader/persist
+// path decodes it into a map (unknown keys round-trip through
+// persistLocked), where a duplicate or U+FFFD-renamed nested
+// key would collapse/rename on the first settings save after
+// the restore. Refusing at the backup boundary keeps the
+// installed bytes exactly the bytes that were validated.
+// A literal U+FFFD key, a
 // well-formed surrogate pair and an escaped backslash before a
 // literal "ud800" are fine. Syntax errors and wrong shapes (a
 // non-object top level, a non-object "config", ...) are left for
@@ -643,18 +865,76 @@ func checkBackupRawKeysDirection(data []byte, export bool) error {
 			}
 		}
 	}
+	// scanAnyValue consumes one arbitrary JSON value, checking
+	// every object key at every depth for duplicates/renames
+	// (no fold check: nested unknown keys are case-sensitive).
+	// This is what makes the scan recursive for ALL config
+	// values — unknown nested objects/arrays included — and for
+	// nested token-record / service-account extras. Depth is
+	// capped so a pathological backup cannot exhaust the stack;
+	// real configs nest a handful of levels.
+	const maxScanDepth = 256
+	var scanAnyValue func(location, source string, depth int) (error, bool)
+	scanAnyValue = func(location, source string, depth int) (error, bool) {
+		if depth > maxScanDepth {
+			return fmt.Errorf("backup %s is nested too deeply (over %d levels) — flatten it in %s and %s again", location, maxScanDepth, fixIn(source), again), true
+		}
+		token, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		delim, isDelim := token.(json.Delim)
+		if !isDelim {
+			return nil, true // scalar
+		}
+		switch delim {
+		case '{':
+			seen := map[string]bool{}
+			for dec.More() {
+				_, defect, duplicate, ok := readKey(seen, location, source)
+				if !ok {
+					return nil, false
+				}
+				if err := noteDefect(defect, duplicate); err != nil {
+					return err, true
+				}
+				if err, ok := scanAnyValue(location, source, depth+1); err != nil || !ok {
+					return err, ok
+				}
+			}
+			if _, err := dec.Token(); err != nil { // closing '}'
+				return nil, false
+			}
+			return nil, true
+		case '[':
+			for dec.More() {
+				if err, ok := scanAnyValue(location, source, depth+1); err != nil || !ok {
+					return err, ok
+				}
+			}
+			if _, err := dec.Token(); err != nil { // closing ']'
+				return nil, false
+			}
+			return nil, true
+		default:
+			return nil, false
+		}
+	}
 	// scanObjectValue consumes one value that should be an
 	// object (the config object, the tokens/service_accounts
 	// maps, one token record, one service-account credential),
 	// checking its keys for duplicates/renames and, when known
 	// is non-nil, fold-variants of the known fields. Each value
 	// is consumed by consumeValue when given (to descend into
-	// token records / credentials), else skipped whole. A
-	// non-object value is a shape error for Decode/validation,
-	// not a key defect — it is skipped whole. The returned
-	// error is an immediate duplicate refusal; ok is false on a
-	// syntax error, abandoning the check so Decode reports the
-	// file as invalid JSON, exactly as before.
+	// token records / credentials), else scanned recursively
+	// with scanAnyValue. A non-object value is a shape error
+	// for Decode/validation, not a key defect — but it is still
+	// scanned recursively so a duplicate hiding in a wrongly
+	// shaped value is refused here rather than collapsed by a
+	// later decode. The returned error is an immediate
+	// duplicate refusal; ok is false on a syntax error,
+	// abandoning the check so Decode reports the file as
+	// invalid JSON, exactly as before.
 	// source names the stored file this level was read from,
 	// for the export wording; import wording ignores it.
 	var scanObjectValue func(location, noun string, known []string, source string, consumeValue func(key string) (error, bool)) (error, bool)
@@ -664,6 +944,9 @@ func checkBackupRawKeysDirection(data []byte, export bool) error {
 			return nil, false
 		}
 		if delim, isDelim := valueToken.(json.Delim); !isDelim || delim != '{' {
+			// Wrong shape: re-scan from the first token is not
+			// possible, so consume the rest with the generic
+			// skipper; Decode/validation reports the shape.
 			if err := skipJSONValueRest(dec, valueToken); err != nil {
 				return nil, false
 			}
@@ -685,8 +968,8 @@ func checkBackupRawKeysDirection(data []byte, export bool) error {
 				if err, ok := consumeValue(key); err != nil || !ok {
 					return err, ok
 				}
-			} else if err := skipJSONValue(dec); err != nil {
-				return nil, false
+			} else if err, ok := scanAnyValue(location, source, 1); err != nil || !ok {
+				return err, ok
 			}
 		}
 		if _, err := dec.Token(); err != nil { // closing '}'
@@ -733,16 +1016,16 @@ func checkBackupRawKeysDirection(data []byte, export bool) error {
 			// duplicate or U+FFFD-renamed jti silently drops a
 			// revocation. known is nil there — jti keys are
 			// case-sensitive, so no fold check. Every other
-			// config value is skipped whole, as before.
+			// config value — known or unknown, object or array —
+			// is scanned recursively: unknown nested values
+			// round-trip through the config persist map decode,
+			// where nested duplicates would collapse.
 			if err, ok := scanObjectValue(`"config" object`, "config", backupConfigFields, "oauth_config.json",
 				func(configKey string) (error, bool) {
-					if configKey != "revoked_jtis" {
-						if err := skipJSONValue(dec); err != nil {
-							return nil, false
-						}
-						return nil, true
+					if configKey == "revoked_jtis" {
+						return scanObjectValue(`"revoked_jtis" object`, "", nil, "oauth_config.json", nil)
 					}
-					return scanObjectValue(`"revoked_jtis" object`, "", nil, "oauth_config.json", nil)
+					return scanAnyValue(fmt.Sprintf(`"config" value %q`, configKey), "oauth_config.json", 1)
 				}); err != nil {
 				return err
 			} else if !ok {
@@ -777,7 +1060,9 @@ func checkBackupRawKeysDirection(data []byte, export bool) error {
 				return nil
 			}
 		default:
-			if err := skipJSONValue(dec); err != nil {
+			if err, ok := scanAnyValue(fmt.Sprintf("top-level value %q", key), "the stored configuration", 1); err != nil {
+				return err
+			} else if !ok {
 				return nil
 			}
 		}
@@ -816,11 +1101,36 @@ func writeFileAtomic(path string, data []byte) error {
 	if err := os.Rename(tmp, path); err != nil {
 		return err
 	}
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+	// Propagate directory-fsync failures: without it the rename
+	// may not survive a crash, and reporting success would claim
+	// a durable write that is not (same rule as config's atomic
+	// writer).
+	if err := syncBackupDir(dir); err != nil {
+		return fmt.Errorf("fsyncing directory %s after writing %s: %w", dir, filepath.Base(path), err)
 	}
 	return nil
+}
+
+// syncBackupDir fsyncs a directory so a rename/removal inside
+// it is crash-durable.
+func syncBackupDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	if err := d.Sync(); err != nil {
+		_ = d.Close()
+		return err
+	}
+	return d.Close()
+}
+
+// writeBackup500 logs the detailed error server-side and answers
+// a generic 500: filesystem paths and OS error strings are
+// operator diagnostics for the log, not client response content.
+func writeBackup500(w http.ResponseWriter, op string, err error) {
+	log.Printf("backup: %s: %v", op, err)
+	writeErr(w, http.StatusInternalServerError, "Backup operation failed. Check the server log for details.")
 }
 
 // isServiceAccountJSON reports whether raw JSON is a service-account
@@ -1269,11 +1579,14 @@ func writeExportReadError(w http.ResponseWriter, what string, err error) {
 			"code":   "unpaired_surrogate_top_level_key",
 		})
 	default:
-		writeErr(w, http.StatusInternalServerError, "Failed to read the "+what+" for backup: "+err.Error())
+		writeBackup500(w, "reading "+what+" for export", err)
 	}
 }
 
 // ExportBackup handles GET /api/admin/backup: downloads the backup JSON.
+// With an X-Backup-Passphrase-B64 header (min 12 bytes) the download
+// is the encrypted envelope instead; without it, plaintext as
+// before. Step-up proof is required either way.
 // The config+token locks are taken first and step-up is verified
 // inside them, so the proof, the snapshot and the keys that decrypt
 // it are one consistent moment: no settings change, connect/delete
@@ -1305,6 +1618,21 @@ func ExportBackup(cfg *config.Config) http.Handler {
 		if _, _, _, ok := verifyStepUpModeLocked(cfg, w, r, nil, stepUpBoth, false); !ok {
 			return
 		}
+		passphrase, _, passphraseValid := backupPassphraseFromHeader(r)
+		if !passphraseValid {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+				"detail": "Backup passphrase header is not valid base64. Nothing was exported.",
+				"code":   "backup_passphrase_invalid",
+			})
+			return
+		}
+		if passphrase != "" && len(passphrase) < minBackupPassphraseBytes {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+				"detail": fmt.Sprintf("Backup passphrase is too short (minimum %d characters). Nothing was exported.", minBackupPassphraseBytes),
+				"code":   "backup_passphrase_too_short",
+			})
+			return
+		}
 		// Fingerprint preflight: never export a config file that
 		// changed semantically on disk behind the server's back —
 		// the snapshot would mix the on-disk config with the
@@ -1321,17 +1649,26 @@ func ExportBackup(cfg *config.Config) http.Handler {
 			writeExportReadError(w, "config", err)
 			return
 		}
-		// An env-supplied token key is never persisted, so it cannot be
-		// in the backup either; exporting anyway would produce a file
-		// whose tokens are undecryptable on restore. Fail loudly.
+		// An env-supplied token key is never persisted, so a
+		// PLAINTEXT backup cannot contain it and would not be
+		// restorable — fail loudly. An ENCRYPTED backup may
+		// include it: the envelope is exactly the protection the
+		// env-only key was kept out of plaintext files for, and
+		// including it makes the restore self-contained.
+		envKeyIncluded := false
 		if cfg.TokenKeyFromEnv() {
 			fileKey, _ := backupConfigString(configRaw, "token_encryption_key")
 			if fileKey != cfg.TokenKey() {
-				writeJSON(w, http.StatusConflict, map[string]interface{}{
-					"detail": "The token encryption key comes from the TOKEN_ENCRYPTION_KEY environment variable and is not stored in the config file, so a backup would not be restorable. Unset the variable (after putting the key in oauth_config.json) to export a backup.",
-					"code":   "env_secret_not_exportable",
-				})
-				return
+				if passphrase == "" {
+					writeJSON(w, http.StatusConflict, map[string]interface{}{
+						"detail": "The token encryption key comes from the TOKEN_ENCRYPTION_KEY environment variable and is not stored in the config file, so a plaintext backup would not be restorable. Export with a backup passphrase (encrypted backup), or unset the variable after putting the key in oauth_config.json.",
+						"code":   "env_secret_not_exportable",
+					})
+					return
+				}
+				keyJSON, _ := json.Marshal(cfg.TokenKey())
+				configRaw["token_encryption_key"] = keyJSON
+				envKeyIncluded = true
 			}
 		}
 		tokensRaw, err := readRawObject(filepath.Join(cfg.CredentialsDir(), "oauth_tokens.json"))
@@ -1341,7 +1678,7 @@ func ExportBackup(cfg *config.Config) http.Handler {
 		}
 		saFiles, skipped, err := readServiceAccounts(cfg.CredentialsDir())
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "Failed to read service accounts for backup: "+err.Error())
+			writeBackup500(w, "reading service accounts for export", err)
 			return
 		}
 		// A non-UTF-8 credentials filename cannot be represented
@@ -1363,7 +1700,23 @@ func ExportBackup(cfg *config.Config) http.Handler {
 		}
 		// Aggregated + capped (see exportWarnings): the export
 		// must never produce warnings its own validator rejects.
-		warnings := exportWarnings(skipped, cfg.EnvLockedKeys())
+		envLocked := cfg.EnvLockedKeys()
+		if envKeyIncluded {
+			// The env token key IS captured (inside the
+			// envelope), so it must not be listed as missing.
+			filtered := envLocked[:0]
+			for _, k := range envLocked {
+				if k != "token_encryption_key" {
+					filtered = append(filtered, k)
+				}
+			}
+			envLocked = filtered
+		}
+		warnings := exportWarnings(skipped, envLocked)
+		if envKeyIncluded {
+			warnings = append(warnings, capBackupWarning(
+				"the token encryption key supplied via the TOKEN_ENCRYPTION_KEY environment variable is included in this encrypted backup, so the restore is self-contained; keep the backup passphrase safe"))
+		}
 		backup := backupFile{
 			Version:         1,
 			ExportedAt:      time.Now().UTC().Format(time.RFC3339),
@@ -1395,7 +1748,7 @@ func ExportBackup(cfg *config.Config) http.Handler {
 		}
 		data, err := json.MarshalIndent(backup, "", "  ")
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "Failed to encode the backup: "+err.Error())
+			writeBackup500(w, "encoding backup for export", err)
 			return
 		}
 		// +1 for the trailing newline written below: the exported
@@ -1421,14 +1774,38 @@ func ExportBackup(cfg *config.Config) http.Handler {
 			})
 			return
 		}
-		auditLog(cfg, "backup_exported", fmt.Sprintf("%d account(s), %d service account(s)", len(tokensRaw), len(saRaw)))
+		encrypted := passphrase != ""
+		if encrypted {
+			envelope, eerr := encryptBackupEnvelope(data, passphrase)
+			if eerr != nil {
+				writeBackup500(w, "encrypting backup for export", eerr)
+				return
+			}
+			// The envelope must fit the import body limit as
+			// downloaded (base64 inflates it ~4/3).
+			if len(envelope) > maxBackupBytes {
+				writeJSON(w, http.StatusConflict, map[string]interface{}{
+					"detail": fmt.Sprintf("Encrypted backup would be %d bytes, over the %d-byte import limit, so it was not exported: it could not be restored. Remove service accounts or oversized stored values and export again.", len(envelope), maxBackupBytes),
+					"code":   "backup_too_large",
+				})
+				return
+			}
+			data = envelope
+		}
+		auditLog(cfg, "backup_exported", fmt.Sprintf("%d account(s), %d service account(s), encrypted=%v", len(tokensRaw), len(saRaw), encrypted))
 		filename := "xarcvault-backup-" + time.Now().Format("20060102") + ".json"
+		if encrypted {
+			filename = "xarcvault-backup-" + time.Now().Format("20060102") + ".encrypted.json"
+		}
 		// Release the locks before writing to the client: a slow
 		// download must not block settings/token mutations.
 		unlockAll()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Content-Disposition", contentDisposition(filename))
-		_, _ = w.Write(append(data, '\n'))
+		if len(data) == 0 || data[len(data)-1] != '\n' {
+			data = append(data, '\n')
+		}
+		_, _ = w.Write(data)
 	})
 }
 
@@ -1532,7 +1909,7 @@ var backupStringKeys = []string{
 //     so import can never install a version startup would reject;
 //   - admin_password_hash is a well-formed bcrypt hash with cost 4-16;
 //   - known config keys have exactly their expected JSON types;
-//   - client_secret / totp_secret / token secret fields are enc:v1:
+//   - client_secret / totp_secret / token secret fields are enc:vN:
 //     sealed (never plaintext) and decryptable with the backup's key;
 //   - a TOTP secret decodes to >=16 bytes and its replay counter is
 //     not in the future (a future counter would reject every code);
@@ -1737,7 +2114,7 @@ func validateBackup(backup *backupFile) (int64, error) {
 		if !present || v == "" {
 			continue
 		}
-		if !strings.HasPrefix(v, crypto.EncPrefix) {
+		if !crypto.IsEncryptedSecret(v) {
 			return 0, fmt.Errorf("backup %s is stored in plaintext; refusing to import", key)
 		}
 		plain, err := crypto.DecryptSecret(aead, v)
@@ -1784,7 +2161,7 @@ func validateBackup(backup *backupFile) (int64, error) {
 		if err := json.Unmarshal(raw, &rec); err != nil {
 			return 0, fmt.Errorf("backup token record for %s is invalid: %w", lower, err)
 		}
-		if rec.RefreshToken == "" || !strings.HasPrefix(rec.RefreshToken, crypto.EncPrefix) {
+		if rec.RefreshToken == "" || !crypto.IsEncryptedSecret(rec.RefreshToken) {
 			return 0, fmt.Errorf("backup token record for %s has no encrypted refresh token", lower)
 		}
 		refresh, err := crypto.DecryptSecret(aead, rec.RefreshToken)
@@ -1795,7 +2172,7 @@ func validateBackup(backup *backupFile) (int64, error) {
 			if field == "" {
 				continue
 			}
-			if !strings.HasPrefix(field, crypto.EncPrefix) {
+			if !crypto.IsEncryptedSecret(field) {
 				return 0, fmt.Errorf("backup token record for %s stores a secret in plaintext", lower)
 			}
 			if _, err := crypto.DecryptSecret(aead, field); err != nil {
@@ -1877,30 +2254,17 @@ func normalizeBackupTokens(tokens map[string]json.RawMessage) map[string]json.Ra
 // caller can warn. readable is the number of records that will be
 // readable after the import, for post-load verification.
 func resealPreservedTokens(prevTokens []byte, currentKey, backupKey string) (out []byte, readable, unreadable int, err error) {
-	// Refuse duplicate top-level account keys instead of letting
-	// the map decode collapse one account away.
-	dec := json.NewDecoder(bytes.NewReader(prevTokens))
-	first, derr := dec.Token()
-	if derr != nil {
-		return nil, 0, 0, fmt.Errorf("existing token store is corrupt: %w", derr)
+	// Refuse duplicate/shadow keys at ANY depth instead of
+	// letting the struct/map decode collapse an account or a
+	// nested extra away: wrap the store as a backup "tokens"
+	// object and run the same recursive raw-key scan import
+	// uses. Trailing garbage is caught by the Unmarshal below.
+	wrapped, werr := json.Marshal(map[string]json.RawMessage{"tokens": prevTokens})
+	if werr != nil {
+		return nil, 0, 0, fmt.Errorf("existing token store is corrupt: %w", werr)
 	}
-	if delim, ok := first.(json.Delim); !ok || delim != '{' {
-		return nil, 0, 0, fmt.Errorf("existing token store is corrupt: top level is not an object")
-	}
-	seen := map[string]bool{}
-	for dec.More() {
-		keyToken, kerr := dec.Token()
-		if kerr != nil {
-			return nil, 0, 0, fmt.Errorf("existing token store is corrupt: %w", kerr)
-		}
-		key, _ := keyToken.(string)
-		if seen[key] {
-			return nil, 0, 0, fmt.Errorf("existing token store has a duplicate account key %q; remove the duplicate in oauth_tokens.json and import again", key)
-		}
-		seen[key] = true
-		if serr := skipJSONValue(dec); serr != nil {
-			return nil, 0, 0, fmt.Errorf("existing token store is corrupt: %w", serr)
-		}
+	if kerr := checkBackupRawKeys(wrapped); kerr != nil {
+		return nil, 0, 0, fmt.Errorf("existing token store has duplicate or shadow keys (%v); fix oauth_tokens.json and import again", kerr)
 	}
 	var records map[string]drive.TokenRecord
 	if uerr := json.Unmarshal(prevTokens, &records); uerr != nil {
@@ -1924,7 +2288,7 @@ func resealPreservedTokens(prevTokens []byte, currentKey, backupKey string) (out
 			if v == "" {
 				continue
 			}
-			if strings.HasPrefix(v, crypto.EncPrefix) {
+			if crypto.IsEncryptedSecret(v) {
 				plain, derr := crypto.DecryptSecret(currentAEAD, v)
 				if derr != nil {
 					recordReadable = false
@@ -1969,12 +2333,18 @@ func resealPreservedTokens(prevTokens []byte, currentKey, backupKey string) (out
 // (connect/delete/refresh) can interleave with validation or the
 // replacement. The backup is validated completely (decryptability
 // with its own keys, service accounts, strict trial config load that
-// mints nothing) before anything on disk is touched. The replacement
-// keeps .bak copies; any failure after the first write rolls config,
+// mints nothing) before anything on disk is touched. Before the
+// first mutation import writes a crash journal holding the exact
+// pre-import config/token/service-account bytes plus .bak copies
+// of all three; any failure after the first write rolls config,
 // tokens and service accounts back to their exact previous bytes —
 // rollback restores and reloads the previous config BEFORE the token
 // store, and writes token bytes verbatim, so old tokens are never
-// re-sealed under the imported key. On success the session version
+// re-sealed under the imported key. If the process dies mid-import
+// instead, startup recovery rolls back from the journal (see
+// config.ImportJournal); a verified import marks the journal
+// committed and deletes journal + .bak copies (they hold secrets
+// and must not linger). On success the session version
 // becomes max(current, backup)+1 so JWTs from before the restore —
 // including ones the backup itself would resurrect — stay dead (at
 // the version bound the secret key is rotated instead), and the
@@ -1990,6 +2360,45 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		if err != nil || len(data) > maxBackupBytes {
 			writeErr(w, http.StatusBadRequest, "Backup file is too large or unreadable.")
 			return
+		}
+		// Encrypted envelope: passphrase from the
+		// X-Backup-Passphrase-B64 header (the body stays the raw
+		// backup file, exactly like plaintext import; step-up
+		// proof likewise comes from headers for an envelope,
+		// which has no step_up_* fields). Wrong/missing
+		// passphrase is a clean 400 before locks or any state
+		// change. Plaintext backups import exactly as before.
+		if isEncryptedBackupEnvelope(data) {
+			passphrase, passphrasePresent, passphraseValid := backupPassphraseFromHeader(r)
+			if passphrasePresent && !passphraseValid {
+				writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+					"detail": "Backup passphrase header is not valid base64. Nothing was changed.",
+					"code":   "backup_passphrase_invalid",
+				})
+				return
+			}
+			if passphrase == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+					"detail": "This backup is passphrase-encrypted. Provide the backup passphrase and import again. Nothing was changed.",
+					"code":   "backup_passphrase_required",
+				})
+				return
+			}
+			// Duplicate keys in the envelope itself are refused
+			// before decryption, like plaintext backups.
+			if err := checkBackupRawKeys(data); err != nil {
+				writeErr(w, http.StatusBadRequest, "Invalid backup: "+err.Error()+".")
+				return
+			}
+			plaintext, derr := decryptBackupEnvelope(data, passphrase)
+			if derr != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+					"detail": "Could not decrypt this backup: wrong passphrase or corrupted file. Nothing was changed.",
+					"code":   "backup_decryption_failed",
+				})
+				return
+			}
+			data = plaintext
 		}
 		// Raw key check BEFORE Decode: decoding into the struct
 		// of maps would already have collapsed duplicate (or
@@ -2010,7 +2419,9 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			writeErr(w, http.StatusBadRequest, "Backup file is not valid JSON.")
 			return
 		}
-		if dec.More() {
+		// dec.More() misses trailing "]"/"}" garbage after a
+		// complete top-level object; require EOF instead.
+		if _, err := dec.Token(); err != io.EOF {
 			writeErr(w, http.StatusBadRequest, "Backup file is not valid JSON.")
 			return
 		}
@@ -2088,7 +2499,7 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 			collision, cerr := serviceAccountCollision(cfg.CredentialsDir(), saFiles)
 			if cerr != nil {
-				writeErr(w, http.StatusInternalServerError, "Failed to check existing service accounts before import: "+cerr.Error())
+				writeBackup500(w, "checking existing service accounts before import", cerr)
 				return
 			}
 			if collision != "" {
@@ -2115,7 +2526,7 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// key, and the version restarts at 1.
 			b := make([]byte, 32)
 			if _, err := rand.Read(b); err != nil {
-				writeErr(w, http.StatusInternalServerError, "Failed to rotate the session key: "+err.Error())
+				writeBackup500(w, "rotating session key during import", err)
 				return
 			}
 			secretJSON, _ := json.Marshal(hex.EncodeToString(b))
@@ -2179,18 +2590,18 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// mints no keys and writes nothing.
 		tmpFile, err := os.CreateTemp(filepath.Dir(cfg.ConfigPath()), ".import-check-*")
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "Failed to stage the restored config: "+err.Error())
+			writeBackup500(w, "staging restored config", err)
 			return
 		}
 		tmpConfig := tmpFile.Name()
 		defer os.Remove(tmpConfig)
 		if _, err := tmpFile.Write(configJSON); err != nil {
 			tmpFile.Close()
-			writeErr(w, http.StatusInternalServerError, "Failed to stage the restored config: "+err.Error())
+			writeBackup500(w, "staging restored config", err)
 			return
 		}
 		if err := tmpFile.Close(); err != nil {
-			writeErr(w, http.StatusInternalServerError, "Failed to stage the restored config: "+err.Error())
+			writeBackup500(w, "staging restored config", err)
 			return
 		}
 		if _, err := config.LoadStrict(tmpConfig); err != nil {
@@ -2203,20 +2614,17 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		if prevConfigErr != nil && !os.IsNotExist(prevConfigErr) {
 			// Never proceed (and never delete the live file in a
 			// rollback) when the previous state cannot be captured.
-			writeErr(w, http.StatusInternalServerError,
-				"Failed to read the current config before import: "+prevConfigErr.Error())
+			writeBackup500(w, "reading current config before import", prevConfigErr)
 			return
 		}
 		prevTokens, prevTokensErr := os.ReadFile(tokensPath)
 		if prevTokensErr != nil && !os.IsNotExist(prevTokensErr) {
-			writeErr(w, http.StatusInternalServerError,
-				"Failed to read the current token store before import: "+prevTokensErr.Error())
+			writeBackup500(w, "reading current token store before import", prevTokensErr)
 			return
 		}
 		prevSAs, _, prevSAErr := readServiceAccounts(cfg.CredentialsDir())
 		if prevSAErr != nil {
-			writeErr(w, http.StatusInternalServerError,
-				"Failed to read current service accounts before import: "+prevSAErr.Error())
+			writeBackup500(w, "reading current service accounts before import", prevSAErr)
 			return
 		}
 		// Missing/null tokens: preserve the existing accounts
@@ -2250,18 +2658,66 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 
-		// Keep .bak copies of what is being replaced; abort before
-		// mutating anything if they cannot be written.
-		if prevConfigErr == nil {
-			if err := writeFileAtomic(cfg.ConfigPath()+".bak", prevConfig); err != nil {
-				writeErr(w, http.StatusInternalServerError, "Failed to back up the current config: "+err.Error())
-				return
+		// Crash journal FIRST, before any mutation (and before
+		// the .bak copies, so a crash while writing those is
+		// also recovered): it snapshots the exact pre-import
+		// config, token store and service-account set. If it
+		// cannot be written, abort with nothing touched.
+		journal := &config.ImportJournal{
+			ConfigPath:             cfg.ConfigPath(),
+			ConfigExists:           prevConfigErr == nil,
+			Config:                 prevConfig,
+			TokensPath:             tokensPath,
+			TokensExists:           prevTokensErr == nil,
+			Tokens:                 prevTokens,
+			CredentialsDir:         cfg.CredentialsDir(),
+			ServiceAccountsManaged: backup.ServiceAccounts != nil,
+			ServiceAccounts:        prevSAs,
+		}
+		if err := config.WriteImportJournal(journal); err != nil {
+			writeBackup500(w, "writing backup import journal", err)
+			return
+		}
+		// .bak copies of everything being replaced — config,
+		// token store and each previous service account — for
+		// manual recovery. Abort before mutating if any cannot
+		// be written, cleaning up journal + partial .bak set.
+		var bakPaths []string
+		removeBakCopies := func() {
+			for _, bak := range bakPaths {
+				if err := os.Remove(bak); err != nil && !os.IsNotExist(err) {
+					log.Printf("backup: removing %s: %v (it contains secrets; remove it manually)", bak, err)
+				}
 			}
 		}
-		if prevTokensErr == nil {
-			if err := writeFileAtomic(tokensPath+".bak", prevTokens); err != nil {
-				writeErr(w, http.StatusInternalServerError, "Failed to back up the current token store: "+err.Error())
-				return
+		writeBak := func(path string, data []byte) bool {
+			if err := writeFileAtomic(path+".bak", data); err != nil {
+				writeBackup500(w, "writing .bak copy of "+filepath.Base(path), err)
+				removeBakCopies()
+				if cerr := journal.Clear(); cerr != nil {
+					log.Printf("backup: clearing import journal after .bak failure: %v", cerr)
+				}
+				return false
+			}
+			bakPaths = append(bakPaths, path+".bak")
+			return true
+		}
+		if prevConfigErr == nil && !writeBak(cfg.ConfigPath(), prevConfig) {
+			return
+		}
+		if prevTokensErr == nil && !writeBak(tokensPath, prevTokens) {
+			return
+		}
+		if backup.ServiceAccounts != nil {
+			saNames := make([]string, 0, len(prevSAs))
+			for name := range prevSAs {
+				saNames = append(saNames, name)
+			}
+			sort.Strings(saNames)
+			for _, name := range saNames {
+				if !writeBak(filepath.Join(cfg.CredentialsDir(), name), prevSAs[name]) {
+					return
+				}
 			}
 		}
 
@@ -2299,13 +2755,23 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return errors.Join(errs...)
 		}
 		fail := func(msg string, err error) {
+			// Detail to the server log only; the client gets a
+			// generic 500 (paths/OS errors are not client data).
+			log.Printf("backup: import failed: %s%v", msg, err)
 			if rerr := rollback(); rerr != nil {
+				// Keep journal + .bak copies: startup recovery
+				// retries the rollback from the journal.
+				log.Printf("backup: import rollback failed: %v (journal and .bak copies kept for startup recovery)", rerr)
 				writeErr(w, http.StatusInternalServerError,
-					msg+err.Error()+" (ROLLBACK FAILED: "+rerr.Error()+
-						"; restore oauth_config.json.bak / oauth_tokens.json.bak manually)")
+					"Backup import failed and rollback did not complete. Restart the server to run journal recovery, or restore the .bak copies manually. Check the server log for details.")
 				return
 			}
-			writeErr(w, http.StatusInternalServerError, msg+err.Error()+" (previous configuration restored)")
+			removeBakCopies()
+			if cerr := journal.Clear(); cerr != nil {
+				log.Printf("backup: clearing import journal after rollback: %v", cerr)
+			}
+			writeErr(w, http.StatusInternalServerError,
+				"Backup import failed; the previous configuration was restored. Check the server log for details.")
 		}
 
 		if err := writeFileAtomic(cfg.ConfigPath(), configJSON); err != nil {
@@ -2351,6 +2817,21 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 					fmt.Errorf("only %d of %d token records are readable", got, expectedAccounts))
 				return
 			}
+		}
+		// Verified: mark the journal committed BEFORE cleanup
+		// and before reporting success, so a crash from here on
+		// cleans up instead of rolling back a completed import.
+		// A commit-mark failure is an import failure (rollback
+		// while we still can).
+		if err := journal.MarkCommitted(); err != nil {
+			fail("Failed to commit the backup import journal: ", err)
+			return
+		}
+		removeBakCopies()
+		if err := journal.Clear(); err != nil {
+			// Committed journal left behind is cleaned by the
+			// next startup; the import itself succeeded.
+			log.Printf("backup: clearing committed import journal: %v", err)
 		}
 		// Sessions were already killed by the target session
 		// version installed into the restored config before the

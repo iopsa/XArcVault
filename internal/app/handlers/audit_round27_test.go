@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -32,7 +33,7 @@ func TestSettingsClientIDShapeValidated(t *testing.T) {
 		req := httptest.NewRequest("POST", "/api/admin/settings", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		if stepUp {
-			req.Header.Set("X-Step-Up-Password", testAdminPassword)
+			req.Header.Set("X-Step-Up-Password-B64", base64.StdEncoding.EncodeToString([]byte(testAdminPassword)))
 		}
 		rec := httptest.NewRecorder()
 		UpdateSettings(cfg, pool).ServeHTTP(rec, req)
@@ -92,7 +93,7 @@ func TestSettingsFEFFIdentifiers(t *testing.T) {
 	post := func(body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", "/api/admin/settings", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Step-Up-Password", testAdminPassword)
+		req.Header.Set("X-Step-Up-Password-B64", base64.StdEncoding.EncodeToString([]byte(testAdminPassword)))
 		rec := httptest.NewRecorder()
 		UpdateSettings(cfg, pool).ServeHTTP(rec, req)
 		return rec

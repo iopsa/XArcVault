@@ -33,14 +33,24 @@ func DownloadTicket(cfg *config.Config) http.Handler {
 			return
 		}
 		snap := cfg.AuthSnapshot()
-		// Bind to the presenting session when identifiable (the
-		// route attaches RequireAuth, so it normally is).
-		sessionJTI := ""
-		if token, ok := adminSessionToken(cfg, r); ok {
-			if claims, err := crypto.Verify(snap.SecretKey, token); err == nil {
-				sessionJTI = claims.JTI
-			}
+		// Fail closed (L10): a ticket must be bound to an identified
+		// issuing session (jti), so logout/revocation kills it. If the
+		// session cannot be identified — no/invalid admin token, an
+		// unverifiable token, or a legacy token without a jti — refuse
+		// instead of issuing an unbound ticket that would survive
+		// logout. The route attaches RequireAuth, so this only fires
+		// when that guarantee is somehow not met.
+		token, ok := adminSessionToken(cfg, r)
+		if !ok {
+			writeErr(w, http.StatusUnauthorized, "Authentication required.")
+			return
 		}
+		claims, err := crypto.Verify(snap.SecretKey, token)
+		if err != nil || claims.JTI == "" {
+			writeErr(w, http.StatusUnauthorized, "Authentication required.")
+			return
+		}
+		sessionJTI := claims.JTI
 		ticket, err := signDownloadTicket(snap.SecretKey, fileID, snap.SessionVersion, sessionJTI, 60*time.Second)
 		if err != nil {
 			log.Printf("Failed to sign download ticket: %v", err)

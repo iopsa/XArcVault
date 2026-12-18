@@ -36,7 +36,7 @@ func TestBackupImportSendsRawFileFrontendWiring(t *testing.T) {
 	for _, want := range []string{
 		`const res = await fetchWithStepUp(AUTH_URL + "/api/admin/backup", {`,
 		`method: "POST",`,
-		`headers: { "Content-Type": "application/json" },`,
+		`"Content-Type": "application/json",`,
 		"body: file",
 		// RESTORE confirmation flow intact.
 		"Type RESTORE to continue:",

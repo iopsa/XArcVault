@@ -36,8 +36,9 @@ func StorageStatus(cfg *config.Config, pool *drive.Pool) http.Handler {
 // would leave the account pooled via the service account, looking
 // exactly like the removal silently failed (or worse, like it
 // succeeded while access remained).
-// Requires step-up proof via the X-Step-Up-Password / X-Step-Up-Totp
-// headers (a stolen session alone must not be able to strip pool
+// Requires step-up proof via the X-Step-Up-Password-B64 / X-Step-Up-Totp
+// headers, BOTH factors when TOTP is enabled (a stolen session
+// alone must not be able to strip pool
 // accounts) and audit-logs the removal.
 func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -53,7 +54,7 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// password change/session revocation or a reconnect of this
 		// account cannot interleave between proof and removal.
 		unlockWrites := cfg.LockWrites()
-		if !verifyStepUpLocked(cfg, w, r, nil, true) {
+		if _, _, _, ok := verifyStepUpModeLocked(cfg, w, r, nil, stepUpBoth, false); !ok {
 			unlockWrites()
 			return
 		}
@@ -187,7 +188,14 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 		unlockWrites()
 
 		if err := pool.Load(r.Context()); err != nil {
-			log.Printf("Google Storage pool init FAILED: %v", err)
+			// Credentials are gone from disk and the grant is
+			// revoked, but the in-memory pool may still hold the
+			// client (for a service account, its private key).
+			// Never report success in that state.
+			log.Printf("Google Storage pool reload after account removal FAILED: %v", err)
+			auditLog(cfg, "account_removed_reload_failed", email)
+			writeErr(w, http.StatusInternalServerError, "Account credentials were removed, but the storage pool failed to reload; restart the panel to finish removal.")
+			return
 		}
 		if len(staged) > 0 {
 			auditLog(cfg, "account_removed", email+" (including service account)")

@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -44,7 +45,7 @@ func postSettings(cfg *config.Config, pool *drive.Pool, body, stepUpPassword, st
 	req := httptest.NewRequest("POST", "/api/admin/settings", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	if stepUpPassword != "" {
-		req.Header.Set("X-Step-Up-Password", stepUpPassword)
+		req.Header.Set("X-Step-Up-Password-B64", base64.StdEncoding.EncodeToString([]byte(stepUpPassword)))
 	}
 	if stepUpTOTP != "" {
 		req.Header.Set("X-Step-Up-Totp", stepUpTOTP)
@@ -165,7 +166,7 @@ func TestDeleteAccountStepUpAndAudit(t *testing.T) {
 		req := httptest.NewRequest("DELETE", "/api/storage/accounts/a@example.com", nil)
 		req.SetPathValue("email", "a@example.com")
 		if stepUp != "" {
-			req.Header.Set("X-Step-Up-Password", stepUp)
+			req.Header.Set("X-Step-Up-Password-B64", base64.StdEncoding.EncodeToString([]byte(stepUp)))
 		}
 		rec := httptest.NewRecorder()
 		DeleteAccount(cfg, pool).ServeHTTP(rec, req)
@@ -230,7 +231,7 @@ func TestGlobalAuthBudgetBoundsLoginAndStepUp(t *testing.T) {
 	cfg := strongTestConfig(t)
 	// Exhaust the global budget as distributed failures would.
 	for i := 0; i < globalAuthMaxFailures; i++ {
-		if _, ok := globalAuthBudget.reserve(); !ok {
+		if _, ok := globalAuthBudget.reserve("198.51.100.99"); !ok {
 			t.Fatalf("budget exhausted early at %d", i)
 		}
 	}
@@ -530,7 +531,7 @@ func TestBackupExportImportWithTOTPStepUp(t *testing.T) {
 	export := func(password, totp string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("GET", "/api/admin/backup", nil)
 		if password != "" {
-			req.Header.Set("X-Step-Up-Password", password)
+			req.Header.Set("X-Step-Up-Password-B64", base64.StdEncoding.EncodeToString([]byte(password)))
 		}
 		if totp != "" {
 			req.Header.Set("X-Step-Up-Totp", totp)
@@ -557,7 +558,7 @@ func TestBackupExportImportWithTOTPStepUp(t *testing.T) {
 	// Replay of the same code for import is refused even with the
 	// password.
 	req := httptest.NewRequest("POST", "/api/admin/backup", strings.NewReader(exported))
-	req.Header.Set("X-Step-Up-Password", testAdminPassword)
+	req.Header.Set("X-Step-Up-Password-B64", base64.StdEncoding.EncodeToString([]byte(testAdminPassword)))
 	req.Header.Set("X-Step-Up-Totp", code)
 	rec = httptest.NewRecorder()
 	ImportBackup(cfg, pool).ServeHTTP(rec, req)
@@ -575,7 +576,7 @@ func TestBackupExportImportWithTOTPStepUp(t *testing.T) {
 		t.Fatalf("import TOTP-only: got %d (%s), want 403 step_up_required", rec.Code, rec.Body.String())
 	}
 	req = httptest.NewRequest("POST", "/api/admin/backup", strings.NewReader(exported))
-	req.Header.Set("X-Step-Up-Password", testAdminPassword)
+	req.Header.Set("X-Step-Up-Password-B64", base64.StdEncoding.EncodeToString([]byte(testAdminPassword)))
 	req.Header.Set("X-Step-Up-Totp", code)
 	rec = httptest.NewRecorder()
 	ImportBackup(cfg, pool).ServeHTTP(rec, req)

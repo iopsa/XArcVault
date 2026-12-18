@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -26,11 +27,16 @@ func TOTPSetup(cfg *config.Config) http.Handler {
 		if !ok {
 			return
 		}
+		// Write lock across the enabled-check and step-up proof:
+		// the racy pre-check outside the lock could issue a
+		// candidate (and burn a proof) after 2FA was just enabled.
+		unlockWrites := cfg.LockWrites()
+		defer unlockWrites()
 		if cfg.TOTPSecret() != "" {
 			writeErr(w, http.StatusConflict, "Two-factor authentication is already enabled.")
 			return
 		}
-		if !verifyStepUp(cfg, w, r, body, true) {
+		if !verifyStepUpLocked(cfg, w, r, body, false) {
 			return
 		}
 		secret, err := crypto.GenerateTOTPSecret()
@@ -38,6 +44,7 @@ func TOTPSetup(cfg *config.Config) http.Handler {
 			writeErr(w, http.StatusInternalServerError, "Failed to generate a TOTP secret.")
 			return
 		}
+		auditLogReq(cfg, r, "totp_setup_candidate", cfg.AdminUsername())
 		label := url.PathEscape("XArcVault:" + cfg.AdminUsername())
 		uri := "otpauth://totp/" + label + "?secret=" + secret +
 			"&issuer=XArcVault&algorithm=SHA1&digits=6&period=30"
@@ -51,7 +58,7 @@ func TOTPSetup(cfg *config.Config) http.Handler {
 // TOTPEnable handles POST /api/admin/totp/enable {secret, code}: verifies a
 // code against the candidate secret, then stores it encrypted at rest.
 // Enrollment requires step-up proof with the current password
-// (step_up_password field or X-Step-Up-Password header) so a stolen
+// (step_up_password field or X-Step-Up-Password-B64 header) so a stolen
 // session cannot enroll an attacker's authenticator. Enabling bumps
 // the session version (revoking other sessions) in the same persist;
 // the caller receives a fresh session cookie.
@@ -92,7 +99,8 @@ func TOTPEnable(cfg *config.Config) http.Handler {
 			return
 		}
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "Failed to store the TOTP secret: "+err.Error())
+			log.Printf("storing TOTP secret: %v", err)
+			writeErr(w, http.StatusInternalServerError, "Failed to store the TOTP secret.")
 			return
 		}
 		auditLog(cfg, "totp_enabled", cfg.AdminUsername())
@@ -102,7 +110,11 @@ func TOTPEnable(cfg *config.Config) http.Handler {
 		if snap := cfg.AuthSnapshot(); snap.SessionVersion == sv {
 			if token, err := crypto.SignAdmin(snap.SecretKey, 120*time.Minute, sv); err == nil {
 				setSessionCookie(cfg, w, r, token, 120*60)
+			} else {
+				log.Printf("reissuing session cookie after TOTP change: %v", err)
 			}
+		} else {
+			log.Printf("session version moved during TOTP change; caller must sign in again")
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"ok": true, "totp_enabled": true, "sessions_revoked": true,
@@ -147,14 +159,19 @@ func TOTPDisable(cfg *config.Config) http.Handler {
 			return
 		}
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "Failed to disable two-factor authentication: "+err.Error())
+			log.Printf("disabling TOTP: %v", err)
+			writeErr(w, http.StatusInternalServerError, "Failed to disable two-factor authentication.")
 			return
 		}
 		auditLog(cfg, "totp_disabled", cfg.AdminUsername())
 		if snap := cfg.AuthSnapshot(); snap.SessionVersion == sv {
 			if token, err := crypto.SignAdmin(snap.SecretKey, 120*time.Minute, sv); err == nil {
 				setSessionCookie(cfg, w, r, token, 120*60)
+			} else {
+				log.Printf("reissuing session cookie after TOTP change: %v", err)
 			}
+		} else {
+			log.Printf("session version moved during TOTP change; caller must sign in again")
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"ok": true, "totp_enabled": false, "sessions_revoked": true,

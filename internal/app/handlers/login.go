@@ -46,6 +46,7 @@ func Login(cfg *config.Config) http.Handler {
 			return cfg.AdminDomainOnly() && isLocalHost(hostHeader(r))
 		}
 		if snap.AdminDomainOnly && isLocalHost(hostHeader(r)) {
+			auditLogReq(cfg, r, "login_domain_blocked", snap.AdminUsername)
 			writeErr(w, http.StatusForbidden, "Access denied.")
 			return
 		}
@@ -57,7 +58,8 @@ func Login(cfg *config.Config) http.Handler {
 		// and parallel attempts are bounded in aggregate, not just
 		// per IP. Released on success / the neutral totp_required
 		// prompt; kept as a recorded failure otherwise.
-		slot, budgetOK := globalAuthBudget.reserve()
+		clientIP := middleware.ClientIP(r)
+		slot, budgetOK := globalAuthBudget.reserve(clientIP)
 		if !budgetOK {
 			auditLogReq(cfg, r, "login_rate_limited", "global failure budget exhausted")
 			w.Header().Set("Retry-After", "900")
@@ -90,6 +92,7 @@ func Login(cfg *config.Config) http.Handler {
 				// prompt is neutral for every limiter/budget.
 				globalAuthBudget.release(slot)
 				middleware.MarkLimiterNeutral(r)
+				auditLogReq(cfg, r, "login_totp_required", auditUser)
 				writeJSON(w, http.StatusOK, map[string]bool{"totp_required": true})
 				return
 			}
@@ -114,12 +117,30 @@ func Login(cfg *config.Config) http.Handler {
 			globalAuthBudget.release(slot)
 			token, err := crypto.SignAdmin(snap.SecretKey, 120*time.Minute, snap.SessionVersion)
 			if err != nil {
-				writeErr(w, http.StatusInternalServerError, err.Error())
+				log.Printf("signing admin session: %v", err)
+				writeErr(w, http.StatusInternalServerError, "Failed to sign in.")
 				return
 			}
+			// Legacy installs still on the public default password
+			// (predating the persisted flag) are gated from this
+			// login on; fresh installs already carry the flag.
+			mustChange := snap.MustChangePassword
+			if password == "ChangeMe" && !mustChange {
+				if err := cfg.MarkMustChangePassword(); err != nil {
+					log.Printf("persisting must_change_password: %v", err)
+				} else {
+					mustChange = true
+				}
+			}
+			recordAuthSuccessIP(clientIP)
 			auditLogReq(cfg, r, "login", auditUser)
 			setSessionCookie(cfg, w, r, token, 120*60)
-			writeJSON(w, http.StatusOK, loginResponse{AccessToken: token, TokenType: "bearer"})
+			// No access_token in the body: the session lives only in
+			// the HttpOnly cookie, so XSS/log/extension leaks cannot
+			// lift a portable Bearer token from the login response.
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"ok": true, "must_change_password": mustChange,
+			})
 			return
 		}
 
@@ -127,11 +148,6 @@ func Login(cfg *config.Config) http.Handler {
 		time.Sleep(1500 * time.Millisecond)
 		writeErr(w, http.StatusBadRequest, "The password is incorrect.")
 	})
-}
-
-type loginResponse struct {
-	AccessToken string `json:"access_token"`
-	TokenType   string `json:"token_type"`
 }
 
 // parseTextBody mirrors parseTextFields plus the Express
@@ -282,16 +298,45 @@ func setSessionCookie(cfg *config.Config, w http.ResponseWriter, r *http.Request
 // revoked; they expire on schedule, and RevokeSessions kills them.
 func Logout(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if token, ok := adminSessionToken(cfg, r); ok {
-			if claims, err := crypto.Verify(cfg.SecretKey(), token); err == nil && claims.JTI != "" {
-				if err := cfg.RevokeJTI(claims.JTI, claims.Exp); err != nil {
-					writeErr(w, http.StatusInternalServerError, "Failed to revoke the session: "+err.Error())
-					return
-				}
-				auditLogReq(cfg, r, "logout", cfg.AdminUsername())
+		// Revoke BOTH presented tokens (Bearer and cookie): revoking
+		// only the Bearer-preferred one left a copied cookie token
+		// valid for its remaining TTL.
+		seen := map[string]bool{}
+		var tokens []string
+		if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+			if t := strings.TrimSpace(strings.TrimPrefix(h, "Bearer ")); t != "" && !seen[t] {
+				seen[t] = true
+				tokens = append(tokens, t)
 			}
 		}
+		if v, ok := middleware.SessionCookieValue(r); ok && v != "" && !seen[v] {
+			seen[v] = true
+			tokens = append(tokens, v)
+		}
+		revoked := false
+		var revokeErr error
+		for _, token := range tokens {
+			claims, err := crypto.Verify(cfg.SecretKey(), token)
+			if err != nil || claims.Scope != "" || claims.Sub != "admin" || claims.JTI == "" {
+				continue
+			}
+			if err := cfg.RevokeJTI(claims.JTI, claims.Exp); err != nil {
+				revokeErr = err
+				continue
+			}
+			revoked = true
+		}
+		// Always clear the cookie, even when persisting the
+		// revocation failed.
 		setSessionCookie(cfg, w, r, "", -1)
+		if revokeErr != nil {
+			log.Printf("revoking session on logout: %v", revokeErr)
+			writeErr(w, http.StatusInternalServerError, "Failed to revoke the session.")
+			return
+		}
+		if revoked {
+			auditLogReq(cfg, r, "logout", cfg.AdminUsername())
+		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 }
@@ -301,8 +346,9 @@ func Logout(cfg *config.Config) http.Handler {
 func Me(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"authenticated": true,
-			"username":      cfg.AdminUsername(),
+			"authenticated":        true,
+			"username":             cfg.AdminUsername(),
+			"must_change_password": cfg.MustChangePassword(),
 		})
 	})
 }
@@ -317,24 +363,51 @@ func RevokeSessions(cfg *config.Config) http.Handler {
 		if !ok {
 			return
 		}
-		// Step-up proof (either factor) inside the write lock, so a
+		// Step-up proof (BOTH factors when TOTP is enabled, like
+		// backup) inside the write lock, so a
 		// stolen session alone cannot lock the admin out by
 		// revoking every session, and the proof cannot be separated
 		// from the bump by a concurrent credential change.
 		unlockWrites := cfg.LockWrites()
-		if !verifyStepUpLocked(cfg, w, r, body, true) {
+		if _, _, _, ok := verifyStepUpModeLocked(cfg, w, r, body, stepUpBoth, false); !ok {
 			unlockWrites()
 			return
 		}
 		_, err := cfg.BumpSessionVersionLocked()
 		unlockWrites()
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "Failed to revoke sessions: "+err.Error())
+			log.Printf("revoking sessions: %v", err)
+			writeErr(w, http.StatusInternalServerError, "Failed to revoke sessions.")
 			return
 		}
-		auditLog(cfg, "sessions_revoked", cfg.AdminUsername())
+		auditLogReq(cfg, r, "sessions_revoked", cfg.AdminUsername())
 		setSessionCookie(cfg, w, r, "", -1)
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+}
+
+// MustChangePasswordGate blocks authenticated API routes while the
+// public default password is still in use, except the routes needed
+// to fix it: session probe, logout (not behind auth), and settings
+// read/save (UpdateSettings itself restricts the save to a password
+// change). Static/login/health never pass through here. Responses
+// carry code "must_change_password" so the panel can surface it.
+func MustChangePasswordGate(cfg *config.Config, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if cfg.MustChangePassword() {
+			allowed := (r.Method == http.MethodGet && r.URL.Path == "/api/auth/me") ||
+				(r.URL.Path == "/api/admin/settings" &&
+					(r.Method == http.MethodGet || r.Method == http.MethodPost))
+			if !allowed {
+				writeJSON(w, http.StatusForbidden, map[string]interface{}{
+					"detail":               "The default password must be changed before using the panel. Change it in Settings.",
+					"code":                 "must_change_password",
+					"must_change_password": true,
+				})
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 
@@ -355,8 +428,8 @@ func RevokeSessions(cfg *config.Config) http.Handler {
 // non-ASCII password (fetch header values are Latin-1 ByteStrings:
 // a CJK/emoji password throws in the browser, and a Latin-1 one
 // arrives as the wrong bytes for the UTF-8 bcrypt hash). The panel
-// always sends the B64 form; the legacy raw "X-Step-Up-Password"
-// header is still accepted for API clients with ASCII passwords.
+// always sends the B64 form; the legacy raw header form is no
+// longer accepted (plaintext password in header logs).
 // Either proof suffices for
 // most actions; backup export/import, routing/credential settings
 // fields, OAuth credential change, password change and TOTP disable
@@ -396,12 +469,69 @@ type failureBudget struct {
 	max    int
 	window time.Duration
 	hits   []time.Time
+	// successIPs are IPs with a recent successful login/step-up:
+	// exempt from the global cap so an attacker burning the budget
+	// cannot lock the admin out (per-IP limits still apply).
+	successIPs map[string]time.Time
 }
 
-func (b *failureBudget) reserve() (time.Time, bool) {
+const authSuccessIPTTL = 7 * 24 * time.Hour
+const authSuccessIPCap = 1024
+
+// recordAuthSuccessIP remembers ip as recently authenticated.
+func recordAuthSuccessIP(ip string) {
+	if ip == "" {
+		return
+	}
+	b := globalAuthBudget
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.successIPs == nil {
+		b.successIPs = map[string]time.Time{}
+	}
+	now := time.Now()
+	if len(b.successIPs) >= authSuccessIPCap {
+		for k, exp := range b.successIPs {
+			if now.After(exp) {
+				delete(b.successIPs, k)
+			}
+		}
+		if len(b.successIPs) >= authSuccessIPCap {
+			// Evict the soonest-expiring entry.
+			var oldestKey string
+			var oldest time.Time
+			for k, exp := range b.successIPs {
+				if oldestKey == "" || exp.Before(oldest) {
+					oldestKey, oldest = k, exp
+				}
+			}
+			delete(b.successIPs, oldestKey)
+		}
+	}
+	b.successIPs[ip] = now.Add(authSuccessIPTTL)
+}
+
+func (b *failureBudget) exemptLocked(ip string, now time.Time) bool {
+	exp, ok := b.successIPs[ip]
+	if !ok {
+		return false
+	}
+	if now.After(exp) {
+		delete(b.successIPs, ip)
+		return false
+	}
+	return true
+}
+
+// reserve claims a global-budget slot for ip. IPs with a recent
+// successful authentication are exempt (zero slot, always ok).
+func (b *failureBudget) reserve(ip string) (time.Time, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := time.Now()
+	if b.exemptLocked(ip, now) {
+		return time.Time{}, true
+	}
 	kept := b.hits[:0]
 	for _, t := range b.hits {
 		if now.Sub(t) <= b.window {
@@ -417,6 +547,9 @@ func (b *failureBudget) reserve() (time.Time, bool) {
 }
 
 func (b *failureBudget) release(slot time.Time) {
+	if slot.IsZero() {
+		return
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for i, t := range b.hits {
@@ -431,6 +564,7 @@ func (b *failureBudget) reset() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.hits = nil
+	b.successIPs = nil
 }
 
 // globalAuthBudget is shared by login and step-up verification.
@@ -493,6 +627,10 @@ func (l *stepUpLimiter) reserve(ip string) (time.Time, bool) {
 			}
 		}
 		if len(l.hits) >= l.bucketCap() {
+			// All buckets live: deny the new IP rather than
+			// evicting a live bucket (a flood could flush
+			// recorded failures); expired buckets above are
+			// reclaimed first.
 			return time.Time{}, false
 		}
 	}
@@ -614,8 +752,7 @@ func verifyStepUpMode(cfg *config.Config, w http.ResponseWriter, r *http.Request
 // stepUpPasswordFromHeaders returns the password proof carried in
 // headers: X-Step-Up-Password-B64 (base64 of the UTF-8 bytes, what
 // the panel sends — see the step-up section comment) takes
-// precedence over the legacy raw X-Step-Up-Password header, which
-// stays accepted for API clients. A present-but-malformed B64 value
+// A present-but-malformed B64 value
 // (undecodable, or decoding to empty) is a wrong proof, not a
 // missing one: it returns a sentinel that can never match, so the
 // caller answers step_up_failed and counts the attempt instead of
@@ -624,7 +761,10 @@ func verifyStepUpMode(cfg *config.Config, w http.ResponseWriter, r *http.Request
 func stepUpPasswordFromHeaders(r *http.Request) string {
 	encoded := r.Header.Get("X-Step-Up-Password-B64")
 	if encoded == "" {
-		return r.Header.Get("X-Step-Up-Password")
+		// Legacy raw X-Step-Up-Password is no longer accepted:
+		// header-logging intermediaries would capture the admin
+		// password in plaintext.
+		return ""
 	}
 	for _, enc := range []*base64.Encoding{
 		base64.StdEncoding, base64.RawStdEncoding,
@@ -688,7 +828,7 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 			"Too many failed step-up attempts. Try again in 15 minutes.")
 		return 0, false, "", false
 	}
-	globalSlot, globalOK := globalAuthBudget.reserve()
+	globalSlot, globalOK := globalAuthBudget.reserve(ip)
 	if !globalOK {
 		globalStepUpLimiter.release(ip, ipSlot)
 		auditLogReq(cfg, r, "step_up_rate_limited", "global failure budget exhausted")
@@ -714,6 +854,7 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 		if !both {
 			globalStepUpLimiter.release(ip, ipSlot)
 			globalAuthBudget.release(globalSlot)
+			recordAuthSuccessIP(ip)
 			return 0, false, "", true
 		}
 		// Both factors: password proven, now the TOTP code. A wrong
@@ -732,12 +873,14 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 		}
 		globalStepUpLimiter.release(ip, ipSlot)
 		globalAuthBudget.release(globalSlot)
+		recordAuthSuccessIP(ip)
 		return 0, false, "", true
 	}
 	// Either factor, TOTP enabled.
 	if passwordOK {
 		globalStepUpLimiter.release(ip, ipSlot)
 		globalAuthBudget.release(globalSlot)
+		recordAuthSuccessIP(ip)
 		return 0, false, "", true
 	}
 	if code != "" {

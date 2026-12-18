@@ -5,12 +5,30 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 
 	"xarcvault/internal/app/config"
 	"xarcvault/internal/app/drive"
 
 	gdrive "google.golang.org/api/drive/v3"
 )
+
+// renameMoveMu serializes rename/move operations (L15). A move reads
+// the file's current parents and then issues addParents+removeParents
+// for that snapshot; two concurrent moves of the same file could each
+// remove only the parents they saw and leave the file in two folders.
+// A single global mutex (rather than per-file locks) also closes the
+// cross-file race of moving folder A into B while B moves into A.
+// Renames are rare, panel-driven operations, so serializing them all
+// costs nothing in practice; each holder is bounded by the Drive call
+// timeouts below.
+var renameMoveMu sync.Mutex
+
+// lockRenameMove takes renameMoveMu and returns its release function.
+func lockRenameMove() func() {
+	renameMoveMu.Lock()
+	return renameMoveMu.Unlock
+}
 
 // RenameMoveFile handles PATCH /api/files/:file_id: rename and/or move one item
 // inside the archive subtree. Auth is attached at the route.
@@ -54,6 +72,12 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 
+		// Serialize from the parent snapshot read through the update
+		// (L15): validation above is lock-free, everything that
+		// observes or changes parents happens under the mutex.
+		unlock := lockRenameMove()
+		defer unlock()
+
 		found := pool.FindFileOwner(r.Context(), fileID)
 		if found == nil {
 			// Fallback: a new account may have been connected meanwhile.
@@ -62,6 +86,10 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 		if found == nil {
+			if poolScanMayBeTransient(pool) {
+				writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
+				return
+			}
 			writeErr(w, http.StatusNotFound, "File not found in the storage pool.")
 			return
 		}
@@ -69,7 +97,11 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			writeErr(w, http.StatusGone, "File is in the trash. Restore it before renaming or moving.")
 			return
 		}
-		verdict := pool.CheckWithinArchiveRoot(r.Context(), found.Service, fileID, found.Stamp)
+		// Fresh (uncached) ancestry for both the file and the
+		// destination: a cached verdict must not rename/move a file
+		// that has left the archive, or into a folder that has
+		// (TOCTOU).
+		verdict := pool.CheckWithinArchiveRootFresh(r.Context(), found.Service, fileID, found.Stamp)
 		if verdict.Trashed {
 			writeErr(w, http.StatusGone, "File is in the trash. Restore it before renaming or moving.")
 			return
@@ -79,7 +111,7 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 		if parentID != "" {
-			if status, detail, ok := checkDestFolder(r.Context(), cfg, pool, found.Service, parentID, found.Stamp); !ok {
+			if status, detail, ok := checkDestFolderFresh(r.Context(), cfg, pool, found.Service, parentID, found.Stamp); !ok {
 				writeErr(w, status, detail)
 				return
 			}
@@ -127,7 +159,7 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 				return
 			}
 			log.Printf("Failed to update %s: %v", fileID, err)
-			writeErr(w, http.StatusInternalServerError, "Failed to update the file.")
+			writeErr(w, driveErrorStatus(err), "Failed to update the file.")
 			return
 		}
 

@@ -25,8 +25,12 @@ func TestLoginPasswordOnly(t *testing.T) {
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		Login(cfg).ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "access_token") {
-			t.Fatalf("%s: got %d (%s), want 200 with token", name, rec.Code, rec.Body.String())
+		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "access_token") ||
+			!strings.Contains(rec.Body.String(), `"ok":true`) {
+			t.Fatalf("%s: got %d (%s), want 200 ok without access_token", name, rec.Code, rec.Body.String())
+		}
+		if len(rec.Result().Cookies()) == 0 {
+			t.Fatalf("%s: no session cookie set", name)
 		}
 	}
 	req := httptest.NewRequest("POST", "/api/auth/login",

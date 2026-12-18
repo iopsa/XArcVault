@@ -109,7 +109,8 @@ func TestSettingsEnvLockedCapOverOnePiBUntouchedResubmit(t *testing.T) {
 // base64 of its UTF-8 bytes (X-Step-Up-Password-B64), so a
 // non-ASCII admin password works on bodyless actions (backup
 // export, account delete, OAuth connect) where a raw header value
-// cannot carry it. The legacy raw header and the body field keep
+// cannot carry it. The legacy raw header is no longer accepted
+// (plaintext password in header logs); the body field keeps
 // working; a malformed B64 value is a failed proof, not a missing
 // one.
 func TestStepUpPasswordB64Header(t *testing.T) {
@@ -148,10 +149,11 @@ func TestStepUpPasswordB64Header(t *testing.T) {
 		map[string]string{"step_up_password": nonASCIIPassword}); !ok {
 		t.Errorf("body non-ASCII step-up: got %d (%s), want success", code, body)
 	}
-	// Backward compatibility: legacy raw header, ASCII password.
+	// Legacy raw header is rejected (treated as no proof).
 	if ok, code, body := run(asciiCfg,
-		map[string]string{"X-Step-Up-Password": testAdminPassword}, nil); !ok {
-		t.Errorf("raw header step-up: got %d (%s), want success", code, body)
+		map[string]string{"X-Step-Up-Password": testAdminPassword}, nil); ok ||
+		code != http.StatusForbidden || !strings.Contains(body, "step_up_required") {
+		t.Errorf("raw header step-up: ok=%v got %d (%s), want 403 step_up_required", ok, code, body)
 	}
 	// B64 takes precedence over a stale raw header.
 	if ok, code, body := run(cfg, map[string]string{

@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -83,7 +84,7 @@ func stepUpReq(method, target, body string) *http.Request {
 		req = httptest.NewRequest(method, target, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("X-Step-Up-Password", testAdminPassword)
+	req.Header.Set("X-Step-Up-Password-B64", base64.StdEncoding.EncodeToString([]byte(testAdminPassword)))
 	return req
 }
 
@@ -153,8 +154,16 @@ func TestBackupExportImportRoundTrip(t *testing.T) {
 	if err != nil || !strings.Contains(string(data), "a@example.com") {
 		t.Fatalf("token store not restored: %v %s", err, data)
 	}
-	if _, err := os.Stat(cfg.ConfigPath() + ".bak"); err != nil {
-		t.Fatalf("config .bak not kept: %v", err)
+	// .bak copies and the import journal hold secrets: after a
+	// verified import they are deleted, not retained.
+	if _, err := os.Stat(cfg.ConfigPath() + ".bak"); !os.IsNotExist(err) {
+		t.Fatalf("config .bak lingered after successful import (err=%v)", err)
+	}
+	if _, err := os.Stat(tokensPath + ".bak"); !os.IsNotExist(err) {
+		t.Fatalf("tokens .bak lingered after successful import (err=%v)", err)
+	}
+	if _, err := os.Stat(config.ImportJournalPath(cfg.ConfigPath())); !os.IsNotExist(err) {
+		t.Fatalf("import journal lingered after successful import (err=%v)", err)
 	}
 }
 
@@ -325,7 +334,7 @@ func TestTOTPEnableDisableFlow(t *testing.T) {
 	if strings.Contains(string(raw), setup.Secret) {
 		t.Fatal("TOTP secret stored in plaintext")
 	}
-	if !strings.Contains(string(raw), "enc:v1:") {
+	if !strings.Contains(string(raw), "enc:v") {
 		t.Fatal("TOTP secret not encrypted at rest")
 	}
 
@@ -400,7 +409,7 @@ func TestSettingsStepUp(t *testing.T) {
 		req := httptest.NewRequest("POST", "/api/admin/settings", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		if stepUpPassword != "" {
-			req.Header.Set("X-Step-Up-Password", stepUpPassword)
+			req.Header.Set("X-Step-Up-Password-B64", base64.StdEncoding.EncodeToString([]byte(stepUpPassword)))
 		}
 		rec := httptest.NewRecorder()
 		UpdateSettings(cfg, pool).ServeHTTP(rec, req)
@@ -441,5 +450,191 @@ func TestSettingsStepUp(t *testing.T) {
 	}
 	if rec := post(withOAuth, "new-password-123"); rec.Code != http.StatusOK {
 		t.Fatalf("oauth change with step-up: got %d (%s)", rec.Code, rec.Body.String())
+	}
+}
+
+// Duplicate keys are refused at ANY depth: unknown nested config
+// objects/arrays, nested token-record extras and nested
+// service-account extras — not only the levels validation
+// struct-decodes.
+func TestBackupRecursiveDuplicateKeys(t *testing.T) {
+	cases := map[string]string{
+		"unknown config nested object": `{"version":1,"config":{"extra":{"a":1,"a":2}},"tokens":{}}`,
+		"unknown config nested array":  `{"version":1,"config":{"extra":[1,{"a":1,"a":2}]},"tokens":{}}`,
+		"unknown config deep":          `{"version":1,"config":{"extra":{"x":{"y":[{"a":1,"\u0061":2}]}}},"tokens":{}}`,
+		"token nested extra":           `{"version":1,"config":{},"tokens":{"a@example.com":{"extra":{"a":1,"a":2}}}}`,
+		"sa nested extra":              `{"version":1,"config":{},"tokens":{},"service_accounts":{"sa.json":{"extra":{"a":1,"a":2}}}}`,
+		"nested invalid utf8 key":      "{\"version\":1,\"config\":{\"extra\":{\"a\xff\":1,\"a\xfe\":2}},\"tokens\":{}}",
+		"warnings nested":              `{"version":1,"config":{},"tokens":{},"warnings":[{"a":1,"a":2}]}`,
+	}
+	for name, body := range cases {
+		if err := checkBackupRawKeys([]byte(body)); err == nil {
+			t.Errorf("%s: checkBackupRawKeys = nil, want refusal", name)
+		}
+	}
+	// Genuinely unknown nested keys without duplicates stay allowed.
+	ok := `{"version":1,"config":{"extra":{"a":{"b":[1,{"c":2}]},"A":3}},"tokens":{}}`
+	if err := checkBackupRawKeys([]byte(ok)); err != nil {
+		t.Errorf("valid nested unknown keys refused: %v", err)
+	}
+	// Import-level: a valid backup carrying a nested duplicate in
+	// an unknown config value is a 400 and changes nothing.
+	cfg := strongTestConfig(t)
+	pool := drive.NewPool(cfg)
+	body := validBackupJSON(t, nil, "")
+	body = strings.Replace(body,
+		`"token_encryption_key":"backup-token-key-0123456789abcdef"}`,
+		`"token_encryption_key":"backup-token-key-0123456789abcdef","extra":{"x":[1,{"a":1,"a":2}]}}`, 1)
+	rec := httptest.NewRecorder()
+	ImportBackup(cfg, pool).ServeHTTP(rec, stepUpReq("POST", "/api/admin/backup", body))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("nested-duplicate import: got %d (%s), want 400", rec.Code, rec.Body.String())
+	}
+	if cfg.SecretKey() != "test-secret-key-0123456789abcdef" {
+		t.Fatal("live config changed by refused nested-duplicate import")
+	}
+}
+
+// Trailing ]/} garbage after the backup object is invalid JSON
+// (dec.More() used to miss it).
+func TestBackupImportTrailingGarbage(t *testing.T) {
+	cfg := strongTestConfig(t)
+	pool := drive.NewPool(cfg)
+	valid := validBackupJSON(t, nil, "")
+	for _, suffix := range []string{" ]", " }", " garbage"} {
+		rec := httptest.NewRecorder()
+		ImportBackup(cfg, pool).ServeHTTP(rec, stepUpReq("POST", "/api/admin/backup", valid+suffix))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("trailing %q: got %d (%s), want 400", suffix, rec.Code, rec.Body.String())
+		}
+	}
+	if cfg.SecretKey() != "test-secret-key-0123456789abcdef" {
+		t.Fatal("live config changed by trailing-garbage imports")
+	}
+}
+
+// Passphrase envelope round-trip: export with
+// X-Backup-Passphrase-B64, wrong/missing passphrase is a clean 400
+// with no state change, correct passphrase imports. Plaintext
+// export/import compatibility is covered by the round-trip test.
+func TestBackupPassphraseEnvelopeRoundTrip(t *testing.T) {
+	cfg := strongTestConfig(t)
+	pool := drive.NewPool(cfg)
+	const passphrase = "correct backup passphrase"
+	req := stepUpReq("GET", "/api/admin/backup", "")
+	req.Header.Set(backupPassphraseHeader, base64.StdEncoding.EncodeToString([]byte(passphrase)))
+	rec := httptest.NewRecorder()
+	ExportBackup(cfg).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("encrypted export: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	envelope := rec.Body.String()
+	if !strings.Contains(envelope, backupEnvelopeFormat) {
+		t.Fatalf("export is not an envelope: %s", envelope)
+	}
+	if strings.Contains(envelope, "test-secret-key") || strings.Contains(envelope, "secret_key") {
+		t.Fatal("envelope leaks plaintext config")
+	}
+	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, ".encrypted.json") {
+		t.Fatalf("encrypted filename missing: %q", cd)
+	}
+	// Too-short passphrase refused at export.
+	req = stepUpReq("GET", "/api/admin/backup", "")
+	req.Header.Set(backupPassphraseHeader, base64.StdEncoding.EncodeToString([]byte("short")))
+	rec = httptest.NewRecorder()
+	ExportBackup(cfg).ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "backup_passphrase_too_short") {
+		t.Fatalf("short passphrase export: got %d (%s), want 400 backup_passphrase_too_short", rec.Code, rec.Body.String())
+	}
+	// Missing passphrase: clean 400, nothing changed.
+	svBefore := cfg.SessionVersion()
+	rec = httptest.NewRecorder()
+	ImportBackup(cfg, pool).ServeHTTP(rec, stepUpReq("POST", "/api/admin/backup", envelope))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "backup_passphrase_required") {
+		t.Fatalf("import without passphrase: got %d (%s), want 400 backup_passphrase_required", rec.Code, rec.Body.String())
+	}
+	// Wrong passphrase: clean 400, nothing changed.
+	req = stepUpReq("POST", "/api/admin/backup", envelope)
+	req.Header.Set(backupPassphraseHeader, base64.StdEncoding.EncodeToString([]byte("wrong backup passphrase")))
+	rec = httptest.NewRecorder()
+	ImportBackup(cfg, pool).ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "backup_decryption_failed") {
+		t.Fatalf("import wrong passphrase: got %d (%s), want 400 backup_decryption_failed", rec.Code, rec.Body.String())
+	}
+	if cfg.SessionVersion() != svBefore || cfg.SecretKey() != "test-secret-key-0123456789abcdef" {
+		t.Fatal("state changed by failed encrypted imports")
+	}
+	// Correct passphrase imports (step-up via headers).
+	req = stepUpReq("POST", "/api/admin/backup", envelope)
+	req.Header.Set(backupPassphraseHeader, base64.StdEncoding.EncodeToString([]byte(passphrase)))
+	rec = httptest.NewRecorder()
+	ImportBackup(cfg, pool).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("encrypted import: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if cfg.SessionVersion() != svBefore+1 {
+		t.Fatalf("sv after encrypted import = %d, want %d", cfg.SessionVersion(), svBefore+1)
+	}
+}
+
+// An env-only token key: plaintext export refused (as before),
+// encrypted export allowed and self-contained (key inside the
+// envelope, restorable).
+func TestBackupEnvTokenKeyEncryptedExport(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("BASE_DIR", dir)
+	t.Setenv("CREDENTIALS_DIR", filepath.Join(dir, "credentials"))
+	const envKey = "env-token-key-0123456789abcdef0123"
+	t.Setenv("TOKEN_ENCRYPTION_KEY", envKey)
+	hash, err := crypto.HashPassword(testAdminPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "oauth_config.json")
+	content := fmt.Sprintf(`{"secret_key":"test-secret-key-0123456789abcdef","root_folder_id":"abc","admin_username":"admin","admin_password_hash":%q}`, hash)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.TokenKeyFromEnv() {
+		t.Fatal("token key should be env-sourced")
+	}
+	// Plaintext: refused.
+	rec := httptest.NewRecorder()
+	ExportBackup(cfg).ServeHTTP(rec, stepUpReq("GET", "/api/admin/backup", ""))
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "env_secret_not_exportable") {
+		t.Fatalf("plaintext env-key export: got %d (%s), want 409 env_secret_not_exportable", rec.Code, rec.Body.String())
+	}
+	// Encrypted: allowed, and the decrypted backup carries the
+	// env key and passes the import validator.
+	const passphrase = "env key backup passphrase"
+	req := stepUpReq("GET", "/api/admin/backup", "")
+	req.Header.Set(backupPassphraseHeader, base64.StdEncoding.EncodeToString([]byte(passphrase)))
+	rec = httptest.NewRecorder()
+	ExportBackup(cfg).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("encrypted env-key export: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	plaintext, err := decryptBackupEnvelope(rec.Body.Bytes(), passphrase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var backup backupFile
+	if err := json.Unmarshal(plaintext, &backup); err != nil {
+		t.Fatal(err)
+	}
+	if key, _ := backupConfigString(backup.Config, "token_encryption_key"); key != envKey {
+		t.Fatalf("decrypted backup token key = %q, want env key included", key)
+	}
+	if _, err := validateBackup(&backup); err != nil {
+		t.Fatalf("decrypted env-key backup fails validator: %v", err)
+	}
+	for _, warning := range backup.Warnings {
+		if strings.Contains(warning, "not captured") && strings.Contains(warning, "token_encryption_key") {
+			t.Fatalf("warning claims env key not captured: %q", warning)
+		}
 	}
 }

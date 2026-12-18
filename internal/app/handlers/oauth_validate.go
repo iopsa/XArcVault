@@ -41,7 +41,7 @@ func ValidateOAuth(cfg *config.Config) http.Handler {
 		if !ok {
 			return
 		}
-		if !verifyStepUp(cfg, w, r, body, true) {
+		if _, _, _, ok := verifyStepUpMode(cfg, w, r, body, stepUpBoth, false); !ok {
 			return
 		}
 

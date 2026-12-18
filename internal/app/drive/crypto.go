@@ -6,10 +6,17 @@ import (
 	"xarcvault/internal/app/crypto"
 )
 
-// encPrefix marks a stored secret as encrypted (AES-256-GCM). Values without
-// the prefix are legacy plaintext and are read as-is, then re-encrypted on the
-// next write so an existing store migrates itself in place.
+// encPrefix is the legacy v1 sealed-secret prefix. New writes use
+// the v2 format, so "is this stored value encrypted?" must go
+// through isEncryptedSecret — a v1-prefix check alone reads v2
+// ciphertext as plaintext and would seal it a second time.
 const encPrefix = crypto.EncPrefix
+
+// isEncryptedSecret reports whether a stored secret value is
+// already sealed (any enc:vN: version).
+func isEncryptedSecret(stored string) bool {
+	return crypto.IsEncryptedSecret(stored)
+}
 
 // tokenAEAD builds the AEAD used for token secrets. The key is derived from
 // the persisted token_encryption_key (falling back to secret_key), so a fresh

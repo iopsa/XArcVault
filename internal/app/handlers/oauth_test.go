@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -86,7 +87,7 @@ func TestOAuthLoginSetsSignedCookies(t *testing.T) {
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "step_up_required") {
 		t.Fatalf("login without step-up: got %d (%s), want 403 step_up_required", rec.Code, rec.Body.String())
 	}
-	req.Header.Set("X-Step-Up-Password", testAdminPassword)
+	req.Header.Set("X-Step-Up-Password-B64", base64.StdEncoding.EncodeToString([]byte(testAdminPassword)))
 	rec = httptest.NewRecorder()
 	OAuthLogin(cfg, nil).ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -96,7 +97,8 @@ func TestOAuthLoginSetsSignedCookies(t *testing.T) {
 	for _, c := range rec.Result().Cookies() {
 		cookies[c.Name] = c.Value
 	}
-	signedState, signedVerifier := cookies["oauth_state"], cookies["oauth_verifier"]
+	// Non-loopback Host forces Secure, so cookies carry __Host-.
+	signedState, signedVerifier := cookies["__Host-oauth_state"], cookies["__Host-oauth_verifier"]
 	if signedState == "" || signedVerifier == "" {
 		t.Fatalf("missing oauth cookies: %v", cookies)
 	}

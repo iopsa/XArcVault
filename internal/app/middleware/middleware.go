@@ -4,15 +4,17 @@
 // Trust model (see README "Security / trust model"):
 //   - The panel is a single-admin app. The only browser origins trusted with
 //     credentialed CORS are the exact origins enumerated in allowedOrigins:
-//     https://<APP_DOMAIN>, https://api.<APP_DOMAIN> (and :8065), the exact
-//     configured BACKEND_URL/AUTH_URL origins, and the panel on loopback at
+//     https://<APP_DOMAIN>, the exact configured BACKEND_URL/AUTH_URL
+//     origins, and the panel on loopback at
 //     the exact configured PORT. Sibling subdomains and other localhost
 //     ports are NOT trusted — any other site running there must not be able
 //     to make credentialed calls with the admin session cookie.
+//     api.<APP_DOMAIN> (with or without :8065) is trusted only when it is
+//     actually configured as BACKEND_URL/AUTH_URL, never by default.
 //   - A reverse proxy is trusted only when it connects from loopback.
-//     X-Forwarded-For / X-Forwarded-Proto from any other peer are stripped
-//     before routing, so they cannot spoof client IPs (rate limiting) or
-//     the Secure-cookie decision.
+//     CF-Connecting-IP / X-Forwarded-For / X-Forwarded-Proto from any
+//     other peer are stripped before routing, so they cannot spoof
+//     client IPs (rate limiting, audit) or the Secure-cookie decision.
 package middleware
 
 import (
@@ -37,10 +39,14 @@ func New(cfg *config.Config) *M {
 	return &M{cfg: cfg}
 }
 
-// Wrap chains middlewares: strip untrusted forwarded headers -> CORS ->
-// security headers -> host check -> CSRF check -> routes.
+// Wrap chains middlewares: strip untrusted forwarded headers ->
+// security headers -> CORS -> host check -> CSRF check -> routes.
+// Security headers sit OUTSIDE CORS so a CORS preflight (answered by
+// the cors layer without reaching the routes) still carries CSP /
+// nosniff / framing / HSTS; CSRF semantics are unchanged (preflights
+// are OPTIONS, which the CSRF check never blocked).
 func (m *M) Wrap(next http.Handler) http.Handler {
-	return stripUntrustedForwarded(m.cors(m.securityHeaders(m.hostCheck(m.csrf(next)))))
+	return stripUntrustedForwarded(m.securityHeaders(m.cors(m.hostCheck(m.csrf(next)))))
 }
 
 // csrf blocks cross-site request forgery against the ambient session
@@ -175,8 +181,12 @@ func (m *M) allowedOrigins() map[string]bool {
 	origins := map[string]bool{}
 	if domain := m.appDomain(); domain != "" {
 		origins["https://"+domain] = true
-		origins["https://api."+domain] = true
-		origins["https://api."+domain+":8065"] = true
+		// Deliberately NO blanket https://api.<domain>[:8065] trust:
+		// that host is credentialed only when the operator actually
+		// configured it as BACKEND_URL/AUTH_URL (added just below).
+		// A default-trusted api subdomain the operator may not even
+		// control (dangling DNS, another tenant) must not inherit
+		// credentialed access to the admin session.
 	}
 	for _, raw := range []string{m.cfg.BackendURL(), m.cfg.AuthURL()} {
 		if o := exactOrigin(raw); o != "" {
@@ -226,67 +236,147 @@ func (m *M) cors(next http.Handler) http.Handler {
 	})
 }
 
-// originAllowed reports whether origin is an exact allowlisted origin, or
-// the exact same origin as this request (scheme + Host header). Subdomain
-// wildcards and any-port loopback are deliberately not allowed.
+// originAllowed reports whether origin may make credentialed calls /
+// pass the CSRF origin check. Two ways in:
+//
+//   - exact allowlisted origin (allowedOrigins), or
+//   - exact same origin as this request, but ONLY on an app-domain
+//     host over https (apex or a subdomain the panel is served from,
+//     any port: a same-origin page needs no CORS grant, and the CSRF
+//     check must accept the panel's own origin on whichever app host
+//     serves it).
+//
+// The previous fallback accepted origin == scheme://<Host header>
+// for ANY Host, which is a tautology an attacker controls end to end
+// when connecting directly (Origin: https://evil.com + Host:
+// evil.com earned a credentialed CORS grant / CSRF pass before the
+// host check ran). Loopback and configured origins need no fallback:
+// they are already exact entries in allowedOrigins, port included, so
+// another local service's port stays untrusted.
 func (m *M) originAllowed(r *http.Request, origin string) bool {
 	if m.allowedOrigins()[origin] {
 		return true
 	}
-	scheme := "http"
-	if IsSecureRequest(r) {
-		scheme = "https"
+	u, err := url.Parse(origin)
+	if err != nil || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
 	}
-	return origin == scheme+"://"+strings.ToLower(strings.TrimSpace(r.Host))
+	if !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	host := HostOnly(u.Host)
+	if IsLoopbackHost(host) || !m.isAppHost(host) {
+		return false
+	}
+	return hostPortKey(u.Host) == hostPortKey(r.Host)
 }
 
-// peerIsLoopback reports whether the direct TCP peer is a loopback address
-// (the trusted reverse-proxy position).
-func peerIsLoopback(r *http.Request) bool {
-	host := r.RemoteAddr
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
+// hostPortKey normalises a host[:port] for exact same-origin
+// comparison: lowercased host (trailing dot removed via HostOnly)
+// plus the port, with the https default port 443 spelled as absent
+// (an Origin header never carries :443, a proxied Host header may).
+func hostPortKey(hostport string) string {
+	host := HostOnly(hostport)
+	port := ""
+	rest := strings.TrimSpace(hostport)
+	if strings.HasPrefix(rest, "[") {
+		if i := strings.Index(rest, "]"); i != -1 && strings.HasPrefix(rest[i+1:], ":") {
+			port = rest[i+2:]
+		}
+	} else if i := strings.LastIndex(rest, ":"); i != -1 {
+		port = rest[i+1:]
 	}
-	ip := net.ParseIP(strings.Trim(host, "[]"))
-	return ip != nil && ip.IsLoopback()
+	if port == "443" {
+		port = ""
+	}
+	if port == "" {
+		return host
+	}
+	return host + ":" + port
 }
 
-// IsSecureRequest reports whether the request arrived over HTTPS, directly
-// or via a loopback reverse proxy asserting X-Forwarded-Proto: https.
-// X-Forwarded-Proto from a non-loopback peer is ignored (and stripped by
-// Wrap), so a directly exposed port cannot be talked into treating plain
-// HTTP as HTTPS for the Secure-cookie / HSTS decisions. Handlers that set
-// cookies should use this instead of reading the header themselves.
+// IsSecureRequest reports whether the request must be treated as
+// HTTPS for the Secure-cookie / HSTS decisions. True when:
 //
-// When the header carries a list, only the LAST entry is trusted: it is
-// the one appended by the loopback proxy for the hop it actually received
-// (e.g. nginx $proxy_add_x_forwarded_proto). Earlier entries are whatever
-// the client sent the proxy and can be spoofed ("https" prepended to a
-// plain-HTTP request must not mint Secure cookies / HSTS over HTTP).
+//   - it arrived over TLS directly, or
+//   - the Host is a non-loopback host. Inside Wrap the host check
+//     only lets APP_DOMAIN hosts (apex/subdomains) and loopback
+//     through, so a non-loopback Host here IS the app domain, and
+//     the panel on its public domain is HTTPS-only by deployment:
+//     Secure cookies and HSTS are forced regardless of what
+//     X-Forwarded-Proto claims (a proxy/tunnel that forgets or
+//     downgrades the header must not mint a non-Secure session
+//     cookie on the public domain). Handlers that set cookies
+//     should use this (or IsSecureRequestFor) instead of reading
+//     headers themselves, or
+//   - a loopback reverse proxy asserts X-Forwarded-Proto: https.
+//     Only the LAST list entry is trusted: it is the one appended
+//     by the loopback proxy for the hop it actually received (e.g.
+//     nginx $proxy_add_x_forwarded_proto). Earlier entries are
+//     whatever the client sent the proxy and can be spoofed
+//     ("https" prepended to a plain-HTTP request must not mint
+//     Secure cookies / HSTS over HTTP). Multi-line headers are
+//     joined in wire order first. X-Forwarded-Proto from a
+//     non-loopback peer is ignored (and stripped by Wrap).
+//
+// IsSecureRequestFor is the config-exact variant: it forces Secure
+// only for hosts under the configured APP_DOMAIN instead of any
+// non-loopback Host, for callers outside Wrap's host-check invariant.
 func IsSecureRequest(r *http.Request) bool {
+	return secureRequest(r, "", true)
+}
+
+// IsSecureRequestFor is IsSecureRequest with the forced-Secure host
+// check scoped to cfg's APP_DOMAIN (apex + subdomains).
+func IsSecureRequestFor(cfg *config.Config, r *http.Request) bool {
+	if cfg == nil {
+		return IsSecureRequest(r)
+	}
+	return secureRequest(r, NormalizeAppDomain(cfg.AppDomain()), false)
+}
+
+// isSecureRequest is the M-bound form used for HSTS.
+func (m *M) isSecureRequest(r *http.Request) bool {
+	return secureRequest(r, m.appDomain(), false)
+}
+
+func secureRequest(r *http.Request, domain string, anyNonLoopbackHost bool) bool {
 	if r.TLS != nil {
 		return true
+	}
+	host := HostOnly(r.Host)
+	if !IsLoopbackHost(host) && !strings.HasPrefix(host, "\x00") {
+		if anyNonLoopbackHost {
+			return true
+		}
+		if domain != "" && (host == domain || strings.HasSuffix(host, "."+domain)) {
+			return true
+		}
 	}
 	if !peerIsLoopback(r) {
 		return false
 	}
-	proto := r.Header.Get("X-Forwarded-Proto")
+	proto := joinedHeader(r, "X-Forwarded-Proto")
 	if i := strings.LastIndex(proto, ","); i != -1 {
 		proto = proto[i+1:]
 	}
 	return strings.EqualFold(strings.TrimSpace(proto), "https")
 }
 
-// stripUntrustedForwarded removes proxy headers when the direct peer is not
-// loopback, so downstream code can never be spoofed by a remote client
-// sending its own X-Forwarded-For / X-Forwarded-Proto.
+// stripUntrustedForwarded removes proxy headers when the direct peer
+// is not loopback, so downstream code can never be spoofed by a
+// remote client sending its own CF-Connecting-IP / X-Forwarded-For /
+// X-Forwarded-Proto. It is the outermost layer in Wrap, ahead of
+// every consumer (CORS, CSRF, rate limiting, audit, cookie flags).
 func stripUntrustedForwarded(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !peerIsLoopback(r) {
+			r.Header.Del("CF-Connecting-IP")
 			r.Header.Del("X-Forwarded-For")
 			r.Header.Del("X-Forwarded-Proto")
 			r.Header.Del("X-Forwarded-Host")
 			r.Header.Del("X-Real-IP")
+			r.Header.Del("Forwarded")
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -315,9 +405,23 @@ func (m *M) securityHeaders(next http.Handler) http.Handler {
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Content-Security-Policy", m.csp("'none'"))
 		h.Set("Referrer-Policy", "no-referrer")
-		h.Set("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+		h.Set("Permissions-Policy", permissionsPolicy)
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")
-		if IsSecureRequest(r) {
+		// CORP same-origin: no other site may embed panel/API/static
+		// responses as no-cors subresources. The one legitimate
+		// cross-origin embed, a split-deployment inline preview
+		// (panel origin <img>/<video>/iframe of a backend-origin
+		// download), is relaxed to same-site by inlinePreviewWriter
+		// on a successful inline response, mirroring frame-ancestors.
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		// COEP credentialless (not require-corp): cross-origin
+		// subresources load without credentials instead of being
+		// blocked for lack of CORP, so the split-deployment preview
+		// (ticket in the URL, no cookie needed) and its PDF iframe
+		// keep working while cross-origin embedding still cannot
+		// ride the admin session cookie.
+		h.Set("Cross-Origin-Embedder-Policy", "credentialless")
+		if m.isSecureRequest(r) {
 			// No includeSubDomains/preload: sibling subdomains may host
 			// unrelated plain-HTTP services the operator still needs.
 			h.Set("Strict-Transport-Security", "max-age=31536000")
@@ -372,6 +476,10 @@ func (w *inlinePreviewWriter) WriteHeader(code int) {
 			h := w.Header()
 			h.Set("X-Frame-Options", "SAMEORIGIN")
 			h.Set("Content-Security-Policy", w.m.csp(w.m.frameAncestors()))
+			// Split panel/backend origins are same-site, so this
+			// still blocks cross-site embedding of ticketed content
+			// while letting the panel origin load the preview.
+			h.Set("Cross-Origin-Resource-Policy", "same-site")
 		}
 	}
 	w.ResponseWriter.WriteHeader(code)
@@ -426,6 +534,29 @@ func (m *M) frameAncestors() string {
 	return "'self' " + strings.Join(origins, " ")
 }
 
+// permissionsPolicy disables every powerful feature the panel does
+// not use. clipboard-write, fullscreen and picture-in-picture stay
+// available to the panel itself (copy-link buttons, video/PDF
+// preview); everything else, including autoplay (previews are
+// user-started) and encrypted-media, is off for all origins.
+const permissionsPolicy = "accelerometer=(), autoplay=(), bluetooth=(), " +
+	"camera=(), clipboard-read=(), clipboard-write=(self), " +
+	"display-capture=(), encrypted-media=(), fullscreen=(self), " +
+	"geolocation=(), gyroscope=(), hid=(), idle-detection=(), " +
+	"magnetometer=(), microphone=(), midi=(), payment=(), " +
+	"picture-in-picture=(self), publickey-credentials-get=(), " +
+	"screen-wake-lock=(), serial=(), usb=(), xr-spatial-tracking=()"
+
+// csp builds the Content-Security-Policy. Sources are 'self' plus
+// only the exact configured backend/auth origins (never a subdomain
+// wildcard, never blanket https:): the preview <img>/<video>/<audio>
+// and PDF iframe load from BACKEND_URL + the download path, so the
+// configured origins are the complete cross-origin set. style-src
+// carries no 'unsafe-inline': the panel markup uses no style
+// attributes or <style> elements (dynamic widths/colours go through
+// CSSOM el.style.*, which CSP does not govern), and the one page
+// with inline styles (the OAuth callback) overrides this CSP with
+// its own. Rebuilt per request so settings changes apply.
 func (m *M) csp(frameAncestors string) string {
 	extra := []string{}
 	seen := map[string]bool{}
@@ -435,22 +566,22 @@ func (m *M) csp(frameAncestors string) string {
 			extra = append(extra, o)
 		}
 	}
-	connect := "'self'"
-	frame := "'self' blob:"
-	if len(extra) > 0 {
-		connect += " " + strings.Join(extra, " ")
-		frame += " " + strings.Join(extra, " ")
+	withExtra := func(base string) string {
+		if len(extra) > 0 {
+			return base + " " + strings.Join(extra, " ")
+		}
+		return base
 	}
 	return strings.Join([]string{
 		"default-src 'self'",
-		"img-src 'self' https: data: blob:",
-		"media-src 'self' https: blob:",
-		"style-src 'self' 'unsafe-inline'",
+		"img-src " + withExtra("'self' data: blob:"),
+		"media-src " + withExtra("'self' blob:"),
+		"style-src 'self'",
 		"font-src 'self'",
 		"script-src 'self'",
-		"connect-src " + connect,
+		"connect-src " + withExtra("'self'"),
 		// PDF preview iframes the (possibly cross-origin) backend download.
-		"frame-src " + frame,
+		"frame-src " + withExtra("'self' blob:"),
 		"frame-ancestors " + frameAncestors,
 		"base-uri 'self'",
 		"form-action 'self'",

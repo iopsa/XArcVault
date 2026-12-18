@@ -14,6 +14,9 @@ import (
 func TestCSRFCookieAuthMutating(t *testing.T) {
 	t.Setenv("APP_DOMAIN", "example.com")
 	t.Setenv("PORT", "3098")
+	// api origin is trusted here because it is the configured
+	// backend; unconfigured api trust is denied (middleware_test).
+	t.Setenv("BACKEND_URL", "https://api.example.com")
 	cfg := testConfig(t)
 	handler := New(cfg).Wrap(okHandler())
 	token, err := crypto.SignAdmin(cfg.SecretKey(), time.Minute, cfg.SessionVersion())
@@ -148,6 +151,7 @@ func TestSessionCookieHostPrefixPreference(t *testing.T) {
 // is trusted; a client-spoofed leading "https" must not count.
 func TestSecureRequestXFPTrustsLastEntry(t *testing.T) {
 	req := httptest.NewRequest("GET", "/", nil)
+	req.Host = "localhost:3098" // loopback host: no forced Secure
 	req.RemoteAddr = "127.0.0.1:5555"
 	req.Header.Set("X-Forwarded-Proto", "https, http")
 	if IsSecureRequest(req) {

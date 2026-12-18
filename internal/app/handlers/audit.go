@@ -3,7 +3,8 @@ package handlers
 import (
 	"bufio"
 	"encoding/json"
-	"net"
+	"errors"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -41,22 +42,11 @@ const (
 	auditMaxDetailRunes = 512
 )
 
-// clientIPForAudit resolves the public client IP for auth audit
-// entries. Behind Cloudflare Tunnel the direct peer is loopback
-// (cloudflared) and the real visitor IP arrives in
-// CF-Connecting-IP; that header is trusted only from a loopback
-// peer, mirroring the X-Forwarded-For rule in middleware.ClientIP,
-// which handles the generic reverse-proxy case.
+// clientIPForAudit is the unified client-IP resolver shared with
+// rate limiting (middleware.ClientIP): CF-Connecting-IP first, then
+// the rightmost X-Forwarded-For entry, trusted only from a loopback
+// peer. Audit and limiter identities therefore never diverge.
 func clientIPForAudit(r *http.Request) string {
-	remote := r.RemoteAddr
-	if h, _, err := net.SplitHostPort(remote); err == nil {
-		remote = h
-	}
-	if ip := net.ParseIP(remote); ip != nil && ip.IsLoopback() {
-		if cf := net.ParseIP(r.Header.Get("CF-Connecting-IP")); cf != nil && !cf.IsLoopback() {
-			return cf.String()
-		}
-	}
 	return middleware.ClientIP(r)
 }
 
@@ -89,10 +79,17 @@ func auditLogEntry(cfg *config.Config, event, detail, ip string) {
 	rotateAuditIfNeeded(cfg, int64(len(line)))
 	f, err := os.OpenFile(auditPath(cfg), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
+		log.Printf("audit log open failed: %v", err)
 		return
 	}
 	defer f.Close()
-	_, _ = f.Write(line)
+	// Tighten a pre-existing audit.log that predates 0600 handling.
+	if info, serr := f.Stat(); serr == nil && info.Mode().Perm()&0o077 != 0 {
+		_ = f.Chmod(0o600)
+	}
+	if _, werr := f.Write(line); werr != nil {
+		log.Printf("audit log write failed: %v", werr)
+	}
 }
 
 // rotateAuditIfNeeded moves audit.log to audit.log.1 when appending nextBytes
@@ -104,7 +101,16 @@ func rotateAuditIfNeeded(cfg *config.Config, nextBytes int64) {
 	}
 	rotated := auditPath(cfg) + ".1"
 	_ = os.Remove(rotated)
-	_ = os.Rename(auditPath(cfg), rotated)
+	if err := os.Rename(auditPath(cfg), rotated); err != nil {
+		// Rotation failed: truncate in place so the size cap
+		// still holds instead of growing without bound.
+		log.Printf("audit log rotation failed (%v); truncating", err)
+		if terr := os.Truncate(auditPath(cfg), 0); terr != nil {
+			log.Printf("audit log truncate failed: %v", terr)
+		}
+		return
+	}
+	_ = os.Chmod(rotated, 0o600)
 }
 
 // AuditTrail returns the most recent audit entries, newest first.
@@ -154,15 +160,33 @@ func AuditTrail(cfg *config.Config) http.Handler {
 }
 
 // ClearAuditTrail empties the audit log (both generations) at the
-// admin's request from Settings. The clear itself is not recorded —
-// the point is an empty log.
+// admin's request from Settings. Requires step-up proof (BOTH
+// factors when TOTP is enabled, like backup) so a stolen session
+// cannot erase its own trail, and the clear itself is recorded as
+// the first entry of the fresh log, with the client IP.
 func ClearAuditTrail(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, ok := parseOptionalTextBody(cfg, w, r)
+		if !ok {
+			return
+		}
+		if _, _, _, ok := verifyStepUpMode(cfg, w, r, body, stepUpBoth, false); !ok {
+			return
+		}
 		auditMu.Lock()
+		var clearErr error
 		for _, path := range []string{auditPath(cfg), auditPath(cfg) + ".1"} {
-			_ = os.Remove(path)
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) && clearErr == nil {
+				clearErr = err
+			}
 		}
 		auditMu.Unlock()
+		if clearErr != nil {
+			log.Printf("clearing audit log: %v", clearErr)
+			writeErr(w, http.StatusInternalServerError, "Failed to clear the audit log.")
+			return
+		}
+		auditLogReq(cfg, r, "audit_cleared", cfg.AdminUsername())
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 }

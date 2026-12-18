@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -11,6 +12,8 @@ import (
 
 	"xarcvault/internal/app/config"
 	"xarcvault/internal/app/drive"
+
+	"google.golang.org/api/googleapi"
 )
 
 // downloadIdleTimeout bounds a stall (no chunk from Google, or a client not
@@ -22,6 +25,85 @@ const downloadIdleTimeout = 60 * time.Second
 // first ~200k characters, so streaming a multi-GB text file is waste.
 const textPreviewCapBytes = 256 << 10
 
+// shortcutMimeType is a Drive shortcut: no media of its own, it points
+// at a target file via shortcutDetails.
+const shortcutMimeType = "application/vnd.google-apps.shortcut"
+
+// googleAppsExport maps a Google Workspace native type to the
+// files.export conversion Download serves for it (L11): Docs/Slides to
+// PDF, Sheets to XLSX, Drawings to PNG. Native types have no direct
+// media download (alt=media fails), so export is the only route.
+func googleAppsExport(mimeType string) (exportMime, ext string, ok bool) {
+	switch mimeType {
+	case "application/vnd.google-apps.document",
+		"application/vnd.google-apps.presentation":
+		return "application/pdf", ".pdf", true
+	case "application/vnd.google-apps.spreadsheet":
+		return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".xlsx", true
+	case "application/vnd.google-apps.drawing":
+		return "image/png", ".png", true
+	}
+	return "", "", false
+}
+
+// isDownloadableMime reports whether Download can serve this type:
+// ordinary files (media), shortcuts (resolved to their target), and
+// exportable Workspace native types. Other native types (folder is
+// handled separately; Forms/Sites/Maps/Jam/Script/...) cannot be
+// downloaded or exported here.
+func isDownloadableMime(mimeType string) bool {
+	if mimeType == shortcutMimeType {
+		return true
+	}
+	if strings.HasPrefix(mimeType, "application/vnd.google-apps.") {
+		_, _, ok := googleAppsExport(mimeType)
+		return ok
+	}
+	return true
+}
+
+// inlineAllowed reports whether a type may be served with an inline
+// disposition (Security M7). Anything scriptable or sniffable —
+// text/html, image/svg+xml, XML, JS, JSON, ... — is forced to
+// attachment even when the panel asks for inline preview, so stored
+// content can never execute in the panel's origin.
+func inlineAllowed(mimeType string) bool {
+	mt := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
+	switch {
+	case mt == "image/svg+xml":
+		return false
+	case strings.HasPrefix(mt, "image/"),
+		strings.HasPrefix(mt, "video/"),
+		strings.HasPrefix(mt, "audio/"):
+		return true
+	case mt == "application/pdf", mt == "text/plain":
+		return true
+	}
+	return false
+}
+
+// poolScanMayBeTransient reports whether a pool-wide lookup miss may be
+// a transient failure rather than a definitive "not found" (L13). The
+// drive package's definitive-vs-transient verdict (scanPool) is not
+// exposed to handlers, so this is the best-effort mapping: an empty
+// pool, or any account with recorded non-ok health (dead grant / quota
+// probe error), means at least one account could not definitively
+// answer, so the miss is unproven and handlers answer 503, not 404.
+// A transient error that leaves no health mark (bare 5xx/network) can
+// still slip through as 404 until drive exposes the verdict.
+func poolScanMayBeTransient(pool *drive.Pool) bool {
+	emails := pool.Emails()
+	if len(emails) == 0 {
+		return true
+	}
+	for _, email := range emails {
+		if status, _ := pool.AccountHealth(email); status != drive.HealthOK {
+			return true
+		}
+	}
+	return false
+}
+
 // Download mirrors GET /api/download/:file_id: locate
 // the file in the pool, verify the archive subtree, then stream Google's
 // media response to the client with 206/partial-content support.
@@ -31,6 +113,9 @@ const textPreviewCapBytes = 256 << 10
 // every account on each request.
 func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Every download response, errors included (Security M7).
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		fileID := r.PathValue("file_id")
 		if !isValidDriveID(fileID) {
 			writeErr(w, http.StatusBadRequest, "Invalid file_id.")
@@ -54,6 +139,13 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 		if found == nil {
+			// A miss while an account is unhealthy is unproven
+			// (that account may hold the file but could not
+			// answer): 503, not a definitive 404 (L13).
+			if poolScanMayBeTransient(pool) {
+				writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
+				return
+			}
 			writeErr(w, http.StatusNotFound, "File not found on any connected Google Drive account.")
 			return
 		}
@@ -78,25 +170,126 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		filename := found.File.Name
-		if filename == "" {
-			filename = "download"
-		}
-		mimeType := found.File.MimeType
-		if mimeType == "" {
-			mimeType = "application/octet-stream"
-		}
-		totalSize := found.File.Size
-
 		// Callers can long-poll ranges; cancel upstream when the client leaves.
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
 
-		rng, present, invalid := parseRange(r.Header.Get("Range"), totalSize)
-		if invalid {
-			w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(totalSize, 10))
-			writeErr(w, http.StatusRequestedRangeNotSatisfiable, "Invalid range.")
+		// Resolve shortcuts to their target (L11). The shortcut sits
+		// inside the archive (checked above), but its target might
+		// not: every hop's target is re-verified FRESH against the
+		// archive subtree, so a shortcut planted inside cannot be
+		// used to read a file outside it. Hops are capped against
+		// shortcut loops.
+		downloadID := fileID
+		file := found.File
+		for hops := 0; file.MimeType == shortcutMimeType; hops++ {
+			if hops >= 5 {
+				writeErr(w, http.StatusBadGateway, "Failed to download the file.")
+				return
+			}
+			targetID := ""
+			if file.ShortcutDetails != nil {
+				targetID = file.ShortcutDetails.TargetId
+			}
+			if targetID == "" {
+				// FindFile does not fetch shortcutDetails; ask for it.
+				metaCtx, metaCancel := context.WithTimeout(ctx, driveCallTimeout)
+				meta, err := found.Service.Files.Get(downloadID).
+					Fields("shortcutDetails(targetId,targetMimeType)").
+					Context(metaCtx).Do()
+				metaCancel()
+				if err != nil {
+					pool.HandleAuthError(found.Stamp, err)
+					log.Printf("Failed to resolve shortcut %s: %v", downloadID, err)
+					writeErr(w, http.StatusBadGateway, "Failed to download the file.")
+					return
+				}
+				if meta.ShortcutDetails != nil {
+					targetID = meta.ShortcutDetails.TargetId
+				}
+			}
+			if !isValidDriveID(targetID) {
+				writeErr(w, http.StatusBadGateway, "Failed to download the file.")
+				return
+			}
+			if targetID == cfg.RootFolderID() {
+				writeErr(w, http.StatusForbidden, "The archive root folder cannot be downloaded.")
+				return
+			}
+			metaCtx, metaCancel := context.WithTimeout(ctx, driveCallTimeout)
+			target, err := found.Service.Files.Get(targetID).
+				Fields("name, mimeType, size, parents, trashed, shortcutDetails(targetId,targetMimeType)").
+				Context(metaCtx).Do()
+			metaCancel()
+			if err != nil {
+				pool.HandleAuthError(found.Stamp, err)
+				log.Printf("Failed to resolve shortcut target %s: %v", targetID, err)
+				var gerr *googleapi.Error
+				if errors.As(err, &gerr) && gerr.Code == http.StatusNotFound {
+					writeErr(w, http.StatusNotFound, "File not found on any connected Google Drive account.")
+				} else {
+					writeErr(w, http.StatusBadGateway, "Failed to download the file.")
+				}
+				return
+			}
+			if target.Trashed {
+				writeErr(w, http.StatusGone, "File is in the trash.")
+				return
+			}
+			if target.MimeType == drive.FolderMimeType {
+				writeErr(w, http.StatusBadRequest, "Folders cannot be downloaded.")
+				return
+			}
+			targetVerdict := pool.CheckWithinArchiveRootFresh(ctx, found.Service, targetID, found.Stamp)
+			if targetVerdict.Trashed {
+				writeErr(w, http.StatusGone, "File is in the trash.")
+				return
+			}
+			if !targetVerdict.Allowed {
+				writeErr(w, http.StatusForbidden, "File is outside the archive.")
+				return
+			}
+			downloadID = targetID
+			file = target
+		}
+
+		filename := file.Name
+		if filename == "" {
+			filename = "download"
+		}
+		mimeType := file.MimeType
+		if mimeType == "" {
+			mimeType = "application/octet-stream"
+		}
+		totalSize := file.Size
+
+		// Workspace native files have no media download: export them
+		// (L11). The exported size is not the native size and export
+		// does not support ranges, so a Range header is ignored and
+		// the full conversion is served with 200.
+		exportMime, exportExt, isExport := googleAppsExport(mimeType)
+		if !isExport && strings.HasPrefix(mimeType, "application/vnd.google-apps.") {
+			writeErr(w, http.StatusUnsupportedMediaType, "This Google Workspace file type cannot be downloaded.")
 			return
+		}
+		if isExport {
+			mimeType = exportMime
+			totalSize = -1
+			if !strings.HasSuffix(strings.ToLower(filename), exportExt) {
+				filename += exportExt
+			}
+		}
+
+		var rng byteRange
+		var present bool
+		if !isExport {
+			var invalid bool
+			rng, present, invalid = parseRange(r.Header.Get("Range"), totalSize)
+			if invalid {
+				w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(totalSize, 10))
+				writeErr(w, http.StatusRequestedRangeNotSatisfiable, "Invalid range.")
+				return
+			}
 		}
 		// Inline text preview without an explicit range: serve only the
 		// first chunk the panel can render, as a proper 206.
@@ -107,24 +300,42 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 
 		disposition := contentDisposition(filename)
-		if inline {
-			// Preview mode: let the browser render it in the panel.
+		if inline && inlineAllowed(mimeType) {
+			// Preview mode for allowlisted types only (Security
+			// M7): scriptable types stay attachment even when
+			// inline is requested.
 			disposition = "inline" + disposition[len("attachment"):]
 		}
 		status := http.StatusOK
+		acceptRanges := "bytes"
+		if isExport {
+			acceptRanges = "none"
+		}
 		headers := map[string]string{
 			"Content-Disposition": disposition,
-			"Accept-Ranges":       "bytes",
+			"Accept-Ranges":       acceptRanges,
 			"Content-Type":        mimeType,
+			// Stored content must never execute in the panel
+			// origin, inline or sniffed (Security M7).
+			"Content-Security-Policy": "default-src 'none'; sandbox",
+			"X-Content-Type-Options":  "nosniff",
 		}
 		var expectedLen int64 = -1
-		call := found.Service.Files.Get(fileID).Context(ctx)
+		download := func() (*http.Response, error) {
+			if isExport {
+				return found.Service.Files.Export(downloadID, exportMime).Context(ctx).Download()
+			}
+			call := found.Service.Files.Get(downloadID).Context(ctx)
+			if present {
+				call.Header().Set("Range", "bytes="+strconv.FormatInt(rng.start, 10)+"-"+strconv.FormatInt(rng.end, 10))
+			}
+			return call.Download()
+		}
 		if present {
 			status = http.StatusPartialContent
 			expectedLen = rng.end - rng.start + 1
 			headers["Content-Range"] = "bytes " + strconv.FormatInt(rng.start, 10) + "-" + strconv.FormatInt(rng.end, 10) + "/" + strconv.FormatInt(totalSize, 10)
 			headers["Content-Length"] = strconv.FormatInt(expectedLen, 10)
-			call.Header().Set("Range", "bytes="+strconv.FormatInt(rng.start, 10)+"-"+strconv.FormatInt(rng.end, 10))
 		} else if totalSize > 0 {
 			expectedLen = totalSize
 			headers["Content-Length"] = strconv.FormatInt(totalSize, 10)
@@ -137,7 +348,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// once headers arrive, so a hung upstream initiation must not
 		// pin the handler (client disconnect also cancels via ctx).
 		initTimer := time.AfterFunc(downloadIdleTimeout, cancel)
-		resp, err := call.Download()
+		resp, err := download()
 		initTimer.Stop()
 		if err != nil {
 			pool.HandleAuthError(found.Stamp, err)
@@ -160,6 +371,11 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			log.Printf("Download %s: upstream status %d, expected %d", fileID, resp.StatusCode, status)
 			writeErr(w, http.StatusBadGateway, "Failed to download the file.")
 			return
+		}
+		if isExport && resp.ContentLength >= 0 {
+			// Export size is only known from the upstream answer.
+			expectedLen = resp.ContentLength
+			headers["Content-Length"] = strconv.FormatInt(expectedLen, 10)
 		}
 		if expectedLen >= 0 && resp.ContentLength >= 0 && resp.ContentLength != expectedLen {
 			log.Printf("Download %s: upstream Content-Length %d, expected %d", fileID, resp.ContentLength, expectedLen)

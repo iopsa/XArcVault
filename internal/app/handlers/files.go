@@ -156,7 +156,12 @@ func toFileItem(f *gdrive.File) fileItem {
 		mt := f.ModifiedTime
 		item.ModifiedTime = &mt
 	}
-	if !isFolder && f.Id != "" {
+	if !isFolder && f.Id != "" && isDownloadableMime(f.MimeType) {
+		// Google Workspace native types that files.export cannot
+		// convert (Forms, Sites, Maps, ...) get no download_url:
+		// offering one would only lead to a failed media download
+		// (L11). Exportable native types and shortcuts keep theirs;
+		// Download resolves/exports them.
 		dl := "/api/download/" + f.Id
 		item.DownloadURL = &dl
 	}

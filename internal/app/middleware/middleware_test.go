@@ -29,8 +29,11 @@ func TestNormalizeAppDomain(t *testing.T) {
 	}
 }
 
-// Exact-origin CORS: apex + api (+:8065) + loopback at the configured port
-// are trusted; sibling subdomains and other loopback ports are not.
+// Exact-origin CORS: apex + loopback at the configured port are
+// trusted; api.<domain> is NOT trusted by default (only when
+// configured as BACKEND_URL/AUTH_URL, see
+// TestAPITrustOnlyWhenConfigured), and neither are sibling
+// subdomains or other loopback ports.
 func TestExactOriginCORS(t *testing.T) {
 	t.Setenv("APP_DOMAIN", "https://Example.com/")
 	t.Setenv("PORT", "3098")
@@ -49,8 +52,6 @@ func TestExactOriginCORS(t *testing.T) {
 
 	allowed := []struct{ origin, host string }{
 		{"https://example.com", "api.example.com"},
-		{"https://api.example.com", "example.com"},
-		{"https://api.example.com:8065", "example.com"},
 		{"http://localhost:3098", "localhost:3098"},
 		{"http://127.0.0.1:3098", "127.0.0.1:3098"},
 		{"http://[::1]:3098", "[::1]:3098"},
@@ -72,6 +73,8 @@ func TestExactOriginCORS(t *testing.T) {
 	}
 
 	denied := []struct{ origin, host string }{
+		{"https://api.example.com", "example.com"},      // api not configured
+		{"https://api.example.com:8065", "example.com"}, // api:8065 not configured
 		{"https://evil.example.com", "api.example.com"}, // sibling subdomain
 		{"https://example.com.evil.com", "example.com"}, // lookalike
 		{"http://localhost:9999", "localhost:3098"},     // other local port
@@ -90,6 +93,7 @@ func TestExactOriginCORS(t *testing.T) {
 // else it is stripped and cannot force Secure/HSTS treatment.
 func TestSecureRequestTrustsOnlyLoopbackProxy(t *testing.T) {
 	req := httptest.NewRequest("GET", "/", nil)
+	req.Host = "localhost:3098" // loopback host: no forced Secure
 	req.RemoteAddr = "203.0.113.9:5555"
 	req.Header.Set("X-Forwarded-Proto", "https")
 	if IsSecureRequest(req) {
@@ -113,9 +117,15 @@ func TestClientIPIgnoresSpoofedXFF(t *testing.T) {
 		t.Fatalf("spoofed XFF: got %s, want peer IP", got)
 	}
 	req.RemoteAddr = "127.0.0.1:5555"
-	req.Header.Set("X-Forwarded-For", "garbage, 198.51.100.1, 127.0.0.1")
+	req.Header.Set("X-Forwarded-For", "garbage, 198.51.100.1")
 	if got := ClientIP(req); got != "198.51.100.1" {
 		t.Fatalf("loopback proxy XFF: got %s, want 198.51.100.1", got)
+	}
+	// Rightmost entry loopback: fall back to the peer, never scan
+	// left into client-supplied entries.
+	req.Header.Set("X-Forwarded-For", "198.51.100.1, 127.0.0.1")
+	if got := ClientIP(req); got != "127.0.0.1" {
+		t.Fatalf("rightmost-loopback XFF: got %s, want peer 127.0.0.1", got)
 	}
 }
 

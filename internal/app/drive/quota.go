@@ -167,10 +167,32 @@ func (p *Pool) quotaFor(ctx context.Context, stamp HealthStamp, svc *gdrive.Serv
 }
 
 // storageStatusCall is one in-flight StorageStatus probe round shared
-// by concurrent callers (singleflight).
+// by concurrent callers (singleflight). gen is the pool's status
+// generation when the round started; if the pool accounts change
+// mid-round the generation moves and the round's results are stale
+// for every waiter, not just for new callers.
 type storageStatusCall struct {
 	done    chan struct{}
 	results []AccountQuota
+	gen     uint64
+}
+
+// invalidateStorageStatus detaches any in-flight StorageStatus
+// round and bumps the status generation: the detached round keeps
+// running for nobody (its probe results are discarded by waiters,
+// and its quota-cache stores are already generation-guarded), the
+// next caller starts a fresh round against the current pool, and
+// callers already waiting on the old round loop around and join
+// the fresh one instead of returning quotas for accounts that may
+// have been connected/removed/reconnected meanwhile. Called on
+// every pool-account change inside the drive package: Load (via
+// ClearCaches), SetClient, ClearHealth/ClearAllHealth
+// (connect/reconnect/backup import).
+func (p *Pool) invalidateStorageStatus() {
+	p.statusMu.Lock()
+	p.statusGen++
+	p.statusCall = nil
+	p.statusMu.Unlock()
 }
 
 // quotaProbeTimeout bounds one account's quota probe inside a
@@ -191,32 +213,49 @@ var storageStatusRoundTimeout = 60 * time.Second
 // one that started the round — returns promptly with nil when its own
 // context ends instead of waiting for the round. Per-account probes have
 // their own timeout (quotaProbeTimeout) inside the round deadline.
+//
+// Pool changes: if the accounts change while a round is in flight
+// (invalidateStorageStatus), waiters do not return that round's
+// stale account set — they loop and join/start a round probed
+// against the current pool. The loop only repeats when a pool
+// change actually landed during the wait.
 func (p *Pool) StorageStatus(ctx context.Context) []AccountQuota {
-	p.statusMu.Lock()
-	if p.statusCall == nil {
-		call := &storageStatusCall{done: make(chan struct{})}
-		p.statusCall = call
-		go func() {
-			probeCtx, cancel := context.WithTimeout(context.Background(), storageStatusRoundTimeout)
-			results := p.storageStatusProbe(probeCtx)
-			cancel()
-			p.statusMu.Lock()
-			if p.statusCall == call {
-				p.statusCall = nil
-			}
-			p.statusMu.Unlock()
-			call.results = results
-			close(call.done)
-		}()
-	}
-	call := p.statusCall
-	p.statusMu.Unlock()
+	for {
+		p.statusMu.Lock()
+		if p.statusCall == nil {
+			call := &storageStatusCall{done: make(chan struct{}), gen: p.statusGen}
+			p.statusCall = call
+			go func() {
+				probeCtx, cancel := context.WithTimeout(context.Background(), storageStatusRoundTimeout)
+				results := p.storageStatusProbe(probeCtx)
+				cancel()
+				p.statusMu.Lock()
+				if p.statusCall == call {
+					p.statusCall = nil
+				}
+				p.statusMu.Unlock()
+				call.results = results
+				close(call.done)
+			}()
+		}
+		call := p.statusCall
+		p.statusMu.Unlock()
 
-	select {
-	case <-call.done:
-		return call.results
-	case <-ctx.Done():
-		return nil
+		select {
+		case <-call.done:
+			p.statusMu.Lock()
+			current := call.gen == p.statusGen
+			p.statusMu.Unlock()
+			if current {
+				return call.results
+			}
+			// Pool changed mid-round: discard and re-join.
+			if ctx.Err() != nil {
+				return nil
+			}
+		case <-ctx.Done():
+			return nil
+		}
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"xarcvault/internal/app/config"
+	"xarcvault/internal/app/crypto"
 
 	"golang.org/x/oauth2"
 	"google.golang.org/api/googleapi"
@@ -103,7 +104,7 @@ func TestTokenEncryptionRoundtrip(t *testing.T) {
 			t.Fatalf("secret %q stored in plaintext: %s", secret, raw)
 		}
 	}
-	if !strings.Contains(string(raw), encPrefix) {
+	if !strings.Contains(string(raw), crypto.EncPrefixV2) {
 		t.Fatalf("expected encrypted values, got: %s", raw)
 	}
 

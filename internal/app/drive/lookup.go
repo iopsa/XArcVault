@@ -46,12 +46,17 @@ func (p *Pool) FindFile(ctx context.Context, fileID string) *Found {
 		return hit // may be nil: cached-missing
 	}
 	gen := findCacheGeneration()
+	// Per-key sequencing: only the latest-started scan of this
+	// file may store, so a slow older scan finishing last cannot
+	// overwrite a fresher verdict (e.g. resurrect a cached-missing
+	// over a found entry, or vice versa) or reset its TTL.
+	seq := beginFindFetch(fileID)
 	snap := p.snapshot()
 	found, definitiveMissing := p.scanPool(ctx, snap, "name, mimeType, size, parents, trashed", fileID)
 	if found != nil {
-		findCacheStoreGen(fileID, found, false, gen)
+		findCacheStoreSeq(fileID, found, false, gen, seq)
 	} else if definitiveMissing {
-		findCacheStoreGen(fileID, nil, true, gen)
+		findCacheStoreSeq(fileID, nil, true, gen, seq)
 	}
 	return found
 }
@@ -325,10 +330,15 @@ func isDefinitiveNotFound(err error) bool {
 // by ClearFindCache/FindCacheDelete; a scan stores its result only if the
 // generation is unchanged since the scan started, so a clear/delete racing
 // an in-flight scan cannot be undone by that scan's stale verdict.
+// findCacheSeq additionally sequences overlapping scans of the same
+// file by start order (see beginAncestryFetch): the generation alone
+// cannot order two scans that both started after the last clear.
 var (
-	findCacheMu  sync.Mutex
-	findCache    = map[string]findCacheEntry{}
-	findCacheGen uint64
+	findCacheMu         sync.Mutex
+	findCache           = map[string]findCacheEntry{}
+	findCacheGen        uint64
+	findCacheSeq        = map[string]uint64{}
+	findCacheSeqCounter uint64
 )
 
 const findTTL = int64(30) // seconds; positive entries refresh via meta cache anyway
@@ -376,16 +386,60 @@ func findCacheStoreMissing(fileID string) {
 func FindCacheDelete(fileID string) {
 	findCacheMu.Lock()
 	delete(findCache, fileID)
+	delete(findCacheSeq, fileID)
 	findCacheGen++
 	findCacheMu.Unlock()
 }
 
+// beginFindFetch registers a pool scan for fileID and returns its
+// per-key sequence number.
+func beginFindFetch(fileID string) uint64 {
+	findCacheMu.Lock()
+	defer findCacheMu.Unlock()
+	return nextFindSeqLocked(fileID)
+}
+
+// nextFindSeqLocked issues the next sequence for fileID. Caller
+// holds findCacheMu. Sequence numbers come from one monotonic
+// counter, so resetting the map (size cap / clear) only invalidates
+// in-flight stores, never resurrects a stale one.
+func nextFindSeqLocked(fileID string) uint64 {
+	if len(findCacheSeq) > metaMaxSize {
+		findCacheSeq = map[string]uint64{}
+	}
+	findCacheSeqCounter++
+	findCacheSeq[fileID] = findCacheSeqCounter
+	return findCacheSeqCounter
+}
+
+// findCacheStoreGen stores a verdict only if no clear/delete raced
+// the scan. A direct store supersedes any in-flight scan of the
+// same file.
 func findCacheStoreGen(fileID string, found *Found, missing bool, gen uint64) {
 	findCacheMu.Lock()
 	defer findCacheMu.Unlock()
 	if gen != findCacheGen {
 		return // cleared/deleted while the scan ran; verdict is stale
 	}
+	nextFindSeqLocked(fileID)
+	storeFindLocked(fileID, found, missing)
+}
+
+// findCacheStoreSeq is findCacheStoreGen plus the per-key sequence
+// check: a scan superseded by a newer scan of the same file must
+// not store.
+func findCacheStoreSeq(fileID string, found *Found, missing bool, gen, seq uint64) {
+	findCacheMu.Lock()
+	defer findCacheMu.Unlock()
+	if gen != findCacheGen || seq != findCacheSeq[fileID] {
+		return
+	}
+	storeFindLocked(fileID, found, missing)
+}
+
+// storeFindLocked writes the entry. Caller holds findCacheMu and
+// has already validated gen/seq.
+func storeFindLocked(fileID string, found *Found, missing bool) {
 	if len(findCache) > metaMaxSize {
 		findCache = map[string]findCacheEntry{}
 	}

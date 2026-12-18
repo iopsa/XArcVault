@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,6 +16,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"xarcvault/internal/app/config"
 )
@@ -101,6 +104,9 @@ func (p *Pool) RemoveTokensFile() error {
 	if os.IsNotExist(err) {
 		return nil
 	}
+	if err == nil {
+		p.tokenStoreGen.Add(1)
+	}
 	return err
 }
 
@@ -185,8 +191,24 @@ var accountEmailRe = regexp.MustCompile(`^[^\s@\x{FEFF}]+@[^\s@\x{FEFF}]+$`)
 // something unusable ("a\uFEFF@x.com", "a b@x.com",
 // "not-an-email") instead of pooling a live account the panel
 // shows but can never delete (400) and backup export refuses.
+//
+// Control characters are rejected explicitly: the regexp's \s
+// covers only [\t\n\f\r ], so ESC (ANSI escape sequences), NUL,
+// DEL, the C1 controls and Unicode spaces (NBSP, em space, …)
+// previously passed as "valid" — an address that can forge log
+// lines / terminal escapes wherever it is printed and can never
+// be typed back into the panel. Invalid UTF-8 is rejected too
+// (its bytes are not addressable either).
 func ValidAccountEmail(email string) bool {
-	return email != "" && len(email) <= 320 && accountEmailRe.MatchString(email)
+	if email == "" || len(email) > 320 || !utf8.ValidString(email) {
+		return false
+	}
+	for _, r := range email {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return accountEmailRe.MatchString(email)
 }
 
 // tokenKeyTier ranks a raw store key against its normalized email
@@ -308,13 +330,13 @@ func tokensFullyEncrypted(tokens map[string]TokenRecord) bool {
 				}
 			}
 		}
-		if rec.Token != "" && !strings.HasPrefix(rec.Token, encPrefix) {
+		if rec.Token != "" && !isEncryptedSecret(rec.Token) {
 			return false
 		}
-		if rec.RefreshToken != "" && !strings.HasPrefix(rec.RefreshToken, encPrefix) {
+		if rec.RefreshToken != "" && !isEncryptedSecret(rec.RefreshToken) {
 			return false
 		}
-		if rec.ClientSecret != "" && !strings.HasPrefix(rec.ClientSecret, encPrefix) {
+		if rec.ClientSecret != "" && !isEncryptedSecret(rec.ClientSecret) {
 			return false
 		}
 	}
@@ -403,7 +425,15 @@ func (p *Pool) mutateTokensLockedEx(mutator func(map[string]TokenRecord, map[str
 		return err
 	}
 	out = append(out, '\n')
-	return writeFileAtomicSync(path, out)
+	if err := writeFileAtomicSync(path, out); err != nil {
+		return err
+	}
+	// Bump before tokenMu is released (callers hold it): a Load
+	// that read the pre-write store sees the moved generation at
+	// its swap check and retries instead of installing stale
+	// clients (see Pool.Load).
+	p.tokenStoreGen.Add(1)
+	return nil
 }
 
 // cloneTokenRecord copies a record deeply enough for the
@@ -523,21 +553,21 @@ func normalizeTokenStore(tokens, before map[string]TokenRecord, undecryptable ma
 }
 
 // sealPlaintextFields encrypts only the secret fields that are not
-// already enc:v1:-sealed, leaving existing ciphertext untouched.
+// already sealed (any enc:vN: version), leaving existing ciphertext untouched.
 func sealPlaintextFields(aead cipher.AEAD, rec TokenRecord) (TokenRecord, error) {
 	// Delegates to encryptRecord on a copy with sealed fields blanked,
 	// then restores them, so no field is ever double-encrypted.
 	sealed := rec
 	restore := map[string]string{}
-	if strings.HasPrefix(rec.Token, encPrefix) {
+	if isEncryptedSecret(rec.Token) {
 		restore["token"] = rec.Token
 		sealed.Token = ""
 	}
-	if strings.HasPrefix(rec.RefreshToken, encPrefix) {
+	if isEncryptedSecret(rec.RefreshToken) {
 		restore["refresh"] = rec.RefreshToken
 		sealed.RefreshToken = ""
 	}
-	if strings.HasPrefix(rec.ClientSecret, encPrefix) {
+	if isEncryptedSecret(rec.ClientSecret) {
 		restore["secret"] = rec.ClientSecret
 		sealed.ClientSecret = ""
 	}
@@ -619,8 +649,10 @@ func randHex(n int) string {
 // JSON (backup import), serialized under tokenMu so it cannot race account
 // connect/remove mutations. The content is validated and any plaintext
 // secret field is sealed before writing, so this path can never persist
-// a plaintext refresh token either; corrupt JSON is rejected instead of
-// installed.
+// a plaintext refresh token either; corrupt JSON — including trailing
+// garbage or a second JSON value after the store object, which a
+// single Decode would silently ignore while the verbatim bytes were
+// installed — is rejected instead of installed.
 func (p *Pool) ReplaceTokensRaw(data []byte) error {
 	unlock := p.cfg.LockTokens()
 	defer unlock()
@@ -633,6 +665,17 @@ func (p *Pool) ReplaceTokensRaw(data []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	if err := dec.Decode(&tokens); err != nil {
 		return fmt.Errorf("parsing replacement token store: %w", err)
+	}
+	// Reject anything after the store object (trailing whitespace
+	// is fine): the fully-encrypted path below installs data
+	// verbatim, so trailing garbage would otherwise be persisted
+	// into oauth_tokens.json and corrupt every later read.
+	var trailing json.RawMessage
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("replacement token store has trailing data after the JSON object")
+		}
+		return fmt.Errorf("replacement token store has trailing data after the JSON object: %w", err)
 	}
 	if tokens == nil {
 		return fmt.Errorf("replacement token store is not an object")
@@ -655,5 +698,9 @@ func (p *Pool) ReplaceTokensRaw(data []byte) error {
 		}
 		data = append(out, '\n')
 	}
-	return writeFileAtomicSync(p.tokensPath(), data)
+	if err := writeFileAtomicSync(p.tokensPath(), data); err != nil {
+		return err
+	}
+	p.tokenStoreGen.Add(1)
+	return nil
 }

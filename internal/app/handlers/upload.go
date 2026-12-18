@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"os"
@@ -223,6 +224,24 @@ func (d *diskStagingReservation) grow(target int64) error {
 	return nil
 }
 
+// poolUnavailableForUpload reports whether no account can serve an
+// upload at all (L12): the pool is empty, or every account has
+// recorded non-ok health (dead grant / quota probe error). That is a
+// 503 (service unavailable), not the 413 used when healthy accounts
+// are simply full or fully reserved.
+func poolUnavailableForUpload(pool *drive.Pool) bool {
+	emails := pool.Emails()
+	if len(emails) == 0 {
+		return true
+	}
+	for _, email := range emails {
+		if status, _ := pool.AccountHealth(email); status == drive.HealthOK {
+			return false
+		}
+	}
+	return true
+}
+
 // Upload mirrors POST /api/upload: receive one multipart
 // file, verify the target folder, buffer it into a 0600 temp file, then send
 // a resumable upload to the pooled account with the most free (capped) bytes.
@@ -348,14 +367,14 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// Pick an account and claim the initial reservation, retrying the
 		// next account when reserving on the best one fails.
 		tried := map[string]bool{}
-		pickTarget := func(needFor func(free int64) int64) bool {
+		pickTarget := func(needFor func(email string, free int64) int64) bool {
 			for len(tried) < pool.Size() {
 				email, free, err := pool.BestUploadAccountExcluding(ctx, tried)
 				if err != nil {
 					return false
 				}
 				tried[email] = true
-				need := needFor(free)
+				need := needFor(email, free)
 				if need > free {
 					continue
 				}
@@ -373,7 +392,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return false
 		}
 
-		initialNeed := func(free int64) int64 {
+		initialNeed := func(_ string, free int64) int64 {
 			if declaredBytes > 0 {
 				return declaredReservationNeed(declaredBytes, free)
 			}
@@ -382,10 +401,36 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 			return reserveChunkBytes
 		}
-		if !pickTarget(initialNeed) {
-			fail(http.StatusRequestEntityTooLarge,
-				"Not enough storage left, or it is fully reserved by uploads already in progress. Try again shortly.")
+		if pool.Size() == 0 {
+			fail(http.StatusServiceUnavailable, "No Google Drive account is connected.")
 			return
+		}
+		if !pickTarget(initialNeed) {
+			// Chunked uploads get one fresh-quota retry: the cached
+			// quota snapshot may be stale (space freed outside the
+			// panel, or a probe error cached briefly), and accounts
+			// already in the tried set must be reconsidered against
+			// fresh numbers before declaring the pool full (M7).
+			// Declared uploads keep the cached accounting: the cache
+			// carries ReleaseAndAdjustQuota deductions for uploads
+			// Google's quota may not reflect yet, and invalidating
+			// it would let the next declared upload overcommit.
+			picked := false
+			if declaredBytes <= 0 {
+				pool.InvalidateQuota()
+				tried = map[string]bool{}
+				picked = pickTarget(initialNeed)
+			}
+			if !picked {
+				if poolUnavailableForUpload(pool) {
+					fail(http.StatusServiceUnavailable,
+						"No storage account is currently available. Reconnect an account or try again shortly.")
+				} else {
+					fail(http.StatusRequestEntityTooLarge,
+						"Not enough storage left, or it is fully reserved by uploads already in progress. Try again shortly.")
+				}
+				return
+			}
 		}
 		// Effective byte limit for the staged file; recomputed on switch.
 		limitFor := func(free int64) int64 {
@@ -402,40 +447,158 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
+		// desiredReservation is the reservation target for staged
+		// bytes when the account's true free space is not yet known
+		// (fresh-quota retry): chunk-rounded, clamped only by the
+		// per-file limit.
+		desiredReservation := func(targetBytes int64) int64 {
+			limitCap := perFileLimit
+			if limitCap <= 0 {
+				limitCap = math.MaxInt64
+			}
+			return roundedReservationNeed(targetBytes, limitCap, declaredBytes > 0)
+		}
+		// switchAccount re-picks an account for everything staged so
+		// far against FRESH quota (M7): all cached quotas are
+		// invalidated and the tried set is reset to just the current
+		// account, so accounts tried earlier in this upload are
+		// reconsidered — their snapshot free space may have been
+		// stale. The current account is excluded here because its
+		// fresh grow was already attempted (and a new reservation on
+		// it would double-count the existing one); pickTarget only
+		// releases the current reservation once a successor claims
+		// the staged bytes, so a failed switch keeps the old claim.
+		switchAccount := func(targetBytes int64) bool {
+			pool.InvalidateQuota()
+			tried = map[string]bool{target.email: true}
+			return pickTarget(func(_ string, free int64) int64 {
+				if free < targetBytes {
+					return middleware.SaturatingAdd(free, 1)
+				}
+				return roundedReservationNeed(targetBytes, limitFor(free), declaredBytes > 0)
+			})
+		}
+		// refreshOrSwitch handles staged bytes beyond the free-space
+		// snapshot taken when the account was claimed (M7): the
+		// snapshot may be stale, so before failing with 413 it
+		// (1) invalidates the current account's cached quota and
+		// tries to grow the existing reservation against a fresh
+		// probe, then (2) re-picks another account against fresh
+		// quota. Only when both fail is the file really too big.
+		refreshOrSwitch := func(targetBytes int64) bool {
+			desired := desiredReservation(targetBytes)
+			if desired <= target.reservation.Bytes() {
+				// Already reserved; only the snapshot was low.
+				if desired > target.free {
+					target.free = desired
+				}
+				return targetBytes <= limitFor(target.free)
+			}
+			pool.InvalidateQuota(target.email)
+			if target.reservation.Grow(ctx, desired-target.reservation.Bytes()) {
+				if desired > target.free {
+					target.free = desired
+				}
+				// Learn the true fresh free space so later chunks
+				// do not re-probe: BestUploadAccountExcluding with
+				// every other account excluded reads the quota the
+				// Grow just probed, net of reservations; adding our
+				// own reservation back gives the account total.
+				exclude := map[string]bool{}
+				for _, email := range pool.Emails() {
+					if email != target.email {
+						exclude[email] = true
+					}
+				}
+				if email, free, err := pool.BestUploadAccountExcluding(ctx, exclude); err == nil && email == target.email {
+					if eff := middleware.SaturatingAdd(free, target.reservation.Bytes()); eff > target.free {
+						target.free = eff
+					}
+				}
+				return targetBytes <= limitFor(target.free)
+			}
+			// Exact-fit fallback: the chunk-rounded desired amount
+			// may exceed the fresh free space while the staged
+			// bytes themselves fit.
+			if targetBytes > target.reservation.Bytes() &&
+				target.reservation.Grow(ctx, targetBytes-target.reservation.Bytes()) {
+				if targetBytes > target.free {
+					target.free = targetBytes
+				}
+				return targetBytes <= limitFor(target.free)
+			}
+			if switchAccount(targetBytes) {
+				return targetBytes <= limitFor(target.free)
+			}
+			return false
+		}
+
 		// ensure grows the reservation (and re-checks disk) ahead of the
 		// staged bytes. Called by the staging sink before each write.
 		ensure := func(targetBytes int64) error {
-			if targetBytes > limitFor(target.free) {
+			if perFileLimit > 0 && targetBytes > perFileLimit {
 				return errExceeded
+			}
+			if targetBytes > limitFor(target.free) {
+				// Chunked only (see the initial-pick comment):
+				// declared uploads trust the snapshot accounting.
+				if declaredBytes > 0 || !refreshOrSwitch(targetBytes) {
+					return errExceeded
+				}
 			}
 			// Disk: the promise grows under the shared staging
 			// accounting, so parallel uploads cannot overcommit
 			// the same free bytes (see diskStagingReservation).
 			if err := diskRes.grow(targetBytes); err != nil {
-				if !errors.Is(err, errDiskFull) {
-					log.Printf("[Upload] disk check failed: %v", err)
+				if errors.Is(err, errDiskFull) {
+					return errDiskFull
 				}
-				return errDiskFull
+				log.Printf("[Upload] disk check failed: %v", err)
+				return fmt.Errorf("%w: %w", errStagingWrite, err)
 			}
 			rounded := roundedReservationNeed(targetBytes, limitFor(target.free), declaredBytes > 0)
 			if rounded > target.reservation.Bytes() {
 				delta := rounded - target.reservation.Bytes()
 				if !target.reservation.Grow(ctx, delta) {
-					// Retry the next account: it must claim everything
-					// staged so far in one reservation, with the same
-					// exact-fit clamping against ITS free space (an
-					// account that cannot hold the staged bytes is
-					// skipped via a need above its free space).
-					if !pickTarget(func(free int64) int64 {
-						if free < targetBytes {
-							return middleware.SaturatingAdd(free, 1)
+					grown := false
+					if declaredBytes <= 0 {
+						// Stale cached quota may be why the grow
+						// failed: invalidate and retry once against
+						// a fresh probe before switching (M7).
+						pool.InvalidateQuota(target.email)
+						if target.reservation.Grow(ctx, delta) {
+							grown = true
+							if rounded > target.free {
+								target.free = rounded
+							}
 						}
-						return roundedReservationNeed(targetBytes, limitFor(free), declaredBytes > 0)
-					}) {
-						return errReserveFailed
 					}
-					if targetBytes > limitFor(target.free) {
-						return errExceeded
+					if !grown {
+						// Switch accounts: the successor must claim
+						// everything staged so far in one
+						// reservation, with exact-fit clamping
+						// against ITS free space. Chunked uploads
+						// re-pick against fresh quota with the tried
+						// set reset (switchAccount); declared
+						// uploads keep the snapshot accounting and
+						// the tried set as-is.
+						switched := false
+						if declaredBytes <= 0 {
+							switched = switchAccount(targetBytes)
+						} else {
+							switched = pickTarget(func(_ string, free int64) int64 {
+								if free < targetBytes {
+									return middleware.SaturatingAdd(free, 1)
+								}
+								return roundedReservationNeed(targetBytes, limitFor(free), true)
+							})
+						}
+						if !switched {
+							return errReserveFailed
+						}
+						if targetBytes > limitFor(target.free) {
+							return errExceeded
+						}
 					}
 				}
 			}
@@ -573,7 +736,11 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			tmp, terr := os.CreateTemp(cfg.UploadTmpDir(), "upload_*")
 			if terr != nil {
 				log.Printf("[Upload] temp file failed: %v", terr)
-				reject(http.StatusInternalServerError, "Failed to stage the upload.")
+				if isDiskFullErr(terr) {
+					reject(http.StatusInsufficientStorage, "Not enough local disk space to stage this upload.")
+				} else {
+					reject(http.StatusInternalServerError, "Failed to stage the upload.")
+				}
 				return
 			}
 			stateMu.Lock()
@@ -597,11 +764,24 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 					}
 					fail(http.StatusRequestEntityTooLarge, limitMsg)
 				case errors.Is(cerr, errReserveFailed):
-					fail(http.StatusRequestEntityTooLarge,
-						"Storage is fully reserved by uploads already in progress. Try again shortly.")
-				case errors.Is(cerr, errDiskFull):
+					if poolUnavailableForUpload(pool) {
+						fail(http.StatusServiceUnavailable,
+							"No storage account is currently available. Reconnect an account or try again shortly.")
+					} else {
+						fail(http.StatusRequestEntityTooLarge,
+							"Storage is fully reserved by uploads already in progress. Try again shortly.")
+					}
+				case errors.Is(cerr, errDiskFull) || isDiskFullErr(cerr):
+					// Staging ran out of local disk (ENOSPC on
+					// write included): 507, not a client 400 (L9).
+					log.Printf("[Upload] staging disk full: %v", cerr)
 					fail(http.StatusInsufficientStorage,
 						"Not enough local disk space to stage this upload.")
+				case errors.Is(cerr, errStagingWrite):
+					// Other staging write faults (EIO etc.) are
+					// server-side: 500, not 400 (L9).
+					log.Printf("[Upload] staging write failed: %v", cerr)
+					fail(http.StatusInternalServerError, "Failed to stage the upload.")
 				default:
 					log.Printf("[Upload] receive failed: %v", cerr)
 					fail(http.StatusBadRequest, "Failed to receive the file.")
@@ -613,7 +793,11 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			if err := tmp.Close(); err != nil {
 				removeTmp()
 				log.Printf("[Upload] temp close failed: %v", err)
-				fail(http.StatusInternalServerError, "Failed to stage the upload.")
+				if isDiskFullErr(err) {
+					fail(http.StatusInsufficientStorage, "Not enough local disk space to stage this upload.")
+				} else {
+					fail(http.StatusInternalServerError, "Failed to stage the upload.")
+				}
 				drainRest(r, rc, mr)
 				return
 			}

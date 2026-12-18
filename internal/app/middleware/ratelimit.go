@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"math"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,12 +18,12 @@ import (
 // noise cannot burn the admin's budget — and cannot use 429-vs-401 as an
 // oracle for whether a session is valid.
 //
-// Client identity is ClientIP: the direct peer, or — only when the peer is
-// loopback (the trusted reverse proxy) — the rightmost non-loopback
-// X-Forwarded-For entry. X-Forwarded-For from any other peer is stripped
-// by Wrap before routing and ignored here, so it cannot be spoofed to
-// evade limits. Deployments whose proxy does not connect from loopback
-// therefore share one bucket per proxy address; see README trust model.
+// Client identity is ClientIP (CF-Connecting-IP first, then exactly
+// the rightmost X-Forwarded-For entry, honoured only from a loopback
+// peer; see clientip.go), bucketed by clientBucketKey so IPv6 clients
+// share one bucket per /64. Deployments whose proxy does not connect
+// from loopback therefore share one bucket per proxy address; see
+// README trust model.
 type Limiter struct {
 	max          int
 	window       time.Duration
@@ -38,21 +37,31 @@ type Limiter struct {
 	// every request into an O(buckets) scan under the limiter mutex.
 	gcQueue []string
 	gcHead  int
+	// inQueue tracks keys with a live gcQueue entry. Without it, a
+	// bucket deleted (release, prune, cap reclaim) and recreated
+	// before GC reached its stale entry was enqueued a second time,
+	// and every duplicate requeued itself forever, wasting the
+	// bounded GC budget on copies of the same key.
+	inQueue map[string]bool
 	// maxBuckets caps the bucket map (round 18): distinct client
 	// IPs are attacker-controlled (IPv6 rotation, or many real
 	// clients behind the trusted proxy), and amortized GC only
 	// reclaims buckets after their window expires, so within a
 	// window the map grew without bound. A new bucket arriving
-	// at the cap first reclaims expired buckets; if the map is
-	// still full the new client is denied (429) instead of
-	// evicting a live bucket — eviction would let a flood flush
-	// the attacker's own recorded failures. Existing buckets
-	// are never affected.
+	// at the cap first evicts expired buckets and takes the
+	// reclaimed slot; only if every bucket is still live is the
+	// new client denied (429) — evicting a live bucket would let
+	// a flood flush the attacker's own recorded failures.
+	// Existing buckets are never affected.
 	maxBuckets int
-	// lastFullScan throttles the reclaim scan at the cap, so a
-	// flood of new IPs while full stays O(1) per request under
-	// the mutex instead of rescanning the whole map each time.
-	lastFullScan time.Time
+	// lastFullScan/lastScanFreed throttle the reclaim scan at the
+	// cap only when the previous scan freed nothing (every bucket
+	// live): a flood of new IPs while full then stays O(1) per
+	// request under the mutex instead of rescanning the whole map
+	// each time. A scan that freed buckets is never throttled, so
+	// expired buckets are evicted for new clients promptly.
+	lastFullScan  time.Time
+	lastScanFreed int
 }
 
 // limiterHit is one recorded request; weight > 1 lets expensive requests
@@ -86,8 +95,27 @@ func NewLimiter(max int, window time.Duration, message string, failuresOnly bool
 		message:      message,
 		failuresOnly: failuresOnly,
 		hits:         map[string][]limiterHit{},
+		inQueue:      map[string]bool{},
 		maxBuckets:   defaultMaxLimiterBuckets,
 	}
+}
+
+// NewFloodLimiter builds the light flood bucket for unauthenticated
+// noise: static assets, 404s and 401s. It is failuresOnly, so
+// successful responses (200 static/API, 206 range seeks, redirects)
+// release their slot and only error responses (>= 400: 404 scans,
+// unauthenticated API probing, method mismatches) consume the
+// 300/min/IP budget. Wire it around the whole mux inside Wrap, e.g.
+// in server.go:
+//
+//	flood := middleware.NewFloodLimiter()
+//	return m.Wrap(flood.Wrap(mux))
+//
+// so its 429s still carry security headers and preflights (answered
+// by the CORS layer) are not counted. Route-specific limiters keep
+// their stricter budgets on top of this.
+func NewFloodLimiter() *Limiter {
+	return NewLimiter(300, time.Minute, "Too many requests. Try again shortly.", true)
 }
 
 // Wrap enforces the limit around the next handler; every request costs 1.
@@ -260,6 +288,7 @@ func (l *Limiter) writeBlocked(w http.ResponseWriter) {
 // within max. A rejected hit is not recorded, so it cannot permanently
 // block later requests.
 func (l *Limiter) allow(key string, weight int) bool {
+	key = clientBucketKey(key)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
@@ -285,10 +314,14 @@ func (l *Limiter) bucketCap() int {
 }
 
 // admitLocked reports whether a hit for key may be stored: an
-// existing bucket always may; a new bucket only below the cap,
-// after reclaiming expired buckets when at it. Denial stores
-// nothing, so a flood of distinct IPs cannot grow the map (or
-// the GC queue) past the cap.
+// existing bucket always may; a new bucket only below the cap.
+// At the cap, expired buckets are evicted first (the scan stops as
+// soon as a slot frees) and the new client is admitted into the
+// reclaimed space; denial happens only when every bucket is still
+// live. Live buckets are never evicted to make room: that would let
+// a flood flush the attacker's own recorded failures. Denial stores
+// nothing, so a flood of distinct IPs cannot grow the map (or the GC
+// queue) past the cap.
 func (l *Limiter) admitLocked(key string, now time.Time) bool {
 	if _, ok := l.hits[key]; ok {
 		return true
@@ -296,17 +329,27 @@ func (l *Limiter) admitLocked(key string, now time.Time) bool {
 	if len(l.hits) < l.bucketCap() {
 		return true
 	}
-	if now.Sub(l.lastFullScan) >= limiterFullScanInterval {
-		l.lastFullScan = now
-		for k, arr := range l.hits {
-			arr = pruneWindow(arr, now, l.window)
-			if len(arr) == 0 {
-				delete(l.hits, k)
-			} else {
-				l.hits[k] = arr
+	if l.lastScanFreed == 0 && now.Sub(l.lastFullScan) < limiterFullScanInterval {
+		// The last scan found every bucket live moments ago;
+		// rescanning per request would hand a new-IP flood an
+		// O(buckets) mutex hold for nothing.
+		return false
+	}
+	l.lastFullScan = now
+	freed := 0
+	for k, arr := range l.hits {
+		arr = pruneWindow(arr, now, l.window)
+		if len(arr) == 0 {
+			delete(l.hits, k)
+			freed++
+			if len(l.hits) < l.bucketCap() {
+				break
 			}
+		} else {
+			l.hits[k] = arr
 		}
 	}
+	l.lastScanFreed = freed
 	return len(l.hits) < l.bucketCap()
 }
 
@@ -321,12 +364,22 @@ func (l *Limiter) storePrunedLocked(key string, arr []limiterHit) {
 	l.storeLocked(key, arr)
 }
 
-// storeLocked writes a bucket, enqueueing newly-seen keys for amortized GC.
+// storeLocked writes a bucket, enqueueing the key for amortized GC
+// unless it already has a queue entry (see inQueue).
 func (l *Limiter) storeLocked(key string, arr []limiterHit) {
-	if _, ok := l.hits[key]; !ok {
+	l.enqueueLocked(key)
+	l.hits[key] = arr
+}
+
+// enqueueLocked adds key to the GC queue at most once at a time.
+func (l *Limiter) enqueueLocked(key string) {
+	if l.inQueue == nil {
+		l.inQueue = map[string]bool{}
+	}
+	if !l.inQueue[key] {
+		l.inQueue[key] = true
 		l.gcQueue = append(l.gcQueue, key)
 	}
-	l.hits[key] = arr
 }
 
 // reserve atomically prunes the window and, if below the limit, appends a
@@ -338,6 +391,7 @@ func (l *Limiter) reserve(key string) (time.Time, bool) {
 }
 
 func (l *Limiter) reserveWeighted(key string, weight int) (time.Time, bool) {
+	key = clientBucketKey(key)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
@@ -357,6 +411,7 @@ func (l *Limiter) reserveWeighted(key string, weight int) (time.Time, bool) {
 // release removes one reserved slot (successful or neutral outcome). Prior
 // failures stay recorded.
 func (l *Limiter) release(key string, slot time.Time) {
+	key = clientBucketKey(key)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	arr := l.hits[key]
@@ -399,6 +454,7 @@ func (l *Limiter) gcLocked(now time.Time) {
 	for budget := gcBudgetPerCall; budget > 0 && l.gcHead < len(l.gcQueue); budget-- {
 		key := l.gcQueue[l.gcHead]
 		l.gcHead++
+		delete(l.inQueue, key)
 		arr, ok := l.hits[key]
 		if !ok {
 			continue
@@ -409,7 +465,7 @@ func (l *Limiter) gcLocked(now time.Time) {
 			continue
 		}
 		l.hits[key] = arr
-		l.gcQueue = append(l.gcQueue, key)
+		l.enqueueLocked(key)
 	}
 	// Compact the consumed queue prefix so it cannot grow unboundedly.
 	if l.gcHead > 1024 && l.gcHead*2 >= len(l.gcQueue) {
@@ -489,34 +545,4 @@ func (s *Semaphore) Wrap(next http.Handler) http.Handler {
 			_ = json.NewEncoder(w).Encode(map[string]string{"detail": s.message})
 		}
 	})
-}
-
-// ClientIP returns the rate-limit identity for a request. X-Forwarded-For
-// is honoured only when the direct peer is loopback (the trusted reverse
-// proxy, e.g. nginx on the same host): then the rightmost valid
-// non-loopback entry — the one appended by the trusted hop — is the
-// client. Entries that do not parse as IPs are skipped, never trusted as
-// bucket keys. From any other peer the header is ignored entirely (Wrap
-// also strips it), so a remote client cannot spoof its bucket.
-func ClientIP(r *http.Request) string {
-	remote := r.RemoteAddr
-	if h, _, err := net.SplitHostPort(remote); err == nil {
-		remote = h
-	}
-	remote = strings.Trim(remote, "[]")
-	if ip := net.ParseIP(remote); ip != nil && ip.IsLoopback() {
-		xff := r.Header.Get("X-Forwarded-For")
-		if xff != "" {
-			parts := strings.Split(xff, ",")
-			for i := len(parts) - 1; i >= 0; i-- {
-				c := strings.TrimSpace(parts[i])
-				pip := net.ParseIP(c)
-				if pip == nil || pip.IsLoopback() {
-					continue
-				}
-				return pip.String()
-			}
-		}
-	}
-	return remote
 }

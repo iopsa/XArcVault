@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -113,14 +115,19 @@ func verifyOAuthCookieAt(cfg *config.Config, sessionToken, kind, signed, other s
 // returns the Google consent URL: {"url": ...}. The handler also
 // verifies the session itself so the state can be bound to it.
 // Connecting a pool account requires step-up proof via the
-// X-Step-Up-Password / X-Step-Up-Totp headers, so a stolen session
+// X-Step-Up-Password-B64 / X-Step-Up-Totp headers (BOTH factors
+// when TOTP is enabled, like backup), so a stolen session
 // alone cannot add an attacker's Drive account to the pool; the
 // completed connection is audit-logged in the callback.
 func OAuthLogin(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		credSnap := cfg.SettingsSnapshot()
 		if credSnap.ClientID == "" || credSnap.ClientSecret == "" {
-			writeErr(w, http.StatusInternalServerError, "client_id or client_secret is not configured in oauth_config.json")
+			writeErr(w, http.StatusInternalServerError, "Google OAuth credentials are not configured.")
+			return
+		}
+		if u, err := url.Parse(credSnap.RedirectURI); err != nil || u.Scheme != "https" || u.Host == "" {
+			writeErr(w, http.StatusInternalServerError, "Google OAuth redirect URI is not configured correctly.")
 			return
 		}
 		sessionToken, ok := adminSessionToken(cfg, r)
@@ -128,17 +135,19 @@ func OAuthLogin(cfg *config.Config, pool *drive.Pool) http.Handler {
 			writeErr(w, http.StatusUnauthorized, "Invalid token credentials")
 			return
 		}
-		if !verifyStepUp(cfg, w, r, nil, true) {
+		if _, _, _, ok := verifyStepUpMode(cfg, w, r, nil, stepUpBoth, false); !ok {
 			return
 		}
 		state, err := randomHex(24)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "failed to generate OAuth state")
+			log.Printf("generating OAuth state: %v", err)
+			writeErr(w, http.StatusInternalServerError, "Failed to start Google sign-in.")
 			return
 		}
 		verifier, err := randomOAuthVerifier()
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "failed to generate PKCE verifier")
+			log.Printf("generating PKCE verifier: %v", err)
+			writeErr(w, http.StatusInternalServerError, "Failed to start Google sign-in.")
 			return
 		}
 		// The state is bound to this browser through an HttpOnly cookie; the

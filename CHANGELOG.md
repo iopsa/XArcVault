@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Fixed
+- Total audit fix round: file manager visible after refresh with a
+  valid session; graceful shutdown drains in-flight requests;
+  OAuth secret rotation reaches existing accounts; pool reload no
+  longer installs stale rotated tokens; backup duplicate-key scan
+  is fully recursive and import is crash-atomic with startup
+  recovery; delete-account reload failures surface as errors;
+  chunked uploads re-check fresh quota before refusing.
+- Forced password change: fresh installs on the default `ChangeMe`
+  password can only open Settings until a new password is set.
+- Step-up consistency: Clear log, Connect Drive, delete pool
+  account, revoke-sessions and OAuth validation now require both
+  factors when TOTP is enabled; clearing the audit log leaves an
+  `audit_cleared` entry.
+- One client-IP resolver (CF-Connecting-IP, then rightmost
+  X-Forwarded-For, loopback peers only) for rate limits and audit;
+  successful-login IPs are exempt from the global failure budget.
+- Passphrase-encrypted backup export/import (argon2id +
+  AES-256-GCM); plaintext backups still import.
+- Download inline allowlist + CSP sandbox on download responses;
+  Google Workspace files export (Docs/Slides PDF, Sheets XLSX,
+  Drawings PNG); upload stall detection + Cancel button; mobile
+  overflow fixes; login response no longer carries a bearer token.
+
 ## v1.5.0 — 2026-12-18
 
 ### Added

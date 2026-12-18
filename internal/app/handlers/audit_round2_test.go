@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"mime/multipart"
@@ -62,7 +63,7 @@ func TestDeleteAccountCaseVariantsRevoked(t *testing.T) {
 
 	req := httptest.NewRequest("DELETE", "/api/storage/accounts/a@example.com", nil)
 	req.SetPathValue("email", "a@example.com")
-	req.Header.Set("X-Step-Up-Password", testAdminPassword)
+	req.Header.Set("X-Step-Up-Password-B64", base64.StdEncoding.EncodeToString([]byte(testAdminPassword)))
 	rec := httptest.NewRecorder()
 	DeleteAccount(cfg, pool).ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {

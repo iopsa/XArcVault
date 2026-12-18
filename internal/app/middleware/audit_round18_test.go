@@ -45,10 +45,11 @@ func TestLimiterBucketMapCap(t *testing.T) {
 	}
 }
 
-// Round 18: expired buckets are reclaimed at the cap so a new
-// client is admitted once the old ones lapse; the reclaim scan
-// is throttled so a flood while full cannot force a full-map
-// scan per request.
+// Round 18: expired buckets are evicted at the cap so a new
+// client is admitted once the old ones lapse instead of being
+// denied; the reclaim scan is throttled only when it freed
+// nothing, so a flood while full of live buckets cannot force a
+// full-map scan per request.
 func TestLimiterBucketCapReclaimsExpired(t *testing.T) {
 	l := NewLimiter(10, time.Minute, "slow down", false)
 	l.maxBuckets = 2
@@ -64,18 +65,23 @@ func TestLimiterBucketCapReclaimsExpired(t *testing.T) {
 	if _, ok := l.reserve("192.0.2.3"); !ok {
 		t.Error("new bucket denied after expired buckets should have been reclaimed")
 	}
-	if len(l.hits) != 1 {
-		t.Errorf("bucket map = %d entries, want 1 after reclaim", len(l.hits))
+	// The reclaim scan evicts expired buckets only until a slot
+	// frees (bounded work); the other expired bucket is left for
+	// amortized GC. Map: 1 not-yet-evicted expired + the new bucket.
+	if len(l.hits) != 2 {
+		t.Errorf("bucket map = %d entries, want 2 after reclaim", len(l.hits))
 	}
 
-	// Throttle: a scan just ran, so newly-expired buckets are
-	// not rescanned until the interval passes.
+	// Throttle: a scan that freed NOTHING just ran (every bucket
+	// was live), so the map is not rescanned until the interval
+	// passes. A scan that freed buckets never throttles the next.
 	l.reserve("192.0.2.4")
 	for k := range l.hits {
 		l.hits[k] = []limiterHit{{at: old, weight: 1}}
 	}
 	l.gcQueue, l.gcHead = nil, 0
 	l.lastFullScan = time.Now()
+	l.lastScanFreed = 0
 	if _, ok := l.reserve("192.0.2.5"); ok {
 		t.Error("new bucket admitted during the reclaim-scan throttle")
 	}

@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"xarcvault/internal/app/drive"
 
 	gdrive "google.golang.org/api/drive/v3"
+	"google.golang.org/api/googleapi"
 )
 
 // checkDestFolder verifies a destination/parent folder: inside the archive
@@ -61,6 +63,24 @@ func checkDestFolderMode(ctx context.Context, cfg *config.Config, pool *drive.Po
 // driveCallTimeout bounds one Drive mutation call (trash/restore/rename)
 // so a hung Google request cannot pin the handler indefinitely.
 const driveCallTimeout = 30 * time.Second
+
+// driveErrorStatus maps a Drive mutation failure to a client status
+// where the upstream verdict is distinguishable (L14): a definitive
+// 404/403 from Google stays 404/403; everything else (401 dead grant,
+// 429 quota, 5xx, network/timeout) is an upstream failure, 502 —
+// never a generic 500 that hides whether the file exists.
+func driveErrorStatus(err error) int {
+	var gerr *googleapi.Error
+	if errors.As(err, &gerr) {
+		switch gerr.Code {
+		case http.StatusNotFound:
+			return http.StatusNotFound
+		case http.StatusForbidden:
+			return http.StatusForbidden
+		}
+	}
+	return http.StatusBadGateway
+}
 
 // folderCreateMu serializes find-or-create so two parallel upload queues
 // ensuring the same directory cannot both miss the search and create
@@ -269,6 +289,10 @@ func DeleteFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 		if found == nil {
+			if poolScanMayBeTransient(pool) {
+				writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
+				return
+			}
 			writeErr(w, http.StatusNotFound, "File not found in the storage pool.")
 			return
 		}
@@ -278,7 +302,9 @@ func DeleteFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 
 		// Only files inside the archive subtree may be deleted.
-		verdict := pool.CheckWithinArchiveRoot(r.Context(), found.Service, fileID, found.Stamp)
+		// Fresh (uncached) ancestry: a cached verdict must not let a
+		// file moved out of the archive since be trashed (TOCTOU).
+		verdict := pool.CheckWithinArchiveRootFresh(r.Context(), found.Service, fileID, found.Stamp)
 		if verdict.Trashed {
 			writeErr(w, http.StatusGone, "File is in the trash.")
 			return
@@ -300,7 +326,7 @@ func DeleteFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 				return
 			}
 			log.Printf("Failed to trash %s: %v", fileID, err)
-			writeErr(w, http.StatusInternalServerError, "Failed to delete the file.")
+			writeErr(w, driveErrorStatus(err), "Failed to delete the file.")
 			return
 		}
 
@@ -319,17 +345,39 @@ func DeleteFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 // isOwnerResult detects the non-owner fallback case: the returned client is
 // merely a viewer, and the actual owner email (if any) is outside the pool.
+// An owner entry with an empty EmailAddress (Drive sometimes omits it,
+// e.g. shared-drive items) is UNKNOWN, not foreign (L14): it must not
+// turn a Drive failure into a misleading "owned outside the pool" 403.
+// Only a non-empty owner that matches neither the acting account nor
+// any pooled account is foreign; Drive itself remains the arbiter for
+// the unknown case (its 403 is mapped by driveErrorStatus).
 func isOwnerResult(found *drive.Found, fileID string, pool *drive.Pool) bool {
-	if found.File == nil || len(found.File.Owners) == 0 || found.File.Owners[0] == nil {
+	if found.File == nil || len(found.File.Owners) == 0 {
 		return true
 	}
-	// Case-insensitive: Drive's owner casing may differ from the
-	// pooled (normalized) account email.
-	owner := drive.NormalizeAccountEmail(found.File.Owners[0].EmailAddress)
-	if owner != "" && owner == drive.NormalizeAccountEmail(found.Email) {
-		return true
+	acting := drive.NormalizeAccountEmail(found.Email)
+	known := false
+	for _, owner := range found.File.Owners {
+		if owner == nil {
+			continue
+		}
+		email := drive.NormalizeAccountEmail(owner.EmailAddress)
+		if email == "" {
+			continue
+		}
+		known = true
+		if email == acting {
+			return true
+		}
+		if pool != nil {
+			for _, pooled := range pool.Emails() {
+				if email == drive.NormalizeAccountEmail(pooled) {
+					return true
+				}
+			}
+		}
 	}
-	return false
+	return !known
 }
 
 // RestoreFile handles POST /api/files/:file_id/restore — undo a trash move.
@@ -347,6 +395,10 @@ func RestoreFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			found = pool.FindFileOwner(r.Context(), fileID)
 		}
 		if found == nil {
+			if poolScanMayBeTransient(pool) {
+				writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
+				return
+			}
 			writeErr(w, http.StatusNotFound, "File not found in the storage pool.")
 			return
 		}
@@ -361,8 +413,14 @@ func RestoreFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		untrashCancel()
 		if err != nil {
 			pool.HandleAuthError(found.Stamp, err)
+			if !isOwnerResult(found, fileID, pool) {
+				writeErr(w, http.StatusForbidden, "This file is owned by an account outside the storage pool, so it cannot be restored here.")
+				return
+			}
 			log.Printf("Failed to restore %s: %v", fileID, err)
-			writeErr(w, http.StatusInternalServerError, "Restore failed.")
+			// 404/403 stay distinguishable; upstream faults are
+			// 502, not a generic 500 (L14).
+			writeErr(w, driveErrorStatus(err), "Restore failed.")
 			return
 		}
 		pool.AncestryDelete(fileID)

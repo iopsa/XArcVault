@@ -70,8 +70,22 @@ func TestDownloadTicketValidation(t *testing.T) {
 		t.Fatalf("invalid id: got %d, want 400", rec.Code)
 	}
 
+	// No identified session: fail closed (L10), no unbound ticket.
 	req = httptest.NewRequest("POST", "/api/download/file123/ticket", nil)
 	req.SetPathValue("file_id", "file123")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("valid id without session: got %d, want 401", rec.Code)
+	}
+
+	session, err := crypto.SignAdmin(cfg.SecretKey(), time.Hour, cfg.SessionVersion())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest("POST", "/api/download/file123/ticket", nil)
+	req.SetPathValue("file_id", "file123")
+	req.Header.Set("Authorization", "Bearer "+session)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {

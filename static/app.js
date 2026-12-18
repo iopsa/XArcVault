@@ -68,6 +68,27 @@ function formatArchiveDate(value) {
   }
 }
 
+// Audit timestamps arrive as ISO UTC; show them in the admin's
+// local time (the raw value stays available as the title tooltip).
+function formatAuditTime(value) {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      year: "numeric",
+      month: "short",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false
+    }).format(date);
+  } catch (error) {
+    return value;
+  }
+}
+
 function ensureToastContainer() {
   let container = document.getElementById("toast-container");
   if (!container) {
@@ -205,6 +226,7 @@ let moveTargetName = "";
 let moveFolderHistory = [];
 let moveFolderId = null;
 let isAuthenticated = false; // session lives in an HttpOnly cookie
+let mustChangePassword = false;
 let currentListing = null; // {files, isRoot, truncated}
 let pendingTOTPSecret = null;
 let totpEnabledKnown = null; // from settings GET; null = not loaded yet
@@ -727,7 +749,7 @@ function submitStepUp(event) {
   if (problem) {
     const errorEl = document.getElementById("stepup-error");
     if (errorEl) { errorEl.textContent = problem; errorEl.classList.remove("hidden"); }
-    document.getElementById(!password && !req.totp ? "stepup-password" : "stepup-totp")?.focus();
+    document.getElementById(!password && (req.password || !req.totp) ? "stepup-password" : "stepup-totp")?.focus();
     return;
   }
   const stepUp = {};
@@ -1117,21 +1139,31 @@ function bindGlassModalChrome() {
   });
 }
 
-// All handlers are bound here rather than via inline on* attributes, so the CSP
-// no longer needs script-src 'unsafe-inline'.
+// Browser chrome colour follows the chosen theme, not just the OS
+// preference the theme-color metas are keyed to in index.html.
+function applyThemeColor(theme) {
+  document.querySelectorAll('meta[name="theme-color"]').forEach((meta) => {
+    meta.setAttribute("content", theme === "dark" ? "#16140f" : "#f4f1ea");
+  });
+}
+
 function initThemeToggle() {
   const toggle = document.getElementById("themeToggle");
   if (!toggle) return;
   const saved = document.documentElement.dataset.theme;
   toggle.checked = saved === "dark" ||
     (!saved && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  if (saved === "dark" || saved === "light") applyThemeColor(saved);
   toggle.addEventListener("change", () => {
     const theme = toggle.checked ? "dark" : "light";
     document.documentElement.dataset.theme = theme;
+    applyThemeColor(theme);
     try { localStorage.setItem("xarcvault-theme", theme); } catch (e) {}
   });
 }
 
+// All handlers are bound here rather than via inline on* attributes, so the CSP
+// no longer needs script-src 'unsafe-inline'.
 function bindUiHandlers() {
   initThemeToggle();
   document.getElementById("auth-btn")?.addEventListener("click", () => {
@@ -1239,6 +1271,13 @@ function bindUiHandlers() {
   bindEnterToSecurityAction("totp-disable-code", handleTOTPDisable);
 
   document.getElementById("upload-form")?.addEventListener("submit", handleUpload);
+  document.getElementById("upload-cancel-btn")?.addEventListener("click", () => {
+    // Cancels the in-flight file only; the queue moves on to the
+    // next item (the aborted result counts as one failure).
+    if (activeUploadXhr) {
+      try { activeUploadXhr.abort(); } catch (error) {}
+    }
+  });
   document.getElementById("create-folder-btn")?.addEventListener("click", showCreateFolderPrompt);
   document.getElementById("connect-drive-btn")?.addEventListener("click", connectGoogleDrive);
 
@@ -1291,6 +1330,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       try { if (value) allowedOrigins.add(new URL(value).origin); } catch (error) {}
     });
     if (!allowedOrigins.has(event.origin) || event.data?.type !== "archive-oauth-complete") return;
+    if (!isAuthenticated) return;
     const now = Date.now();
     if (now - lastOAuthCompleteAt < 2000) return; // duplicate postMessage
     lastOAuthCompleteAt = now;
@@ -1319,10 +1359,15 @@ document.addEventListener("DOMContentLoaded", async () => {
   try {
     const me = await apiFetch(AUTH_URL + "/api/auth/me");
     if (initialAuthCurrent()) isAuthenticated = me.ok;
+    if (me.ok) {
+      const meData = await me.json().catch(() => ({}));
+      if (initialAuthCurrent()) mustChangePassword = meData.must_change_password === true;
+    }
   } catch (error) {
     if (initialAuthCurrent()) isAuthenticated = false;
   }
   checkAuthStatus();
+  if (isAuthenticated && mustChangePassword) promptMustChangePassword();
   loadDirectory(history.state.currentFolderId || null);
   if (isAuthenticated) loadStoragePoolQuota();
 });
@@ -1330,23 +1375,37 @@ document.addEventListener("DOMContentLoaded", async () => {
 // RAM pill (bottom-left, mirroring the XArcVault label bottom-right):
 // the server process RSS from the authenticated health endpoint,
 // refreshed every 10s while signed in and the tab is visible.
+let ramPillInFlight = false;
 async function updateRamPill() {
   const pill = document.getElementById("ram-pill");
-  if (!pill || !isAuthenticated) return;
+  if (!pill || !isAuthenticated || ramPillInFlight) return;
+  const epoch = authEpoch;
+  ramPillInFlight = true;
   try {
     const res = await apiFetch(API_URL + "/api/health");
-    if (!res.ok || !isAuthenticated) return;
+    if (!res.ok || !authEpochCurrent(epoch)) return;
     const data = await res.json().catch(() => ({}));
+    if (!authEpochCurrent(epoch)) return;
     const bytes = Number(data.memory_bytes);
     if (!Number.isFinite(bytes) || bytes <= 0) return;
     const mb = bytes / (1024 * 1024);
     pill.textContent = "RAM " + (mb >= 1 ? mb.toFixed(1) + " MB" : Math.round(bytes / 1024) + " KB");
     pill.classList.remove("hidden");
   } catch (_) { /* pill just keeps its last value */ }
+  finally { ramPillInFlight = false; }
 }
 setInterval(() => {
   if (isAuthenticated && !document.hidden) updateRamPill();
 }, 10000);
+
+// Forced default-password change: the API blocks everything except
+// settings until the password changes; surface that immediately.
+function promptMustChangePassword() {
+  toast("You are using the default password. Set a new admin password in Settings to continue.", "error", 0, { persist: true });
+  openSettingsModal().then(() => {
+    document.getElementById("setting-admin-password")?.focus();
+  }).catch(() => {});
+}
 
 function checkAuthStatus() {
   const settingsBtn = document.getElementById("settings-btn");
@@ -1362,6 +1421,17 @@ function checkAuthStatus() {
     adminTabs?.classList.remove("hidden");
     document.getElementById("login-page")?.classList.add("hidden");
     document.getElementById("dashboard")?.classList.remove("hidden");
+    // Symmetric with the signed-out branch: a refresh/reopen with a
+    // still-valid session never ran that branch, so the file pane
+    // (hidden in the HTML) stayed hidden until a tab round-trip.
+    document.getElementById("storage-pool-pane")?.classList.add("hidden");
+    document.getElementById("file-manager-pane")?.classList.remove("hidden");
+    document.getElementById("tab-btn-files")?.classList.add("is-active");
+    document.getElementById("tab-btn-storage")?.classList.remove("is-active");
+    document.getElementById("tab-btn-files")?.setAttribute("aria-selected", "true");
+    document.getElementById("tab-btn-storage")?.setAttribute("aria-selected", "false");
+    if (document.getElementById("tab-btn-files")) document.getElementById("tab-btn-files").tabIndex = 0;
+    if (document.getElementById("tab-btn-storage")) document.getElementById("tab-btn-storage").tabIndex = -1;
     updateRamPill();
   } else {
     settingsBtn?.classList.add("hidden");
@@ -1471,7 +1541,9 @@ async function handleLogin(event) {
     }
     authEpoch++;
     isAuthenticated = true;
+    mustChangePassword = data.must_change_password === true;
     checkAuthStatus();
+    if (mustChangePassword) promptMustChangePassword();
     closeAuthModal(false);
     clearSecretFields();
     showSuccessModal("Admin session started.");
@@ -1802,6 +1874,7 @@ async function handleSaveSettings(event) {
     archiveFolderCache.clear();
 
     closeSettingsModal(true);
+    mustChangePassword = false;
     toast("Settings saved.");
     if (discardedEnvLocked.length) {
       const labels = discardedEnvLocked.map((key) =>
@@ -1864,7 +1937,8 @@ function renderAuditEntries(list, entries, expanded) {
     row.className = "audit-row";
     const time = document.createElement("span");
     time.className = "audit-time";
-    time.textContent = entry.time || "";
+    time.textContent = formatAuditTime(entry.time);
+    if (entry.time) time.title = entry.time;
     const event = document.createElement("strong");
     event.className = "audit-event";
     event.textContent = entry.event || "";
@@ -1881,7 +1955,13 @@ function renderAuditEntries(list, entries, expanded) {
     toggle.textContent = expanded
       ? "Show less"
       : "See more (" + (entries.length - 5) + " more)";
-    toggle.addEventListener("click", () => renderAuditEntries(list, entries, !expanded));
+    toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+    toggle.addEventListener("click", () => {
+      renderAuditEntries(list, entries, !expanded);
+      // The re-render replaced this button; keep keyboard focus on
+      // its successor instead of dropping it to <body>.
+      list.querySelector(".audit-more-btn")?.focus();
+    });
     list.appendChild(toggle);
   }
 }
@@ -1897,10 +1977,15 @@ async function clearAuditLog() {
   });
   if (!ok || !authEpochCurrent(epoch)) return;
   try {
-    const res = await apiFetch(AUTH_URL + "/api/admin/audit", { method: "DELETE" });
+    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/audit", { method: "DELETE" });
     if (!authEpochCurrent(epoch)) return;
     if (res.status === 401) { clearExpiredSession(); return; }
-    if (!res.ok) throw new Error("Failed to clear the audit log.");
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      if (!authEpochCurrent(epoch)) return;
+      if (data.code === "step_up_cancelled") return;
+      throw new Error(data.detail || "Failed to clear the audit log.");
+    }
     auditSeq++;
     document.getElementById("audit-list")?.replaceChildren(createArchiveState("No audit entries yet"));
     toast("Audit log cleared.");
@@ -2001,6 +2086,7 @@ function createAdminDirectoryRow(file) {
     button.className = "folder-button";
     button.type = "button";
     button.textContent = file.name;
+    button.title = file.name;
     button.setAttribute("aria-label", "Open folder " + file.name);
     button.addEventListener("click", () => {
       folderHistory.push({ id: navigationFolderId(), name: file.name });
@@ -2013,6 +2099,7 @@ function createAdminDirectoryRow(file) {
     button.className = "folder-button";
     button.type = "button";
     button.textContent = file.name;
+    button.title = file.name;
     button.setAttribute("aria-label", "Download " + file.name);
     button.addEventListener("click", () => downloadAdminFile(file));
     nameCell.appendChild(button);
@@ -2471,11 +2558,11 @@ function initDropzone() {
     dz.addEventListener(evt, (e) => {
       e.preventDefault(); e.stopPropagation();
       if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
-      dz.classList.add("dragover");
+      dz.classList.add("drag-over");
     });
   });
   ["dragleave", "drop"].forEach(evt => {
-    dz.addEventListener(evt, (e) => { e.preventDefault(); e.stopPropagation(); dz.classList.remove("dragover"); });
+    dz.addEventListener(evt, (e) => { e.preventDefault(); e.stopPropagation(); dz.classList.remove("drag-over"); });
   });
   dz.addEventListener("drop", async (e) => {
     const transfer = e.dataTransfer;
@@ -2668,6 +2755,8 @@ function uploadSingleArchiveFile(file, folderId) {
     const progressFilename = document.getElementById("upload-filename");
     const progressSpeed = document.getElementById("upload-speed");
     const progressTarget = document.getElementById("upload-target-drive");
+    const cancelBtn = document.getElementById("upload-cancel-btn");
+    cancelBtn?.classList.remove("hidden");
 
     progressContainer.classList.remove("hidden");
     progressFilename.textContent = file.name;
@@ -2682,11 +2771,46 @@ function uploadSingleArchiveFile(file, folderId) {
 
     const xhr = new XMLHttpRequest();
     let startTime = Date.now();
+    // Stall detection instead of a tight total timeout: a large
+    // file on a slow link may legitimately take hours, but two
+    // minutes without a single progress byte means the connection
+    // is dead and the queue would hang forever. Once the body is
+    // fully sent, the server is relaying to Google Drive with no
+    // progress events at all, so that phase gets a far longer
+    // budget. A generous xhr.timeout is only a backstop.
+    let lastLoaded = 0;
+    let lastProgressAt = Date.now();
+    let bodySent = false;
+    let stalled = false;
+    const stallTimer = setInterval(() => {
+      const limitMs = bodySent ? 15 * 60 * 1000 : 120 * 1000;
+      if (Date.now() - lastProgressAt > limitMs) {
+        stalled = true;
+        try { xhr.abort(); } catch (error) {}
+      }
+    }, 5000);
+    xhr.timeout = 6 * 60 * 60 * 1000;
 
+    // The upload-load event is the reliable "body fully sent"
+    // signal even when no final 100% progress event fires.
+    xhr.upload.addEventListener("load", () => {
+      if (!bodySent) {
+        bodySent = true;
+        lastProgressAt = Date.now();
+      }
+    });
     xhr.upload.addEventListener("progress", (e) => {
+      if (e.loaded !== lastLoaded) {
+        lastLoaded = e.loaded;
+        lastProgressAt = Date.now();
+      }
       if (!e.lengthComputable) return;
       const percentage = Math.round((e.loaded / e.total) * 100);
       if (percentage === 100) {
+        if (!bodySent) {
+          bodySent = true;
+          lastProgressAt = Date.now();
+        }
         progressFill.style.width = "100%";
         progressPercent.textContent = "Processing...";
         progressBar?.setAttribute("aria-valuenow", "100");
@@ -2706,7 +2830,12 @@ function uploadSingleArchiveFile(file, folderId) {
       }
     });
 
+    let settled = false;
     const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearInterval(stallTimer);
+      cancelBtn?.classList.add("hidden");
       if (activeUploadXhr === xhr) activeUploadXhr = null;
       resolve(result);
     };
@@ -2739,7 +2868,15 @@ function uploadSingleArchiveFile(file, folderId) {
     });
 
     xhr.addEventListener("error", () => finish({ ok: false, status: 0, error: "Failed to upload file (connection lost)." }));
-    xhr.addEventListener("abort", () => finish({ ok: false, status: 0, aborted: true, error: "Upload canceled." }));
+    xhr.addEventListener("timeout", () => finish({ ok: false, status: 0, error: "Upload timed out." }));
+    xhr.addEventListener("abort", () => finish({
+      ok: false,
+      status: 0,
+      aborted: true,
+      error: stalled
+        ? "Upload stalled (no progress) and was canceled."
+        : "Upload canceled."
+    }));
 
     xhr.open("POST", BACKEND_URL + "/api/upload");
     xhr.withCredentials = true;
@@ -3253,10 +3390,16 @@ async function connectGoogleDriveOnce(loginHint) {
       toastWithAction("Popup blocked.", "Open Google sign-in", () => {
         if (!authEpochCurrent(epoch)) return;
         popup = window.open(data.url, "_blank");
-        if (popup) startPoll();
+        if (popup) {
+          try { popup.opener = null; } catch (error) {}
+          startPoll();
+        }
       }, 15000);
       return;
     }
+    // Sever window.opener (older Safari does not imply noopener for
+    // _blank); polling popup.closed still works without it.
+    try { popup.opener = null; } catch (error) {}
     startPoll();
   } catch (err) {
     if (popup && !popup.closed) popup.close();
@@ -3799,12 +3942,13 @@ async function loadStoragePoolQuota() {
     if (!res.ok) throw new Error("Failed to fetch quota status.");
     const data = await res.json();
     if (seq !== storageSeq || !isAuthenticated) return;
+    const rows = Array.isArray(data) ? data : [];
     quotaContainer.replaceChildren();
-    renderAccountHealthBanner(data);
-    renderPoolSummary(data);
-    if (data.length === 0) { quotaContainer.appendChild(createArchiveState("No active storage pool")); return; }
+    renderAccountHealthBanner(rows);
+    renderPoolSummary(rows);
+    if (rows.length === 0) { quotaContainer.appendChild(createArchiveState("No active storage pool")); return; }
 
-    data.forEach(quota => {
+    rows.forEach(quota => {
       const usage = finiteNumber(quota.usage);
       const limit = finiteNumber(quota.limit);
       const free = finiteNumber(quota.free);
@@ -4041,17 +4185,30 @@ async function previewFile(file) {
     const mime = file.mime_type || "";
     let el;
     let truncatedNote = null;
+    // An expired ticket / 404 must not leave a broken-media icon or
+    // a blank frame with no explanation. Seq/epoch-guarded so the
+    // error fired by closePreview detaching the source (seq already
+    // bumped) cannot paint into a newer preview or signed-out panel.
+    const onMediaError = () => {
+      if (seq === previewSeq && epoch === authEpoch) {
+        body.replaceChildren(createArchiveState(
+          "Failed to load preview. The download link may have expired — close and try again.", true));
+      }
+    };
     if (mime.startsWith("image/")) {
       el = document.createElement("img");
       el.alt = file.name;
+      el.addEventListener("error", onMediaError);
       el.src = url;
     } else if (mime.startsWith("video/")) {
       el = document.createElement("video");
       el.controls = true;
+      el.addEventListener("error", onMediaError);
       el.src = url;
     } else if (mime.startsWith("audio/")) {
       el = document.createElement("audio");
       el.controls = true;
+      el.addEventListener("error", onMediaError);
       el.src = url;
     } else if (mime === "application/pdf") {
       el = document.createElement("iframe");
@@ -4063,6 +4220,7 @@ async function previewFile(file) {
       // document: that limitation stands (see the sentinel comment
       // in bindGlassModalChrome) — Tab exits the frame to Close,
       // where Escape works, and the Close button always works.
+      el.addEventListener("error", onMediaError);
       el.addEventListener("load", () => {
         try {
           el.contentDocument?.addEventListener("keydown", (e) => {
@@ -4371,8 +4529,18 @@ function showBackupWarningsToast(title, warnings) {
 
 async function handleBackupExport() {
   const epoch = authEpoch;
+  const passphrase = window.prompt(
+    "Optional: enter a passphrase (12+ characters) to encrypt the backup, or leave empty for a plaintext backup:");
+  if (passphrase === null) return;
+  if (passphrase && passphrase.length < 12) {
+    toast("Passphrase must be at least 12 characters.", "error");
+    return;
+  }
   try {
-    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/backup", {}, null,
+    const headers = passphrase
+      ? { "X-Backup-Passphrase-B64": btoa(String.fromCharCode(...new TextEncoder().encode(passphrase))) }
+      : {};
+    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/backup", { headers }, null,
       bothFactorsStepUpHint());
     if (!authEpochCurrent(epoch)) return;
     if (!res.ok) {
@@ -4436,6 +4604,9 @@ async function handleBackupImport() {
     toast("Import canceled.", "info");
     return;
   }
+  const passphrase = window.prompt(
+    "If this backup is passphrase-encrypted, enter its passphrase. Leave empty for a plaintext backup:");
+  if (passphrase === null) return;
   try {
     // Send the file's raw bytes untouched, with step-up proof in
     // headers (no jsonBody, so fetchWithStepUp never merges proof
@@ -4449,7 +4620,12 @@ async function handleBackupImport() {
     // data.detail below.
     const res = await fetchWithStepUp(AUTH_URL + "/api/admin/backup", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(passphrase
+          ? { "X-Backup-Passphrase-B64": btoa(String.fromCharCode(...new TextEncoder().encode(passphrase))) }
+          : {})
+      },
       body: file
     }, null, bothFactorsStepUpHint());
     const data = await res.json().catch(() => ({}));

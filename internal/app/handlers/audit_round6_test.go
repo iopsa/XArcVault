@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -48,7 +49,7 @@ func deleteRound6(t *testing.T, cfg *config.Config, pool *drive.Pool) (*httptest
 	t.Cleanup(func() { revokeOAuthTokenFn = orig })
 	req := httptest.NewRequest("DELETE", "/api/storage/accounts/a@example.com", nil)
 	req.SetPathValue("email", "a@example.com")
-	req.Header.Set("X-Step-Up-Password", testAdminPassword)
+	req.Header.Set("X-Step-Up-Password-B64", base64.StdEncoding.EncodeToString([]byte(testAdminPassword)))
 	rec := httptest.NewRecorder()
 	DeleteAccount(cfg, pool).ServeHTTP(rec, req)
 	return rec, func() []string {

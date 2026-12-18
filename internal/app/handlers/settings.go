@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"errors"
+	"log"
 	"math"
 	"net/http"
 	"strconv"
@@ -28,6 +29,7 @@ type settingsResponse struct {
 	BackendURL             string `json:"backend_url"`
 	AuthURL                string `json:"auth_url"`
 	TOTPEnabled            bool   `json:"totp_enabled"`
+	MustChangePassword     bool   `json:"must_change_password"`
 	// SettingsVersion is the form-load snapshot version; the save
 	// must send it back as settings_version (or If-Match) or it is
 	// rejected with 409 settings_conflict.
@@ -57,6 +59,7 @@ func GetSettings(cfg *config.Config) http.Handler {
 			BackendURL:             s.BackendURL,
 			AuthURL:                s.AuthURL,
 			TOTPEnabled:            totpEnabled,
+			MustChangePassword:     cfg.MustChangePassword(),
 			SettingsVersion:        version,
 			EnvLocked:              envLocked,
 		})
@@ -110,7 +113,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 
 		root := config.TrimIdentifier(body["root_folder_id"])
-		if root == "" || root == rootPlaceholder || !isValidDriveID(root) {
+		if !cfg.MustChangePassword() && (root == "" || root == rootPlaceholder || !isValidDriveID(root)) {
 			writeErr(w, http.StatusBadRequest, "A valid root folder ID is required.")
 			return
 		}
@@ -126,7 +129,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		gib, capErr := strconv.ParseFloat(capRaw, 64)
 		capValid := capPresent && capRaw != "" && capErr == nil &&
 			!math.IsNaN(gib) && gib >= 0 && gib <= 1024*1024
-		if !capValid && !locked["account_storage_cap_bytes"] {
+		if !capValid && !locked["account_storage_cap_bytes"] && !cfg.MustChangePassword() {
 			if capRaw == "" {
 				writeErr(w, http.StatusBadRequest, "Account storage cap (GiB) is required.")
 			} else {
@@ -180,6 +183,10 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		redirectURI, err := config.CanonicalRedirectURL(body["redirect_uri"])
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, "Redirect URI must be a valid HTTPS URL.")
+			return
+		}
+		if cfg.AppDomainSet() && !config.RedirectURIHostMatchesAppDomain(redirectURI, cfg.AppDomain()) {
+			writeErr(w, http.StatusBadRequest, "Redirect URI host must match APP_DOMAIN or a subdomain of it.")
 			return
 		}
 		_, backendPresent := body["backend_url"]
@@ -254,6 +261,15 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			next.AuthURL = authURL
 		}
 
+		if cfg.MustChangePassword() {
+			// Forced default-password change: only the password may
+			// change; every other submitted field is pinned to its
+			// stored value (a fresh install may not have a root
+			// folder or OAuth credentials yet).
+			root = prev.RootFolderID
+			next = prev
+		}
+
 		// Discarded env-locked edits, in changed_fields order: a
 		// present submitted value that would not have matched the
 		// env-forced one (an invalid one included). Absent fields
@@ -325,6 +341,28 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 				changed = append(changed, f.name)
 			}
 		}
+		// Forced default-password change: the save must set a new
+		// password (not the public default) and change nothing else.
+		if cfg.MustChangePassword() {
+			if password == "" || password == "ChangeMe" {
+				writeJSON(w, http.StatusForbidden, map[string]interface{}{
+					"detail":               "Set a new admin password (not the default) to continue.",
+					"code":                 "must_change_password",
+					"must_change_password": true,
+				})
+				return
+			}
+			for _, name := range changed {
+				if name != "admin_password" {
+					writeJSON(w, http.StatusForbidden, map[string]interface{}{
+						"detail":               "Change the default password first; other settings can be changed afterwards.",
+						"code":                 "must_change_password",
+						"must_change_password": true,
+					})
+					return
+				}
+			}
+		}
 		var totpCounter int64
 		consumeTOTP := false
 		totpSecretHash := ""
@@ -382,7 +420,8 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		if err != nil {
 			unlockWrites()
-			writeErr(w, http.StatusInternalServerError, "Failed to write the config file: "+err.Error())
+			log.Printf("writing config file: %v", err)
+			writeErr(w, http.StatusInternalServerError, "Failed to write the config file.")
 			return
 		}
 		if pool != nil && rootChanged {
@@ -403,7 +442,11 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			if snap := cfg.AuthSnapshot(); snap.SessionVersion == sv {
 				if token, err := crypto.SignAdmin(snap.SecretKey, 120*time.Minute, sv); err == nil {
 					setSessionCookie(cfg, w, r, token, 120*60)
+				} else {
+					log.Printf("reissuing session cookie after credential change: %v", err)
 				}
+			} else {
+				log.Printf("session version moved during credential change; caller must sign in again")
 			}
 		}
 		unlockWrites()

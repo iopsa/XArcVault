@@ -175,14 +175,19 @@ func (p *Pool) RemoveAccount(ctx context.Context, email string) error {
 // same reason.
 func (p *Pool) ClearHealth(email string) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.healthMu.Lock()
-	defer p.healthMu.Unlock()
 	if p.healthGen == nil {
 		p.healthGen = map[string]uint64{}
 	}
 	delete(p.health, email)
 	p.healthGen[email]++
+	p.healthMu.Unlock()
+	p.mu.Unlock()
+	// The account's grant just changed (connect/reconnect): a
+	// StorageStatus round or cached quota from before the clear
+	// describes the old grant and must not be served.
+	p.InvalidateQuota(email)
+	p.invalidateStorageStatus()
 }
 
 // ClearAllHealth drops every account's recorded health and
@@ -202,11 +207,9 @@ func (p *Pool) ClearAllHealth() {
 	// with a stamped acquisition's client selection + stamp capture,
 	// or a pre-import client could carry a post-import stamp.
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	pooled := make([]string, len(p.emails))
 	copy(pooled, p.emails)
 	p.healthMu.Lock()
-	defer p.healthMu.Unlock()
 	if p.healthGen == nil {
 		p.healthGen = map[string]uint64{}
 	}
@@ -223,6 +226,12 @@ func (p *Pool) ClearAllHealth() {
 		p.healthGen[email]++
 	}
 	p.health = map[string]accountHealth{}
+	p.healthMu.Unlock()
+	p.mu.Unlock()
+	// Restored grants: no pre-import status round or cached quota
+	// may be served for them.
+	p.InvalidateQuota()
+	p.invalidateStorageStatus()
 }
 
 // persistingTokenSource wraps an oauth2 token source and persists any

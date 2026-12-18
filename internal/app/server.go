@@ -227,24 +227,53 @@ func Run() {
 	}
 
 	// Graceful shutdown: SIGINT/SIGTERM stop accepting new requests and let
-	// in-flight uploads/downloads finish within the grace window.
+	// in-flight uploads/downloads finish within the grace window. Serve
+	// runs in a goroutine and Shutdown runs in the main flow: the previous
+	// arrangement (Shutdown in a goroutine, ListenAndServe in main) exited
+	// the process the moment the listener closed, cutting in-flight
+	// transfers instead of draining them.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go func() {
-		<-ctx.Done()
-		log.Printf("Shutdown signal received, draining connections...")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			log.Printf("Graceful shutdown timed out: %v", err)
-		}
-	}()
 
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		log.Fatalf("Server stopped: %v", err)
+	}
 	log.Printf("XArcVault (Go) %s running on %s (admin-only)", Version, net.JoinHostPort(cfg.BindAddr(), cfg.Port()))
-	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if err := serveGracefully(server, listener, ctx, 30*time.Second); err != nil {
 		log.Fatalf("Server stopped: %v", err)
 	}
 	log.Printf("Server stopped cleanly.")
+}
+
+// serveGracefully serves until ctx is cancelled (shutdown signal) or
+// Serve fails on its own. On cancellation it stops accepting new
+// connections and waits up to grace for in-flight requests to finish
+// before returning; a drain timeout force-closes what is left.
+func serveGracefully(server *http.Server, listener net.Listener, ctx context.Context, grace time.Duration) error {
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.Serve(listener) }()
+
+	select {
+	case err := <-serveErr:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+	}
+
+	log.Printf("Shutdown signal received, draining connections...")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), grace)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Printf("Graceful shutdown timed out: %v", err)
+		_ = server.Close()
+	}
+	if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
 }
 
 // cleanupStaleUploadTemps removes orphaned upload staging files older than
@@ -539,7 +568,13 @@ func runSetPassword(cfgPath string, args []string) {
 // (middleware.MaxBody); uploads get MaxUploadBytes plus multipart slack.
 func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	m := middleware.New(cfg)
-	auth := middleware.RequireAuth(cfg)
+	// Authenticated routes also pass the forced default-password
+	// gate (handlers.MustChangePasswordGate): while the public
+	// ChangeMe password is in use only me/settings are reachable.
+	requireAuth := middleware.RequireAuth(cfg)
+	auth := func(next http.Handler) http.Handler {
+		return requireAuth(handlers.MustChangePasswordGate(cfg, next))
+	}
 	downloadAuth := middleware.RequireDownloadAuth(cfg)
 
 	loginLimiter := middleware.NewLimiter(5, 15*time.Minute, "Too many login attempts. Try again in 15 minutes.", true)
@@ -645,5 +680,8 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	// ("Cannot GET /path"); the root panel pattern /{$} stays more specific.
 	mux.Handle("/", handlers.NotFoundExpress())
 
-	return m.Wrap(mux)
+	// Flood limiter outermost inside the middleware chain: 404/401
+	// floods count, successful static/API traffic is free.
+	flood := middleware.NewFloodLimiter()
+	return m.Wrap(flood.Wrap(mux))
 }

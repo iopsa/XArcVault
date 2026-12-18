@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -135,6 +136,7 @@ type Config struct {
 	clientSecret           string
 	redirectURI            string
 	adminPasswordHash      string
+	mustChangePassword     bool
 	adminUsername          string
 	sessionVersion         int64
 	totpSecret             string
@@ -153,8 +155,12 @@ type Config struct {
 	port                   string
 	bindAddr               string
 	appDomain              string
-	apiHost                string
-	adminDomainOnly        bool
+	// appDomainSet: APP_DOMAIN was explicitly set (vs the
+	// example.com default); redirect-host enforcement applies
+	// only then, so installs that never set it keep working.
+	appDomainSet    bool
+	apiHost         string
+	adminDomainOnly bool
 }
 
 // defaultString returns s if non-empty, else def.
@@ -377,6 +383,32 @@ func CanonicalRedirectURL(raw string) (string, error) {
 	return "", fmt.Errorf("redirect URI must be HTTPS (http is allowed only for localhost)")
 }
 
+// RedirectURIHostMatchesAppDomain reports whether a canonical
+// redirect URI's host is appDomain or a subdomain of it. Loopback
+// hosts (localhost / *.localhost / loopback IPs, the http dev
+// exception in CanonicalRedirectURL) always match: a local dev
+// redirect must not be rejected because APP_DOMAIN names the
+// production host. An empty appDomain matches everything (the
+// caller decides whether APP_DOMAIN was explicitly set).
+func RedirectURIHostMatchesAppDomain(canonURI, appDomain string) bool {
+	if appDomain == "" || canonURI == "" {
+		return true
+	}
+	u, err := url.Parse(canonURI)
+	if err != nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	domain := strings.TrimSuffix(strings.ToLower(appDomain), ".")
+	return host == domain || strings.HasSuffix(host, "."+domain)
+}
+
 func canonicalHTTPURL(raw string, origin bool) (string, error) {
 	v := TrimIdentifier(raw)
 	if v == "" {
@@ -591,6 +623,7 @@ func loadCommon(cfgPath string, strictTrial, recovery bool) (*Config, error) {
 		port, bindAddr, appDomain = "3098", "127.0.0.1", "example.com"
 	}
 	cfg.port, cfg.bindAddr, cfg.appDomain = port, bindAddr, appDomain
+	cfg.appDomainSet = TrimIdentifier(os.Getenv("APP_DOMAIN")) != "" && netErr == nil
 	if !strictTrial {
 		if err := validateEnv(); err != nil {
 			return nil, err
@@ -630,6 +663,18 @@ func loadCommon(cfgPath string, strictTrial, recovery bool) (*Config, error) {
 	cfg.credentialsDir = envPath("CREDENTIALS_DIR")
 	if cfg.credentialsDir == "" {
 		cfg.credentialsDir = filepath.Join(cfg.baseDir, "credentials")
+	}
+	// Crash recovery for an interrupted backup import: a journal
+	// left in "prepared" phase means the process died mid-import
+	// (config/tokens/service accounts may be a mix of old and
+	// restored); roll back to the journal's pre-import snapshot
+	// before loading anything. A "committed" journal only needs
+	// cleanup. Strict trial loads (backup validation on a temp
+	// file) never recover — they must not touch live state.
+	if !strictTrial {
+		if err := RecoverPendingImport(cfg.path); err != nil {
+			return nil, err
+		}
 	}
 	if err := cfg.loadConfigFile(); err != nil {
 		return nil, err
@@ -833,7 +878,10 @@ func decodeRawObject(data []byte) (map[string]interface{}, error) {
 	if raw == nil {
 		return nil, fmt.Errorf("top level is not a JSON object")
 	}
-	if dec.More() {
+	// dec.More() is not a trailing-data check: after a complete
+	// top-level value it reports false for trailing "]"/"}"
+	// garbage. Require EOF on the next token instead.
+	if _, err := dec.Token(); err != io.EOF {
 		return nil, fmt.Errorf("trailing data after JSON object")
 	}
 	return raw, nil
@@ -1197,6 +1245,15 @@ func (c *Config) loadConfigFile() error {
 	} else if canon, err := CanonicalRedirectURL(c.redirectURI); err != nil {
 		c.warnf("redirect_uri is not a valid redirect URI (%v); clearing it", err)
 		c.redirectURI = ""
+	} else if c.appDomainSet && !RedirectURIHostMatchesAppDomain(canon, c.appDomain) {
+		// APP_DOMAIN is explicitly configured, so a redirect URI
+		// on some other host would send the OAuth callback (and
+		// its code) to a host this install does not claim to be.
+		// Clear it like other unusable stored values; the operator
+		// re-enters a redirect under APP_DOMAIN in Settings.
+		// Loopback dev redirects stay allowed (helper above).
+		c.warnf("redirect_uri host does not match APP_DOMAIN %q or a subdomain of it; clearing it — set a redirect URI under %q in Settings", c.appDomain, c.appDomain)
+		c.redirectURI = ""
 	} else {
 		c.redirectURI = canon
 	}
@@ -1272,7 +1329,7 @@ func (c *Config) loadConfigFile() error {
 		{"totp_secret", &c.totpSecret, &c.totpSecretUndecryptable},
 	} {
 		*field.undecryptable = false
-		if !strings.HasPrefix(*field.dst, crypto.EncPrefix) {
+		if !crypto.IsEncryptedSecret(*field.dst) {
 			continue
 		}
 		aead, aerr := crypto.NewSecretAEAD(c.secretKeyForEncryption())
@@ -1356,6 +1413,13 @@ func (c *Config) loadConfigFile() error {
 		c.adminDomainOnly = f == 1
 	default:
 		return fmt.Errorf("admin_domain_only must be a boolean")
+	}
+	switch v := raw["must_change_password"].(type) {
+	case nil:
+	case bool:
+		c.mustChangePassword = v
+	default:
+		return fmt.Errorf("must_change_password must be a boolean")
 	}
 	c.envAdminDomainOnly = false
 	c.envAdminDomainOnlyValue = false
@@ -1684,11 +1748,32 @@ func writeFileAtomicSync(path string, data []byte) error {
 	if err := os.Rename(tmp, path); err != nil {
 		return err
 	}
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+	// The rename is only crash-durable once the directory is
+	// fsynced; a failure here means the new file may vanish (or
+	// the old one reappear) after a crash, so propagate it
+	// instead of reporting a durable write that is not.
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("fsyncing directory %s after writing %s: %w", dir, filepath.Base(path), err)
 	}
 	return nil
+}
+
+// syncDir fsyncs a directory so a rename/removal inside it is
+// crash-durable. Windows has no directory fsync; the rename
+// itself is the best available there.
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	if err := d.Sync(); err != nil {
+		_ = d.Close()
+		return err
+	}
+	return d.Close()
 }
 
 // ensureSecrets writes a fresh SECRET_KEY and TOKEN_ENCRYPTION_KEY to
@@ -1720,7 +1805,7 @@ func (c *Config) legacyTokenStoreSealedFields() ([]string, int, error) {
 		for _, key := range []string{"token", "refresh_token", "client_secret"} {
 			var v string
 			if raw, ok := rec[key]; ok && json.Unmarshal(raw, &v) == nil &&
-				strings.HasPrefix(v, crypto.EncPrefix) {
+				crypto.IsEncryptedSecret(v) {
 				sealed = append(sealed, v)
 			}
 		}
@@ -1815,11 +1900,13 @@ func (c *Config) ensureSecrets() error {
 			return herr
 		}
 		c.adminPasswordHash = hash
+		c.mustChangePassword = true
 		if rawKeyErr == nil {
 			raw["admin_password_hash"] = hash
+			raw["must_change_password"] = true
 			changed = true
 		}
-		c.warnf("no admin password was set; default password \"ChangeMe\" applied — change it immediately in Settings or with set-password")
+		c.warnf("SECURITY: no admin password was set, so the PUBLIC default password \"ChangeMe\" was applied — anyone who can reach this panel can sign in as admin with it until you change it in Settings or with set-password; do not expose the panel before changing it")
 	}
 	if mintedSecret {
 		raw["secret_key"] = c.secretKey
@@ -1847,7 +1934,7 @@ func (c *Config) ensureSecrets() error {
 			continue
 		}
 		stored, _ := raw[field.key].(string)
-		if strings.HasPrefix(stored, crypto.EncPrefix) && !mintedToken && !mintedSecret {
+		if crypto.IsEncryptedSecret(stored) && !mintedToken && !mintedSecret {
 			continue
 		}
 		aead, aerr := crypto.NewSecretAEAD(c.secretKeyForEncryption())
@@ -1968,6 +2055,32 @@ func (c *Config) AdminPasswordHash() string {
 	return c.adminPasswordHash
 }
 
+// MustChangePassword reports whether the public default password is
+// still in use and API access is gated until it is changed.
+func (c *Config) MustChangePassword() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.mustChangePassword
+}
+
+// MarkMustChangePassword persists the forced-change flag (legacy
+// installs still on the public default password, detected at login).
+func (c *Config) MarkMustChangePassword() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.mustChangePassword {
+		return nil
+	}
+	c.mustChangePassword = true
+	if err := c.persistLocked(); err != nil {
+		c.mustChangePassword = false
+		return err
+	}
+	return nil
+}
+
 func (c *Config) AdminUsername() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1997,7 +2110,11 @@ func (c *Config) ConfigPath() string     { return c.path }
 func (c *Config) Port() string           { return c.port }
 func (c *Config) BindAddr() string       { return c.bindAddr }
 func (c *Config) AppDomain() string      { return c.appDomain }
-func (c *Config) APIHost() string        { return c.apiHost }
+
+// AppDomainSet reports whether APP_DOMAIN was explicitly set in
+// the environment (vs the example.com default).
+func (c *Config) AppDomainSet() bool { return c.appDomainSet }
+func (c *Config) APIHost() string    { return c.apiHost }
 
 // AdminDomainOnly reports whether the admin panel may only be opened from a
 // host under APP_DOMAIN (localhost/IP are blocked).
@@ -2088,10 +2205,11 @@ type AuthSnapshot struct {
 	// secret it was verified against (ConsumeTOTPCounter): if the
 	// secret rotates between verification and consumption, the
 	// counter must not land on the new secret's replay ledger.
-	TOTPSecretHash  string
-	SecretKey       string
-	SessionVersion  int64
-	AdminDomainOnly bool
+	TOTPSecretHash     string
+	SecretKey          string
+	SessionVersion     int64
+	AdminDomainOnly    bool
+	MustChangePassword bool
 }
 
 // TOTPSecretHash hashes a TOTP secret for counter-consumption
@@ -2109,13 +2227,14 @@ func (c *Config) AuthSnapshot() AuthSnapshot {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return AuthSnapshot{
-		AdminUsername:     c.adminUsername,
-		AdminPasswordHash: c.adminPasswordHash,
-		TOTPSecret:        c.totpSecret,
-		TOTPSecretHash:    TOTPSecretHash(c.totpSecret),
-		SecretKey:         c.secretKey,
-		SessionVersion:    c.sessionVersion,
-		AdminDomainOnly:   c.adminDomainOnly,
+		AdminUsername:      c.adminUsername,
+		AdminPasswordHash:  c.adminPasswordHash,
+		TOTPSecret:         c.totpSecret,
+		TOTPSecretHash:     TOTPSecretHash(c.totpSecret),
+		SecretKey:          c.secretKey,
+		SessionVersion:     c.sessionVersion,
+		AdminDomainOnly:    c.adminDomainOnly,
+		MustChangePassword: c.mustChangePassword,
 	}
 }
 
@@ -2273,7 +2392,11 @@ func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool, e
 		return c.sessionVersion, ErrTOTPReplay
 	}
 	prevSV, prevSecret, prevCounter := c.sessionVersion, c.secretKey, c.totpLastCounter
+	prevMustChange := c.mustChangePassword
 	c.setSettingsLocked(next)
+	if next.AdminPasswordHash != "" && next.AdminPasswordHash != cur.AdminPasswordHash {
+		c.mustChangePassword = false
+	}
 	if consumeTOTP {
 		c.totpLastCounter = totpCounter
 	}
@@ -2281,6 +2404,7 @@ func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool, e
 		if err := c.bumpSVLocked(); err != nil {
 			c.setSettingsLocked(cur)
 			c.sessionVersion, c.secretKey, c.totpLastCounter = prevSV, prevSecret, prevCounter
+			c.mustChangePassword = prevMustChange
 			return prevSV, err
 		}
 	}
@@ -2289,6 +2413,7 @@ func (c *Config) applySettingsLocked(prev *Settings, next Settings, bump bool, e
 		// setSettingsLocked re-applies env overrides; cur already held
 		// the effective values, so this restores them exactly.
 		c.sessionVersion, c.secretKey, c.totpLastCounter = prevSV, prevSecret, prevCounter
+		c.mustChangePassword = prevMustChange
 		return prevSV, err
 	}
 	return c.sessionVersion, nil
@@ -2334,6 +2459,7 @@ func (c *Config) persistLockedBestEffortBak() error {
 
 func (c *Config) persistLockedMode(requireBak bool) error {
 	raw := map[string]interface{}{}
+	bakWritten := false
 	// External-change detection: if the file on disk is not the one
 	// this process last loaded/persisted, someone changed it behind
 	// our back (manual edit, another tool — set-password is already
@@ -2368,6 +2494,8 @@ func (c *Config) persistLockedMode(requireBak bool) error {
 				return fmt.Errorf("writing oauth_config.json.bak: %w", berr)
 			}
 			log.Printf("WARNING: could not write oauth_config.json.bak (%v); continuing so TOTP state still persists", berr)
+		} else {
+			bakWritten = true
 		}
 	}
 	// data == nil: fresh file; secret_key/token key are written below.
@@ -2389,6 +2517,11 @@ func (c *Config) persistLockedMode(requireBak bool) error {
 	}
 	raw["admin_username"] = c.adminUsername
 	raw["admin_password_hash"] = c.adminPasswordHash
+	if c.mustChangePassword {
+		raw["must_change_password"] = true
+	} else {
+		delete(raw, "must_change_password")
+	}
 	if !c.envAdminDomainOnly {
 		raw["admin_domain_only"] = c.adminDomainOnly
 	}
@@ -2443,6 +2576,22 @@ func (c *Config) persistLockedMode(requireBak bool) error {
 	}
 	c.fileHash, c.fileExists = configFileHash(out), true
 	c.fileCanonical = canonicalJSONValue(raw)
+	// .bak retention: the copy holds every secret the config
+	// holds, so it must not linger indefinitely. Once the new
+	// file is written and read back byte-identical, remove the
+	// .bak this persist wrote (never a pre-existing file this
+	// persist did not write — e.g. the directory blocking the
+	// best-effort TOTP .bak). A failed verify/removal keeps the
+	// .bak and logs; the persist itself already succeeded.
+	if bakWritten {
+		if back, rerr := os.ReadFile(c.path); rerr != nil || configFileHash(back) != c.fileHash {
+			log.Printf("WARNING: could not verify persisted oauth_config.json (%v); keeping oauth_config.json.bak", rerr)
+		} else if rerr := os.Remove(c.path + ".bak"); rerr != nil && !os.IsNotExist(rerr) {
+			log.Printf("WARNING: could not remove oauth_config.json.bak after successful persist (%v); it contains secrets — remove it manually", rerr)
+		} else if serr := syncDir(filepath.Dir(c.path)); serr != nil {
+			log.Printf("WARNING: fsyncing config directory after .bak removal: %v", serr)
+		}
+	}
 	return nil
 }
 
@@ -2620,6 +2769,8 @@ func (c *Config) SetAdminPassword(hash string, clearTOTP, clearClientSecret bool
 		c.secretKey = fmt.Sprintf("%x", b)
 	}
 	c.adminPasswordHash = hash
+	prevMustChange := c.mustChangePassword
+	c.mustChangePassword = false
 	if clearTOTP {
 		c.totpSecret, c.totpLastCounter, c.totpSecretUndecryptable = "", 0, false
 	}
@@ -2628,6 +2779,7 @@ func (c *Config) SetAdminPassword(hash string, clearTOTP, clearClientSecret bool
 	}
 	if err := c.bumpSVLocked(); err != nil {
 		c.adminPasswordHash, c.sessionVersion, c.secretKey = prevHash, prevSV, prevSecret
+		c.mustChangePassword = prevMustChange
 		c.totpSecret, c.totpLastCounter, c.totpSecretUndecryptable = prevTOTP, prevCounter, prevUndecryptable
 		c.clientSecret, c.clientSecretUndecryptable = prevClient, prevClientUndecryptable
 		return 0, err
@@ -2639,6 +2791,7 @@ func (c *Config) SetAdminPassword(hash string, clearTOTP, clearClientSecret bool
 	}
 	if err := persist(); err != nil {
 		c.adminPasswordHash, c.sessionVersion, c.secretKey = prevHash, prevSV, prevSecret
+		c.mustChangePassword = prevMustChange
 		c.totpSecret, c.totpLastCounter, c.totpSecretUndecryptable = prevTOTP, prevCounter, prevUndecryptable
 		c.clientSecret, c.clientSecretUndecryptable = prevClient, prevClientUndecryptable
 		return 0, err
@@ -2846,6 +2999,7 @@ func (c *Config) ReloadFromDiskLocked() error {
 		port:           c.port,
 		bindAddr:       c.bindAddr,
 		appDomain:      c.appDomain,
+		appDomainSet:   c.appDomainSet,
 		apiHost:        c.apiHost,
 		revokedJTIs:    map[string]int64{},
 	}
@@ -2880,6 +3034,7 @@ func (c *Config) ReloadFromDiskLocked() error {
 	c.clientSecret = fresh.clientSecret
 	c.redirectURI = fresh.redirectURI
 	c.adminPasswordHash = fresh.adminPasswordHash
+	c.mustChangePassword = fresh.mustChangePassword
 	c.adminUsername = fresh.adminUsername
 	c.sessionVersion = fresh.sessionVersion
 	c.totpSecret = fresh.totpSecret

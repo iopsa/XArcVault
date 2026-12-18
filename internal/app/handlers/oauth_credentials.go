@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"log"
 	"net/http"
 	"strings"
 
@@ -38,6 +39,10 @@ func UpdateOAuthCredentials(cfg *config.Config) http.Handler {
 			writeErr(w, http.StatusBadRequest, "A valid HTTPS redirect URI is required.")
 			return
 		}
+		if cfg.AppDomainSet() && !config.RedirectURIHostMatchesAppDomain(redirectURI, cfg.AppDomain()) {
+			writeErr(w, http.StatusBadRequest, "Redirect URI host must match APP_DOMAIN or a subdomain of it.")
+			return
+		}
 
 		// Write lock across snapshot, step-up proof and apply: the
 		// changed-field audit, the proof and the stored credentials
@@ -61,7 +66,8 @@ func UpdateOAuthCredentials(cfg *config.Config) http.Handler {
 			return
 		}
 		if err := cfg.ApplyOAuthCredentialsLocked(clientID, clientSecret, redirectURI); err != nil {
-			writeErr(w, http.StatusInternalServerError, "Failed to write the config file: "+err.Error())
+			log.Printf("writing OAuth credentials: %v", err)
+			writeErr(w, http.StatusInternalServerError, "Failed to write the config file.")
 			return
 		}
 		if len(changed) > 0 {

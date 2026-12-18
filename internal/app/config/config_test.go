@@ -45,7 +45,7 @@ func TestClientSecretEncryptedAtRest(t *testing.T) {
 	if strings.Contains(string(stored), "GOCSPX-plaintext") {
 		t.Fatalf("client_secret stored in plaintext: %s", stored)
 	}
-	if !strings.Contains(string(stored), "enc:v1:") {
+	if !strings.Contains(string(stored), "enc:v") {
 		t.Fatalf("client_secret not encrypted: %s", stored)
 	}
 

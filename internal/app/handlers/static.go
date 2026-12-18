@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"xarcvault/internal/app/config"
 	"xarcvault/internal/app/drive"
@@ -82,6 +83,10 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 			}
 		}
 	}
+	// Static assets are small panel files, never long streams, so a
+	// write deadline is safe here (unlike downloads) and stops a
+	// stalled client pinning the connection forever.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(60 * time.Second))
 	// ServeContent sets Content-Type from the extension, handles
 	// If-Modified-Since and range requests, and streams the file.
 	http.ServeContent(w, r, filepath.Base(path), info.ModTime(), f)

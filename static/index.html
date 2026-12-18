@@ -9,8 +9,8 @@
     <link rel="alternate icon" href="/favicon.svg">
     <meta name="description" content="Administrative control surface for XArcVault.">
     <title>XArcVault</title>
-    <link rel="stylesheet" href="/style.css?v=20">
-    <script src="/theme-init.js?v=16"></script>
+    <link rel="stylesheet" href="/style.css?v=21">
+    <script src="/theme-init.js?v=17"></script>
 </head>
 <body class="admin-page">
     <a class="skip-link" href="#workspace">Skip to workspace</a>
@@ -136,6 +136,7 @@
                     <div class="upload-progress-footer">
                         <span id="upload-speed">0 MB/s</span>
                         <span id="upload-target-drive">Determining target drive</span>
+                        <button type="button" class="btn btn-compact upload-cancel-btn hidden" id="upload-cancel-btn">Cancel upload</button>
                     </div>
                     <div id="upload-queue-status" class="upload-queue-status"></div>
                 </div>
@@ -498,6 +499,6 @@
 
     <div id="toast-container" aria-live="polite" aria-atomic="true"></div>
     <script src="/config.js"></script>
-    <script src="/app.js?v=24"></script>
+    <script src="/app.js?v=26"></script>
 </body>
 </html>

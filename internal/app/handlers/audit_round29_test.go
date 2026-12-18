@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -121,7 +122,7 @@ func TestPrimaryOverlongEmailRejected(t *testing.T) {
 		req := httptest.NewRequest("POST", "/api/admin/settings",
 			strings.NewReader(string(body)))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Step-Up-Password", testAdminPassword)
+		req.Header.Set("X-Step-Up-Password-B64", base64.StdEncoding.EncodeToString([]byte(testAdminPassword)))
 		rec := httptest.NewRecorder()
 		UpdateSettings(cfg, pool).ServeHTTP(rec, req)
 		return rec

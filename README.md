@@ -94,7 +94,7 @@ APP_DOMAIN=example.com ./xarcvault
 ```
 
 Then open `http://localhost:3098` and log in with the
-default password `ChangeMe` (login is password-only, no username) — change it immediately in Settings
+default password `ChangeMe` (login is password-only, no username) — the panel forces a password change in Settings before anything else works
 (or beforehand with `./xarcvault set-password`). The app binds to
 `127.0.0.1:3098` by default, so for remote access put it behind your HTTPS
 setup of choice and point your domain at it. Any host under `APP_DOMAIN`
@@ -516,9 +516,11 @@ accounts you control.
   recovery; anyone with file access already owns the install).
 - **Backup files are secrets.** A Settings backup contains the keys that
   decrypt every stored token, which is what makes restore work on a fresh
-  install. Store it like a password and never commit or share it. Importing
-  replaces the current config and accounts (previous files kept as `.bak`)
-  and signs you out.
+  install. Export offers optional passphrase encryption (argon2id +
+  AES-256-GCM, 12+ characters) — prefer it. Plaintext backups still
+  import. Store backups like a password and never commit or share them.
+  Importing replaces the current config and accounts and signs you out;
+  a crash mid-import is recovered from a journal on next startup.
 
 ## Architecture
 

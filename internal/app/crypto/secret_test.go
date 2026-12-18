@@ -15,8 +15,8 @@ func TestSecretRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(enc, EncPrefix) {
-		t.Fatalf("encrypted value missing prefix: %q", enc)
+	if !strings.HasPrefix(enc, EncPrefixV2) || !IsEncryptedSecret(enc) {
+		t.Fatalf("encrypted value missing v2 prefix: %q", enc)
 	}
 	if strings.Contains(enc, plain) {
 		t.Fatalf("encrypted value contains plaintext: %q", enc)

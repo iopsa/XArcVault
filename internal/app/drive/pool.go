@@ -7,6 +7,8 @@ package drive
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -16,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"xarcvault/internal/app/config"
@@ -293,9 +296,14 @@ type Pool struct {
 	loadMu sync.Mutex
 
 	// StorageStatus singleflight: concurrent callers share one probe
-	// round instead of stampeding Google per panel poll.
+	// round instead of stampeding Google per panel poll. statusGen
+	// is bumped (and the in-flight call detached) whenever the pool
+	// accounts change, so a caller arriving after the change never
+	// joins — and a waiter never returns — a round probed against
+	// the old account set (see invalidateStorageStatus).
 	statusMu   sync.Mutex
 	statusCall *storageStatusCall
+	statusGen  uint64
 
 	// Cache generations: every clear/delete/adjust bumps the matching
 	// generation, and a fetch that started before the bump must not store
@@ -304,10 +312,22 @@ type Pool struct {
 	ancestryMu  sync.Mutex
 	ancestry    map[string]ancestryEntry
 	ancestryGen uint64
+	// Per-key fetch sequencing (see cache.go): ancestrySeq[id] is
+	// the sequence of the latest-started walk touching id; a walk
+	// that started earlier must not overwrite its verdict or reset
+	// its TTL. Sequence numbers come from one monotonic counter,
+	// so resetting the map (size cap / clear) can only drop stale
+	// stores, never resurrect them.
+	ancestrySeq        map[string]uint64
+	ancestrySeqCounter uint64
 
 	metaMu  sync.Mutex
 	meta    map[string]metaEntry
 	metaGen uint64
+	// Per-key fetch sequencing for the parents cache, same scheme
+	// as ancestrySeq.
+	metaSeq        map[string]uint64
+	metaSeqCounter uint64
 
 	quotaMu  sync.Mutex
 	quota    map[string]quotaEntry
@@ -315,6 +335,22 @@ type Pool struct {
 	reserved map[string]int64 // bytes promised to in-flight uploads, per account
 
 	tokenMu sync.Mutex // serializes oauth_tokens.json mutations
+	// tokenStoreGen is bumped after every successful token-store
+	// write through this pool (MutateTokens, ReplaceTokensRaw,
+	// RemoveTokensFile — including refresh-token rotation
+	// persistence). Load snapshots it before reading the store and
+	// retries if it moved while clients were being built, so a
+	// rotation/reconnect landing mid-load can never leave the pool
+	// seeded with the stale (possibly invalidated) refresh token.
+	tokenStoreGen atomic.Uint64
+	// oauthTokenFP is the fingerprint (SHA-256, never the token
+	// itself) of the seed credential each pooled OAuth client was
+	// built from, keyed by email and guarded by mu. Load compares
+	// it against the newly stored token: a changed token is a new
+	// grant, so a sticky reconnect_required recorded against the
+	// old grant is cleared instead of whitewash-blocking the new
+	// one forever. Absent for service-account-only accounts.
+	oauthTokenFP map[string]string
 
 	healthMu    sync.Mutex
 	health      map[string]accountHealth // last known per-account health
@@ -325,15 +361,18 @@ type Pool struct {
 // NewPool creates an empty pool.
 func NewPool(cfg *config.Config) *Pool {
 	return &Pool{
-		cfg:       cfg,
-		clients:   map[string]*gdrive.Service{},
-		oauthSet:  map[string]bool{},
-		ancestry:  map[string]ancestryEntry{},
-		meta:      map[string]metaEntry{},
-		quota:     map[string]quotaEntry{},
-		reserved:  map[string]int64{},
-		health:    map[string]accountHealth{},
-		healthGen: map[string]uint64{},
+		cfg:          cfg,
+		clients:      map[string]*gdrive.Service{},
+		oauthSet:     map[string]bool{},
+		oauthTokenFP: map[string]string{},
+		ancestry:     map[string]ancestryEntry{},
+		ancestrySeq:  map[string]uint64{},
+		meta:         map[string]metaEntry{},
+		metaSeq:      map[string]uint64{},
+		quota:        map[string]quotaEntry{},
+		reserved:     map[string]int64{},
+		health:       map[string]accountHealth{},
+		healthGen:    map[string]uint64{},
 	}
 }
 
@@ -351,92 +390,168 @@ func NewPool(cfg *config.Config) *Pool {
 // A corrupt or unreadable token store is a loud error and the previous
 // snapshot (clients and health) is kept untouched, rather than swapping
 // in an empty pool that looks like "no accounts connected".
+//
+// Token-store changes racing the load (a refresh-token rotation
+// persisted by an in-flight client, a reconnect, a delete) are
+// detected with tokenStoreGen: the generation is snapshotted before
+// the store is read and re-checked under tokenMu at swap time, and
+// a moved generation discards the built snapshot and retries from a
+// fresh read. Without this, Load could install a client seeded with
+// the pre-rotation refresh token Google just invalidated, while the
+// stored (valid) token never reached the pool. Each retry is caused
+// by a real store write during the (network-free) construction, so
+// the loop cannot spin on its own.
 func (p *Pool) Load(ctx context.Context) error {
 	p.loadMu.Lock()
 	defer p.loadMu.Unlock()
 
-	tokens, err := p.ReadTokensErr()
-	if err != nil {
-		return err
-	}
+	for {
+		storeGen := p.tokenStoreGen.Load()
+		tokens, err := p.ReadTokensErr()
+		if err != nil {
+			return err
+		}
+		if loadAfterTokensReadHook != nil {
+			loadAfterTokensReadHook()
+		}
 
-	constructCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
+		constructCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 
-	dir := p.cfg.CredentialsDir()
-	clients := map[string]*gdrive.Service{}
-	var emails []string
-	oauthSet := map[string]bool{}
+		dir := p.cfg.CredentialsDir()
+		clients := map[string]*gdrive.Service{}
+		var emails []string
+		oauthSet := map[string]bool{}
+		tokenFP := map[string]string{}
 
-	if entries, err := os.ReadDir(dir); err == nil {
-		for _, entry := range entries {
-			name := entry.Name()
-			if entry.IsDir() || !IsServiceAccountCandidateFilename(name) {
-				continue
-			}
-			svc, email := p.loadServiceAccount(constructCtx, filepath.Join(dir, name))
-			if svc != nil {
-				email = NormalizeAccountEmail(email)
-				if _, dup := clients[email]; !dup {
-					emails = append(emails, email)
+		if entries, err := os.ReadDir(dir); err == nil {
+			// Deterministic scan order (ReadDir already sorts;
+			// sort explicitly so duplicate resolution below —
+			// first file wins — never depends on that).
+			sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+			// First file wins for a duplicated service-account
+			// email: silently letting the last file overwrite
+			// the client made the pooled credential depend on
+			// scan order with no trace of the shadowed file.
+			saSource := map[string]string{}
+			for _, entry := range entries {
+				name := entry.Name()
+				if entry.IsDir() || !IsServiceAccountCandidateFilename(name) {
+					continue
 				}
-				clients[email] = svc
+				svc, email := p.loadServiceAccount(constructCtx, filepath.Join(dir, name))
+				if svc != nil {
+					email = NormalizeAccountEmail(email)
+					if kept, dup := saSource[email]; dup {
+						log.Printf("Duplicate service account %s: keeping %s, ignoring %s (delete or rename one of the files to silence this)", email, safeKeyForLog(kept), safeKeyForLog(name))
+						continue
+					}
+					saSource[email] = name
+					if _, dup := clients[email]; !dup {
+						emails = append(emails, email)
+					}
+					clients[email] = svc
+				}
+			}
+		} else if !os.IsNotExist(err) {
+			log.Printf("Failed to read the credentials directory: %v", err)
+		}
+
+		// Token keys are normalized (trimmed + lowercased, like
+		// service-account emails above and primary_download_account):
+		// a legacy/hand-edited store can hold the same account under
+		// case/whitespace variants, and pooling them as distinct
+		// accounts would split health, quota and primary selection
+		// across spellings the panel can never address. Variants are
+		// deduped deterministically (see normalizedTokenAccounts);
+		// the first candidate that builds a client wins. A key that
+		// does not normalize to a valid account email is skipped
+		// loudly there (mirroring the service-account skip above):
+		// pooling it would show a live account the panel can never
+		// delete and backup export refuses, so it never reaches
+		// clients/emails/oauthSet — primary selection, quota and
+		// health therefore never see it. Its record stays on disk.
+		for _, acct := range normalizedTokenAccounts(tokens) {
+			for _, rec := range acct.records {
+				svc := p.loadOAuthClient(constructCtx, acct.email, rec)
+				if svc == nil {
+					continue
+				}
+				if _, dup := clients[acct.email]; !dup {
+					emails = append(emails, acct.email)
+				}
+				clients[acct.email] = svc
+				oauthSet[acct.email] = true
+				tokenFP[acct.email] = oauthTokenFingerprint(rec)
+				break
 			}
 		}
-	} else if !os.IsNotExist(err) {
-		log.Printf("Failed to read the credentials directory: %v", err)
-	}
+		cancel()
 
-	// Token keys are normalized (trimmed + lowercased, like
-	// service-account emails above and primary_download_account):
-	// a legacy/hand-edited store can hold the same account under
-	// case/whitespace variants, and pooling them as distinct
-	// accounts would split health, quota and primary selection
-	// across spellings the panel can never address. Variants are
-	// deduped deterministically (see normalizedTokenAccounts);
-	// the first candidate that builds a client wins. A key that
-	// does not normalize to a valid account email is skipped
-	// loudly there (mirroring the service-account skip above):
-	// pooling it would show a live account the panel can never
-	// delete and backup export refuses, so it never reaches
-	// clients/emails/oauthSet — primary selection, quota and
-	// health therefore never see it. Its record stays on disk.
-	for _, acct := range normalizedTokenAccounts(tokens) {
-		for _, rec := range acct.records {
-			svc := p.loadOAuthClient(constructCtx, acct.email, rec)
-			if svc == nil {
+		// Swap only if the token store did not change while the
+		// snapshot was built. The generation check and the swap
+		// run under tokenMu (lock order tokenMu -> mu ->
+		// healthMu; no path takes tokenMu while holding mu), so a
+		// rotation/reconnect either lands before the check (this
+		// attempt is discarded and retried from a fresh read) or
+		// after the swap (it belongs to the next load, exactly
+		// like a rotation by a client handed out before it).
+		p.tokenMu.Lock()
+		if p.tokenStoreGen.Load() != storeGen {
+			p.tokenMu.Unlock()
+			continue
+		}
+		// Swap and health prune in one mu.Lock section (mu -> healthMu):
+		// a stamped acquisition either sees the whole old snapshot with
+		// its stamps or the whole new one, never a mix.
+		p.mu.Lock()
+		oldTokenFP := p.oauthTokenFP
+		p.clients = clients
+		p.emails = emails
+		p.oauthSet = oauthSet
+		p.oauthTokenFP = tokenFP
+		// Preserve last known health for accounts that are still pooled (a
+		// reload must not whitewash a dead grant back to "ok" until the
+		// next quota probe); prune entries for removed accounts. A fresh
+		// reconnect clears its own entry via ClearHealth. Exception: an
+		// account whose stored seed token CHANGED since the pooled
+		// client was built (rotation persisted while the pooled client
+		// held the invalidated token, reconnect, OAuth grant replaced
+		// by a service account) is a different grant than the one a
+		// sticky reconnect_required was recorded against — keeping the
+		// mark would whitewash-block every successful probe of the new
+		// grant forever, so clear it and bump the health generation
+		// (stamps from the old grant can no longer mark either). The
+		// next probe re-marks reconnect_required if the new grant is
+		// dead too.
+		p.healthMu.Lock()
+		if p.healthGen == nil {
+			p.healthGen = map[string]uint64{}
+		}
+		for email := range p.health {
+			if _, ok := clients[email]; !ok {
+				delete(p.health, email)
+			}
+		}
+		for email, oldFP := range oldTokenFP {
+			if oldFP == "" || tokenFP[email] == oldFP {
 				continue
 			}
-			if _, dup := clients[acct.email]; !dup {
-				emails = append(emails, acct.email)
+			if _, ok := clients[email]; !ok {
+				continue
 			}
-			clients[acct.email] = svc
-			oauthSet[acct.email] = true
-			break
+			if h, ok := p.health[email]; ok && h.status == HealthReconnectRequired {
+				delete(p.health, email)
+				p.healthGen[email]++
+			}
 		}
+		p.healthMu.Unlock()
+		p.mu.Unlock()
+		p.tokenMu.Unlock()
+		break
 	}
-
-	// Swap and health prune in one mu.Lock section (mu -> healthMu):
-	// a stamped acquisition either sees the whole old snapshot with
-	// its stamps or the whole new one, never a mix.
-	p.mu.Lock()
-	p.clients = clients
-	p.emails = emails
-	p.oauthSet = oauthSet
-	// Preserve last known health for accounts that are still pooled (a
-	// reload must not whitewash a dead grant back to "ok" until the
-	// next quota probe); prune entries for removed accounts. A fresh
-	// reconnect clears its own entry via ClearHealth.
-	p.healthMu.Lock()
-	for email := range p.health {
-		if _, ok := clients[email]; !ok {
-			delete(p.health, email)
-		}
-	}
-	p.healthMu.Unlock()
-	p.mu.Unlock()
 	// Account set changed (connect/reconnect/remove): cached quotas,
 	// ancestry verdicts and lookups may reference dead or removed clients.
+	// ClearCaches also detaches any in-flight StorageStatus round.
 	p.ClearCaches()
 
 	// Migrate a legacy plaintext token store in place (no-op once encrypted).
@@ -444,6 +559,27 @@ func (p *Pool) Load(ctx context.Context) error {
 		logErr("Failed to encrypt OAuth tokens:", err)
 	}
 	return nil
+}
+
+// loadAfterTokensReadHook, when set, runs inside Load right after
+// the token store is read (before clients are built). Test seam for
+// the store-changes-during-load interleaving; nil in production.
+var loadAfterTokensReadHook func()
+
+// oauthTokenFingerprint hashes the seed credential a pooled OAuth
+// client is built from (refresh token, or the bare access token of
+// a degenerate record), for the changed-grant health heal in Load.
+// The fingerprint, never the token, is what the pool retains.
+func oauthTokenFingerprint(rec TokenRecord) string {
+	seed := rec.RefreshToken
+	if seed == "" {
+		seed = rec.Token
+	}
+	if seed == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(seed))
+	return hex.EncodeToString(sum[:])
 }
 
 // tokenAccountCandidates is one normalized OAuth account and its
@@ -618,14 +754,35 @@ func (p *Pool) oauthClientID(rec TokenRecord) string {
 	return config.TrimIdentifier(p.cfg.ClientID())
 }
 
+// oauthClientSecret resolves the client secret a token record
+// refreshes with. When the record's client ID is the configured
+// one (or absent, so oauthClientID falls back to it), the
+// CONFIGURED secret wins over the copy stored in the record:
+// rotating the secret in Settings must reach existing accounts,
+// whose records still carry the old secret from connect time —
+// preferring the record copy meant rotation only ever applied to
+// newly connected accounts and every existing grant kept failing
+// with the revoked secret. A record under a different client ID
+// keeps its own secret (the configured one belongs to another
+// client and cannot pair with it); an empty record secret falls
+// back to the configured one, as before. Secrets are never
+// trimmed.
+func (p *Pool) oauthClientSecret(rec TokenRecord) string {
+	configSecret := p.cfg.ClientSecret()
+	if configSecret != "" && p.oauthClientID(rec) == config.TrimIdentifier(p.cfg.ClientID()) {
+		return configSecret
+	}
+	if rec.ClientSecret != "" {
+		return rec.ClientSecret
+	}
+	return configSecret
+}
+
 // loadOAuthClient builds an auto-refreshing OAuth2 Drive client (parity with
 // oauth2Client.setCredentials({refresh_token, access_token})).
 func (p *Pool) loadOAuthClient(ctx context.Context, email string, rec TokenRecord) *gdrive.Service {
 	clientID := p.oauthClientID(rec)
-	clientSecret := rec.ClientSecret
-	if clientSecret == "" {
-		clientSecret = p.cfg.ClientSecret()
-	}
+	clientSecret := p.oauthClientSecret(rec)
 	conf := &oauth2.Config{
 		ClientID:     clientID,
 		ClientSecret: clientSecret,
