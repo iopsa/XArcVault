@@ -337,7 +337,15 @@ func (p *Pool) CreditQuotaAfterDeleteSnapshot(email string, bytes int64, snap Qu
 		credit = 0
 	}
 	hit.val.Usage -= credit
-	hit.val.Free += credit
+	// Round 38 low: overflow-safe Free addition. An
+	// unlimited row (Limit<=0, no clamp below) with Free
+	// near MaxInt64 wrapped negative on credit, which
+	// reads as an error row / zero free until TTL.
+	if hit.val.Free > (1<<63-1)-credit {
+		hit.val.Free = 1<<63 - 1
+	} else {
+		hit.val.Free += credit
+	}
 	if hit.val.Limit > 0 && hit.val.Free > hit.val.Limit {
 		hit.val.Free = hit.val.Limit
 	}

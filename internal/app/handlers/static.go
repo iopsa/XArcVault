@@ -146,6 +146,17 @@ const (
 // cancel instead of queueing unboundedly.
 var compressSem = make(chan struct{}, 2)
 
+// compressWaitTimeout bounds how long one request waits
+// for a compression leader / semaphore slot (round 38
+// low): the aborted-leader retry loop previously had no
+// bound besides the request ctx, so leader churn (a
+// stream of disconnecting clients repeatedly aborting
+// the leader) could pin a waiter indefinitely. On
+// expiry the caller serves plain (or 406 when identity
+// was refused), exactly as for an incompressible asset.
+// Var so tests can shrink it.
+var compressWaitTimeout = 20 * time.Second
+
 type gzipCall struct {
 	done chan struct{}
 	data []byte
@@ -237,6 +248,7 @@ func compressedStaticCtx(ctx context.Context, path string, info os.FileInfo, enc
 	// fills the cache, so the on-demand max-quality cost
 	// is the rare cold path.
 	key := compressedCacheKeyFor(path, info, encoding)
+	waitDeadline := time.Now().Add(compressWaitTimeout)
 	for {
 		gzipCache.mu.Lock()
 		if hit, ok := gzipCache.entries[key]; ok {
@@ -252,8 +264,12 @@ func compressedStaticCtx(ctx context.Context, path string, info os.FileInfo, enc
 			// exact asset; wait for its result
 			// instead of duplicating the work.
 			gzipCache.mu.Unlock()
+			waitTimer := time.NewTimer(time.Until(waitDeadline))
 			select {
+			case <-waitTimer.C:
+				return nil, false
 			case <-call.done:
+				waitTimer.Stop()
 				if call.aborted && ctx.Err() == nil {
 					// Leader aborted on the
 					// semaphore (its client left):
@@ -275,6 +291,7 @@ func compressedStaticCtx(ctx context.Context, path string, info os.FileInfo, enc
 				}
 				return call.data, call.ok
 			case <-ctx.Done():
+				waitTimer.Stop()
 				return nil, false
 			}
 		}
@@ -284,11 +301,16 @@ func compressedStaticCtx(ctx context.Context, path string, info os.FileInfo, enc
 
 		var data []byte
 		var result compressResult
+		semTimer := time.NewTimer(time.Until(waitDeadline))
 		select {
 		case compressSem <- struct{}{}:
+			semTimer.Stop()
 			data, result = compressStaticFile(path, info, encoding)
 			<-compressSem
+		case <-semTimer.C:
+			result = compressAborted
 		case <-ctx.Done():
+			semTimer.Stop()
 			result = compressAborted
 		}
 		ok := result == compressOK
@@ -969,6 +991,13 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 			write412()
 			return
 		}
+		// Round 38 low: the 304 must carry the ETag of
+		// the variant that would actually serve
+		// (inmETag), not the preferred-encoding ETag
+		// set above -- when the preferred variant was
+		// known-incompressible, the response claimed a
+		// variant the client never revalidated.
+		h.Set("ETag", inmETag)
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
@@ -1085,7 +1114,47 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 		}
 		return
 	}
-	http.ServeContent(w, r, filepath.Base(path), info.ModTime(), f)
+	// Round 38 low: a 416 (unsatisfiable Range) from
+	// ServeContent must not carry the representation
+	// ETag / immutable Cache-Control set above -- same
+	// rule as 406/412. Wrap the writer to strip them
+	// on exactly that status.
+	http.ServeContent(&staticRangeWriter{ResponseWriter: w}, r,
+		filepath.Base(path), info.ModTime(), f)
+}
+
+// staticRangeWriter strips representation headers on a
+// 416 response (round 38 low).
+type staticRangeWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *staticRangeWriter) WriteHeader(status int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	if status == http.StatusRequestedRangeNotSatisfiable {
+		h := w.Header()
+		h.Del("ETag")
+		h.Del("Last-Modified")
+		h.Set("Cache-Control", "no-store")
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *staticRangeWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+// Unwrap lets http.NewResponseController reach the
+// underlying writer (write deadlines).
+func (w *staticRangeWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 // PanelHTML serves the only UI page at the root (/). The HTML shell is

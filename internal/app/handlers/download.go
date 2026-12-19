@@ -972,12 +972,14 @@ func peekDownloadBody(body io.Reader, buf []byte, expectedLen int64, idle time.D
 	// stream that had proven alive.
 	var finishMu sync.Mutex
 	finished := false
+	cancelled := false
 	cancelIfUnfinished := func() bool {
 		finishMu.Lock()
 		defer finishMu.Unlock()
 		if finished {
 			return false
 		}
+		cancelled = true
 		cancel()
 		return true
 	}
@@ -1018,8 +1020,19 @@ func peekDownloadBody(body io.Reader, buf []byte, expectedLen int64, idle time.D
 	}
 	finishMu.Lock()
 	finished = true
+	wasCancelled := cancelled
 	finishMu.Unlock()
 	close(done)
+	// Round 38 low: the timer can win the race against
+	// a Read that just returned success (cancel fires
+	// after the bytes landed but before finished was
+	// recorded). The upstream is then dead despite a
+	// successful peek; report the failure here (honest
+	// 502 before headers) instead of committing a 200
+	// whose stream truncates immediately.
+	if wasCancelled && (peekErr == nil || peekErr == io.EOF) {
+		peekErr = context.Canceled
+	}
 	return peekN, peekErr
 }
 

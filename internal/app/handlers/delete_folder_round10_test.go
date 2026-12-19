@@ -66,6 +66,9 @@ type fakeDeleteDrive struct {
 	// fallback-cost assertions).
 	listCalls atomic.Int32
 	getCalls  atomic.Int32
+	// listDelay slows every list call (round 38 M1/M4
+	// latency scenarios).
+	listDelay time.Duration
 }
 
 // parseParentsQuery extracts every 'id' in parents term
@@ -96,6 +99,9 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/drive/v3/files", func(w http.ResponseWriter, r *http.Request) {
 		f.listCalls.Add(1)
+		if f.listDelay > 0 {
+			time.Sleep(f.listDelay)
+		}
 		if f.listFailFirst.Load() > 0 && f.listFailFirst.Add(-1) >= 0 {
 			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
@@ -119,19 +125,25 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 		// children of every named parent, each child once
 		// with its parents field, like real Drive.
 		parents := parseParentsQuery(r.URL.Query().Get("q"))
+		f.mu.Lock()
+		cannotSee := false
 		for _, parent := range parents {
 			if f.cannotSeeParents[parent] {
-				w.WriteHeader(http.StatusForbidden)
-				_ = json.NewEncoder(w).Encode(map[string]interface{}{
-					"error": map[string]interface{}{
-						"code": 403, "message": "cannot see",
-						"errors": []map[string]interface{}{
-							{"reason": "insufficientFilePermissions", "message": "cannot see"},
-						},
-					},
-				})
-				return
+				cannotSee = true
 			}
+		}
+		f.mu.Unlock()
+		if cannotSee {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"error": map[string]interface{}{
+					"code": 403, "message": "cannot see",
+					"errors": []map[string]interface{}{
+						{"reason": "insufficientFilePermissions", "message": "cannot see"},
+					},
+				},
+			})
+			return
 		}
 		f.mu.Lock()
 		files := []map[string]interface{}{}

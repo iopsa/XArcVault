@@ -22,11 +22,15 @@ import (
 // expiring in them on every identical retry.
 func TestRound37DeleteEstimateFallbackScenario(t *testing.T) {
 	est := deletePhaseEstimateFor(0, 5000, 12, 12)
-	// First cross-check + first verify at fallback worst
-	// case: 12 accounts/union x (5000 folders + 5 pages).
-	if est.crossFirst != 12*5005 || est.verifyFirst != 12*5005 {
-		t.Fatalf("fallback budget cross=%d verify=%d, want %d each",
-			est.crossFirst, est.verifyFirst, 12*5005)
+	// First verify at fallback worst case: union 12 x
+	// (5000 folders + 5 pages). First cross-check is
+	// cache-aware (round 38 false-413 model): verify ran
+	// first and marked every union account's cannot-see
+	// folders, so with union == accounts the cross-check
+	// lists in batch chunks: 12 x (200 chunks + 5 pages).
+	if est.crossFirst != 12*205 || est.verifyFirst != 12*5005 {
+		t.Fatalf("fallback budget cross=%d verify=%d, want %d/%d",
+			est.crossFirst, est.verifyFirst, 12*205, 12*5005)
 	}
 	// Folder base is x5 (sub-batch parentage + parentage +
 	// empty owner + empty top + delete), not x3.
@@ -47,8 +51,10 @@ func TestRound37DeleteEstimateFallbackScenario(t *testing.T) {
 	if est.deadline <= 20*time.Minute {
 		t.Fatalf("deadline %v, want well past the old ~10.1min", est.deadline)
 	}
-	// Remaining work after pre-checks fits comfortably.
-	if est.remainingWork() > 10*time.Minute {
+	// Remaining work after pre-checks fits, including
+	// the round-38 final-cross-check re-probe of aged
+	// cannot-see verdicts (M3).
+	if est.remainingWork() > 13*time.Minute {
 		t.Fatalf("remainingWork %v unexpectedly large", est.remainingWork())
 	}
 	t.Logf("5000 folders/12 accounts/union12: calls=%d est=%v deadline=%v remaining=%v",

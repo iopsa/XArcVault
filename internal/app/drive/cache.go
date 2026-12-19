@@ -1233,9 +1233,22 @@ func (p *Pool) cachedNodeMode(ctx context.Context, svc *gdrive.Service, id strin
 		}
 		call := &nodeCall{done: make(chan struct{})}
 		metaGen, nodeGen := p.metaGeneration(), nodeMetaGeneration(p)
+		// Round 38 low: cap the detached fresh fetch by
+		// the caller's remaining deadline, like the fresh
+		// walk (round 37). An in-gate re-verdict runs on a
+		// 10s ctx; the fetch previously held its freshNodeSem
+		// slot for the full lookupTimeout after the caller
+		// returned Uncertain and released the gate, so
+		// later in-gate checks queued behind dead work.
+		fetchTimeout := lookupTimeout
+		if deadline, ok := ctx.Deadline(); ok {
+			if remaining := time.Until(deadline); remaining < fetchTimeout {
+				fetchTimeout = remaining
+			}
+		}
 		go func() {
 			defer release()
-			p.runNodeFetch(ctx, nodeCallKey{}, call, svc, id, stamp, metaGen, nodeGen, lookupTimeout)
+			p.runNodeFetch(ctx, nodeCallKey{}, call, svc, id, stamp, metaGen, nodeGen, fetchTimeout)
 		}()
 		select {
 		case <-call.done:

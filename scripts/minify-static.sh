@@ -20,10 +20,13 @@
 #   build-release.sh's ${stage}/static — so only a manual
 #   run that pre-created the directory must remove it
 #   first, which the error message says). DST_DIR must not
-#   be SRC_DIR or inside it, and is published by rename
-#   from a staging directory next to it: a failed run
-#   leaves DST_DIR absent, never a half-minified tree that
-#   looks deployable (round 36).
+#   be SRC_DIR or inside it, and is published by a
+#   no-replace rename from a staging directory next to it:
+#   a failed run leaves DST_DIR absent, never a
+#   half-minified tree that looks deployable (round 36),
+#   and a DST_DIR created during minification is refused,
+#   never nested into or overwritten (round 38, see the
+#   publish step for the exact guarantee and its residual).
 #
 # Requires Bun 1.4.4 exactly — the version pinned in the
 # Dockerfile minify stage (oven/bun:1.4.4-alpine). A different
@@ -306,15 +309,50 @@ find "$staging" \( -type d -o -type f \) -exec chmod a+rX {} +
 # is re-checked here (round 37) — if something created it
 # meanwhile, abort with staging cleaned and the destination
 # untouched rather than nesting the staging tree inside it
-# (mv onto an existing directory) or removing it first
-# (the old rmdir-then-mv window where the destination was
-# absent). The rename itself is atomic on the shared
-# parent filesystem.
+# (plain mv onto an existing directory) or removing it
+# first (the old rmdir-then-mv window where the
+# destination was absent).
+#
+# The re-check alone is still a TOCTOU race (round 38):
+# the destination could appear between it and the rename,
+# and plain mv would then nest staging inside it. So
+# publish with mv -T -n: -T treats the destination as a
+# plain path, never a container directory, and -n refuses
+# to replace anything already there. Where the mv
+# implementation and kernel/filesystem support it, -n is
+# renameat2(RENAME_NOREPLACE), making check-and-rename
+# one atomic step; BusyBox mv (the Alpine Docker stage)
+# checks then renames in userspace, so a destination
+# appearing in that much smaller window is still refused
+# by rename(2) itself — unless it is an empty directory,
+# which rename(2) would atomically replace. Both mv
+# flavours exit 0 when -n refuses, so a staging directory
+# that still exists after the mv is the refusal signal,
+# checked below.
+#
+# An mv without -T/-n (neither GNU nor BusyBox) errors out
+# before moving anything; then, and only while the
+# destination is still absent, fall back to rename(2)
+# directly via the pinned Bun. That never nests and fails
+# on an existing file, symlink, or non-empty directory;
+# only the empty-directory race above can replace, as
+# with BusyBox. There is no portable shell spelling of
+# RENAME_NOREPLACE beyond mv -n, so that residual is
+# documented here rather than papered over.
 if [ -e "$dst_abs" ] || [ -L "$dst_abs" ]; then
   echo "error: destination $dst appeared during minification; refusing to publish over it" >&2
   exit 1
 fi
-mv "$staging" "$dst_abs"
+if ! mv -T -n "$staging" "$dst_abs" 2>/dev/null &&
+   [ -d "$staging" ] && [ ! -e "$dst_abs" ] && [ ! -L "$dst_abs" ]; then
+  MINIFY_PUBLISH_SRC=$staging MINIFY_PUBLISH_DST=$dst_abs bun -e \
+    'require("fs").renameSync(process.env.MINIFY_PUBLISH_SRC, process.env.MINIFY_PUBLISH_DST)' ||
+    true
+fi
+if [ -d "$staging" ]; then
+  echo "error: destination $dst appeared during minification or the publish rename failed; refusing to publish over it" >&2
+  exit 1
+fi
 staging=
 trap - EXIT INT TERM
 echo "minify-static: done -> $dst"

@@ -1030,8 +1030,8 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 				// old code swallowed the error and installed
 				// a clean snapshot silently missing every
 				// service account past the failure point.
-				log.Printf("Credentials directory scan failed partway (%v); service accounts past the failure point are not pooled until a clean reload", scanErr)
-				partial = append(partial, "credentials directory scan incomplete: "+scanErr.Error())
+				log.Printf("Credentials directory scan failed partway (%s); service accounts past the failure point are not pooled until a clean reload", errStatusForLog(scanErr))
+				partial = append(partial, "credentials directory scan incomplete: "+errStatusForLog(scanErr))
 			} else if truncated {
 				log.Printf("Credentials directory has more than %d entries; scan stopped early — remove stray files from credentials/", maxCredentialsScanEntries)
 				partial = append(partial, "credentials directory too large; scan stopped early")
@@ -1076,7 +1076,7 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 					// is being ignored and the pooled key may
 					// not be the one they think it is.
 					log.Printf("Duplicate service account %s: keeping %s, ignoring %s (delete or rename one of the files to silence this)", logRef(email), safeKeyForLog(kept), safeKeyForLog(name))
-					partial = append(partial, "duplicate service account "+email+" in "+safeKeyForLog(name)+" shadowed by "+safeKeyForLog(kept))
+					partial = append(partial, "duplicate service account "+logRef(email)+" in "+safeKeyForLog(name)+" shadowed by "+safeKeyForLog(kept))
 					continue
 				}
 				svc := reuseClient(email, cand.fp, false)
@@ -1102,7 +1102,7 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 			// honest state. (A mid-scan error takes the
 			// truncated/degraded path above instead.)
 			cancel()
-			return fmt.Errorf("reading credentials directory: %w", scanErr)
+			return fmt.Errorf("reading credentials directory: %s", errStatusForLog(scanErr))
 		}
 
 		// Token keys are normalized (trimmed + lowercased, like
@@ -1169,9 +1169,9 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 			}
 			if !built {
 				if degenerate {
-					partial = append(partial, "OAuth account "+acct.email+" has no refresh or access token (degenerate record); reconnect it")
+					partial = append(partial, "OAuth account "+logRef(acct.email)+" has no refresh or access token (degenerate record); reconnect it")
 				} else {
-					partial = append(partial, "OAuth account "+acct.email+" failed to build a client")
+					partial = append(partial, "OAuth account "+logRef(acct.email)+" failed to build a client")
 				}
 			}
 		}
@@ -1336,7 +1336,7 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 	// encrypted; resealNeeded came from the decrypt above).
 	if err := p.ensureTokensEncryptedKnown(ctx, resealNeeded); err != nil {
 		logErr("Failed to encrypt OAuth tokens:", err)
-		partial = append(partial, "token reseal failed: "+err.Error())
+		partial = append(partial, "token reseal failed: "+errStatusForLog(err))
 	}
 	if len(partial) > 0 {
 		return fmt.Errorf("%w: %s", ErrPoolLoadDegraded, strings.Join(partial, "; "))
@@ -1517,7 +1517,7 @@ type saCandidate struct {
 func (p *Pool) parseServiceAccountCandidate(path string) saCandidate {
 	data, err := ReadServiceAccountCandidate(path)
 	if err != nil {
-		log.Printf("Failed to load the service account from %s: %v", safeKeyForLog(filepath.Base(path)), err)
+		log.Printf("Failed to load the service account from %s: %s", safeKeyForLog(filepath.Base(path)), errStatusForLog(err))
 		return saCandidate{failed: true}
 	}
 	var creds struct {
@@ -1527,7 +1527,7 @@ func (p *Pool) parseServiceAccountCandidate(path string) saCandidate {
 		ClientEmail  string `json:"client_email"`
 	}
 	if err := json.Unmarshal(data, &creds); err != nil {
-		log.Printf("Failed to load the service account from %s: %v", safeKeyForLog(filepath.Base(path)), err)
+		log.Printf("Failed to load the service account from %s: %s", safeKeyForLog(filepath.Base(path)), errStatusForLog(err))
 		return saCandidate{failed: true}
 	}
 	template := strings.Contains(creds.PrivateKey, "YOUR_PRIVATE_KEY")
@@ -1593,12 +1593,12 @@ func (p *Pool) buildServiceAccountClient(ctx context.Context, cand saCandidate) 
 	// refresh. The HTTP client inside bounds each token request.
 	googleCreds, err := google.CredentialsFromJSON(OAuthHTTPContext(), cand.data, gdrive.DriveScope)
 	if err != nil {
-		log.Printf("Failed to build an auth client from the service account: %v", err)
+		log.Printf("Failed to build an auth client from the service account: %s", errStatusForLog(err))
 		return nil
 	}
 	svc, err := NewDriveService(ctx, googleCreds.TokenSource)
 	if err != nil {
-		log.Printf("Failed to build an auth client from the service account: %v", err)
+		log.Printf("Failed to build an auth client from the service account: %s", errStatusForLog(err))
 		return nil
 	}
 	log.Printf("Loaded service account: %s", logRef(cand.email))

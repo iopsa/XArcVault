@@ -247,6 +247,10 @@ func IsAuthFailure(err error) bool { return isAuthFailure(err) }
 // exactly the hidden children visibility checks look for,
 // so callers must fail closed, never treat it as
 // cannot-see, and not retry it blindly.
+// IsQuotaLimitFailure is isQuotaLimitFailure for handlers
+// (definitive-failure classification in delete checks).
+func IsQuotaLimitFailure(err error) bool { return isQuotaLimitFailure(err) }
+
 func isQuotaLimitFailure(err error) bool {
 	var gerr *googleapi.Error
 	if !errors.As(err, &gerr) || gerr.Code != http.StatusForbidden {
@@ -442,7 +446,7 @@ func (p *Pool) RemoveAccount(ctx context.Context, email string) error {
 			// The removal is pooled; another account/file is
 			// degraded. Success-with-warning, not a failed
 			// removal the admin would retry pointlessly.
-			logErr("Removed account "+email+" but the pool reload is degraded:", err)
+			logErr("Removed account "+logRef(email)+" but the pool reload is degraded:", err)
 			return nil
 		}
 		return err
@@ -721,7 +725,7 @@ func (s *persistingTokenSource) persistPending() {
 			s.persisting = false
 			s.mu.Unlock()
 			if !errors.Is(merr, config.ErrJournalPending) {
-				logErr("Failed to persist rotated refresh token for "+s.email+":", merr)
+				logErr("Failed to persist rotated refresh token for "+logRef(s.email)+":", merr)
 			}
 			// Journal-pending already logged (throttled
 			// per account) inside persistRotatedRefreshToken.

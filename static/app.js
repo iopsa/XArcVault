@@ -2257,11 +2257,45 @@ function checkAuthStatus() {
     // below still releases the boot shell — and apply the
     // minimal visibility fallback so the page matches the
     // known auth state instead of whichever half rendered.
+    // Round 38: the fallback mirrors every visibility
+    // renderAuthStatus owns — admin panel/tabs, settings/auth
+    // buttons, panes, tab state, paint hint — not just
+    // dashboard/login, so a throw midway cannot leave e.g.
+    // the admin tabs visible over the login page. It stays
+    // DOM toggles only: syncDeletingIndicator/updateRamPill
+    // and the banner/summary clearing are deliberately not
+    // retried here, as they may be what threw.
+    console.error("renderAuthStatus failed; applying fallback " +
+      "auth visibility.", err);
     try {
+      const authed = isAuthenticated;
+      document.getElementById("settings-btn")?.classList
+        .toggle("hidden", !authed);
+      const authBtn = document.getElementById("auth-btn");
+      authBtn?.classList.toggle("hidden", !authed);
+      if (authed && authBtn) authBtn.textContent = "Logout";
+      document.getElementById("admin-panel")?.classList
+        .toggle("hidden", !authed);
+      document.getElementById("admin-tabs")?.classList
+        .toggle("hidden", !authed);
       document.getElementById("dashboard")?.classList
-        .toggle("hidden", !isAuthenticated);
+        .toggle("hidden", !authed);
       document.getElementById("login-page")?.classList
-        .toggle("hidden", isAuthenticated);
+        .toggle("hidden", authed);
+      if (!authed) {
+        document.getElementById("ram-pill")?.classList.add("hidden");
+      }
+      document.getElementById("storage-pool-pane")?.classList.add("hidden");
+      document.getElementById("file-manager-pane")?.classList.remove("hidden");
+      const filesTab = document.getElementById("tab-btn-files");
+      const storageTab = document.getElementById("tab-btn-storage");
+      filesTab?.classList.add("is-active");
+      storageTab?.classList.remove("is-active");
+      filesTab?.setAttribute("aria-selected", "true");
+      storageTab?.setAttribute("aria-selected", "false");
+      if (filesTab) filesTab.tabIndex = 0;
+      if (storageTab) storageTab.tabIndex = -1;
+      setAuthedHint(authed);
     } catch (fallbackErr) {}
   } finally {
     window.__xarcvaultAppAlive = true;
@@ -3131,13 +3165,33 @@ async function clearAuditLog() {
         // 36): the clear may already have applied server-side,
         // so never claim plain failure — reload the log so the
         // admin sees what actually remains before retrying.
-        // Wording (round 37): loadAuditLog below is not awaited,
-        // so claim only that a reload is under way, not done.
+        // Round 38: the reload is awaited and the persistent
+        // toast is then reworded in place; it used to claim
+        // "being reloaded" forever, long after the reload had
+        // landed or failed. It keeps its id and stays
+        // persistent until the admin closes it, because the
+        // uncertainty itself does not expire; if the admin
+        // already closed it, it is not resurrected.
         toast("Clearing the audit log timed out, so the result is " +
           "uncertain: it may already be cleared. The log is " +
           "being reloaded — check it before retrying.",
-          "error", 0, { persist: true });
-        loadAuditLog();
+          "error", 0, { persist: true, id: "clear-audit-uncertain-toast" });
+        const reload = await loadAuditLog();
+        if (authEpochCurrent(epoch)) {
+          const body = document
+            .getElementById("clear-audit-uncertain-toast")
+            ?.querySelector(".glass-toast-body");
+          if (body) {
+            body.textContent = "Clearing the audit log timed out, " +
+              "so the result is uncertain: it may already be " +
+              "cleared. " + (reload === "ok"
+                ? "The log has been reloaded — check it before retrying."
+                : reload === "superseded"
+                  ? "Check the log before retrying."
+                  : "Reloading the log failed — refresh it and " +
+                    "check before retrying.");
+          }
+        }
       } else if (authEpochCurrent(epoch)) {
         toast(err.message || "Failed to clear the audit log.", "error");
       }
@@ -3163,40 +3217,45 @@ async function clearAuditLog() {
   }
 }
 
+// Returns "ok" when the log rendered, "superseded" when a
+// newer load owns the list, "failed" otherwise (round 38:
+// clearAuditLog's timeout toast rewords itself from this;
+// other callers ignore it).
 async function loadAuditLog() {
   const list = document.getElementById("audit-list");
-  if (!list || !isAuthenticated) return;
+  if (!list || !isAuthenticated) return "failed";
   if (mustChangePassword) {
     // The audit endpoint is gated until the password changes;
     // opening Settings must not fire a doomed load into it.
     auditSeq++;
     list.replaceChildren(createArchiveState(
       "Audit log is unavailable until the admin password is changed."));
-    return;
+    return "failed";
   }
   const seq = ++auditSeq;
   list.replaceChildren(createArchiveState("Reading audit log"));
   try {
     const res = await apiFetch(AUTH_URL + "/api/admin/audit", { timeoutMs: 30000 });
-    if (seq !== auditSeq) return;
+    if (seq !== auditSeq) return "superseded";
     if (res.status === 401) {
       clearExpiredSession();
-      return;
+      return "failed";
     }
     const data = await readJsonOrEmpty(res);
-    if (seq !== auditSeq) return;
+    if (seq !== auditSeq) return "superseded";
     if (!res.ok) throw new Error(data.detail || "Failed to load the audit log.");
     const entries = Array.isArray(data.entries) ? data.entries : [];
     list.replaceChildren();
     if (entries.length === 0) {
       list.appendChild(createArchiveState("No audit entries yet"));
-      return;
+      return "ok";
     }
     renderAuditEntries(list, entries.slice(0, 50), false);
+    return "ok";
   } catch (err) {
-    if (seq === auditSeq) {
-      list.replaceChildren(createArchiveState(err.message || "Failed to load the audit log.", true));
-    }
+    if (seq !== auditSeq) return "superseded";
+    list.replaceChildren(createArchiveState(err.message || "Failed to load the audit log.", true));
+    return "failed";
   }
 }
 
@@ -4376,6 +4435,15 @@ function resetFileLabel() {
 async function collectDroppedEntries(entries, walk) {
   const stack = entries.map((entry) => ({ entry, prefix: "" }));
   let active = 0;
+  // First worker failure stops the walk (round 38):
+  // Promise.all used to reject on the first throw while the
+  // other workers kept walking — and writing the progress
+  // label — after the drop handler's catch had already
+  // reset that label. This flag plus allSettled below mean
+  // collectDroppedEntries only settles once every worker has
+  // stopped, so the catch's reset is final.
+  let failed = false;
+  const walkAlive = () => !failed && walk.isCurrent() && !walk.tooLarge;
   let waiters = [];
   const notify = () => {
     const waiting = waiters;
@@ -4415,10 +4483,10 @@ async function collectDroppedEntries(entries, walk) {
     walkCancelled.then(() => null)
   ]);
   const process = async ({ entry, prefix }) => {
-    if (!entry || !walk.isCurrent() || walk.tooLarge) return;
+    if (!entry || !walkAlive()) return;
     if (entry.isFile) {
       const file = await entryFile(entry);
-      if (file && walk.isCurrent() && !walk.tooLarge) {
+      if (file && walkAlive()) {
         walk.items.push({ file, relativePath: prefix + file.name });
         walk.onProgress();
       }
@@ -4437,7 +4505,7 @@ async function collectDroppedEntries(entries, walk) {
     let sawChild = false;
     let readFailed = false;
     for (;;) {
-      if (!walk.isCurrent() || walk.tooLarge) return;
+      if (!walkAlive()) return;
       const batch = await readBatch(reader);
       if (batch === null) { readFailed = true; break; }
       if (!batch.length) break;
@@ -4453,13 +4521,13 @@ async function collectDroppedEntries(entries, walk) {
       }
       notify();
     }
-    if (!sawChild && !readFailed && walk.isCurrent() && !walk.tooLarge) {
+    if (!sawChild && !readFailed && walkAlive()) {
       walk.emptyDirs.push(dirPath);
     }
   };
   const worker = async () => {
     for (;;) {
-      if (!walk.isCurrent() || walk.tooLarge) return;
+      if (!walkAlive()) return;
       const job = stack.pop();
       if (!job) {
         if (active === 0) { notify(); return; }
@@ -4467,12 +4535,31 @@ async function collectDroppedEntries(entries, walk) {
         continue;
       }
       active++;
-      try { await process(job); }
-      finally { active--; notify(); }
+      try {
+        await process(job);
+      } catch (err) {
+        // Stop the rest of the pool (round 38): cancelWalk
+        // unstrands workers awaiting entry callbacks, the
+        // notify in finally wakes workers awaiting jobs, and
+        // the failed flag keeps both from taking new work or
+        // writing the label. Rethrown for allSettled below.
+        if (!failed) {
+          failed = true;
+          cancelWalk();
+        }
+        throw err;
+      } finally { active--; notify(); }
     }
   };
   try {
-    await Promise.all(Array.from({ length: 8 }, () => worker()));
+    // allSettled, not all (round 38): the first throw must
+    // not orphan the other workers (see the failed flag
+    // above). Every worker stops first, then the first
+    // failure is rethrown to the drop handler's catch.
+    const results = await Promise.allSettled(
+      Array.from({ length: 8 }, () => worker()));
+    const rejected = results.find((r) => r.status === "rejected");
+    if (rejected) throw rejected.reason;
   } finally {
     // Deregister this walk's cancel waiter (round 36): walks
     // that finish normally used to leave their resolve closure
