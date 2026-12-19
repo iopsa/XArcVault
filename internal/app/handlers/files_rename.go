@@ -354,7 +354,11 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// (file ancestry + destination), same rule as
 		// single-file delete.
 		if time.Since(verdictAt) >= deleteVerdictFreshWindow {
-			verdict = pool.CheckWithinArchiveRootFresh(ctx, found.Service, fileID, found.Stamp)
+			// One walk deadline for both re-verdicts
+			// while holding the gate (round 36 low).
+			walkCtx, cancelWalk := inGateWalkCtx(ctx)
+			defer cancelWalk()
+			verdict = pool.CheckWithinArchiveRootFresh(walkCtx, found.Service, fileID, found.Stamp)
 			if verdict.Trashed {
 				writeErr(w, http.StatusGone, "File is in the trash. Restore it before renaming or moving.")
 				return
@@ -368,7 +372,7 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 				return
 			}
 			if parentID != "" {
-				if status, detail, ok := checkDestFolderFresh(ctx, cfg, pool, found.Service, parentID, found.Stamp); !ok {
+				if status, detail, ok := checkDestFolderFresh(walkCtx, cfg, pool, found.Service, parentID, found.Stamp); !ok {
 					writeErr(w, status, detail)
 					return
 				}

@@ -46,3 +46,9 @@ CGO_ENABLED=0 go build -trimpath \
 chmod 755 xarcvault
 
 echo "OK: ./xarcvault ${VERSION} ($(du -h xarcvault | cut -f1))"
+# This script builds the binary only (round 36): static/ next
+# to it is still the readable, unminified source. Shipping
+# that as-is works but serves ~2x the bytes; warn loudly so a
+# manual deploy from a build.sh binary does not skip the
+# minify step the release/Docker paths run automatically.
+echo "WARNING: static/ was NOT minified by this script. Before deploying, stage minified assets with scripts/minify-static.sh static <deploy-dir>/static (needs Bun 1.4.4), or use scripts/build-release.sh / the Dockerfile, which minify automatically." >&2

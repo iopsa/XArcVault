@@ -9,21 +9,22 @@ import (
 
 var getDiskFreeSpaceEx = syscall.NewLazyDLL("kernel32.dll").NewProc("GetDiskFreeSpaceExW")
 
-// diskFreeBytes reports free bytes on the filesystem holding dir.
-func diskFreeBytes(dir string) (int64, error) {
+// diskSpace reports free (available to the caller) and
+// total bytes on the filesystem holding dir.
+func diskSpace(dir string) (avail, total int64, err error) {
 	path, err := syscall.UTF16PtrFromString(dir)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	var freeAvailable, total, totalFree uint64
+	var freeAvailable, totalBytes, totalFree uint64
 	r, _, callErr := getDiskFreeSpaceEx.Call(
 		uintptr(unsafe.Pointer(path)),
 		uintptr(unsafe.Pointer(&freeAvailable)),
-		uintptr(unsafe.Pointer(&total)),
+		uintptr(unsafe.Pointer(&totalBytes)),
 		uintptr(unsafe.Pointer(&totalFree)),
 	)
 	if r == 0 {
-		return 0, callErr
+		return 0, 0, callErr
 	}
-	return int64(freeAvailable), nil
+	return int64(freeAvailable), int64(totalBytes), nil
 }

@@ -56,21 +56,38 @@ const (
 	// comparing a declared Content-Length against the file-size limit.
 	multipartOverheadAllowance = 64 << 10
 	// diskHeadroomMax caps the staging headroom kept free
-	// beyond all promises (round 35 low): headroom is
-	// min(diskHeadroomMax, 5% of free space), applied by
-	// BOTH reserveInitial and grow -- previously
-	// reserveInitial had no margin at all and grow kept a
-	// flat 1MiB regardless of disk size.
+	// beyond all promises (round 35 low, total-based
+	// round 36 medium): headroom is min(diskHeadroomMax,
+	// 5% of TOTAL filesystem size), applied by BOTH
+	// reserveInitial and grow.
 	diskHeadroomMax = 512 << 20
+	// diskCheckChunkBytes is the checkedTo rounding for
+	// chunked staging growth (round 36 low): 1MiB, not
+	// the 8MiB quota chunk, so the proven-but-unpromised
+	// span other uploads must respect (see
+	// othersUnwrittenLocked) stays small while statfs
+	// still runs at most once per MiB of growth.
+	diskCheckChunkBytes = 1 << 20
 )
 
 // diskHeadroom is the free space staging promises must
-// leave untouched: 5% of avail, capped at diskHeadroomMax.
-func diskHeadroom(avail int64) int64 {
-	if avail <= 0 {
+// leave untouched: 5% of the TOTAL filesystem size,
+// capped at diskHeadroomMax (round 36 medium). The old
+// 5%-of-avail rule did not preserve any margin: as
+// staging filled the disk, avail shrank and so did the
+// required headroom, letting later promises stage into
+// the very margin earlier checks had kept. Total size
+// is constant, so the margin is actually held. Falls
+// back to avail when total is unknown (0).
+func diskHeadroom(avail, total int64) int64 {
+	base := total
+	if base <= 0 {
+		base = avail
+	}
+	if base <= 0 {
 		return 0
 	}
-	if h := avail / 20; h < diskHeadroomMax {
+	if h := base / 20; h < diskHeadroomMax {
 		return h
 	}
 	return diskHeadroomMax
@@ -252,9 +269,9 @@ func roundedReservationNeed(staged, limit int64, declared bool) int64 {
 	return rounded
 }
 
-// diskFreeBytesFn is diskFreeBytes, indirected so tests can
+// diskSpaceFn is diskSpace, indirected so tests can
 // simulate a nearly-full staging disk.
-var diskFreeBytesFn = diskFreeBytes
+var diskSpaceFn = diskSpace
 
 // --- local staging disk accounting ---
 //
@@ -276,15 +293,18 @@ type diskStagingReservation struct {
 	staged     int64 // bytes known written (previous ensure target)
 	lastTarget int64 // most recent ensure target, staged by next call
 	// checkedTo is how far a statfs check has proven room
-	// (rounded up to reserveChunkBytes, round 34), and
-	// checkedGen the diskStagingGen at that check. The
-	// PROMISE other uploads see is the exact target
-	// (round 35 low): the rounded promise previously
-	// counted up to 8MiB of phantom unwritten bytes
-	// against other uploads and false-refused them 507.
-	// Growing within checkedTo needs no new statfs only
-	// while no other reservation changed since the check
-	// (generation match); otherwise the proof is stale.
+	// (rounded up to diskCheckChunkBytes), and checkedGen
+	// the diskStagingGen at that check. Round 36 low:
+	// other uploads count max(promised, checkedTo) as
+	// unwritten -- the exact-promise-only accounting
+	// (round 35) let a later declared upload take the
+	// space an earlier chunked upload had already proven
+	// room for, shifting the 507 onto the chunked upload
+	// that was there first. The 1MiB rounding bounds the
+	// phantom span that priority costs. Growing within
+	// checkedTo needs no new statfs only while no other
+	// reservation changed since the check (generation
+	// match); otherwise the proof is stale.
 	checkedTo  int64
 	checkedGen uint64
 }
@@ -324,12 +344,12 @@ func (d *diskStagingReservation) release() {
 // diskAvailSnapshot statfses dir outside diskStagingMu and
 // reports whether the snapshot is still generation-fresh;
 // stale snapshots must be retaken (see diskStagingGen).
-func diskAvailSnapshot(dir string) (avail int64, gen uint64, err error) {
+func diskAvailSnapshot(dir string) (avail, total int64, gen uint64, err error) {
 	diskStagingMu.Lock()
 	gen = diskStagingGen
 	diskStagingMu.Unlock()
-	avail, err = diskFreeBytesFn(dir)
-	return avail, gen, err
+	avail, total, err = diskSpaceFn(dir)
+	return avail, total, gen, err
 }
 
 // promisedBytes reports the current staging promise, so ensure
@@ -350,7 +370,14 @@ func (d *diskStagingReservation) othersUnwrittenLocked() int64 {
 		if other == d || other.dir != d.dir {
 			continue
 		}
-		if unwritten := other.promised - other.staged; unwritten > 0 {
+		// max(promised, checkedTo): a chunked upload's
+		// statfs-proven span is spoken for even before
+		// its exact promise grows into it (round 36 low).
+		spoken := other.promised
+		if other.checkedTo > spoken {
+			spoken = other.checkedTo
+		}
+		if unwritten := spoken - other.staged; unwritten > 0 {
 			total = middleware.SaturatingAdd(total, unwritten)
 		}
 	}
@@ -373,7 +400,7 @@ func (d *diskStagingReservation) reserveInitial(declared int64) error {
 	// another upload staged meanwhile reduce its unwritten
 	// promise by the same amount they reduced avail.
 	for attempt := 0; ; attempt++ {
-		avail, gen, err := diskAvailSnapshot(d.dir)
+		avail, total, gen, err := diskAvailSnapshot(d.dir)
 		if err != nil {
 			return err
 		}
@@ -386,14 +413,14 @@ func (d *diskStagingReservation) reserveInitial(declared int64) error {
 			// Churn outlasted retries: statfs under
 			// the lock for a snapshot that cannot
 			// go stale mid-check.
-			avail, err = diskFreeBytesFn(d.dir)
+			avail, total, err = diskSpaceFn(d.dir)
 			if err != nil {
 				diskStagingMu.Unlock()
 				return err
 			}
 		}
 		need := middleware.SaturatingAdd(declared, d.othersUnwrittenLocked())
-		need = middleware.SaturatingAdd(need, diskHeadroom(avail))
+		need = middleware.SaturatingAdd(need, diskHeadroom(avail, total))
 		if avail < need {
 			diskStagingMu.Unlock()
 			return errDiskFull
@@ -442,7 +469,7 @@ func (d *diskStagingReservation) grow(target int64) error {
 	// generation-guarded against double-counting bytes
 	// another upload staged meanwhile.
 	for attempt := 0; ; attempt++ {
-		avail, gen, err := diskAvailSnapshot(d.dir)
+		avail, total, gen, err := diskAvailSnapshot(d.dir)
 		if err != nil {
 			return err
 		}
@@ -452,7 +479,7 @@ func (d *diskStagingReservation) grow(target int64) error {
 			continue
 		}
 		if gen != diskStagingGen {
-			avail, err = diskFreeBytesFn(d.dir)
+			avail, total, err = diskSpaceFn(d.dir)
 			if err != nil {
 				diskStagingMu.Unlock()
 				return err
@@ -460,22 +487,27 @@ func (d *diskStagingReservation) grow(target int64) error {
 		}
 		if target > d.promised {
 			// Prove room for the rounded checkedTo
-			// (statfs once per reserveChunkBytes of
-			// growth, round 34) but promise only the
-			// exact target (round 35). Exact-fit
-			// fallback: if the rounded proof does not
-			// fit but the exact target does, check
-			// exactly the target.
-			desired := middleware.SaturatingAdd(target, reserveChunkBytes-1) / reserveChunkBytes * reserveChunkBytes
+			// (statfs once per diskCheckChunkBytes of
+			// growth) but promise only the exact
+			// target. Exact-fit fallback: if the
+			// rounded proof does not fit but the
+			// exact target does, check exactly the
+			// target. Need counts everything still
+			// to write (desired-staged, round 36:
+			// desired-promised ignored the own
+			// promised-but-unwritten span, so
+			// external disk consumption between
+			// checks was never re-proven).
+			desired := middleware.SaturatingAdd(target, diskCheckChunkBytes-1) / diskCheckChunkBytes * diskCheckChunkBytes
 			if desired < target {
 				desired = target
 			}
 			others := d.othersUnwrittenLocked()
-			headroom := diskHeadroom(avail)
-			need := middleware.SaturatingAdd(desired-d.promised, others)
+			headroom := diskHeadroom(avail, total)
+			need := middleware.SaturatingAdd(desired-d.staged, others)
 			need = middleware.SaturatingAdd(need, headroom)
 			if avail < need {
-				exactNeed := middleware.SaturatingAdd(target-d.promised, others)
+				exactNeed := middleware.SaturatingAdd(target-d.staged, others)
 				exactNeed = middleware.SaturatingAdd(exactNeed, headroom)
 				if avail < exactNeed {
 					diskStagingMu.Unlock()
@@ -677,7 +709,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				}
 				return
 			}
-		} else if _, derr := diskFreeBytesFn(cfg.UploadTmpDir()); derr != nil {
+		} else if _, _, derr := diskSpaceFn(cfg.UploadTmpDir()); derr != nil {
 			log.Printf("[Upload] disk check failed: %v", derr)
 			fail(http.StatusInternalServerError, "Upload staging is unavailable.")
 			return

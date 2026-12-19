@@ -496,16 +496,16 @@ func TestRound9IfNoneMatchBounded(t *testing.T) {
 func TestRound9DiskStatfsOutsideMutex(t *testing.T) {
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
-	oldFn := diskFreeBytesFn
-	diskFreeBytesFn = func(string) (int64, error) {
+	oldFn := diskSpaceFn
+	diskSpaceFn = func(string) (int64, int64, error) {
 		select {
 		case entered <- struct{}{}:
 		default:
 		}
 		<-release
-		return 1 << 40, nil
+		return 1 << 40, 1 << 40, nil
 	}
-	t.Cleanup(func() { diskFreeBytesFn = oldFn })
+	t.Cleanup(func() { diskSpaceFn = oldFn })
 
 	res := newDiskStagingReservation(t.TempDir())
 	defer res.release()

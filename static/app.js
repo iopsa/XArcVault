@@ -2173,7 +2173,7 @@ function promptMustChangePassword() {
   openSettingsModal("setting-admin-password").catch(() => {});
 }
 
-function checkAuthStatus() {
+function renderAuthStatus() {
   // Auth state is known now: persist the paint hint for the next
   // load and drop the boot shell overrides.
   setAuthedHint(isAuthenticated);
@@ -2236,18 +2236,31 @@ function checkAuthStatus() {
     if (document.getElementById("tab-btn-files")) document.getElementById("tab-btn-files").tabIndex = 0;
     if (document.getElementById("tab-btn-storage")) document.getElementById("tab-btn-storage").tabIndex = -1;
   }
-  // Boot-shell handshake (round 35): auth state is resolved and
-  // rendered, so the theme-init fallback timers have nothing
-  // left to rescue. Idempotent — later calls (login/logout)
-  // re-clear already-null timers.
-  window.__xarcvaultAppAlive = true;
-  if (window.__xarcvaultBootTimer) {
-    clearTimeout(window.__xarcvaultBootTimer);
-    window.__xarcvaultBootTimer = null;
-  }
-  if (window.__xarcvaultBootReleaseTimer) {
-    clearTimeout(window.__xarcvaultBootReleaseTimer);
-    window.__xarcvaultBootReleaseTimer = null;
+}
+
+function checkAuthStatus() {
+  // Boot-shell handshake (round 35, hardened round 36): auth
+  // state is resolved, so the theme-init fallback timers have
+  // nothing left to rescue. It runs in finally: a throw midway
+  // through renderAuthStatus used to skip it, leaving the 30s
+  // timer to re-show the Loading shell over the half-rendered
+  // page. Clearing the boot classes here too covers a throw
+  // before renderAuthStatus removed them. Idempotent — later
+  // calls (login/logout) re-clear already-null timers.
+  try {
+    renderAuthStatus();
+  } finally {
+    window.__xarcvaultAppAlive = true;
+    document.documentElement.classList.remove("boot-authed");
+    document.documentElement.classList.remove("boot-stalled");
+    if (window.__xarcvaultBootTimer) {
+      clearTimeout(window.__xarcvaultBootTimer);
+      window.__xarcvaultBootTimer = null;
+    }
+    if (window.__xarcvaultBootReleaseTimer) {
+      clearTimeout(window.__xarcvaultBootReleaseTimer);
+      window.__xarcvaultBootReleaseTimer = null;
+    }
   }
 }
 
@@ -3099,7 +3112,19 @@ async function clearAuditLog() {
       // log's first row; reload instead of showing an empty list.
       loadAuditLog();
     } catch (err) {
-      if (authEpochCurrent(epoch)) toast(err.message || "Failed to clear the audit log.", "error");
+      if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+        // Same uncertain pattern as delete/rename/move (round
+        // 36): the clear may already have applied server-side,
+        // so never claim plain failure — reload the log so the
+        // admin sees what actually remains before retrying.
+        toast("Clearing the audit log timed out, so the result is " +
+          "uncertain: it may already be cleared. The log has " +
+          "been reloaded — check it before retrying.",
+          "error", 0, { persist: true });
+        loadAuditLog();
+      } else if (authEpochCurrent(epoch)) {
+        toast(err.message || "Failed to clear the audit log.", "error");
+      }
     }
   } finally {
     clearAuditInFlight = false;
@@ -4190,12 +4215,21 @@ function bumpDropWalkSeq() {
 const MAX_DROP_ENTRIES = 20000;
 // One refusal for every selection source (round 35): the file/
 // folder pickers used to accept unbounded selections the drop
-// path refused. Same cap, same message, nothing selected.
-function toastSelectionTooLarge() {
-  toast("That drop contains more than " +
+// path refused. Same cap, nothing selected — but the wording
+// names the actual source (round 36): a picker refusal used to
+// say "That drop…". The picker cap also counts files only:
+// webkitdirectory exposes no folder entries (and no empty
+// folders at all — see the upload-card note), so its message
+// must not claim folders were counted.
+function toastSelectionTooLarge(source) {
+  const isDrop = source === "drop";
+  toast("That " + (isDrop ? "drop" : "selection") +
+    " contains more than " +
     MAX_DROP_ENTRIES.toLocaleString("en") +
-    " files and folders, so nothing was selected. " +
-    "Drop it in smaller batches.", "error", 0, { persist: true });
+    (isDrop ? " files and folders" : " files") +
+    ", so nothing was selected. " +
+    (isDrop ? "Drop" : "Select") + " it in smaller batches.",
+    "error", 0, { persist: true });
 }
 function rejectOversizedPickerSelection(input) {
   // Clear both inputs: the rejected pick must not linger as a
@@ -4207,7 +4241,7 @@ function rejectOversizedPickerSelection(input) {
   if (fileInput) fileInput.value = "";
   if (folderInput) folderInput.value = "";
   resetFileLabel();
-  toastSelectionTooLarge();
+  toastSelectionTooLarge("selection");
 }
 let activeDropWalkSeq = 0; // seq that owns the cancel button
 function syncDropWalkCancelButton(visible, seq = activeDropWalkSeq) {
@@ -4251,6 +4285,11 @@ function updateFileLabel(input) {
 function updateFolderLabel(input) {
   bumpDropWalkSeq();
   syncDropWalkCancelButton(false);
+  // Platform limit (round 36): webkitdirectory only ever lists
+  // files, so empty folders in a picked tree silently vanish —
+  // there is nothing here to detect or queue. The upload card
+  // says so in the UI; dropping the folder instead walks real
+  // entries and preserves empty folders via pendingEmptyDirs.
   pendingEmptyDirs = [];
   const label = document.getElementById("file-input-label");
   const dropzone = document.getElementById("upload-dropzone");
@@ -4401,7 +4440,17 @@ async function collectDroppedEntries(entries, walk) {
       finally { active--; notify(); }
     }
   };
-  await Promise.all(Array.from({ length: 8 }, () => worker()));
+  try {
+    await Promise.all(Array.from({ length: 8 }, () => worker()));
+  } finally {
+    // Deregister this walk's cancel waiter (round 36): walks
+    // that finish normally used to leave their resolve closure
+    // in dropWalkCancelWaiters until the next bump, so repeated
+    // drops accumulated dead waiters (and kept each walk's
+    // promise chain reachable) for no reason.
+    dropWalkCancelWaiters =
+      dropWalkCancelWaiters.filter((resolve) => resolve !== cancelWalk);
+  }
 }
 
 function initDropzone() {
@@ -4512,7 +4561,7 @@ function initDropzone() {
     // selection belongs to the dead session, drop it.
     if (epoch !== authEpoch || !isAuthenticated) return;
     if (dropTooLarge) {
-      toastSelectionTooLarge();
+      toastSelectionTooLarge("drop");
       resetFileLabel();
       return;
     }

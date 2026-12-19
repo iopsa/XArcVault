@@ -22,10 +22,17 @@
          parallel with the stylesheet instead of discovering
          them at the end of <body> (config.js itself stays a
          separate no-store script; inlining it would need a
-         backend/CSP change). -->
+         backend/CSP change). app.js deliberately has no
+         fetchpriority="low" (round 36): at ~36 KB brotli
+         minified it is the largest critical-path asset and
+         nothing interactive (auth probe, dashboard) works
+         until it runs, so deprioritising it behind the
+         stylesheet/font only delays first use; the font
+         stays low because font-display: swap makes it
+         non-blocking. -->
     <link rel="preload" href="/fonts/ubuntu-400.woff2?v=1" as="font" type="font/woff2" crossorigin fetchpriority="low">
     <link rel="preload" href="/config.js" as="script">
-    <link rel="preload" href="/app.js?v=52" as="script" fetchpriority="low">
+    <link rel="preload" href="/app.js?v=53" as="script">
     <link rel="stylesheet" href="/style.css?v=46">
     <script src="/theme-init.js?v=21"></script>
 </head>
@@ -126,6 +133,7 @@
                                 <button type="submit" class="btn btn-primary btn-upload-submit" id="start-upload-btn" disabled>Start upload</button>
                                 <button type="button" class="btn btn-picker hidden" id="drop-walk-cancel-btn">Cancel reading</button>
                             </div>
+                            <small class="field-hint">Note: &ldquo;Choose folder&rdquo; cannot include empty folders (browser limit) &mdash; drop the folder onto the box above to keep them.</small>
                         </form>
                     </article>
 
@@ -557,6 +565,6 @@
 
     <div id="toast-container" aria-live="polite" aria-atomic="false"></div>
     <script src="/config.js"></script>
-    <script src="/app.js?v=52"></script>
+    <script src="/app.js?v=53"></script>
 </body>
 </html>

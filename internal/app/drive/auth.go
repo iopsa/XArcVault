@@ -241,6 +241,48 @@ func isAuthFailure(err error) bool {
 // closed + health mark) or a per-file cannot-see answer.
 func IsAuthFailure(err error) bool { return isAuthFailure(err) }
 
+// isQuotaLimitFailure reports a 403 where Google refused
+// for quota/rate reasons rather than per-file visibility
+// (round 36 H3): the account may still see (and own)
+// exactly the hidden children visibility checks look for,
+// so callers must fail closed, never treat it as
+// cannot-see, and not retry it blindly.
+func isQuotaLimitFailure(err error) bool {
+	var gerr *googleapi.Error
+	if !errors.As(err, &gerr) || gerr.Code != http.StatusForbidden {
+		return false
+	}
+	for _, e := range gerr.Errors {
+		switch e.Reason {
+		case "quotaExceeded", "dailyLimitExceeded",
+			"storageQuotaExceeded", "sharingRateLimitExceeded":
+			return true
+		}
+	}
+	return false
+}
+
+// HandleQuotaLimitError marks the account health error
+// and drops its cached quota row when err is a quota /
+// daily-limit 403 (round 36 H3), stamp-guarded like
+// HandleAuthError so a reconnected grant is not marked
+// for its predecessor's failure. The mark is not sticky:
+// the next successful quota probe (forced by the
+// invalidation) clears it. Any other error is ignored.
+func (p *Pool) HandleQuotaLimitError(stamp HealthStamp, err error) {
+	if stamp.Email == "" || !isQuotaLimitFailure(err) {
+		return
+	}
+	p.healthMu.Lock()
+	defer p.healthMu.Unlock()
+	if !p.stampCurrentLocked(stamp) {
+		return
+	}
+	p.markHealthStampLocked(stamp, HealthError,
+		"Google refused this account for quota or daily-limit reasons. It will be rechecked automatically.")
+	p.invalidateQuota(false, stamp.Email)
+}
+
 func (p *Pool) HandleAuthError(stamp HealthStamp, err error) {
 	if stamp.Email == "" || err == nil {
 		return

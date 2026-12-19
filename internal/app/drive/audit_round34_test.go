@@ -33,7 +33,8 @@ func TestRound34CreditQuotaAfterDeleteNoDoubleCount(t *testing.T) {
 	}
 	p.quotaMu.Unlock()
 
-	if !p.CreditQuotaAfterDelete(email, 120) {
+	snap := p.SnapshotQuotaForDelete(email)
+	if !p.CreditQuotaAfterDeleteSnapshot(email, 120, snap) {
 		t.Fatal("credit against usable cached row failed")
 	}
 	p.quotaMu.Lock()
@@ -62,10 +63,12 @@ func TestRound34CreditQuotaAfterDeleteNoDoubleCount(t *testing.T) {
 	}
 
 	// No usable cached row -> false (caller invalidates).
-	if p.CreditQuotaAfterDelete("nobody@example.com", 10) {
+	if p.CreditQuotaAfterDeleteSnapshot("nobody@example.com", 10,
+		p.SnapshotQuotaForDelete("nobody@example.com")) {
 		t.Fatal("credit without cached row reported success")
 	}
-	if p.CreditQuotaAfterDelete(email, 0) || p.CreditQuotaAfterDelete("", 10) {
+	if p.CreditQuotaAfterDeleteSnapshot(email, 0, snap) ||
+		p.CreditQuotaAfterDeleteSnapshot("", 10, QuotaDeleteSnapshot{}) {
 		t.Fatal("no-op credit reported success")
 	}
 	// Expired row -> false.
@@ -74,7 +77,8 @@ func TestRound34CreditQuotaAfterDeleteNoDoubleCount(t *testing.T) {
 	hit.expires = time.Now().Add(-time.Second)
 	p.quota[email] = hit
 	p.quotaMu.Unlock()
-	if p.CreditQuotaAfterDelete(email, 10) {
+	if p.CreditQuotaAfterDeleteSnapshot(email, 10,
+		p.SnapshotQuotaForDelete(email)) {
 		t.Fatal("credit against expired row reported success")
 	}
 }

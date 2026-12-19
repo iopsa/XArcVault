@@ -57,6 +57,15 @@ type fakeDeleteDrive struct {
 	// listFailFirst fails the first N list calls with
 	// 500 (round 35 transient-retry tests).
 	listFailFirst atomic.Int32
+	// cannotSeeParents: any list query naming one of
+	// these parents is refused whole with 403
+	// insufficientFilePermissions (round 36: batch
+	// chunk refused for one cannot-see parent).
+	cannotSeeParents map[string]bool
+	// listCalls / getCalls count Drive calls (round 36
+	// fallback-cost assertions).
+	listCalls atomic.Int32
+	getCalls  atomic.Int32
 }
 
 // parseParentsQuery extracts every 'id' in parents term
@@ -86,6 +95,7 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/drive/v3/files", func(w http.ResponseWriter, r *http.Request) {
+		f.listCalls.Add(1)
 		if f.listFailFirst.Load() > 0 && f.listFailFirst.Add(-1) >= 0 {
 			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
@@ -109,6 +119,20 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 		// children of every named parent, each child once
 		// with its parents field, like real Drive.
 		parents := parseParentsQuery(r.URL.Query().Get("q"))
+		for _, parent := range parents {
+			if f.cannotSeeParents[parent] {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"error": map[string]interface{}{
+						"code": 403, "message": "cannot see",
+						"errors": []map[string]interface{}{
+							{"reason": "insufficientFilePermissions", "message": "cannot see"},
+						},
+					},
+				})
+				return
+			}
+		}
 		f.mu.Lock()
 		files := []map[string]interface{}{}
 		byID := map[string]map[string]interface{}{}
@@ -165,6 +189,9 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"files": files})
 	})
 	mux.HandleFunc("/drive/v3/files/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			f.getCalls.Add(1)
+		}
 		id := strings.TrimPrefix(r.URL.Path, "/drive/v3/files/")
 		if r.Method == http.MethodDelete {
 			f.deleteAttempts.Add(1)

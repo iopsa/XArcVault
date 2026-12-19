@@ -251,7 +251,8 @@ func (p *Pool) applyPendingDeductionsLocked(email string, val AccountQuota) Acco
 	return val
 }
 
-// CreditQuotaAfterDelete credits permanently-deleted bytes
+// Crediting a delete (CreditQuotaAfterDeleteSnapshot)
+// credits permanently-deleted bytes
 // against the account's CACHED quota row (round 34, replacing
 // round 33's cancel-pending + invalidate): pending upload
 // deductions stay intact and the cache is NOT invalidated.
@@ -298,16 +299,15 @@ func (p *Pool) SnapshotQuotaForDelete(email string) QuotaDeleteSnapshot {
 	return QuotaDeleteSnapshot{rowSeq: hit.rowSeq, valid: true}
 }
 
-func (p *Pool) CreditQuotaAfterDelete(email string, bytes int64) bool {
-	return p.CreditQuotaAfterDeleteSnapshot(email, bytes,
-		p.SnapshotQuotaForDelete(email))
-}
-
-// CreditQuotaAfterDeleteSnapshot is CreditQuotaAfterDelete
+// CreditQuotaAfterDeleteSnapshot credits freed bytes
 // bound to the row snapshotted before the delete started
-// (round 35): false when the cached row is not that row
-// (a probe landed mid-delete), so the caller invalidates
-// and the fresh probe is exact instead of double-counting.
+// (round 35; the unbound wrapper was removed round 36 --
+// snapshotting at credit time instead of delete start
+// re-opened the double-count it exists to prevent, a
+// footgun for any future caller). False when the cached
+// row is not that row (a probe landed mid-delete), so
+// the caller invalidates and the fresh probe is exact
+// instead of double-counting.
 func (p *Pool) CreditQuotaAfterDeleteSnapshot(email string, bytes int64, snap QuotaDeleteSnapshot) bool {
 	if bytes <= 0 || email == "" || !snap.valid {
 		return false

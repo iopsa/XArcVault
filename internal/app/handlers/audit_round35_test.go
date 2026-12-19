@@ -361,10 +361,11 @@ func TestRound35StaticIdentityRefused(t *testing.T) {
 // and the grow promise is exact (no 8MiB phantom counting
 // against other uploads).
 func TestRound35DiskHeadroomAndExactPromise(t *testing.T) {
-	orig := diskFreeBytesFn
-	defer func() { diskFreeBytesFn = orig }()
-	// 100 MiB free: headroom = min(512MiB, 5%) = 5 MiB.
-	diskFreeBytesFn = func(string) (int64, error) { return 100 << 20, nil }
+	orig := diskSpaceFn
+	defer func() { diskSpaceFn = orig }()
+	// 100 MiB free of 100 MiB total: headroom =
+	// min(512MiB, 5% of total) = 5 MiB (round 36).
+	diskSpaceFn = func(string) (int64, int64, error) { return 100 << 20, 100 << 20, nil }
 	dir := t.TempDir()
 
 	a := newDiskStagingReservation(dir)
@@ -377,10 +378,9 @@ func TestRound35DiskHeadroomAndExactPromise(t *testing.T) {
 	}
 	a.release()
 
-	// Exact promise: b grows to 1MiB (checkedTo rounds to
-	// 8MiB for statfs throttling); c must see only 1MiB
-	// unwritten, not the 8MiB phantom.
-	diskFreeBytesFn = func(string) (int64, error) { return 20 << 20, nil }
+	// Exact promise: b grows to 1MiB (checkedTo rounds
+	// to 1MiB since round 36); c sees 1MiB unwritten.
+	diskSpaceFn = func(string) (int64, int64, error) { return 20 << 20, 20 << 20, nil }
 	b := newDiskStagingReservation(dir)
 	defer b.release()
 	if err := b.grow(1 << 20); err != nil {
@@ -389,14 +389,13 @@ func TestRound35DiskHeadroomAndExactPromise(t *testing.T) {
 	diskStagingMu.Lock()
 	promised, checkedTo := b.promised, b.checkedTo
 	diskStagingMu.Unlock()
-	if promised != 1<<20 || checkedTo != 8<<20 {
-		t.Fatalf("promised=%d checkedTo=%d, want 1MiB/8MiB", promised, checkedTo)
+	if promised != 1<<20 || checkedTo != 1<<20 {
+		t.Fatalf("promised=%d checkedTo=%d, want 1MiB/1MiB", promised, checkedTo)
 	}
 	c := newDiskStagingReservation(dir)
 	defer c.release()
 	// 20MiB free, headroom 1MiB, b unwritten 1MiB: an
-	// 18MiB declared promise fits exactly; with the old
-	// phantom 8MiB it was refused.
+	// 18MiB declared promise fits exactly.
 	if err := c.reserveInitial(18 << 20); err != nil {
 		t.Fatalf("reserveInitial behind exact promise: %v", err)
 	}

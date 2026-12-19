@@ -13,10 +13,11 @@ import (
 // upload's promise counts against the others, for declared lengths
 // up front and for chunked growth alike.
 func TestDiskStagingReservationAccounting(t *testing.T) {
-	orig := diskFreeBytesFn
-	defer func() { diskFreeBytesFn = orig }()
-	// 10 MiB free; margin is 1 MiB.
-	diskFreeBytesFn = func(string) (int64, error) { return 10 << 20, nil }
+	orig := diskSpaceFn
+	defer func() { diskSpaceFn = orig }()
+	// 10 MiB free of 20 MiB total; headroom is 5% of
+	// total = 1 MiB (round 36).
+	diskSpaceFn = func(string) (int64, int64, error) { return 10 << 20, 20 << 20, nil }
 	dir := t.TempDir()
 
 	// Declared: first upload promises 8 MiB, a second declared

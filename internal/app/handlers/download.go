@@ -24,6 +24,14 @@ import (
 // are unaffected.
 const downloadIdleTimeout = 60 * time.Second
 
+// downloadPeekTotalTimeout caps the WHOLE first-chunk
+// peek (round 36 medium): the idle timer resets on
+// every byte, so a 1-byte-per-59s drip could hold the
+// peek (and the download slot + handler) for the full
+// 32KiB buffer at drip rate. A var so tests can
+// shrink it.
+var downloadPeekTotalTimeout = 3 * time.Minute
+
 // downloadPeekBufPool recycles the 32KiB first-chunk peek
 // buffer (round 34 low).
 var downloadPeekBufPool = sync.Pool{
@@ -937,20 +945,36 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 // stalled merely because the whole peek outlasted one
 // idle window; a genuine stall (no bytes for the full
 // idle timeout) cancels the upstream fetch via cancel,
-// which unblocks the pending Read. Keeps peeking while
-// the promised body is not yet fully in hand, bounded by
-// the buffer.
+// which unblocks the pending Read. Round 36 medium:
+// the peek also has a TOTAL cap
+// (downloadPeekTotalTimeout) so an endless drip cannot
+// hold it indefinitely, and when the promised body is
+// larger than the buffer the peek stops after the
+// first bytes -- upstream is proven alive, the rest
+// streams under the copy idle deadline, and a short
+// body is then a mid-stream truncation, not something
+// the peek could have proven anyway. Only a body that
+// fits the buffer is peeked to EOF (short-body proof
+// before headers).
 func peekDownloadBody(body io.Reader, buf []byte, expectedLen int64, idle time.Duration, cancel context.CancelFunc) (int, error) {
 	var lastProgress atomic.Int64
 	lastProgress.Store(time.Now().UnixNano())
+	// Capture before spawning: the timer goroutine must
+	// not read the var racily against test restores.
+	totalTimeout := downloadPeekTotalTimeout
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
 		timer := time.NewTimer(idle)
 		defer timer.Stop()
+		total := time.NewTimer(totalTimeout)
+		defer total.Stop()
 		for {
 			select {
 			case <-done:
+				return
+			case <-total.C:
+				cancel()
 				return
 			case <-timer.C:
 				quiet := time.Since(time.Unix(0, lastProgress.Load()))
@@ -965,7 +989,9 @@ func peekDownloadBody(body io.Reader, buf []byte, expectedLen int64, idle time.D
 	peekN := 0
 	var peekErr error
 	for peekErr == nil && peekN < len(buf) &&
-		(peekN == 0 || (expectedLen > 0 && int64(peekN) < expectedLen)) {
+		(peekN == 0 || (expectedLen > 0 &&
+			int64(peekN) < expectedLen &&
+			expectedLen <= int64(len(buf)))) {
 		var n int
 		n, peekErr = body.Read(buf[peekN:])
 		if n > 0 {

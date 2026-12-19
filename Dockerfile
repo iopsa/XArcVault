@@ -1,7 +1,9 @@
-# syntax=docker/dockerfile:1
-# Base images are pinned to exact patch releases (and digests,
-# verified against Docker Hub 2026-12-19) so a rebuild cannot
-# silently pick up a different toolchain or userland. Bump
+# syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+# The syntax frontend and base images are pinned to exact
+# patch releases (and digests, verified against Docker Hub
+# 2026-12-19; the floating dockerfile:1 tag resolved to
+# 1.29.0 at that digest) so a rebuild cannot silently pick
+# up a different frontend, toolchain, or userland. Bump
 # deliberately: the Go patch level matters — govulncheck flags
 # 41 reachable standard-library vulnerabilities in go1.26.0 that
 # are fixed by go1.26.12.
@@ -27,7 +29,13 @@ COPY scripts/minify-static.sh ./scripts/minify-static.sh
 RUN sh scripts/minify-static.sh static /static-min
 
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
-RUN apk add --no-cache ca-certificates \
+# ca-certificates is version-pinned like the bases (verified
+# in the Alpine v3.25 main repo 2026-12-19): an unpinned apk
+# add would silently pick up whatever the repo serves at
+# rebuild time. Alpine keeps only the newest build in a
+# branch repo, so when this pin ages out the build fails
+# loudly instead — bump it deliberately then.
+RUN apk add --no-cache ca-certificates=20261020-r0 \
  && adduser -D -H -u 10001 xarcvault \
  && mkdir -p /data/credentials /data/tmp-uploads \
  && chown -R xarcvault:xarcvault /data

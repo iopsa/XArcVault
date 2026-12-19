@@ -380,13 +380,13 @@ func TestRound33UploadMimeValidatedBeforeStaging(t *testing.T) {
 // Round 33 low: disk staging snapshot generation guard — a
 // promise/staged change during statfs forces a re-check.
 func TestRound33DiskReservationGenerationGuard(t *testing.T) {
-	oldFn := diskFreeBytesFn
-	defer func() { diskFreeBytesFn = oldFn }()
+	oldFn := diskSpaceFn
+	defer func() { diskSpaceFn = oldFn }()
 	other := newDiskStagingReservation("/tmp")
 	defer other.release()
 	other.promised = 80
 	var calls atomic.Int32
-	diskFreeBytesFn = func(dir string) (int64, error) {
+	diskSpaceFn = func(dir string) (int64, int64, error) {
 		if calls.Add(1) == 1 {
 			// Another upload stages its promised
 			// bytes while our statfs runs: avail
@@ -397,7 +397,7 @@ func TestRound33DiskReservationGenerationGuard(t *testing.T) {
 			diskStagingGen++
 			diskStagingMu.Unlock()
 		}
-		return 100, nil
+		return 100, 100, nil
 	}
 	d := newDiskStagingReservation("/tmp")
 	defer d.release()

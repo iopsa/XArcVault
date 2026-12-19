@@ -2494,7 +2494,13 @@ func (c *Config) loadConfigFile() error {
 	// The loaded state is the durable baseline a later landed
 	// write's delta is judged against.
 	c.lastDurableState = c.snapshotLocked()
-	fmt.Printf("Konfigurasi dimuat. Root Folder ID: %s\n", c.rootFolderID)
+	// Round 36 low: never print the root folder ID to
+	// the journal; configured-or-not is enough.
+	if c.rootFolderID != "" {
+		fmt.Println("Konfigurasi dimuat. Root folder configured.")
+	} else {
+		fmt.Println("Konfigurasi dimuat. Root folder not configured yet.")
+	}
 	if c.accountStorageCapBytes > 0 {
 		fmt.Printf("Per-account storage cap active: %s (accounts stop being picked for uploads at this cap).\n", formatBytes(c.accountStorageCapBytes))
 	} else {

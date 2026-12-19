@@ -150,6 +150,11 @@ type gzipCall struct {
 	done chan struct{}
 	data []byte
 	ok   bool
+	// aborted: the leader's ctx died while queued on
+	// compressSem (round 36 low). Waiters with a live
+	// ctx retry instead of inheriting the abort as a
+	// plain/406 verdict.
+	aborted bool
 }
 
 // gzipCacheKey identifies one asset version. A struct key
@@ -219,68 +224,82 @@ func gzippedStaticCtx(ctx context.Context, path string, info os.FileInfo) ([]byt
 // encoding ("br" or "gzip", round 34): same bounded
 // singleflight cache, keyed per encoding.
 func compressedStaticCtx(ctx context.Context, path string, info os.FileInfo, encoding string) ([]byte, bool) {
-	// On-demand quality (round 35 low): a cold asset
-	// mid-run compresses at brotli 9 / gzip 6 instead of
-	// max quality, so a first request does not pay the
-	// full quality-11 cost; startup warming uses max
-	// quality. Whichever lands first fills the cache.
-	return compressedStaticCtxQ(ctx, path, info, encoding, 9)
-}
-
-func compressedStaticCtxQ(ctx context.Context, path string, info os.FileInfo, encoding string, quality int) ([]byte, bool) {
 	if !compressibleStaticExt(path) {
 		return nil, false
 	}
+	// Deterministic quality (round 36 low): warming and
+	// on-demand compression use the SAME max quality.
+	// The round-35 split (brotli 11 warmed, 9 on demand)
+	// raced two different byte streams under one strong
+	// ETag -- a client revalidating q9 bytes could 304
+	// against q11 bytes after a cache eviction, which a
+	// strong ETag must never allow. Warming normally
+	// fills the cache, so the on-demand max-quality cost
+	// is the rare cold path.
 	key := compressedCacheKeyFor(path, info, encoding)
-	gzipCache.mu.Lock()
-	if hit, ok := gzipCache.entries[key]; ok {
-		gzipCache.mu.Unlock()
-		return hit, true
-	}
-	if exp, ok := gzipCache.negative[key]; ok && time.Now().Before(exp) {
-		gzipCache.mu.Unlock()
-		return nil, false
-	}
-	if call, ok := gzipCache.inflight[key]; ok {
-		// Another goroutine is compressing this exact asset;
-		// wait for its result instead of duplicating the work.
-		gzipCache.mu.Unlock()
-		select {
-		case <-call.done:
-			return call.data, call.ok
-		case <-ctx.Done():
+	for attempt := 0; ; attempt++ {
+		gzipCache.mu.Lock()
+		if hit, ok := gzipCache.entries[key]; ok {
+			gzipCache.mu.Unlock()
+			return hit, true
+		}
+		if exp, ok := gzipCache.negative[key]; ok && time.Now().Before(exp) {
+			gzipCache.mu.Unlock()
 			return nil, false
 		}
-	}
-	call := &gzipCall{done: make(chan struct{})}
-	gzipCache.inflight[key] = call
-	gzipCache.mu.Unlock()
+		if call, ok := gzipCache.inflight[key]; ok {
+			// Another goroutine is compressing this
+			// exact asset; wait for its result
+			// instead of duplicating the work.
+			gzipCache.mu.Unlock()
+			select {
+			case <-call.done:
+				if call.aborted && ctx.Err() == nil && attempt < 4 {
+					// Leader aborted on the
+					// semaphore (its client left):
+					// retry as/for a new leader
+					// rather than serving plain
+					// -- or 406 to an
+					// identity-refusing client --
+					// for someone else's cancel.
+					continue
+				}
+				return call.data, call.ok
+			case <-ctx.Done():
+				return nil, false
+			}
+		}
+		call := &gzipCall{done: make(chan struct{})}
+		gzipCache.inflight[key] = call
+		gzipCache.mu.Unlock()
 
-	var data []byte
-	var result compressResult
-	select {
-	case compressSem <- struct{}{}:
-		data, result = compressStaticFileQ(path, info, encoding, quality)
-		<-compressSem
-	case <-ctx.Done():
-		result = compressAborted
-	}
-	ok := result == compressOK
+		var data []byte
+		var result compressResult
+		select {
+		case compressSem <- struct{}{}:
+			data, result = compressStaticFile(path, info, encoding)
+			<-compressSem
+		case <-ctx.Done():
+			result = compressAborted
+		}
+		ok := result == compressOK
 
-	gzipCache.mu.Lock()
-	delete(gzipCache.inflight, key)
-	if ok {
-		gzipCache.storeLocked(key, data)
-		delete(gzipCache.negative, key)
-	} else if result == compressIncompressible {
-		gzipCache.storeNegativeTTLLocked(key, gzipNegativeLongTTL)
-	} else if result != compressAborted {
-		gzipCache.storeNegativeLocked(key)
+		gzipCache.mu.Lock()
+		delete(gzipCache.inflight, key)
+		if ok {
+			gzipCache.storeLocked(key, data)
+			delete(gzipCache.negative, key)
+		} else if result == compressIncompressible {
+			gzipCache.storeNegativeTTLLocked(key, gzipNegativeLongTTL)
+		} else if result != compressAborted {
+			gzipCache.storeNegativeLocked(key)
+		}
+		call.data, call.ok = data, ok
+		call.aborted = result == compressAborted
+		close(call.done)
+		gzipCache.mu.Unlock()
+		return data, ok
 	}
-	call.data, call.ok = data, ok
-	close(call.done)
-	gzipCache.mu.Unlock()
-	return data, ok
 }
 
 // storeNegativeLocked records a failed compression for
@@ -354,12 +373,7 @@ const (
 	compressAborted
 )
 
-func compressStaticFile(path string, want os.FileInfo, encoding string) ([]byte, bool) {
-	data, result := compressStaticFileQ(path, want, encoding, 11)
-	return data, result == compressOK
-}
-
-func compressStaticFileQ(path string, want os.FileInfo, encoding string, quality int) ([]byte, compressResult) {
+func compressStaticFile(path string, want os.FileInfo, encoding string) ([]byte, compressResult) {
 	if want.Size() < 0 || want.Size() > gzipMaxRawBytes {
 		return nil, compressIncompressible
 	}
@@ -401,11 +415,11 @@ func compressStaticFileQ(path string, want os.FileInfo, encoding string, quality
 	var buf bytes.Buffer
 	buf.Grow(len(data) / 3)
 	if encoding == "br" {
-		// Quality 11 when warmed at startup, 9 on
-		// demand (round 35): one-time cost per asset
-		// version, cached; panel assets are a few
+		// Quality 11 always (round 36 low, deterministic
+		// bytes under the strong ETag): one-time cost per
+		// asset version, cached; panel assets are a few
 		// hundred KB.
-		bw := brotli.NewWriterLevel(&buf, quality)
+		bw := brotli.NewWriterLevel(&buf, 11)
 		if _, err := bw.Write(data); err != nil {
 			return nil, compressFailed
 		}
@@ -413,11 +427,7 @@ func compressStaticFileQ(path string, want os.FileInfo, encoding string, quality
 			return nil, compressFailed
 		}
 	} else {
-		gzLevel := gzip.BestCompression
-		if quality < 11 {
-			gzLevel = gzip.DefaultCompression
-		}
-		zw, err := gzip.NewWriterLevel(&buf, gzLevel)
+		zw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
 		if err != nil {
 			return nil, compressFailed
 		}
@@ -846,12 +856,53 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 		w.WriteHeader(http.StatusPreconditionFailed)
 		return
 	}
+	// write406 answers 406 without inheriting the
+	// representation headers set above (round 36 low):
+	// a 406 carrying Cache-Control: immutable and the
+	// plain ETag could be cached as if it were the
+	// asset. No ETag, no Last-Modified, no-store.
+	write406 := func() {
+		h.Del("ETag")
+		h.Del("Last-Modified")
+		h.Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNotAcceptable)
+	}
+	// knownCompressedVariant is the encoding that would
+	// serve from cache knowledge alone ("" = undecided
+	// or known-incompressible in every preference).
+	knownCompressedVariant := func() string {
+		for _, enc := range encodings {
+			known, compressed := compressedVariantKnown(path, info, enc)
+			if known && compressed {
+				return enc
+			}
+			if !known {
+				return ""
+			}
+		}
+		return ""
+	}
 	if identityRefused && len(encodings) == 0 {
 		// No acceptable representation (round 35 low).
-		w.WriteHeader(http.StatusNotAcceptable)
+		write406()
 		return
 	}
-	if ifNoneMatch(r, etag) {
+	// Round 36 low: an identity-refusing client must
+	// not get a 304 claiming a variant that would
+	// actually 406 (compressed unavailable). Only a
+	// cache-known compressed variant may 304 early;
+	// otherwise fall through to compression and let
+	// the post-compression check / 406 decide.
+	inmETag := etag
+	inmAllowed := true
+	if identityRefused {
+		if known := knownCompressedVariant(); known != "" {
+			inmETag = etagFor(known)
+		} else {
+			inmAllowed = false
+		}
+	}
+	if inmAllowed && ifNoneMatch(r, inmETag) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.WriteHeader(http.StatusPreconditionFailed)
 			return
@@ -862,7 +913,13 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 	// If-Modified-Since (round 10): answered before
 	// compressing, second-precision like ServeContent,
 	// ignored when If-None-Match is present.
-	if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+	// Same 406-variant guard for IMS (round 36 low):
+	// identity refused + no cache-known compressed
+	// variant means no early 304 (the old code could
+	// claim the plain ETag here for a request that
+	// would 406).
+	imsAllowed := !identityRefused || knownCompressedVariant() != ""
+	if imsAllowed && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 		r.Header.Get("If-None-Match") == "" {
 		if ims := r.Header.Get("If-Modified-Since"); ims != "" {
 			if t, err := http.ParseTime(ims); err == nil &&
@@ -910,13 +967,34 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 			break
 		}
 	}
+	if compEncoding != "" &&
+		(r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		// Post-compression revalidation (round 36 low):
+		// the variant that will actually serve is now
+		// known, so If-None-Match / If-Modified-Since
+		// can 304 against IT -- including the
+		// identity-refused case deferred above.
+		notModified := ifNoneMatch(r, etagFor(compEncoding))
+		if !notModified && r.Header.Get("If-None-Match") == "" {
+			if ims := r.Header.Get("If-Modified-Since"); ims != "" {
+				if t, err := http.ParseTime(ims); err == nil &&
+					info.ModTime().Before(t.Add(time.Second)) {
+					notModified = true
+				}
+			}
+		}
+		if notModified {
+			h.Set("ETag", etagFor(compEncoding))
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
 	if len(encodings) > 0 && compEncoding == "" {
 		if identityRefused {
 			// Compressed variants unavailable and
 			// identity explicitly refused: 406, never
 			// the refused plain body.
-			h.Del("ETag")
-			w.WriteHeader(http.StatusNotAcceptable)
+			write406()
 			return
 		}
 		// Incompressible/unreadable in every accepted
@@ -1107,7 +1185,7 @@ func WarmStaticAssets(cfg *config.Config) {
 				continue
 			}
 			for _, enc := range []string{"br", "gzip"} {
-				compressedStaticCtxQ(context.Background(), path, info, enc, 11)
+				compressedStaticCtx(context.Background(), path, info, enc)
 			}
 		}
 	}()
