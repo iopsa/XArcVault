@@ -10,11 +10,31 @@
     <meta name="description" content="Administrative control surface for XArcVault.">
     <title>XArcVault</title>
     <!-- Versioned assets are served immutable by the backend:
-         bump ?v= on every app.js/style.css change. -->
-    <link rel="stylesheet" href="/style.css?v=45">
-    <script src="/theme-init.js?v=19"></script>
+         bump ?v= on every app.js/style.css change. The font
+         URL carries ?v= too: the backend route is the fixed
+         /fonts/ubuntu-400.woff2 path and its cache policy
+         treats any numeric ?v= as immutable, so no rename
+         (which would need a backend route change) is needed.
+         Only Ubuntu 400 is preloaded: it is the file/folder
+         name weight on first paint; 500 (quota emails, strong
+         labels) loads on demand with font-display: swap.
+         config.js/app.js preloads start those downloads in
+         parallel with the stylesheet instead of discovering
+         them at the end of <body> (config.js itself stays a
+         separate no-store script; inlining it would need a
+         backend/CSP change). -->
+    <link rel="preload" href="/fonts/ubuntu-400.woff2?v=1" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="/config.js" as="script">
+    <link rel="preload" href="/app.js?v=51" as="script">
+    <link rel="stylesheet" href="/style.css?v=46">
+    <script src="/theme-init.js?v=20"></script>
 </head>
 <body class="admin-page">
+    <!-- Neutral boot shell: shown only if app.js has not run
+         within 30s for a last-known-authenticated admin
+         (theme-init.js boot-stalled), instead of flashing the
+         login form. app.js removes the class when it arrives. -->
+    <div id="boot-loading" role="status">Loading…</div>
     <a class="skip-link" href="#workspace">Skip to workspace</a>
     <div class="site-shell">
         <header class="toprow">
@@ -103,6 +123,7 @@
                                     Choose folder
                                 </button>
                                 <button type="submit" class="btn btn-primary btn-upload-submit" id="start-upload-btn" disabled>Start upload</button>
+                                <button type="button" class="btn btn-picker hidden" id="drop-walk-cancel-btn">Cancel reading</button>
                             </div>
                         </form>
                     </article>
@@ -297,8 +318,8 @@
                 <p class="settings-group">Admin access</p>
                 <div class="form-group">
                     <label for="setting-admin-password">New admin password</label>
-                    <input type="password" id="setting-admin-password" autocomplete="new-password" placeholder="Leave blank to keep current">
-                    <small class="field-hint">Minimum 12 characters. Leave blank to keep the current password.</small>
+                    <input type="password" id="setting-admin-password" autocomplete="new-password" placeholder="Leave blank to keep current" aria-describedby="setting-admin-password-hint">
+                    <small class="field-hint" id="setting-admin-password-hint">Minimum 12 characters, maximum 72. Leave blank to keep the current password.</small>
                 </div>
                 <div class="form-group">
                     <label class="checkbox-row" for="setting-admin-domain-only">
@@ -535,6 +556,6 @@
 
     <div id="toast-container" aria-live="polite" aria-atomic="false"></div>
     <script src="/config.js"></script>
-    <script src="/app.js?v=50"></script>
+    <script src="/app.js?v=51"></script>
 </body>
 </html>

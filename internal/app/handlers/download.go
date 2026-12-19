@@ -23,6 +23,15 @@ import (
 // are unaffected.
 const downloadIdleTimeout = 60 * time.Second
 
+// downloadPeekBufPool recycles the 32KiB first-chunk peek
+// buffer (round 34 low).
+var downloadPeekBufPool = sync.Pool{
+	New: func() interface{} {
+		buf := make([]byte, 32<<10)
+		return &buf
+	},
+}
+
 // textPreviewCapBytes caps inline text previews: the panel only renders the
 // first ~200k characters, so streaming a multi-GB text file is waste.
 const textPreviewCapBytes = 256 << 10
@@ -144,9 +153,9 @@ func shortcutCacheGet(key shortcutCacheKey) (shortcutCacheEntry, bool) {
 	return entry, true
 }
 
-func shortcutCachePut(key shortcutCacheKey, downloadID string, file *gdrive.File) {
+func shortcutCachePut(key shortcutCacheKey, downloadID string, file *gdrive.File) uint64 {
 	if file == nil || downloadID == "" {
-		return
+		return 0
 	}
 	shortcutCache.Lock()
 	defer shortcutCache.Unlock()
@@ -166,6 +175,7 @@ func shortcutCachePut(key shortcutCacheKey, downloadID string, file *gdrive.File
 		shortcutCache.order = shortcutCache.order[1:]
 		delete(shortcutCache.entries, oldest)
 	}
+	return shortcutCache.nextGen
 }
 
 // shortcutCacheDelete removes key unconditionally. Production
@@ -424,6 +434,10 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// shortcut loops.
 		downloadID := fileID
 		file := found.File
+		if file == nil {
+			writeErr(w, http.StatusBadGateway, "Failed to download the file.")
+			return
+		}
 		// One deadline for the whole shortcut resolution (all hops
 		// + fresh ancestry checks), separate from the streaming
 		// ctx so a slow chain cannot stack per-call timeouts.
@@ -555,7 +569,12 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			file = target
 		}
 		if wasShortcut && !fromShortcutCache {
-			shortcutCachePut(shortcutKey, downloadID, file)
+			// Keep the put generation (round 34 low): a
+			// stale resolution discovered on THIS full
+			// download (short body / status mismatch)
+			// must evict the entry just stored, not only
+			// entries read from cache.
+			shortcutGen = shortcutCachePut(shortcutKey, downloadID, file)
 		}
 
 		filename := file.Name
@@ -587,7 +606,12 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 		var rng byteRange
 		var present bool
-		if !isExport && r.Header.Get("If-Range") == "" {
+		// Round 34 low: totalSize==0 may mean size absent
+		// from metadata, not an empty file -- satisfiability
+		// cannot be judged, so ignore Range and serve the
+		// full body (upstream length is trusted below)
+		// instead of a false 416.
+		if !isExport && totalSize > 0 && r.Header.Get("If-Range") == "" {
 			// If-Range (round 33 low): this handler issues
 			// no ETag/Last-Modified validator, so no
 			// If-Range value can ever match the current
@@ -735,7 +759,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		initMu.Unlock()
 		initTimer.Stop()
 		if err != nil {
-			if fromShortcutCache && r.Context().Err() == nil {
+			if shortcutGen != 0 && r.Context().Err() == nil {
 				// Stale resolution: re-resolve next time.
 				// A client disconnect during initiation
 				// (round 14) proves nothing about the
@@ -761,7 +785,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// 206 was promised, or a mismatched Content-Length, would corrupt
 		// range clients and hang keep-alive connections.
 		if resp.StatusCode != status {
-			if fromShortcutCache {
+			if shortcutGen != 0 {
 				shortcutCacheEvict(shortcutKey, shortcutGen)
 			}
 			log.Printf("Download %s: upstream status %d, expected %d", fileID, resp.StatusCode, status)
@@ -791,7 +815,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			delete(headers, "Content-Length")
 		}
 		if present && expectedLen >= 0 && resp.ContentLength >= 0 && resp.ContentLength != expectedLen {
-			if fromShortcutCache {
+			if shortcutGen != 0 {
 				shortcutCacheEvict(shortcutKey, shortcutGen)
 			}
 			log.Printf("Download %s: upstream Content-Length %d, expected %d", fileID, resp.ContentLength, expectedLen)
@@ -810,7 +834,9 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// honest 502 while headers are still ours to
 		// choose. The peek is idle-bounded by the same
 		// mutex-guarded cancel pattern as initiation.
-		peekBuf := make([]byte, 32<<10)
+		peekBufPtr := downloadPeekBufPool.Get().(*[]byte)
+		peekBuf := *peekBufPtr
+		defer downloadPeekBufPool.Put(peekBufPtr)
 		var peekMu sync.Mutex
 		peekDone := false
 		peekTimer := time.AfterFunc(downloadIdleTimeout, func() {
@@ -821,16 +847,27 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		})
 		peekN, peekErr := 0, error(nil)
-		for peekN == 0 && peekErr == nil {
-			peekN, peekErr = resp.Body.Read(peekBuf)
+		// Keep peeking while the promised body is not yet
+		// fully in hand (round 34): a single Read returning
+		// a few bytes of a short body must not commit a 200
+		// header before the EOF proves it short. Bounded
+		// by the 32KiB buffer and the idle timer above.
+		for peekErr == nil && peekN < len(peekBuf) &&
+			(peekN == 0 || (expectedLen > 0 && int64(peekN) < expectedLen)) {
+			var n int
+			n, peekErr = resp.Body.Read(peekBuf[peekN:])
+			peekN += n
 		}
 		peekMu.Lock()
 		peekDone = true
 		peekMu.Unlock()
 		peekTimer.Stop()
+		// Short body proven at peek (round 34 low): EOF
+		// with fewer bytes than promised is an honest 502
+		// now, not a 200 header followed by truncation.
 		if (peekErr != nil && peekErr != io.EOF) ||
-			(peekN == 0 && peekErr == io.EOF && expectedLen > 0) {
-			if fromShortcutCache && r.Context().Err() == nil {
+			(peekErr == io.EOF && expectedLen > int64(peekN)) {
+			if shortcutGen != 0 && r.Context().Err() == nil {
 				shortcutCacheEvict(shortcutKey, shortcutGen)
 			}
 			pool.HandleAuthError(found.Stamp, peekErr)
@@ -863,7 +900,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			})
 			copied += rest
 		}
-		if fromShortcutCache && genuineShortBody(copied, expectedLen, err, r.Context().Err() != nil) {
+		if shortcutGen != 0 && genuineShortBody(copied, expectedLen, err, r.Context().Err() != nil) {
 			// Genuine short body through a cached shortcut
 			// resolution (round 13 low): the cached
 			// target/metadata no longer matches what Drive

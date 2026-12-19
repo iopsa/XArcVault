@@ -3,8 +3,8 @@
    body, Ubuntu (bundled, UFL-licensed) for file/folder names,
    mono labels, pill controls, light/dark slider. Adapted for
    admin needs: login page first, then the dashboard. */
-@font-face{font-family:'Ubuntu';src:url('/fonts/ubuntu-400.woff2') format('woff2');font-weight:400;font-style:normal;font-display:swap}
-@font-face{font-family:'Ubuntu';src:url('/fonts/ubuntu-500.woff2') format('woff2');font-weight:500;font-style:normal;font-display:swap}
+@font-face{font-family:'Ubuntu';src:url('/fonts/ubuntu-400.woff2?v=1') format('woff2');font-weight:400;font-style:normal;font-display:swap}
+@font-face{font-family:'Ubuntu';src:url('/fonts/ubuntu-500.woff2?v=1') format('woff2');font-weight:500;font-style:normal;font-display:swap}
 :root{--bg:#f4f1ea;--ink:#1d1a15;--muted:#6f675a;--line:#d8d0bf;--accent:#8a5a2b;--card:#fbf9f4;--warn:#a33b2e;--warnbg:#f7e3de;--on-accent:#fff;--success:#8a5a2b;--warning:#8f620e;--danger:#a33b2e}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#16140f;--ink:#ece5d3;--muted:#9a917c;--line:#37321f;--accent:#d29a55;--card:#1e1b14;--warn:#e08a7a;--warnbg:#3a201b;--on-accent:#16140f;--success:#d29a55;--warning:#e0b36a;--danger:#e08a7a}}
 :root[data-theme="dark"]{--bg:#16140f;--ink:#ece5d3;--muted:#9a917c;--line:#37321f;--accent:#d29a55;--card:#1e1b14;--warn:#e08a7a;--warnbg:#3a201b;--on-accent:#16140f;--success:#d29a55;--warning:#e0b36a;--danger:#e08a7a}
@@ -63,6 +63,13 @@ html.boot-authed #dashboard{display:block!important}
 html.boot-authed #settings-btn,html.boot-authed #auth-btn{display:inline-flex!important}
 html.boot-authed #admin-tabs{display:flex!important}
 html.boot-authed #admin-panel,html.boot-authed #file-manager-pane{display:block!important}
+/* Neutral boot shell (theme-init.js boot-stalled): app.js has
+   not run 30s after first paint for a last-known-authenticated
+   admin. Covers the dashboard shell with a plain Loading
+   state instead of flashing the login form; app.js removes
+   the class the moment it runs. */
+#boot-loading{display:none}
+html.boot-stalled #boot-loading{display:flex;position:fixed;inset:0;z-index:12000;align-items:center;justify-content:center;background:var(--bg);color:var(--muted);font:13px ui-monospace,Menlo,monospace;letter-spacing:.18em;text-transform:uppercase}
 
 h1{font-size:44px;font-weight:400;line-height:1.12;margin:14px 0 6px}
 h1 em{color:var(--accent)}
@@ -310,7 +317,11 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
   .name-cell{grid-area:name}
   .size-cell{grid-area:size;text-align:right}
   .action-cell{grid-area:actions}
-  .directory-head span:nth-child(6){display:none}
+  /* ACTION cells wrap to a second row and stay visible, so
+     the header must stay in the accessibility tree: visually
+     hidden only, never display:none (round 34). */
+  .directory-head{position:relative}
+  .directory-head span:nth-child(6){position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
   .modal{padding:12px}
   .modal-content{padding:20px}
   .btn{white-space:normal;text-align:center}

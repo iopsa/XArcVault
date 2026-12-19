@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/andybalholm/brotli"
+
 	"xarcvault/internal/app/config"
 	"xarcvault/internal/app/drive"
 	"xarcvault/internal/app/middleware"
@@ -108,7 +110,7 @@ func panelGate(cfg *config.Config, w http.ResponseWriter, r *http.Request) bool 
 // and flood-exempt, so a cold-cache burst must not fan out into
 // N parallel BestCompression runs of app.js.
 const (
-	gzipCacheMaxEntries = 16
+	gzipCacheMaxEntries = 24
 	gzipCacheMaxBytes   = 2 << 20
 	// gzipMaxRawBytes caps the asset size worth reading into
 	// memory to compress: panel assets are ~229KB; anything
@@ -133,13 +135,18 @@ type gzipCall struct {
 // (performance pass): the old fmt.Sprintf("%s|%d|%d", ...) key
 // allocated on every static request, cache hit included.
 type gzipCacheKey struct {
-	path  string
-	size  int64
-	mtime int64 // UnixNano
+	path     string
+	size     int64
+	mtime    int64  // UnixNano
+	encoding string // "br" or "gzip" (round 34)
 }
 
 func gzipCacheKeyFor(path string, info os.FileInfo) gzipCacheKey {
-	return gzipCacheKey{path: path, size: info.Size(), mtime: info.ModTime().UnixNano()}
+	return compressedCacheKeyFor(path, info, "gzip")
+}
+
+func compressedCacheKeyFor(path string, info os.FileInfo, encoding string) gzipCacheKey {
+	return gzipCacheKey{path: path, size: info.Size(), mtime: info.ModTime().UnixNano(), encoding: encoding}
 }
 
 type gzipCacheT struct {
@@ -163,7 +170,11 @@ var gzipCache = &gzipCacheT{
 // gzip-encoding at the origin.
 func compressibleStaticExt(path string) bool {
 	switch strings.ToLower(filepath.Ext(path)) {
-	case ".js", ".css", ".html", ".svg":
+	case ".js", ".css", ".html", ".svg", ".woff2":
+		// woff2 is already brotli-compressed internally;
+		// the outer pass usually gains ~nothing and lands
+		// in the negative cache, but when it does gain,
+		// serving it is free (round 34).
 		return true
 	}
 	return false
@@ -179,10 +190,17 @@ func gzippedStatic(path string, info os.FileInfo) ([]byte, bool) {
 // leader's compression finishes. The leader itself is bounded
 // (validated, size-capped read) and completes for other waiters.
 func gzippedStaticCtx(ctx context.Context, path string, info os.FileInfo) ([]byte, bool) {
+	return compressedStaticCtx(ctx, path, info, "gzip")
+}
+
+// compressedStaticCtx is gzippedStaticCtx for one content
+// encoding ("br" or "gzip", round 34): same bounded
+// singleflight cache, keyed per encoding.
+func compressedStaticCtx(ctx context.Context, path string, info os.FileInfo, encoding string) ([]byte, bool) {
 	if !compressibleStaticExt(path) {
 		return nil, false
 	}
-	key := gzipCacheKeyFor(path, info)
+	key := compressedCacheKeyFor(path, info, encoding)
 	gzipCache.mu.Lock()
 	if hit, ok := gzipCache.entries[key]; ok {
 		gzipCache.mu.Unlock()
@@ -207,7 +225,7 @@ func gzippedStaticCtx(ctx context.Context, path string, info os.FileInfo) ([]byt
 	gzipCache.inflight[key] = call
 	gzipCache.mu.Unlock()
 
-	data, ok := compressStaticFile(path, info)
+	data, ok := compressStaticFile(path, info, encoding)
 
 	gzipCache.mu.Lock()
 	delete(gzipCache.inflight, key)
@@ -281,7 +299,7 @@ func (c *gzipCacheT) storeLocked(key gzipCacheKey, data []byte) {
 // ServeContent on its already-open file). One bounded re-read
 // covers a transient mid-deploy flip; a persistent mismatch
 // fails (and is negative-cached briefly by the caller).
-func compressStaticFile(path string, want os.FileInfo) ([]byte, bool) {
+func compressStaticFile(path string, want os.FileInfo, encoding string) ([]byte, bool) {
 	if want.Size() < 0 || want.Size() > gzipMaxRawBytes {
 		return nil, false
 	}
@@ -322,15 +340,28 @@ func compressStaticFile(path string, want os.FileInfo) ([]byte, bool) {
 	}
 	var buf bytes.Buffer
 	buf.Grow(len(data) / 3)
-	zw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
-	if err != nil {
-		return nil, false
-	}
-	if _, err := zw.Write(data); err != nil {
-		return nil, false
-	}
-	if err := zw.Close(); err != nil {
-		return nil, false
+	if encoding == "br" {
+		// Quality 11 (max): one-time cost per asset
+		// version, cached + warmed at startup; panel
+		// assets are a few hundred KB.
+		bw := brotli.NewWriterLevel(&buf, brotli.BestCompression)
+		if _, err := bw.Write(data); err != nil {
+			return nil, false
+		}
+		if err := bw.Close(); err != nil {
+			return nil, false
+		}
+	} else {
+		zw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+		if err != nil {
+			return nil, false
+		}
+		if _, err := zw.Write(data); err != nil {
+			return nil, false
+		}
+		if err := zw.Close(); err != nil {
+			return nil, false
+		}
 	}
 	if buf.Len() >= len(data) {
 		return nil, false
@@ -363,8 +394,23 @@ const acceptEncodingScanBudget = 1024
 // plain is always a safe answer. The scan itself is
 // allocation-free (substring views + EqualFold, no Split).
 func acceptsGzip(r *http.Request) bool {
+	_, gzipQ := parseAcceptEncoding(r)
+	return gzipQ > 0
+}
+
+// parseAcceptEncoding returns the q-values for br and gzip
+// (round 34). Same rules as the old acceptsGzip, generalized:
+// first explicit token per coding decides it (x-gzip counts
+// as gzip), "*" covers codings with no explicit token, an
+// unparseable q refuses, and a wildcard verdict is only
+// trusted when the whole header fit the scan budget (an
+// explicit refusal could hide past the cutoff; explicit
+// verdicts already seen stand, the unseen coding is refused
+// rather than guessed).
+func parseAcceptEncoding(r *http.Request) (brQ, gzipQ float64) {
 	budget := acceptEncodingScanBudget
-	wildcardQ := -1.0 // first "*" q; -1 = none seen
+	wildcardQ := -1.0
+	brSeen, gzipSeen := false, false
 	headers := r.Header.Values("Accept-Encoding")
 	for hi, header := range headers {
 		truncated := false
@@ -383,10 +429,6 @@ func acceptsGzip(r *http.Request) bool {
 				header = ""
 			}
 			if truncated && !terminated {
-				// The final segment straddles the scan cutoff:
-				// its tail is unexamined, so "gzip" here may
-				// really be "gzip;q=0" past the budget. Never
-				// decide from a truncated segment.
 				break
 			}
 			token, params := part, ""
@@ -394,27 +436,68 @@ func acceptsGzip(r *http.Request) bool {
 				token, params = part[:i], part[i+1:]
 			}
 			token = strings.TrimSpace(token)
-			isExplicit := strings.EqualFold(token, "gzip") ||
+			isBR := strings.EqualFold(token, "br")
+			isGzip := strings.EqualFold(token, "gzip") ||
 				strings.EqualFold(token, "x-gzip")
-			if !isExplicit && token != "*" {
+			if !isBR && !isGzip && token != "*" {
 				continue
 			}
 			q := acceptEncodingQ(params)
-			if isExplicit {
-				return q > 0
+			switch {
+			case isBR:
+				if !brSeen {
+					brSeen, brQ = true, q
+				}
+			case isGzip:
+				if !gzipSeen {
+					gzipSeen, gzipQ = true, q
+				}
+			default:
+				if wildcardQ < 0 {
+					wildcardQ = q
+				}
 			}
-			if wildcardQ < 0 {
-				wildcardQ = q
+			if brSeen && gzipSeen {
+				return brQ, gzipQ
 			}
 		}
 		if truncated || (budget <= 0 && hi < len(headers)-1) {
-			// Unexamined header remains: a later explicit
-			// refusal could override the wildcard, so do
-			// not guess an encoding.
-			return false
+			// Unexamined header remains: explicit
+			// verdicts stand, unseen codings refuse.
+			if !brSeen {
+				brQ = 0
+			}
+			if !gzipSeen {
+				gzipQ = 0
+			}
+			return brQ, gzipQ
 		}
 	}
-	return wildcardQ > 0
+	if !brSeen && wildcardQ > 0 {
+		brQ = wildcardQ
+	}
+	if !gzipSeen && wildcardQ > 0 {
+		gzipQ = wildcardQ
+	}
+	return brQ, gzipQ
+}
+
+// preferredEncodings orders the content encodings to try:
+// higher q first, brotli winning ties (round 34).
+func preferredEncodings(r *http.Request) []string {
+	brQ, gzipQ := parseAcceptEncoding(r)
+	switch {
+	case brQ > 0 && gzipQ > 0:
+		if gzipQ > brQ {
+			return []string{"gzip", "br"}
+		}
+		return []string{"br", "gzip"}
+	case brQ > 0:
+		return []string{"br"}
+	case gzipQ > 0:
+		return []string{"gzip"}
+	}
+	return nil
 }
 
 // acceptEncodingQ extracts the q-value from one token's
@@ -560,9 +643,9 @@ func ifNoneMatch(r *http.Request, etag string) bool {
 // the same file version, and which encoding this request
 // negotiates must not fail a version precondition the client
 // proved against the other variant.
-func staticPreconditionFailed(r *http.Request, plainETag, gzipETag string, modTime time.Time) bool {
+func staticPreconditionFailed(r *http.Request, modTime time.Time, etags ...string) bool {
 	if values := r.Header.Values("If-Match"); len(values) > 0 {
-		return !etagListContains(values, false, plainETag, gzipETag)
+		return !etagListContains(values, false, etags...)
 	}
 	if ius := r.Header.Get("If-Unmodified-Since"); ius != "" {
 		if t, err := http.ParseTime(ius); err == nil &&
@@ -579,7 +662,11 @@ func staticPreconditionFailed(r *http.Request, plainETag, gzipETag string, modTi
 // negative entry), gzipped which one. Used to put a
 // variant-correct ETag on an If-Modified-Since 304 (round 11).
 func gzipVariantKnown(path string, info os.FileInfo) (known, gzipped bool) {
-	key := gzipCacheKeyFor(path, info)
+	return compressedVariantKnown(path, info, "gzip")
+}
+
+func compressedVariantKnown(path string, info os.FileInfo, encoding string) (known, compressed bool) {
+	key := compressedCacheKeyFor(path, info, encoding)
 	gzipCache.mu.Lock()
 	defer gzipCache.mu.Unlock()
 	if _, ok := gzipCache.entries[key]; ok {
@@ -619,13 +706,23 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 	// ETag presented by a gzip-accepting client for an asset
 	// that turns out incompressible — it falls through to a
 	// plain 200 below, which is correct, just uncached.
-	wantGzip := r.Header.Get("Range") == "" && acceptsGzip(r) &&
-		compressibleStaticExt(path)
+	// Round 34: brotli preferred, gzip fallback, identity
+	// last -- negotiated by q-value, each variant with its
+	// own ETag. Range requests keep the plain ServeContent
+	// path (ranges over a compressed representation would
+	// need the compressed bytes addressed, which panel
+	// clients never ask for).
+	var encodings []string
+	if r.Header.Get("Range") == "" && compressibleStaticExt(path) {
+		encodings = preferredEncodings(r)
+	}
 	plainETag := fmt.Sprintf("\"%x-%x\"", info.Size(), info.ModTime().UnixNano())
-	gzipETag := fmt.Sprintf("\"%x-%x-gzip\"", info.Size(), info.ModTime().UnixNano())
+	etagFor := func(encoding string) string {
+		return fmt.Sprintf("\"%x-%x-%s\"", info.Size(), info.ModTime().UnixNano(), encoding)
+	}
 	etag := plainETag
-	if wantGzip {
-		etag = gzipETag
+	if len(encodings) > 0 {
+		etag = etagFor(encodings[0])
 	}
 	h := w.Header()
 	h.Set("ETag", etag)
@@ -633,65 +730,66 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 	h.Add("Vary", "Accept-Encoding")
 	h.Set("Last-Modified", info.ModTime().UTC().Format(http.TimeFormat))
 	// If-Match / If-Unmodified-Since gate every variant,
-	// 304 shortcuts included (round 11): a failed
-	// precondition is 412 even when If-Modified-Since or
-	// If-None-Match would otherwise answer 304.
-	// Range requests serve the PLAIN variant (ServeContent
-	// re-checks If-Match against the plain ETag in the header):
-	// a gzip-ETag If-Match must fail here consistently instead
-	// of passing this gate and 412ing inside ServeContent
-	// (round 12 low).
-	precondGzipETag := gzipETag
-	if r.Header.Get("Range") != "" {
-		precondGzipETag = ""
+	// 304 shortcuts included (round 11). If-Match accepts
+	// any variant ETag of this file version (which encoding
+	// this request negotiates must not fail a version
+	// precondition proved against another variant), except
+	// on Range requests, which serve the PLAIN variant and
+	// where ServeContent re-checks If-Match against the
+	// plain ETag in the header.
+	precondETags := []string{plainETag}
+	if r.Header.Get("Range") == "" {
+		for _, enc := range []string{"br", "gzip"} {
+			precondETags = append(precondETags, etagFor(enc))
+		}
 	}
-	if staticPreconditionFailed(r, plainETag, precondGzipETag, info.ModTime()) {
+	if staticPreconditionFailed(r, info.ModTime(), precondETags...) {
 		w.WriteHeader(http.StatusPreconditionFailed)
 		return
 	}
 	if ifNoneMatch(r, etag) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			// If-None-Match match on a state-changing
-			// method is 412, not 304 (RFC 9110 §13.1.2).
 			w.WriteHeader(http.StatusPreconditionFailed)
 			return
 		}
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	// If-Modified-Since (round 10): the gzip path previously
-	// ignored it (only the plain ServeContent path honoured
-	// it), so a date-only revalidation of a gzip variant paid
-	// a full 200. Answered here, before compressing, with the
-	// same second-precision rule ServeContent uses. Ignored
-	// when If-None-Match is present (RFC 9110: the ETag
-	// validator takes precedence) — that case was decided
-	// above; a non-matching INM must not fall through to IMS.
+	// If-Modified-Since (round 10): answered before
+	// compressing, second-precision like ServeContent,
+	// ignored when If-None-Match is present.
 	if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 		r.Header.Get("If-None-Match") == "" {
 		if ims := r.Header.Get("If-Modified-Since"); ims != "" {
 			if t, err := http.ParseTime(ims); err == nil &&
 				info.ModTime().Before(t.Add(time.Second)) {
-				// Variant-correct ETag (round 11): IMS is
-				// a date validator — it does not prove
-				// which encoding the client holds, and
-				// a gzip-accepting request for an asset
-				// that turns out incompressible would
-				// have served the PLAIN variant. Only
-				// claim the gzip ETag when the cache
-				// already knows gzip bytes exist for
-				// this version; claim plain when a live
-				// negative entry decides it; otherwise
-				// omit ETag rather than guess (the
-				// client keeps its cached variant and
-				// validator untouched) — and never pay
-				// a cold compression just to label a 304.
-				if wantGzip {
-					if known, gzipped := gzipVariantKnown(path, info); known {
-						if !gzipped {
-							h.Set("ETag", plainETag)
+				// Variant-correct ETag (round 11,
+				// generalized round 34): only claim a
+				// compressed ETag when the cache
+				// already knows those bytes exist;
+				// claim plain when every preferred
+				// encoding is known-incompressible;
+				// otherwise omit ETag rather than
+				// guess or pay a cold compression to
+				// label a 304.
+				if len(encodings) > 0 {
+					decided := false
+					for _, enc := range encodings {
+						if known, compressed := compressedVariantKnown(path, info, enc); known && compressed {
+							h.Set("ETag", etagFor(enc))
+							decided = true
+							break
+						} else if !known {
+							break
 						}
-					} else {
+						// known-incompressible: the
+						// next preference would serve.
+						if enc == encodings[len(encodings)-1] {
+							h.Set("ETag", plainETag)
+							decided = true
+						}
+					}
+					if !decided {
 						h.Del("ETag")
 					}
 				}
@@ -700,25 +798,24 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 			}
 		}
 	}
-	gzipped := false
-	var gzData []byte
-	if wantGzip {
-		gzData, gzipped = gzippedStaticCtx(r.Context(), path, info)
-		if !gzipped {
-			// Incompressible/unreadable: the plain variant
-			// is what ServeContent sends, so its ETag is
-			// the one the response must carry.
-			h.Set("ETag", plainETag)
+	var compData []byte
+	compEncoding := ""
+	for _, enc := range encodings {
+		if data, ok := compressedStaticCtx(r.Context(), path, info, enc); ok {
+			compData, compEncoding = data, enc
+			break
 		}
 	}
-	// Static assets are small panel files, never long streams, so a
-	// write deadline is safe here (unlike downloads) and stops a
-	// stalled client pinning the connection forever.
+	if len(encodings) > 0 && compEncoding == "" {
+		// Incompressible/unreadable in every accepted
+		// encoding: plain is what ServeContent sends.
+		h.Set("ETag", plainETag)
+	}
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(60 * time.Second))
-	if gzipped {
-		h.Set("Content-Encoding", "gzip")
-		h.Set("Content-Length", strconv.Itoa(len(gzData)))
-		// Content-Type from extension, matching ServeContent.
+	if compEncoding != "" {
+		h.Set("ETag", etagFor(compEncoding))
+		h.Set("Content-Encoding", compEncoding)
+		h.Set("Content-Length", strconv.Itoa(len(compData)))
 		switch strings.ToLower(filepath.Ext(path)) {
 		case ".js":
 			h.Set("Content-Type", "text/javascript; charset=utf-8")
@@ -728,14 +825,14 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 			h.Set("Content-Type", "text/html; charset=utf-8")
 		case ".svg":
 			h.Set("Content-Type", "image/svg+xml")
+		case ".woff2":
+			h.Set("Content-Type", "font/woff2")
 		}
 		if r.Method != http.MethodHead {
-			_, _ = w.Write(gzData)
+			_, _ = w.Write(compData)
 		}
 		return
 	}
-	// ServeContent sets Content-Type from the extension, handles
-	// If-Modified-Since and range requests, and streams the file.
 	http.ServeContent(w, r, filepath.Base(path), info.ModTime(), f)
 }
 
@@ -872,4 +969,33 @@ func StaticFile(cfg *config.Config, name string) http.Handler {
 		serveStaticFile(w, r, filepath.Join(cfg.StaticDir(), name),
 			assetCacheControl(r))
 	})
+}
+
+// WarmStaticAssets pre-compresses the known panel assets
+// (brotli + gzip) in the background at startup (round 34),
+// so the first panel load does not pay cold BestCompression
+// of app.js. Generic over the file contents: it reads
+// whatever static/ currently holds, keyed by size+mtime, so
+// a deploy that changes an asset simply re-warms the new
+// version on the next start (and a mid-run change misses
+// the cache and compresses on demand as before). Missing
+// files are skipped.
+func WarmStaticAssets(cfg *config.Config) {
+	names := []string{
+		"index.html", "app.js", "style.css", "theme-init.js",
+		"passphrase-check.js", "favicon.svg",
+		"fonts/ubuntu-400.woff2", "fonts/ubuntu-500.woff2",
+	}
+	go func() {
+		for _, name := range names {
+			path := filepath.Join(cfg.StaticDir(), name)
+			info, err := os.Stat(path)
+			if err != nil || info.IsDir() {
+				continue
+			}
+			for _, enc := range []string{"br", "gzip"} {
+				compressedStaticCtx(context.Background(), path, info, enc)
+			}
+		}
+	}()
 }

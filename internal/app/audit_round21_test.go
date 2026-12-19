@@ -172,9 +172,12 @@ func TestModalCompletionGenerationGuardFrontendWiring(t *testing.T) {
 		} else {
 			wantAll21(t, m.name+" handler", handler, "btn.disabled = false;")
 		}
-		// No unguarded close: the guarded call is the only one.
-		if strings.Count(handler, m.closeCall) != 1 ||
-			strings.Count(handler, "if (modalCurrent()) "+m.closeCall) != 1 {
+		// No unguarded close: every close call is generation-
+		// guarded (round 34: success and timeout-ambiguous paths
+		// both close, both guarded).
+		if strings.Count(handler, m.closeCall) == 0 ||
+			strings.Count(handler, m.closeCall) !=
+				strings.Count(handler, "if (modalCurrent()) "+m.closeCall) {
 			t.Errorf("%s handler closes its modal outside the generation guard", m.name)
 		}
 		// The item identity globals are read only by the capture

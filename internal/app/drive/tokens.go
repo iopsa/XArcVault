@@ -161,10 +161,51 @@ func (p *Pool) readTokensLockedCapped() (map[string]TokenRecord, int, bool, int,
 		}
 		dropped = len(emails) - maxOAuthAccounts
 	}
+	// Round 34 low: cap decrypted spelling variants per
+	// kept account (canonical-first, mirroring
+	// normalizedTokenAccounts) and retained unusable-key
+	// records: thousands of variants of one email, or
+	// thousands of unusable keys, previously decrypted /
+	// stayed in the map (and logged) on every Load despite
+	// the 512-account cap. Extras stay on disk; plaintext
+	// form still flags reseal below.
+	variantRank := map[string]int{}
+	{
+		byAccount := map[string][]string{}
+		for raw := range out {
+			if n := NormalizeAccountEmail(raw); keep[n] {
+				byAccount[n] = append(byAccount[n], raw)
+			}
+		}
+		for acct, raws := range byAccount {
+			sort.Slice(raws, func(i, j int) bool {
+				ti, tj := tokenKeyTier(acct, raws[i]), tokenKeyTier(acct, raws[j])
+				if ti != tj {
+					return ti < tj
+				}
+				return raws[i] < raws[j]
+			})
+			for i, raw := range raws {
+				variantRank[raw] = i
+			}
+		}
+	}
+	const maxTokenVariantsPerAccount = 4
+	const maxUnusableKeyRecords = 64
+	unusableKept := 0
 	skipped := 0
 	reseal := false
 	for email, rec := range out {
 		normalized := NormalizeAccountEmail(email)
+		if keep[normalized] && variantRank[email] >= maxTokenVariantsPerAccount {
+			if (rec.Token != "" && !isEncryptedSecret(rec.Token)) ||
+				(rec.RefreshToken != "" && !isEncryptedSecret(rec.RefreshToken)) ||
+				(rec.ClientSecret != "" && !isEncryptedSecret(rec.ClientSecret)) {
+				reseal = true
+			}
+			delete(out, email)
+			continue
+		}
 		if !keep[normalized] {
 			// Past the cap or unusable key: no decryption.
 			// Plaintext-form secrets still need resealing.
@@ -175,6 +216,13 @@ func (p *Pool) readTokensLockedCapped() (map[string]TokenRecord, int, bool, int,
 			}
 			if valid[normalized] {
 				delete(out, email) // past-cap account
+			} else if unusableKept >= maxUnusableKeyRecords {
+				// Past the retained-unusable cap: drop
+				// from the returned map (stays on disk)
+				// instead of logging it every Load.
+				delete(out, email)
+			} else {
+				unusableKept++
 			}
 			// Unusable-key records stay in the map (still
 			// encrypted) so normalizedTokenAccounts logs

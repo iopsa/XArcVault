@@ -1,52 +1,6 @@
 package drive
 
-import (
-	"testing"
-	"time"
-)
-
-// Round 33 M2: permanent delete cancels pending upload
-// deductions oldest-first, capped at the pending total,
-// partial entry included.
-func TestRound33CancelPendingQuotaDeduction(t *testing.T) {
-	p, _ := ownPool(t)
-	email := "a@example.com"
-	exp := time.Now().Add(time.Minute)
-	p.quotaMu.Lock()
-	if p.pendingDeductions == nil {
-		p.pendingDeductions = map[string]pendingDeductionList{}
-	}
-	p.pendingDeductions[email] = pendingDeductionList{
-		entries: []pendingQuotaDeduction{
-			{bytes: 100, expires: exp},
-			{bytes: 50, expires: exp},
-		},
-		total: 150,
-	}
-	p.quotaMu.Unlock()
-
-	p.CancelPendingQuotaDeduction(email, 120)
-	p.quotaMu.Lock()
-	list := p.pendingDeductions[email]
-	p.quotaMu.Unlock()
-	if list.total != 30 || len(list.entries) != 1 || list.entries[0].bytes != 30 {
-		t.Fatalf("after cancel 120: %+v, want one 30-byte entry", list)
-	}
-
-	// Over-cancel caps at the pending total and clears.
-	p.CancelPendingQuotaDeduction(email, 1<<40)
-	p.quotaMu.Lock()
-	_, ok := p.pendingDeductions[email]
-	p.quotaMu.Unlock()
-	if ok {
-		t.Fatal("pending list remains after full cancel")
-	}
-
-	// No-ops stay no-ops.
-	p.CancelPendingQuotaDeduction("", 10)
-	p.CancelPendingQuotaDeduction(email, 0)
-	p.CancelPendingQuotaDeduction("nobody@example.com", 10)
-}
+import "testing"
 
 // Round 33 low: find cache verdicts are pool-scoped — one
 // pool's cached-missing must not answer another pool.

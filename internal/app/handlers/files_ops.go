@@ -427,6 +427,7 @@ func DeleteFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// Fresh (uncached) ancestry: a cached verdict must not let a
 		// file moved out of the archive since be deleted (TOCTOU).
 		verdict := pool.CheckWithinArchiveRootFresh(r.Context(), found.Service, fileID, found.Stamp)
+		verdictAt := time.Now()
 		if verdict.Trashed {
 			writeErr(w, http.StatusGone, "File is in the trash.")
 			return
@@ -467,13 +468,18 @@ func DeleteFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 		defer releaseGate()
-		// Round 33 M6: repeat the fresh ancestry verdict
-		// INSIDE the gate, immediately before the delete.
-		// The pre-gate verdict can be minutes old if the
-		// gate/registry check queued behind a delete claim;
-		// a file moved out of the archive in that window
-		// must not be deleted from its new home.
-		verdict = pool.CheckWithinArchiveRootFresh(r.Context(), found.Service, fileID, found.Stamp)
+		// Round 33 M6 / round 34 low: repeat the fresh
+		// ancestry verdict INSIDE the gate only when the
+		// pre-gate verdict has aged (gate/registry check
+		// queued behind a delete claim): a file moved out
+		// of the archive in that window must not be
+		// deleted from its new home. When the gate was
+		// acquired immediately, the second fresh walk
+		// (held under the gate read side, stalling claim
+		// writers) bought nothing.
+		if time.Since(verdictAt) >= deleteVerdictFreshWindow {
+			verdict = pool.CheckWithinArchiveRootFresh(r.Context(), found.Service, fileID, found.Stamp)
+		}
 		if verdict.Trashed {
 			writeErr(w, http.StatusGone, "File is in the trash.")
 			return
@@ -514,16 +520,23 @@ func DeleteFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		pool.AncestryDelete(fileID)
 		pool.MetaDelete(fileID)
 		drive.FindCacheDelete(fileID)
-		// Round 33 M2: freed bytes cancel pending upload
-		// deductions on the owner account, so it does not
-		// keep looking full for the deduction TTL. Only
-		// when the acting account is a proven owner —
-		// cancelling another account's pending would
-		// over-admit uploads there.
+		// Round 34 quota: credit freed bytes against the
+		// cached quota without cancelling pending
+		// deductions/invalidating (double-count, see
+		// drive.CreditQuotaAfterDelete). Only when the
+		// acting account is a proven owner -- crediting
+		// another account would over-admit uploads there.
+		credited := false
 		if found.File != nil && fileOwnedByEmail(found.File, found.Email) {
-			pool.CancelPendingQuotaDeduction(found.Email, found.File.Size)
+			freed := found.File.Size
+			if found.File.QuotaBytesUsed > freed {
+				freed = found.File.QuotaBytesUsed
+			}
+			credited = pool.CreditQuotaAfterDelete(found.Email, freed)
 		}
-		pool.InvalidateQuota(found.Email)
+		if !credited {
+			pool.InvalidateQuota(found.Email)
+		}
 		log.Printf("Permanently deleted %s on account %s", fileID, found.Email)
 		auditLogReq(cfg, r, "delete", fileID+" via "+found.Email)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -567,7 +580,102 @@ var (
 	// window on large trees.
 	deleteSubBatchSize     = 128
 	deleteReverifyInterval = 2 * time.Second
+	// deleteReverifyMaxInterval caps the adaptive reverify
+	// interval (round 34 H1): the move-out window a subtree
+	// can be emptied in after leaving the tree stays bounded
+	// by interval+cost even when one reverify is expensive.
+	deleteReverifyMaxInterval = 45 * time.Second
+	// deleteReverifyItemTrigger forces a reverify after this
+	// many items deleted since the last one even when the
+	// interval has not elapsed (round 34 medium): at tiny
+	// Drive latencies the time trigger alone let >1000 files
+	// delete before the first reverify.
+	deleteReverifyItemTrigger = 1024
 )
+
+// deleteReverifyScheduler decides when the delete phase
+// re-verifies folder chains (round 34 H1). The round-33 fixed
+// 2s interval re-verified EVERY remaining folder (1 GET each)
+// after every 128-file chunk that took >=2s: a 1000-folder /
+// 9000-file tree at 250ms/call spent ~554s on reverify alone
+// and timed out at 5 minutes. Now the interval scales with
+// the measured cost of the last reverify (interval >= 4x
+// cost, so reverify is at most ~20% of delete-phase wall
+// time), capped so the move-out window stays bounded, and
+// only ancestors of remaining items are re-verified (see
+// neededAncestorFolders). An item-count trigger bounds the
+// window at very low latencies where chunks finish fast.
+type deleteReverifyScheduler struct {
+	lastVerify time.Time
+	lastCost   time.Duration
+	itemsSince int
+}
+
+func (sch *deleteReverifyScheduler) interval() time.Duration {
+	iv := deleteReverifyInterval
+	if scaled := 4 * sch.lastCost; scaled > iv {
+		iv = scaled
+	}
+	if iv > deleteReverifyMaxInterval && deleteReverifyMaxInterval > 0 {
+		iv = deleteReverifyMaxInterval
+	}
+	return iv
+}
+
+// due reports whether a reverify should run now. A zero/negative
+// configured interval (tests) means always due.
+func (sch *deleteReverifyScheduler) due(now time.Time) bool {
+	if deleteReverifyInterval <= 0 {
+		return true
+	}
+	if sch.itemsSince >= deleteReverifyItemTrigger {
+		return true
+	}
+	return now.Sub(sch.lastVerify) >= sch.interval()
+}
+
+func (sch *deleteReverifyScheduler) record(cost time.Duration, now time.Time) {
+	sch.lastCost = cost
+	sch.lastVerify = now
+	sch.itemsSince = 0
+}
+
+// neededAncestorFolders returns the remaining folders whose
+// chain to the top actually gates a remaining item: strict
+// enumerated ancestors of remaining files/folders, closed
+// upward. A remaining folder's own move-out is caught by its
+// per-node parentage check before deletion; what the chain
+// reverify must catch is an ANCESTOR leaving with the whole
+// subtree. A wide tree (5000 depth-1 folders) therefore
+// re-verifies ~nothing per round instead of 5000 GETs, and a
+// file phase only re-verifies folders still holding files.
+func neededAncestorFolders(topID string, remainingFiles, remainingFolders []deleteNode, folderByID map[string]deleteNode) []deleteNode {
+	needed := map[string]bool{}
+	var mark func(parent string)
+	mark = func(parent string) {
+		for parent != "" && parent != topID && !needed[parent] {
+			node, ok := folderByID[parent]
+			if !ok {
+				return
+			}
+			needed[parent] = true
+			parent = node.parent
+		}
+	}
+	for _, n := range remainingFiles {
+		mark(n.parent)
+	}
+	for _, n := range remainingFolders {
+		mark(n.parent)
+	}
+	out := make([]deleteNode, 0, len(needed))
+	for _, n := range remainingFolders {
+		if needed[n.id] {
+			out = append(out, n)
+		}
+	}
+	return out
+}
 
 // mutationGate makes a mutation's delete-registry check + Drive
 // mutation atomic against a folder-delete claim registering
@@ -696,7 +804,13 @@ func folderDeleteBlocks(ctx context.Context, pool *drive.Pool, svc *gdrive.Servi
 // the check re-runs once INSIDE the gate: a claim writer
 // stalls for that one bounded walk, but the mutation is
 // guaranteed to terminate. A var so tests can shrink it.
-var mutationGateMaxOptimisticRetries = 8
+var mutationGateMaxOptimisticRetries = 2
+
+// deleteVerdictFreshWindow is how long a fresh ancestry
+// verdict stays trustworthy across gate acquisition
+// (round 34 low): younger than this, the in-gate re-walk is
+// skipped; older (queued behind claims), it re-runs.
+var deleteVerdictFreshWindow = 2 * time.Second
 
 // acquireMutationGateRead takes mutationGate's read side,
 // honouring ctx while queued behind a claim writer (a plain
@@ -1006,7 +1120,7 @@ func listChildrenPages(ctx context.Context, svc *gdrive.Service, folderID string
 		call := svc.Files.List().
 			Q("'" + escapeDriveQueryValue(folderID) + "' in parents").
 			PageSize(budget.pageSize()).
-			Fields("nextPageToken, files(id, mimeType, size, owners(emailAddress))").
+			Fields("nextPageToken, files(id, mimeType, size, quotaBytesUsed, owners(emailAddress))").
 			SupportsAllDrives(true).
 			IncludeItemsFromAllDrives(true)
 		if pageToken != "" {
@@ -1073,18 +1187,45 @@ func enumerateDescendants(ctx context.Context, svc *gdrive.Service, folderID str
 	return enumerateDescendantsSvc(ctx, svc, folderID, claim, nil)
 }
 
+// enumService is one account service enumeration may list
+// through, with the stamp auth errors must be attributed to.
+type enumService struct {
+	svc   *gdrive.Service
+	stamp drive.HealthStamp
+}
+
+// enumError carries the stamp of the account whose listing
+// failed, so the caller attributes auth errors to that
+// account, not the top owner (round 34 low).
+type enumError struct {
+	stamp drive.HealthStamp
+	err   error
+}
+
+func (e *enumError) Error() string { return e.err.Error() }
+func (e *enumError) Unwrap() error { return e.err }
+
 // enumerateDescendantsSvc is enumerateDescendants with an
-// optional per-folder service override (round 33 M5): a
-// descendant folder owned by another pooled account is listed
-// through its OWNER's service, because children of a folder
-// not shared with the top owner are invisible to the top
-// owner's listing — enumerating only via the top service
-// could miss them entirely, delete the folder around them,
-// and orphan them to their owner's My Drive root while
-// claiming success. svcForFolder returns nil to keep svc
-// (unknown/foreign owner: the delete is refused later anyway,
-// and the owner empty-check remains the backstop).
-func enumerateDescendantsSvc(ctx context.Context, svc *gdrive.Service, folderID string, claim func(ids []string) error, svcForFolder func(id, owner string) *gdrive.Service) ([]deleteNode, error) {
+// optional per-folder service set (round 33 M5, unioned round
+// 34): a descendant folder owned by another pooled account
+// is listed through BOTH the top service and its owner's
+// service, because visibility is asymmetric -- children of a
+// folder not shared with the top owner are invisible to the
+// top owner's listing, and children shared only with the top
+// owner are invisible to the folder owner's listing.
+// Listing through only one (the round-33 owner override)
+// missed the other side's children, deleted the folder
+// around them, and orphaned them while claiming success.
+// Pages from both services dedup through the visited set.
+// svcForFolder returns the services to list a folder
+// through; nil/empty keeps svc alone (unknown/foreign owner:
+// the delete is refused later anyway, and the empty-check
+// remains the backstop). A definitive 403/404 from one
+// service (that account cannot see the folder at all) is
+// ignored when another service listed successfully; a
+// transient failure fails enumeration closed, since the
+// failed side's children might be the missed ones.
+func enumerateDescendantsSvc(ctx context.Context, svc *gdrive.Service, folderID string, claim func(ids []string) error, svcForFolder func(id, owner string) []enumService) ([]deleteNode, error) {
 	nodes := make([]deleteNode, 0, 1024)
 	visited := make(map[string]struct{}, 1024)
 	visited[folderID] = struct{}{}
@@ -1146,21 +1287,51 @@ func enumerateDescendantsSvc(ctx context.Context, svc *gdrive.Service, folderID 
 						return
 					}
 					cur := level[i]
-					listSvc := svc
+					var listSvcs []enumService
 					if svcForFolder != nil {
-						if ownerSvc := svcForFolder(cur.id, cur.owner); ownerSvc != nil {
-							listSvc = ownerSvc
+						listSvcs = svcForFolder(cur.id, cur.owner)
+					}
+					if len(listSvcs) == 0 {
+						listSvcs = []enumService{{svc: svc}}
+					}
+					var err error
+					succeeded := false
+					for _, es := range listSvcs {
+						lerr := listChildrenPages(levelCtx, es.svc, cur.id, budget,
+							func(children []*gdrive.File) error {
+								select {
+								case pages <- page{parent: cur, children: children}:
+									return nil
+								case <-levelCtx.Done():
+									return levelCtx.Err()
+								}
+							})
+						if lerr == nil {
+							succeeded = true
+							continue
+						}
+						if errors.Is(lerr, errTooManyDescendants) || levelCtx.Err() != nil {
+							err = lerr
+							break
+						}
+						if err == nil {
+							err = &enumError{stamp: es.stamp, err: lerr}
+						}
+						if isTransientDriveError(lerr) {
+							// The failed side may hold children the
+							// other side cannot see: fail closed.
+							break
+						}
+						// Definitive 403/404: this account cannot see
+						// the folder; the other listing stands.
+					}
+					if succeeded && err != nil {
+						var ee *enumError
+						if errors.As(err, &ee) && !isTransientDriveError(ee.err) &&
+							!errors.Is(ee.err, errTooManyDescendants) {
+							err = nil
 						}
 					}
-					err := listChildrenPages(levelCtx, listSvc, cur.id, budget,
-						func(children []*gdrive.File) error {
-							select {
-							case pages <- page{parent: cur, children: children}:
-								return nil
-							case <-levelCtx.Done():
-								return levelCtx.Err()
-							}
-						})
 					if err != nil {
 						select {
 						case pages <- page{parent: cur, err: err}:
@@ -1229,7 +1400,14 @@ func enumerateDescendantsSvc(ctx context.Context, svc *gdrive.Service, folderID 
 						}
 					}
 				}
-				nodes = append(nodes, deleteNode{id: f.Id, parent: p.parent.id, owner: owner, size: f.Size, depth: p.parent.depth + 1, isFolder: isFolder})
+				// Quota credit uses quotaBytesUsed when
+				// Drive reports it (round 34 low): size
+				// understates bytes the delete frees.
+				nodeSize := f.Size
+				if f.QuotaBytesUsed > nodeSize {
+					nodeSize = f.QuotaBytesUsed
+				}
+				nodes = append(nodes, deleteNode{id: f.Id, parent: p.parent.id, owner: owner, size: nodeSize, depth: p.parent.depth + 1, isFolder: isFolder})
 				if len(nodes) > maxDeleteDescendants {
 					firstErr = errTooManyDescendants
 					cancelLevel()
@@ -1275,6 +1453,10 @@ var errDeleteUploadConflict = errors.New("folder delete conflicts with in-flight
 // first outside child; full pagination only when every remaining
 // child is in the delete set.
 func folderHasOutsideChildren(ctx context.Context, svc *gdrive.Service, folderID string, allowed map[string]bool) (bool, error) {
+	return folderHasOutsideChildrenPage(ctx, svc, folderID, allowed, 1000)
+}
+
+func folderHasOutsideChildrenPage(ctx context.Context, svc *gdrive.Service, folderID string, allowed map[string]bool, pageSize int64) (bool, error) {
 	pageToken := ""
 	// Page cap (round 14 low): 10000 pages x 1000 = 10M
 	// children is past any real folder; an endless token
@@ -1283,7 +1465,7 @@ func folderHasOutsideChildren(ctx context.Context, svc *gdrive.Service, folderID
 	for page := 0; page < 10000; page++ {
 		call := svc.Files.List().
 			Q("'" + escapeDriveQueryValue(folderID) + "' in parents").
-			PageSize(1000).
+			PageSize(pageSize).
 			Fields("nextPageToken, files(id)").
 			SupportsAllDrives(true).
 			IncludeItemsFromAllDrives(true)
@@ -1313,6 +1495,38 @@ func folderHasOutsideChildren(ctx context.Context, svc *gdrive.Service, folderID
 // allowed set (the top folder: any remaining child blocks).
 func folderStillHasChildren(ctx context.Context, svc *gdrive.Service, folderID string) (bool, error) {
 	return folderHasOutsideChildren(ctx, svc, folderID, nil)
+}
+
+// folderHasOutsideChildrenAny checks the empty-folder
+// invariant through several services (round 34): a child
+// invisible to the folder's owner but visible to the top
+// owner (asymmetric sharing) must block the folder delete
+// just like an owner-visible one. A definitive 403/404 from
+// one service (cannot see the folder) is ignored when
+// another service answered; transient failures fail closed.
+func folderHasOutsideChildrenAny(ctx context.Context, svcs []enumService, folderID string, allowed map[string]bool) (bool, error) {
+	var firstErr error
+	answered := false
+	for _, es := range svcs {
+		has, err := folderHasOutsideChildren(ctx, es.svc, folderID, allowed)
+		if err == nil {
+			answered = true
+			if has {
+				return true, nil
+			}
+			continue
+		}
+		if firstErr == nil {
+			firstErr = &enumError{stamp: es.stamp, err: err}
+		}
+		if isTransientDriveError(err) {
+			return false, firstErr
+		}
+	}
+	if answered {
+		return false, nil
+	}
+	return false, firstErr
 }
 
 // isTransientDriveError reports whether a Drive failure is
@@ -1693,6 +1907,41 @@ func verifyFolderChains(ctx context.Context, pool *drive.Pool, topID string, fol
 // file failure gates the whole folder phase). Partial failures
 // are reported honestly and the remaining tree stays reachable
 // for retry.
+// parentChainReachesRoot walks parents upward (bounded)
+// looking for the archive root (round 34).
+func parentChainReachesRoot(ctx context.Context, cfg *config.Config, svc *gdrive.Service, parents []string) (bool, error) {
+	root := cfg.RootFolderID()
+	seen := map[string]bool{}
+	frontier := parents
+	for depth := 0; depth < 32 && len(frontier) > 0; depth++ {
+		var next []string
+		for _, id := range frontier {
+			if id == root {
+				return true, nil
+			}
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			var ups []string
+			var gone bool
+			err := retryTransientDriveOp(ctx, func() error {
+				var verr error
+				ups, gone, verr = fetchParents(ctx, svc, id)
+				return verr
+			})
+			if err != nil {
+				return false, err
+			}
+			if !gone {
+				next = append(next, ups...)
+			}
+		}
+		frontier = next
+	}
+	return false, nil
+}
+
 func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWriter, r *http.Request, folderID string, found *drive.Found) {
 	// M3: resolve the TOP folder's owner up front. A folder owned
 	// outside the pool must be refused before its pooled contents
@@ -1752,11 +2001,13 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 	// — abort 502 BEFORE claiming instead of deleting a
 	// tree whose top move-out cannot be detected. A top
 	// already gone is a plain 404: nothing was deleted.
+	// Round 34 low: always fetch the snapshot fresh. The
+	// found.File parents can be a stale cached snapshot from
+	// before a legitimate move within the archive, and
+	// comparing fresh parents against it produced a false
+	// "moved out" 409 for a folder that never left.
 	var topParents []string
-	if found.File != nil {
-		topParents = append(topParents, found.File.Parents...)
-	}
-	if len(topParents) == 0 {
+	{
 		var parents []string
 		var gone bool
 		perr := retryTransientDriveOp(r.Context(), func() error {
@@ -1776,6 +2027,40 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 			return
 		}
 		topParents = parents
+	}
+	// If the fresh parents are disjoint from the verdict
+	// snapshot, the top moved since the ancestry verdict:
+	// accept only when the new parent chain still reaches
+	// the archive root (legitimate in-archive move -- the
+	// old snapshot comparison false-409ed it); otherwise it
+	// left the archive and nothing may be deleted.
+	if found.File != nil && len(found.File.Parents) > 0 {
+		overlap := false
+		for _, parent := range topParents {
+			for _, orig := range found.File.Parents {
+				if parent == orig {
+					overlap = true
+				}
+			}
+		}
+		if !overlap {
+			inArchive, werr := parentChainReachesRoot(r.Context(), cfg, topSvc, topParents)
+			if werr != nil {
+				pool.HandleAuthError(topStamp, werr)
+				w.Header().Set("Retry-After", retryAfterHeader(5))
+				writeErr(w, http.StatusBadGateway, "Storage is temporarily unavailable. Try again shortly.")
+				return
+			}
+			if !inArchive {
+				writeJSON(w, http.StatusConflict, map[string]interface{}{
+					"detail":  "The folder was moved during the delete, so its remaining contents were kept in the new location.",
+					"deleted": 0,
+					"failed":  1,
+					"skipped": 0,
+				})
+				return
+			}
+		}
 	}
 	if len(topParents) == 0 {
 		log.Printf("Folder delete: top folder %s reports no parents; refusing to delete without a move-out check", folderID)
@@ -1828,19 +2113,28 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 		default:
 			return errDeleteConflict
 		}
-	}, func(id, owner string) *gdrive.Service {
-		// Round 33 M5: list a pooled-owner subfolder through
-		// its owner (see enumerateDescendantsSvc).
-		if owner == "" || owner == topEmail {
-			return nil
+	}, func(id, owner string) []enumService {
+		// Round 34: list a pooled-owner subfolder through
+		// BOTH the top service and its owner's (union;
+		// see enumerateDescendantsSvc).
+		svcs := []enumService{{svc: topSvc, stamp: topStamp}}
+		if owner != "" && owner != topEmail {
+			if svc, stamp := pool.ClientByEmailStamped(owner); svc != nil {
+				svcs = append(svcs, enumService{svc: svc, stamp: stamp})
+			}
 		}
-		if svc, _ := pool.ClientByEmailStamped(owner); svc != nil {
-			return svc
-		}
-		return nil
+		return svcs
 	})
 	if err != nil {
-		pool.HandleAuthError(topStamp, err)
+		// Attribute auth errors to the account whose
+		// listing actually failed (round 34 low), not
+		// blindly to the top owner.
+		errStamp := topStamp
+		var ee *enumError
+		if errors.As(err, &ee) {
+			errStamp = ee.stamp
+		}
+		pool.HandleAuthError(errStamp, err)
 		if errors.Is(err, errDeleteUploadConflict) {
 			writeErr(w, http.StatusConflict, "An upload into part of this folder is in progress. Try again shortly.")
 			return
@@ -1920,7 +2214,9 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 			enumFolders = append(enumFolders, n)
 		}
 	}
+	verifyStart := time.Now()
 	folderInTree, verr := verifyFolderChains(ctx, pool, folderID, enumFolders, svcFor)
+	preVerifyCost := time.Since(verifyStart)
 	if verr != nil {
 		log.Printf("Folder delete: folder chain verification for %s failed: %v; nothing deleted", folderID, verr)
 		w.Header().Set("Retry-After", retryAfterHeader(5))
@@ -1989,7 +2285,7 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 	// backstops, retrying transient Drive failures (M5).
 	// counted=false with err=nil means the item moved out of
 	// the tree meanwhile and was deliberately skipped.
-	deleteOne := func(ctx context.Context, n deleteNode) (counted bool, err error) {
+	deleteOne := func(ctx context.Context, n deleteNode) (counted, freed bool, err error) {
 		svc, stamp := svcFor(n)
 		// Parentage re-verification (round 12 H1 backstop): an
 		// item moved out of the tree since enumeration is
@@ -2003,34 +2299,50 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 		})
 		if perr != nil {
 			pool.HandleAuthError(stamp, perr)
-			return false, perr
+			return false, false, perr
 		}
 		if gone {
 			pool.AncestryDelete(n.id)
 			pool.MetaDelete(n.id)
 			drive.FindCacheDelete(n.id)
-			return true, nil
+			// Already gone counts as deleted for the
+			// response totals but frees no quota here
+			// (round 34 low): crediting its bytes
+			// would over-admit uploads.
+			return true, false, nil
 		}
 		if !inTree {
 			log.Printf("Folder delete: %s moved out of %s meanwhile; skipped", n.id, folderID)
-			return false, nil
+			return false, false, nil
 		}
 		if n.isFolder {
-			// Empty-check via owner service, fully paginated:
-			// never delete a folder that still has children
-			// outside this delete set (orphan prevention).
+			// Empty-check via owner AND top services
+			// (round 34 union), fully paginated: never
+			// delete a folder that still has children
+			// outside this delete set (orphan
+			// prevention), including children visible
+			// to only one of the two accounts.
+			emptySvcs := []enumService{{svc: svc, stamp: stamp}}
+			if n.owner != "" && n.owner != topEmail {
+				emptySvcs = append(emptySvcs, enumService{svc: topSvc, stamp: topStamp})
+			}
 			var hasOutside bool
 			herr := retryTransientDriveOp(ctx, func() error {
 				var verr error
-				hasOutside, verr = folderHasOutsideChildren(ctx, svc, n.id, nodeIDs)
+				hasOutside, verr = folderHasOutsideChildrenAny(ctx, emptySvcs, n.id, nodeIDs)
 				return verr
 			})
 			if herr != nil {
-				pool.HandleAuthError(stamp, herr)
-				return false, herr
+				errStamp := stamp
+				var ee *enumError
+				if errors.As(herr, &ee) {
+					errStamp = ee.stamp
+				}
+				pool.HandleAuthError(errStamp, herr)
+				return false, false, herr
 			}
 			if hasOutside {
-				return false, errors.New("folder " + n.id + " still has children")
+				return false, false, errors.New("folder " + n.id + " still has children")
 			}
 		}
 		derr := retryTransientDriveOp(ctx, func() error {
@@ -2044,12 +2356,12 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 		})
 		if derr != nil {
 			pool.HandleAuthError(stamp, derr)
-			return false, derr
+			return false, false, derr
 		}
 		pool.AncestryDelete(n.id)
 		pool.MetaDelete(n.id)
 		drive.FindCacheDelete(n.id)
-		return true, nil
+		return true, true, nil
 	}
 	// runNodes deletes a batch with a bounded worker pool
 	// (atomic index, no goroutine per node). Round 14 M3
@@ -2092,7 +2404,7 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 						mu.Unlock()
 						continue
 					}
-					counted, err := deleteOne(batchCtx, batch[i])
+					counted, freed, err := deleteOne(batchCtx, batch[i])
 					if err != nil && isSystemicDriveError(err) && ctx.Err() == nil {
 						if systemicStreak.Add(1) >= int64(deleteCircuitThreshold) &&
 							tripped.CompareAndSwap(false, true) {
@@ -2110,7 +2422,7 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 						}
 					} else if counted {
 						deleted++
-						if batch[i].owner != "" && batch[i].size > 0 {
+						if freed && batch[i].owner != "" && batch[i].size > 0 {
 							deletedBytes[batch[i].owner] += batch[i].size
 						}
 					} else {
@@ -2151,7 +2463,14 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 	deleted, failures := 0, 0
 	var firstErr error
 	topMovedOut, topGone := false, false
-	lastVerify := time.Now()
+	// Round 34 H1: adaptive reverify scheduling seeded with
+	// the pre-delete verification cost, verifying only
+	// ancestors of remaining items.
+	sch := &deleteReverifyScheduler{lastVerify: time.Now(), lastCost: preVerifyCost}
+	folderByID := make(map[string]deleteNode, len(remainingFolders))
+	for _, n := range remainingFolders {
+		folderByID[n.id] = n
+	}
 	rebuildDeleteSet := func() {
 		treeFolders = map[string]bool{folderID: true}
 		nodeIDs = make(map[string]bool, len(remainingFiles)+len(remainingFolders))
@@ -2163,12 +2482,15 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 			treeFolders[n.id] = true
 		}
 	}
-	// reverifyChains re-checks top parentage and every
-	// remaining folder's chain to the top, dropping moved-out
+	// reverifyChains re-checks top parentage and the chain to
+	// the top of every folder that still gates a remaining
+	// item (neededAncestorFolders), dropping moved-out
 	// subtrees from the remaining set. An unverifiable chain
 	// is an error: the caller stops and counts the rest as
 	// failed rather than deleting blind.
 	reverifyChains := func() error {
+		start := time.Now()
+		defer func() { sch.record(time.Since(start), time.Now()) }()
 		inPlace, gone, perr := topStillInPlace(ctx)
 		if perr != nil {
 			pool.HandleAuthError(topStamp, perr)
@@ -2179,16 +2501,29 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 			remainingFiles, remainingFolders = nil, nil
 			topMovedOut, topGone = !gone, gone
 			rebuildDeleteSet()
-			lastVerify = time.Now()
 			return nil
 		}
-		folderInTree, verr := verifyFolderChains(ctx, pool, folderID, remainingFolders, svcFor)
+		needed := neededAncestorFolders(folderID, remainingFiles, remainingFolders, folderByID)
+		folderInTree, verr := verifyFolderChains(ctx, pool, folderID, needed, svcFor)
 		if verr != nil {
 			return verr
 		}
+		// An item survives iff its parent chain gates are
+		// all in-tree: parent is the top, or the parent
+		// folder was needed and verified in-tree. A
+		// remaining folder whose own chain broke but
+		// whose parent is in-tree stays for its per-node
+		// parentage check to skip it (preserved).
+		parentOK := func(parent string) bool {
+			if parent == folderID {
+				return true
+			}
+			inTree, verified := folderInTree[parent]
+			return verified && inTree
+		}
 		keptFolders := remainingFolders[:0]
 		for _, n := range remainingFolders {
-			if folderInTree[n.id] {
+			if parentOK(n.parent) {
 				keptFolders = append(keptFolders, n)
 			} else {
 				skipped++
@@ -2198,7 +2533,7 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 		remainingFolders = keptFolders
 		keptFiles := remainingFiles[:0]
 		for _, n := range remainingFiles {
-			if n.parent == folderID || folderInTree[n.parent] {
+			if parentOK(n.parent) {
 				keptFiles = append(keptFiles, n)
 			} else {
 				skipped++
@@ -2206,7 +2541,6 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 		}
 		remainingFiles = keptFiles
 		rebuildDeleteSet()
-		lastVerify = time.Now()
 		return nil
 	}
 	// stopUnverifiable counts everything remaining as failed
@@ -2230,8 +2564,9 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 		if firstErr == nil {
 			firstErr = ferr
 		}
+		sch.itemsSince += len(chunk)
 		remainingFiles = remainingFiles[len(chunk):]
-		if len(remainingFiles) > 0 && time.Since(lastVerify) >= deleteReverifyInterval {
+		if len(remainingFiles) > 0 && sch.due(time.Now()) {
 			if err := reverifyChains(); err != nil {
 				log.Printf("Folder delete: chain re-verification for %s failed mid-delete: %v; remaining items kept", folderID, err)
 				stopUnverifiable(err)
@@ -2242,14 +2577,14 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 	for len(remainingFolders) > 0 {
 		if failures > 0 {
 			// Level-stop: folders never attempted because
-			// a child delete failed are failures too —
+			// a child delete failed are failures too --
 			// the partial response must account for
 			// every remaining item (round 33 low).
 			failures += len(remainingFolders)
 			remainingFolders = nil
 			break
 		}
-		if time.Since(lastVerify) >= deleteReverifyInterval {
+		if sch.due(time.Now()) {
 			if err := reverifyChains(); err != nil {
 				log.Printf("Folder delete: chain re-verification for %s failed mid-delete: %v; remaining folders kept", folderID, err)
 				stopUnverifiable(err)
@@ -2259,9 +2594,15 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 				break
 			}
 		}
+		// Sub-batch within the deepest level (round 34
+		// medium): a 5000-folder level previously ran
+		// ~117s with no reverify at all.
 		j := 0
 		for j < len(remainingFolders) && remainingFolders[j].depth == remainingFolders[0].depth {
 			j++
+		}
+		if j > deleteSubBatchSize {
+			j = deleteSubBatchSize
 		}
 		d, f, sk, ferr := runNodes(remainingFolders[:j])
 		deleted += d
@@ -2270,20 +2611,24 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 		if firstErr == nil {
 			firstErr = ferr
 		}
+		sch.itemsSince += j
 		remainingFolders = remainingFolders[j:]
 	}
-	quotaEmails := make([]string, 0, len(affected))
+	// Round 34 quota: credit freed bytes against the cached
+	// quota WITHOUT cancelling pending deductions or
+	// invalidating (see drive.CreditQuotaAfterDelete --
+	// cancel+invalidate double-counted the delete against a
+	// fresh probe). Accounts with no usable cached row, and
+	// affected accounts that freed nothing, invalidate for a
+	// fresh probe instead.
+	var invalidateEmails []string
 	for e := range affected {
-		quotaEmails = append(quotaEmails, e)
+		if freed := deletedBytes[e]; freed > 0 && pool.CreditQuotaAfterDelete(e, freed) {
+			continue
+		}
+		invalidateEmails = append(invalidateEmails, e)
 	}
-	// Round 33 M2: bytes actually freed cancel pending
-	// upload deductions per owner account (partial deletes
-	// included — those bytes are gone either way), so a
-	// just-emptied account does not keep looking full.
-	for email, freed := range deletedBytes {
-		pool.CancelPendingQuotaDeduction(email, freed)
-	}
-	pool.InvalidateQuota(quotaEmails...)
+	pool.InvalidateQuota(invalidateEmails...)
 	if failures > 0 {
 		log.Printf("Folder %s delete partial: %d deleted, %d failed, %d skipped (first: %v); remaining tree kept", folderID, deleted, failures, skipped, firstErr)
 		auditLogReq(cfg, r, "delete_partial", folderID+" via "+topEmail)
@@ -2327,48 +2672,69 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 		hasChildren, verr = folderStillHasChildren(ctx, topSvc, folderID)
 		return verr
 	})
-	if herr == nil && !hasChildren && len(services) > 1 {
-		// Round 33 M5: a child invisible to the top owner
-		// (added by another pooled account into a folder
-		// not shared back) would be orphaned by deleting
-		// the top while claiming success. Cross-check the
-		// top's children through every other affected
-		// pooled account before deleting it. Bounded
-		// parallel; any visible child or unverifiable
-		// listing keeps the folder.
+	if herr == nil && !hasChildren {
+		// Round 33 M5, widened round 34 H2: a child
+		// invisible to the top owner (owned by another
+		// pooled account, in a folder not shared back)
+		// would be orphaned by deleting the top while
+		// claiming success. The round-33 check only ran
+		// when enumeration had seen >1 owner service --
+		// but when ALL contents belonged to pooled
+		// account B under top owner A, services was just
+		// {B} (or empty for an apparently-empty top) and
+		// the invisible-to-A child was never cross-
+		// checked. Now cross-check through EVERY pooled
+		// account except the top owner (~a dozen, one
+		// early-exit page each). Bounded parallel; any
+		// visible child keeps the folder. A definitive
+		// 403/404 from an account that cannot see the
+		// top folder at all is not evidence of a child
+		// (its children would not be listable either
+		// way -- and a child shared with it inside a
+		// folder it cannot see still lists by parent
+		// query, which is exactly what this catches);
+		// transient failures keep the folder.
 		type crossResult struct {
-			has bool
-			err error
+			has   bool
+			err   error
+			stamp drive.HealthStamp
 		}
-		results := make(chan crossResult, len(services))
-		sem := make(chan struct{}, deleteParallelism)
-		var cwg sync.WaitGroup
-		for email, svc := range services {
+		var crossSvcs []enumService
+		for _, email := range pool.Emails() {
 			if email == topEmail {
 				continue
 			}
+			if svc, stamp := pool.ClientByEmailStamped(email); svc != nil {
+				crossSvcs = append(crossSvcs, enumService{svc: svc, stamp: stamp})
+			}
+		}
+		results := make(chan crossResult, len(crossSvcs))
+		sem := make(chan struct{}, deleteParallelism)
+		var cwg sync.WaitGroup
+		for _, es := range crossSvcs {
 			cwg.Add(1)
-			go func(svc *gdrive.Service) {
+			go func(es enumService) {
 				defer cwg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
 				var has bool
 				err := retryTransientDriveOp(ctx, func() error {
 					var verr error
-					has, verr = folderStillHasChildren(ctx, svc, folderID)
+					has, verr = folderHasOutsideChildrenPage(ctx, es.svc, folderID, nil, 1)
 					return verr
 				})
-				results <- crossResult{has: has, err: err}
-			}(svc)
+				results <- crossResult{has: has, err: err, stamp: es.stamp}
+			}(es)
 		}
 		cwg.Wait()
 		close(results)
 		for res := range results {
-			if res.err != nil && herr == nil {
-				herr = res.err
-			}
 			if res.has {
 				hasChildren = true
+			}
+			if res.err != nil && isTransientDriveError(res.err) && herr == nil {
+				herr = res.err
+				pool.HandleAuthError(res.stamp, res.err)
 			}
 		}
 	}

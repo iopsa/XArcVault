@@ -26,13 +26,20 @@ try {
     // removes boot-authed. If app.js fails to load/parse/run, the
     // login page would stay hidden forever behind a dead shell.
     // app.js marks window.__xarcvaultAppAlive once it has run far
-    // enough to register its boot handler and clears this timer;
-    // 10s is long enough that a slow-but-working app.js download
-    // does not flash the login page for a signed-in admin.
+    // enough to register its boot handler and clears this timer.
+    // 30s (round 34, was 10s): app.js is ~90 KB gzip, so on a
+    // ~100 kbps link it legitimately needs >10s and the old
+    // fallback flashed the login form at a signed-in admin.
+    // When the fallback does fire it shows a neutral
+    // "Loading…" shell (boot-stalled, see style.css/index.html)
+    // instead of the login form: boot-authed stays on, so there
+    // is no login flash, and if app.js eventually arrives it
+    // removes boot-stalled itself. Anonymous first paint is
+    // untouched (no boot-authed, login form as before).
     window.__xarcvaultBootTimer = setTimeout(function () {
       if (!window.__xarcvaultAppAlive) {
-        document.documentElement.classList.remove('boot-authed');
+        document.documentElement.classList.add('boot-stalled');
       }
-    }, 10000);
+    }, 30000);
   }
 } catch (e) {}

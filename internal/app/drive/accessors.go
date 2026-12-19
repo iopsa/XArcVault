@@ -352,6 +352,33 @@ func unregisterReservation(r *UploadReservation) {
 	reservationRegistry.Unlock()
 }
 
+// unregisterForgottenReservation drops r from the registry
+// only if it is STILL forgotten at unregister time (round 34
+// low): collection and unregister are separate critical
+// sections, and a Grow reclaiming the reservation in between
+// (refreshing last, re-registering, re-claiming bytes) must
+// not have its live entry removed by the stale sweep --
+// that leaked the reservation outside sweep watch forever.
+// Lock order registry -> r.mu matches sweep collection.
+func unregisterForgottenReservation(r *UploadReservation) {
+	reservationRegistry.Lock()
+	defer reservationRegistry.Unlock()
+	r.mu.Lock()
+	stillForgotten := (r.done || r.released) && r.pins == 0 &&
+		time.Since(r.last) > uploadReservationIdleTTL
+	r.mu.Unlock()
+	if !stillForgotten {
+		return
+	}
+	if set := reservationRegistry.live[r.pool]; set != nil {
+		delete(set, r)
+		if len(set) == 0 {
+			delete(reservationRegistry.live, r.pool)
+			delete(reservationRegistry.lastSweep, r.pool)
+		}
+	}
+}
+
 // UploadReservation is one in-flight upload's claim on an account's free
 // bytes. Always Release it (idempotent).
 type UploadReservation struct {
@@ -444,6 +471,19 @@ func (r *UploadReservation) Grow(ctx context.Context, delta int64) bool {
 		return false
 	}
 	r.pool.sweepExpiredReservationsOpportunistic()
+	// Refresh activity BEFORE re-registering (round 34 low):
+	// the sweep's forgotten-unregister rechecks idleness
+	// under the registry lock, and a Grow that registered
+	// first but had not yet refreshed last could be
+	// unregistered as "forgotten" between register and
+	// reclaim -- its bytes then leaked outside sweep watch.
+	r.mu.Lock()
+	if r.done {
+		r.mu.Unlock()
+		return false
+	}
+	r.last = time.Now()
+	r.mu.Unlock()
 	// Re-register (round 33 low): the sweep unregisters
 	// long-released reservations so a forgotten Release cannot
 	// leak registry entries forever; a Grow that reclaims a
@@ -626,11 +666,11 @@ func (p *Pool) sweepExpiredReservations(force bool) {
 		r.mu.Unlock()
 	}
 	reservationRegistry.Unlock()
-	for _, r := range forgotten {
-		unregisterReservation(r)
-	}
 	if sweepBeforeRecheckHook != nil {
 		sweepBeforeRecheckHook()
+	}
+	for _, r := range forgotten {
+		unregisterForgottenReservation(r)
 	}
 	for _, r := range expired {
 		r.mu.Lock()

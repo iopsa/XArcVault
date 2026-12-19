@@ -70,7 +70,8 @@ func TestLoginCancelledCompletionDiscardedFrontendWiring(t *testing.T) {
 		// Own success close does not cancel itself; a cancelled
 		// failure does not toast.
 		"closeAuthModal(false);",
-		"if (!loginCancelled()) showSuccessModal(err.message, true);",
+		"if (!loginCancelled()) {",
+		"showSuccessModal(isTimeoutError(err)",
 	)
 
 	// The epoch is captured after claiming the single-flight flag

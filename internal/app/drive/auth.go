@@ -99,7 +99,7 @@ func (p *Pool) CaptureHealthStamp(email string) HealthStamp {
 // captureHealthStampLocked is CaptureHealthStamp for a caller already
 // holding healthMu.
 func (p *Pool) captureHealthStampLocked(email string) HealthStamp {
-	return HealthStamp{Email: email, epoch: p.healthEpoch, gen: p.healthGen[email]}
+	return HealthStamp{Email: email, epoch: p.healthEpoch, gen: p.healthGen[email], captured: true}
 }
 
 // stampCurrentLocked reports whether stamp still identifies

@@ -156,8 +156,17 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 			// Top folder of a delete: it sits under the
 			// archive root (round 33: delete refuses a
 			// top with no parents, so the fake must
-			// report one like real Drive).
-			parents = []string{"abc"}
+			// report one like real Drive). Only folders
+			// of the tree get this default (round 34):
+			// an unknown id (e.g. a moved-out top's new
+			// parent outside the archive) has no parent
+			// chain to the root.
+			f.mu.Lock()
+			_, isTreeFolder := f.children[id]
+			f.mu.Unlock()
+			if isTreeFolder {
+				parents = []string{"abc"}
+			}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"id": id, "parents": parents,

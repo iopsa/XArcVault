@@ -228,8 +228,8 @@ func TestUploadIntegrationSecondFileRejected(t *testing.T) {
 }
 
 // Download short body: upstream promises (via metadata) 100 bytes but
-// streams 5 chunked; the client connection must be destroyed so the
-// client sees a truncated-body error instead of a clean short file.
+// streams 5 chunked; proven at peek, answered 502 (round 34)
+// instead of a truncated 200.
 func TestDownloadShortBodyDestroysConnection(t *testing.T) {
 	cfg := testConfig(t)
 	mux := http.NewServeMux()
@@ -283,11 +283,14 @@ func TestDownloadShortBodyDestroysConnection(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
-	if err == nil {
-		t.Fatalf("short body read cleanly (%d bytes), want truncation error", len(body))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if string(body) != "short" {
-		t.Fatalf("body = %q, want the 5 streamed bytes before truncation", body)
+	// Round 34: the short body is proven during the peek
+	// (5 of 100 promised bytes, then EOF), so the client
+	// gets an honest 502 instead of a truncated 200.
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status %d body %q, want 502", resp.StatusCode, body)
 	}
 }
 

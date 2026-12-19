@@ -148,7 +148,7 @@ func TestSecurityActionEpochGuardFrontendWiring(t *testing.T) {
 		t.Error("handleTOTPSetup repopulates the TOTP secret before its epoch check")
 	}
 	export := jsFunctionSlice(t, js, "async function handleBackupExport() {")
-	if blob, check, click := strings.Index(export, "await res.blob()"),
+	if blob, check, click := strings.Index(export, "await readBackupBlob(res)"),
 		strings.LastIndex(export, "if (!authEpochCurrent(epoch)) return;"),
 		strings.Index(export, "link.click();"); blob == -1 || check == -1 || click == -1 ||
 		!(blob < check && check < click) {

@@ -1,8 +1,9 @@
 module xarcvault
 
-go 1.26.0
+go 1.26.12
 
 require (
+	github.com/andybalholm/brotli v1.1.1
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	golang.org/x/crypto v0.62.0
 	golang.org/x/oauth2 v0.38.0

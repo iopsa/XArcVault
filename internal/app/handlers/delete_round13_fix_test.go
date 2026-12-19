@@ -635,21 +635,18 @@ func TestDownloadShortcutShortBodyEvictsCache(t *testing.T) {
 	clearShortcutCache()
 	defer clearShortcutCache()
 
-	// First download resolves + caches the shortcut (short body
-	// truncates the response, but resolution was cached).
+	// Round 34: a short body proven at peek is an honest
+	// 502 (not a truncated 200), and the resolution cached
+	// during THIS full download is evicted too.
 	rec := httptest.NewRecorder()
 	Download(cfg, pool).ServeHTTP(rec, downloadReq("short1", ""))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("first download code %d, want 502", rec.Code)
+	}
 	key := shortcutCacheKey{pool: pool, stamp: pool.CaptureHealthStamp("a@example.com"),
 		root: cfg.RootFolderID(), id: "short1"}
-	if _, ok := shortcutCacheGet(key); !ok {
-		t.Fatal("shortcut resolution not cached after first download")
-	}
-	// Second download serves from cache, hits the short body,
-	// and must evict.
-	rec = httptest.NewRecorder()
-	Download(cfg, pool).ServeHTTP(rec, downloadReq("short1", ""))
 	if _, ok := shortcutCacheGet(key); ok {
-		t.Fatal("shortcut cache not evicted after short body")
+		t.Fatal("shortcut cache not evicted after short body on full download")
 	}
 }
 

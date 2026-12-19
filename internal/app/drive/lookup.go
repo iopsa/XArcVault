@@ -153,7 +153,7 @@ func (p *Pool) runFindScan(ctx context.Context, key findCallKey, call *findCall,
 	// over a found entry, or vice versa) or reset its TTL.
 	seq := beginFindFetch(fileID)
 	snap := p.snapshot()
-	found, definitiveMissing := p.scanPool(context.WithoutCancel(ctx), snap, "name, mimeType, size, parents, trashed", fileID, timeout)
+	found, definitiveMissing := p.scanPool(context.WithoutCancel(ctx), snap, "name, mimeType, size, quotaBytesUsed, parents, trashed", fileID, timeout)
 	if found != nil {
 		findCacheStoreSeqPool(p, fileID, found, false, gen, seq)
 	} else if definitiveMissing {
@@ -225,13 +225,16 @@ func (p *Pool) findFileOwnerOnce(ctx context.Context, fileID string) *Found {
 		go func(i int, email string, svc *gdrive.Service, stamp HealthStamp) {
 			var r *result
 			defer func() { outcomes <- outcome{i, r} }()
+			if svc == nil {
+				return
+			}
 			if !acquireScanSlot(ctx, sem) {
 				return
 			}
 			defer func() { <-sem }()
 			cctx, ccancel := context.WithTimeout(ctx, lookupTimeout)
 			defer ccancel()
-			f, err := svc.Files.Get(fileID).Fields("name, mimeType, size, parents, trashed, owners(emailAddress)").SupportsAllDrives(true).Context(cctx).Do()
+			f, err := svc.Files.Get(fileID).Fields("name, mimeType, size, quotaBytesUsed, parents, trashed, owners(emailAddress)").SupportsAllDrives(true).Context(cctx).Do()
 			if err != nil || f == nil {
 				if err != nil && ctx.Err() == nil {
 					p.HandleAuthError(stamp, err)
@@ -252,6 +255,8 @@ func (p *Pool) findFileOwnerOnce(ctx context.Context, fileID string) *Found {
 		}
 		acting := NormalizeAccountEmail(r.email)
 		var pooledOwner string
+		var pooledSvc *gdrive.Service
+		var pooledStamp HealthStamp
 		for _, o := range r.f.Owners {
 			if o == nil {
 				continue
@@ -268,14 +273,19 @@ func (p *Pool) findFileOwnerOnce(ctx context.Context, fileID string) *Found {
 				return &Found{Service: r.svc, Email: r.email, File: r.f, Stamp: r.stamp}
 			}
 			if pooledOwner == "" {
-				if ownerSvc, _ := p.ClientByEmailStamped(owner); ownerSvc != nil {
-					pooledOwner = owner
+				// Capture service+stamp in ONE lookup
+				// (round 34 low): re-looking-up after
+				// the loop could return nil if the
+				// account was removed meanwhile,
+				// handing handlers a Found with a nil
+				// Service to panic on.
+				if ownerSvc, ownerStamp := p.ClientByEmailStamped(owner); ownerSvc != nil {
+					pooledOwner, pooledSvc, pooledStamp = owner, ownerSvc, ownerStamp
 				}
 			}
 		}
-		if pooledOwner != "" {
-			ownerSvc, ownerStamp := p.ClientByEmailStamped(pooledOwner)
-			return &Found{Service: ownerSvc, Email: pooledOwner, File: r.f, Stamp: ownerStamp}
+		if pooledOwner != "" && pooledSvc != nil {
+			return &Found{Service: pooledSvc, Email: pooledOwner, File: r.f, Stamp: pooledStamp}
 		}
 		return nil
 	}

@@ -15,16 +15,17 @@ const BACKEND_URL = ARCHIVE_CONFIG.backendUrl || window.location.origin;
 // All API calls carry the HttpOnly session cookie.
 //
 // Every request gets a timeout (options.timeoutMs, default 30s;
-// 0 disables it for streaming/large transfers such as backup
-// export/import, whose body phase must not be cut off). Without
+// 0 disables it; backup export/import pass a long 10-minute
+// budget instead of disabling it, so a hung connection cannot
+// lock the security buttons until reload). Without
 // one, a hung connection locked the UI forever: the directory
 // list stayed inert, modals stayed in their "…ing" state, and
 // only the health poll (its own 5s controller) ever gave up.
 // Callers with legitimately slow work pass a longer budget:
 // listings/move picker 45s, storage probe 60s, folder create 90s
 // (the server may queue it behind another creation), folder
-// delete 300s (a large tree is enumerated and deleted item by
-// item). A caller-supplied signal (superseded directory/move
+// delete 30 minutes (a large tree is enumerated and deleted
+// item by item). A caller-supplied signal (superseded directory/move
 // loads, preview close) is combined with the timeout signal, and
 // a timeout is rethrown as a named TimeoutError with a readable
 // message — never as AbortError, which callers treat as "stale,
@@ -45,12 +46,52 @@ async function apiFetch(url, options = {}) {
     options;
   let signal = callerSignal || null;
   let timeoutSignal = null;
-  if (timeoutMs > 0 && typeof AbortSignal !== "undefined" &&
-      typeof AbortSignal.timeout === "function") {
-    timeoutSignal = AbortSignal.timeout(timeoutMs);
-    signal = callerSignal && typeof AbortSignal.any === "function"
-      ? AbortSignal.any([callerSignal, timeoutSignal])
-      : (callerSignal || timeoutSignal);
+  if (timeoutMs > 0) {
+    if (typeof AbortSignal !== "undefined" &&
+        typeof AbortSignal.timeout === "function") {
+      timeoutSignal = AbortSignal.timeout(timeoutMs);
+    } else if (typeof AbortController !== "undefined") {
+      // Older browser without AbortSignal.timeout: a manual
+      // timer aborts our own controller at the deadline. The
+      // timer is deliberately not cleared when headers arrive:
+      // it must still fire during the body phase, exactly like
+      // AbortSignal.timeout. Firing after the body was fully
+      // read aborts a signal nobody listens to — harmless.
+      const controller = new AbortController();
+      timeoutSignal = controller.signal;
+      setTimeout(() => {
+        try { controller.abort(apiTimeoutError(timeoutMs)); }
+        catch (error) { controller.abort(); }
+      }, timeoutMs);
+    }
+    if (timeoutSignal && callerSignal) {
+      if (typeof AbortSignal !== "undefined" &&
+          typeof AbortSignal.any === "function") {
+        signal = AbortSignal.any([callerSignal, timeoutSignal]);
+      } else if (typeof AbortController !== "undefined") {
+        // No AbortSignal.any either: forward both aborts into
+        // one combined signal by hand. Previously the caller
+        // signal won and the timeout was silently dropped, so
+        // a hung supersedeable load (directory/move/preview)
+        // could spin forever on such a browser.
+        const combined = new AbortController();
+        const forward = (source) => () => {
+          try { combined.abort(source.reason); }
+          catch (error) { combined.abort(); }
+        };
+        if (callerSignal.aborted) forward(callerSignal)();
+        else callerSignal.addEventListener("abort", forward(callerSignal),
+          { once: true });
+        if (timeoutSignal.aborted) forward(timeoutSignal)();
+        else timeoutSignal.addEventListener("abort", forward(timeoutSignal),
+          { once: true });
+        signal = combined.signal;
+      } else {
+        signal = callerSignal;
+      }
+    } else if (timeoutSignal) {
+      signal = timeoutSignal;
+    }
   }
   try {
     return await fetch(url, {
@@ -65,6 +106,9 @@ async function apiFetch(url, options = {}) {
     }
     throw err;
   }
+}
+function isTimeoutError(err) {
+  return err?.name === "TimeoutError";
 }
 // readJsonOrEmpty parses a JSON body, treating a malformed/empty
 // body as {} (the shape every caller already defaults from) but
@@ -475,6 +519,7 @@ let lastOAuthCompleteAt = 0;
 let connectDriveInFlight = false;
 let stepUpResolver = null;
 let backupPassphraseResolver = null;
+let backupPassphraseSubmitting = false; // checker load in flight
 let backupPassphraseMode = "export";
 // Modal stack: confirm/step-up dialogs open OVER settings/wizard, so a
 // single "active modal" variable loses the one underneath (Escape/backdrop
@@ -1310,7 +1355,7 @@ async function fetchWithStepUp(url, options = {}, jsonBody = null, hint = {}) {
   let res = await apiFetch(url, build(null));
   for (let prompt = 0; prompt < 3; prompt++) {
     if (res.status !== 403) return res;
-    const data = await res.clone().json().catch(() => ({}));
+    const data = await readJsonOrEmpty(res.clone());
     if (!isStepUpRequired(res.status, data) && !isStepUpFailure(res.status, data)) return res;
     if (epoch !== authEpoch || !isAuthenticated) return res;
     const requirement = hint.requirement || parseStepUpRequirement(data);
@@ -1875,6 +1920,10 @@ initThemeToggle();
 // the login page will not stay hidden behind a dead shell.
 // Cancel the fallback timer that would drop boot-authed.
 window.__xarcvaultAppAlive = true;
+// A very slow load may already have shown the neutral
+// "Loading…" shell (theme-init.js fallback): app.js is here
+// now, so take it down before auth state resolves.
+document.documentElement.classList.remove("boot-stalled");
 if (window.__xarcvaultBootTimer) {
   clearTimeout(window.__xarcvaultBootTimer);
   window.__xarcvaultBootTimer = null;
@@ -1966,7 +2015,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     const me = await apiFetch(AUTH_URL + "/api/auth/me", { timeoutMs: 15000 });
     if (initialAuthCurrent()) isAuthenticated = me.ok;
     if (me.ok) {
-      const meData = await me.json().catch(() => ({}));
+      const meData = await readJsonOrEmpty(me);
       if (initialAuthCurrent()) mustChangePassword = meData.must_change_password === true;
     }
   } catch (error) {
@@ -2030,7 +2079,7 @@ async function updateRamPill(forceRefresh = false) {
       return;
     }
     if (!res.ok) return;
-    const data = await res.json().catch(() => ({}));
+    const data = await readJsonOrEmpty(res);
     if (!authEpochCurrent(epoch)) return;
     if (data.accounts_needing_reconnect !== undefined) {
       renderAccountHealthBannerFromHealth(
@@ -2128,6 +2177,7 @@ function checkAuthStatus() {
   // load and drop the boot shell overrides.
   setAuthedHint(isAuthenticated);
   document.documentElement.classList.remove("boot-authed");
+  document.documentElement.classList.remove("boot-stalled");
   const settingsBtn = document.getElementById("settings-btn");
   const authBtn = document.getElementById("auth-btn");
   const adminPanel = document.getElementById("admin-panel");
@@ -2237,7 +2287,7 @@ async function handleLogin(event) {
     if (totpCode) formData.append("totp_code", totpCode);
 
     const res = await apiFetch(AUTH_URL + "/api/auth/login", { method: "POST", body: formData });
-    const data = await res.json().catch(() => ({}));
+    const data = await readJsonOrEmpty(res);
     if (!res.ok) throw new Error(data.detail || "Unable to sign in.");
     if (data.totp_required) {
       // No session is issued yet, so a cancelled attempt has
@@ -2301,7 +2351,14 @@ async function handleLogin(event) {
     clearFieldValue("login-totp");
     // A cancelled attempt's failure is not news: no error toast
     // after the admin already closed the modal.
-    if (!loginCancelled()) showSuccessModal(err.message, true);
+    // A timeout is ambiguous: the server may already have
+    // issued the session cookie, so say so instead of a plain
+    // failure that invites a duplicate sign-in attempt.
+    if (!loginCancelled()) {
+      showSuccessModal(isTimeoutError(err)
+        ? "Sign-in timed out, so the result is uncertain: you may already be signed in. Reload the page to check."
+        : err.message, true);
+    }
   } finally {
     loginInFlight = false;
     if (btn) {
@@ -2720,6 +2777,30 @@ async function handleSaveSettings(event) {
   const blockedBtns = ["settings-cancel-btn", "auth-btn", "launch-wizard-btn"]
     .map((id) => document.getElementById(id))
     .filter(Boolean);
+  // New-password rules checked before the step-up prompt and
+  // fetch (round 34), mirroring the backend exactly: minimum 12
+  // characters counted as Unicode code points (Go runes), maximum
+  // 72 UTF-8 bytes (bcrypt limit), public default refused. The
+  // forced-change flow shares this form, so it is covered too.
+  // Empty = keep current, always allowed. No minlength attribute
+  // in the HTML: that counts UTF-16 code units, not code points.
+  const newPassword = document.getElementById("setting-admin-password").value;
+  if (newPassword !== "") {
+    const passwordRunes = [...newPassword].length;
+    const passwordBytes = new TextEncoder().encode(newPassword).length;
+    const passwordProblem = passwordRunes < 12
+      ? "Admin password must be at least 12 characters."
+      : passwordBytes > 72
+        ? "Admin password must be at most 72 bytes."
+        : newPassword === "ChangeMe"
+          ? "Admin password must not be the public default password."
+          : null;
+    if (passwordProblem) {
+      toast(passwordProblem, "error");
+      document.getElementById("setting-admin-password")?.focus();
+      return;
+    }
+  }
   const capInput = document.getElementById("setting-cap-gib").value.trim();
   const payload = {
     root_folder_id: document.getElementById("setting-root-folder").value.trim(),
@@ -2773,7 +2854,7 @@ async function handleSaveSettings(event) {
       clearExpiredSession();
       throw new Error("Your admin session expired. Sign in again.");
     }
-    const data = await res.json().catch(() => ({}));
+    const data = await readJsonOrEmpty(res);
     if (!saveCurrent()) return;
     if (res.status === 409 || data.code === "settings_conflict") {
       const reload = await showConfirmDialog({
@@ -2859,7 +2940,43 @@ async function handleSaveSettings(event) {
   } catch (err) {
     // No error toast into a signed-out/newer panel; the expiry
     // this save itself detected still reports.
-    if (saveCurrent() || sessionExpired) {
+    if (isTimeoutError(err) && saveCurrent()) {
+      // Ambiguous mutation (round 34): the server may have
+      // applied the save before the response was lost. Do not
+      // claim failure over a stale form: probe auth state (a
+      // forced password change may now be complete), then
+      // reload the form from the server and the listing, so
+      // what is on screen is what is actually stored.
+      try {
+        const me = await apiFetch(AUTH_URL + "/api/auth/me",
+          { timeoutMs: 15000 });
+        if (saveCurrent() && me.ok) {
+          const meData = await readJsonOrEmpty(me);
+          if (saveCurrent()) {
+            mustChangePassword = meData.must_change_password === true;
+            if (!mustChangePassword) {
+              dismissToastById("must-change-password-toast");
+            }
+          }
+        }
+      } catch (probeError) { /* form reload below still reconciles */ }
+      if (saveCurrent()) {
+        toast("Saving settings timed out, so the result is uncertain: " +
+          "the server may already have applied it. The form and listing " +
+          "have been reloaded from the server — check them before saving again.",
+          "error", 0, { persist: true });
+        archiveFolderCache.clear();
+        markStorageQuotaDirty();
+        closeSettingsModal(true);
+        if (mustChangePassword) {
+          renderMustChangeDirectoryState();
+          openSettingsModal("setting-admin-password");
+        } else {
+          loadDirectory(navigationFolderId());
+          openSettingsModal();
+        }
+      }
+    } else if (saveCurrent() || sessionExpired) {
       toast(err.message || "Failed to save settings.", "error");
     }
   } finally {
@@ -2952,7 +3069,7 @@ async function clearAuditLog() {
       if (!authEpochCurrent(epoch)) return;
       if (res.status === 401) { clearExpiredSession(); return; }
       if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
+        const data = await readJsonOrEmpty(res);
         if (!authEpochCurrent(epoch)) return;
         throw new Error(data.detail || "Failed to clear the audit log.");
       }
@@ -3004,7 +3121,7 @@ async function loadAuditLog() {
       clearExpiredSession();
       return;
     }
-    const data = await res.json().catch(() => ({}));
+    const data = await readJsonOrEmpty(res);
     if (seq !== auditSeq) return;
     if (!res.ok) throw new Error(data.detail || "Failed to load the audit log.");
     const entries = Array.isArray(data.entries) ? data.entries : [];
@@ -3087,13 +3204,16 @@ async function downloadAdminFile(file) {
 // rows not yet rendered by the chunked renderer (plus header,
 // parent, section, show-more/truncated and retry rows), and the
 // columns CSS hides on narrow screens (LAST MODIFIED / OWNER at
-// <=860px, the ACTION header at <=640px) must leave the
-// accessibility tree too, or screen-reader table navigation
-// announces columns that are not on screen. New rows stamp
-// aria-hidden at creation (createAdminDirectoryRow); a
-// breakpoint change re-stamps the rows already rendered.
+// <=860px) must leave the accessibility tree too, or
+// screen-reader table navigation announces columns that are not
+// on screen. ACTION is NOT hidden at <=640px (round 34): its
+// cells wrap to a second row and stay visible, so its header
+// stays in the accessibility tree too (CSS makes it
+// visually-hidden only) and aria-colcount stays 4 on narrow
+// screens (TYPE/NAME/SIZE/ACTION). New rows stamp aria-hidden
+// at creation (createAdminDirectoryRow); a breakpoint change
+// re-stamps the rows already rendered.
 const directoryNarrowMql = window.matchMedia("(max-width: 860px)");
-const directoryTinyMql = window.matchMedia("(max-width: 640px)");
 function syncDirectoryTableAria(updateCells = false) {
   const frame = document.querySelector(".directory-frame");
   const list = document.getElementById("directory-list");
@@ -3101,10 +3221,13 @@ function syncDirectoryTableAria(updateCells = false) {
   const narrow = directoryNarrowMql.matches;
   const head = document.getElementById("directory-head");
   head?.querySelectorAll("span").forEach((span, index) => {
-    const hidden = (narrow && (index === 2 || index === 4)) ||
-      (directoryTinyMql.matches && index === 5);
+    const hidden = narrow && (index === 2 || index === 4);
     if (hidden) span.setAttribute("aria-hidden", "true");
     else span.removeAttribute("aria-hidden");
+  });
+  // State rows span the visible columns only.
+  list.querySelectorAll(".state-cell[aria-colspan]").forEach((cell) => {
+    cell.setAttribute("aria-colspan", narrow ? "4" : "6");
   });
   if (updateCells) {
     list.querySelectorAll(".date-cell, .owner-cell").forEach((cell) => {
@@ -3132,8 +3255,6 @@ function syncDirectoryTableAria(updateCells = false) {
   frame.setAttribute("aria-rowcount", String(rows));
 }
 directoryNarrowMql.addEventListener?.("change",
-  () => syncDirectoryTableAria(true));
-directoryTinyMql.addEventListener?.("change",
   () => syncDirectoryTableAria(true));
 syncDirectoryTableAria(true);
 
@@ -3928,9 +4049,18 @@ let uploadCancelAllLoopId = 0; // loop whose queue Cancel all stopped
 
 // Leaving mid-upload kills the transfer and the queue with no
 // resume: warn, but only while an upload is actually running
-// or queued (never for a merely selected file).
+// or queued (never for a merely selected file). The same
+// warning covers the other long/destructive operations
+// (round 34): a permanent delete, a security action (backup
+// export/import, TOTP, revoke — securityActionInFlight spans
+// its confirm/passphrase prompts too, which is the safe side
+// to err on), and a settings save. Leaving mid-delete can
+// leave a folder tree partially deleted with nobody watching
+// the result.
 window.addEventListener("beforeunload", (event) => {
-  if (archiveUploading || archiveUploadQueue.length) {
+  if (archiveUploading || archiveUploadQueue.length ||
+      deletingFileIds.size > 0 || securityActionInFlight ||
+      settingsSaveInFlight) {
     event.preventDefault();
     event.returnValue = "";
   }
@@ -4016,9 +4146,24 @@ let pendingEmptyDirs = [];
 // finally lands. Every new selection source bumps this; a walk
 // that finds its generation stale drops its result untouched.
 let dropWalkSeq = 0;
+// Hard cap on one drop (files + folders, round 34): the walk
+// used to build a promise per entry and unbounded result
+// arrays, so dropping a 100k-file tree could hang/OOM the tab
+// with no way to cancel. Over the cap the whole drop is
+// refused with a message — never silently truncated, which
+// would upload a partial tree the admin thinks is complete.
+const MAX_DROP_ENTRIES = 20000;
+let activeDropWalkSeq = 0; // seq that owns the cancel button
+function syncDropWalkCancelButton(visible, seq = activeDropWalkSeq) {
+  if (visible) activeDropWalkSeq = seq;
+  else if (seq !== activeDropWalkSeq) return; // a newer walk owns it
+  document.getElementById("drop-walk-cancel-btn")
+    ?.classList.toggle("hidden", !visible);
+}
 
 function updateFileLabel(input) {
   dropWalkSeq++;
+  syncDropWalkCancelButton(false);
   pendingEmptyDirs = [];
   const label = document.getElementById("file-input-label");
   const dropzone = document.getElementById("upload-dropzone");
@@ -4045,6 +4190,7 @@ function updateFileLabel(input) {
 
 function updateFolderLabel(input) {
   dropWalkSeq++;
+  syncDropWalkCancelButton(false);
   pendingEmptyDirs = [];
   const label = document.getElementById("file-input-label");
   const dropzone = document.getElementById("upload-dropzone");
@@ -4077,6 +4223,7 @@ function syncUploadSubmitButton() {
 
 function resetFileLabel() {
   dropWalkSeq++;
+  syncDropWalkCancelButton(false);
   const label = document.getElementById("file-input-label");
   const dropzone = document.getElementById("upload-dropzone");
   if (label) label.textContent = "Drop files here or choose from disk";
@@ -4086,32 +4233,7 @@ function resetFileLabel() {
   syncUploadSubmitButton();
 }
 
-// Bounded parallelism for the drop walk: entry.file/readEntries
-// are async filesystem calls; walking strictly one child at a
-// time made a large dropped folder take minutes with no sign of
-// progress, while unbounded Promise.all would fire thousands of
-// concurrent calls. The limiter slot is held only for the call
-// itself, never while recursing, so it cannot deadlock.
-function createDropWalkLimiter(max = 8) {
-  let active = 0;
-  const queue = [];
-  const pump = () => {
-    while (active < max && queue.length) {
-      const job = queue.shift();
-      active++;
-      job.fn().then(job.resolve, job.resolve).finally(() => {
-        active--;
-        pump();
-      });
-    }
-  };
-  return (fn) => new Promise((resolve) => {
-    queue.push({ fn, resolve });
-    pump();
-  });
-}
-
-// collectDroppedEntry walks one dropped FileSystemEntry
+// collectDroppedEntries walks dropped FileSystemEntry objects
 // (webkitGetAsEntry) into selection items with relative paths,
 // mirroring what the folder picker produces via
 // webkitRelativePath, so dropped folders upload with their
@@ -4124,56 +4246,89 @@ function createDropWalkLimiter(max = 8) {
 // chain, so only truly empty leaves need recording); a
 // directory whose read failed is not recorded — creating a
 // folder that may not be empty would misrepresent the drop.
-function collectDroppedEntry(entry, prefix, walk) {
-  return new Promise((resolve) => {
-    if (!entry || !walk.isCurrent()) { resolve(); return; }
-    if (entry.isFile) {
-      walk.limit(() => new Promise((done) => {
-        entry.file((file) => {
-          if (walk.isCurrent()) {
-            walk.items.push({ file, relativePath: prefix + file.name });
-            walk.onProgress();
-          }
-          done();
-        }, () => done());
-      })).then(resolve, resolve);
-      return;
-    }
-    if (entry.isDirectory) {
-      const dirPath = prefix + entry.name;
-      const reader = entry.createReader();
-      let sawChild = false;
-      let readFailed = false;
-      const readBatch = () => {
-        if (!walk.isCurrent()) { resolve(); return; }
-        walk.limit(() => new Promise((done) => {
-          reader.readEntries(
-            (entries) => done(entries),
-            () => { readFailed = true; done(null); });
-        })).then(async (entries) => {
-          if (!entries || !entries.length) {
-            if (!sawChild && !readFailed && walk.isCurrent()) {
-              walk.emptyDirs.push(dirPath);
-            }
-            resolve();
-            return;
-          }
-          sawChild = true;
-          await Promise.all(entries.map((child) =>
-            collectDroppedEntry(child, dirPath + "/", walk)));
-          readBatch();
-        });
-      };
-      readBatch();
-      return;
-    }
-    resolve();
+//
+// Bounded (round 34): a fixed pool of 8 workers pulls from one
+// explicit stack — no promise per entry, no recursive
+// Promise.all — and walk.countEntry() enforces MAX_DROP_ENTRIES
+// on every entry seen (the stack itself can therefore never
+// hold more than the cap). Cancellation/supersession is the
+// dropWalkSeq check: workers stop taking new entries and the
+// caller drops the partial result untouched.
+async function collectDroppedEntries(entries, walk) {
+  const stack = entries.map((entry) => ({ entry, prefix: "" }));
+  let active = 0;
+  let waiters = [];
+  const notify = () => {
+    const waiting = waiters;
+    waiters = [];
+    waiting.forEach((resolve) => resolve());
+  };
+  const entryFile = (entry) => new Promise((resolve) => {
+    entry.file((file) => resolve(file), () => resolve(null));
   });
+  const readBatch = (reader) => new Promise((resolve) => {
+    reader.readEntries(
+      (batch) => resolve(batch),
+      () => resolve(null));
+  });
+  const process = async ({ entry, prefix }) => {
+    if (!entry || !walk.isCurrent() || walk.tooLarge) return;
+    if (entry.isFile) {
+      const file = await entryFile(entry);
+      if (file && walk.isCurrent() && !walk.tooLarge) {
+        walk.items.push({ file, relativePath: prefix + file.name });
+        walk.onProgress();
+      }
+      return;
+    }
+    if (!entry.isDirectory) return;
+    const dirPath = prefix + entry.name;
+    const reader = entry.createReader();
+    let sawChild = false;
+    let readFailed = false;
+    for (;;) {
+      if (!walk.isCurrent() || walk.tooLarge) return;
+      const batch = await readBatch(reader);
+      if (batch === null) { readFailed = true; break; }
+      if (!batch.length) break;
+      sawChild = true;
+      for (const child of batch) {
+        if (!walk.countEntry()) { stack.length = 0; notify(); return; }
+        stack.push({ entry: child, prefix: dirPath + "/" });
+      }
+      notify();
+    }
+    if (!sawChild && !readFailed && walk.isCurrent() && !walk.tooLarge) {
+      walk.emptyDirs.push(dirPath);
+    }
+  };
+  const worker = async () => {
+    for (;;) {
+      if (!walk.isCurrent() || walk.tooLarge) return;
+      const job = stack.pop();
+      if (!job) {
+        if (active === 0) { notify(); return; }
+        await new Promise((resolve) => waiters.push(resolve));
+        continue;
+      }
+      active++;
+      try { await process(job); }
+      finally { active--; notify(); }
+    }
+  };
+  await Promise.all(Array.from({ length: 8 }, () => worker()));
 }
 
 function initDropzone() {
   const dz = document.getElementById("upload-dropzone");
   if (!dz) return;
+  document.getElementById("drop-walk-cancel-btn")
+    ?.addEventListener("click", () => {
+      // Supersede the walk: its workers stop and its partial
+      // result is dropped by the seq check in the drop handler.
+      resetFileLabel();
+      toast("Reading the dropped folder was canceled.", "info");
+    });
   ["dragenter", "dragover"].forEach(evt => {
     dz.addEventListener(evt, (e) => {
       e.preventDefault(); e.stopPropagation();
@@ -4225,11 +4380,20 @@ function initDropzone() {
     }
     let items = looseFiles.map((file) => ({ file, relativePath: file.name }));
     const emptyDirs = [];
-    if (entries.length) {
+    let dropTooLarge = items.length + entries.length > MAX_DROP_ENTRIES;
+    if (entries.length && !dropTooLarge) {
       const walk = {
         items,
         emptyDirs,
-        limit: createDropWalkLimiter(8),
+        tooLarge: false,
+        seen: items.length + entries.length,
+        countEntry() {
+          if (++this.seen > MAX_DROP_ENTRIES) {
+            this.tooLarge = true;
+            return false;
+          }
+          return true;
+        },
         isCurrent: () => seq === dropWalkSeq,
         onProgress: () => {
           if (label && seq === dropWalkSeq && items.length % 100 === 0) {
@@ -4238,21 +4402,38 @@ function initDropzone() {
           }
         }
       };
-      await Promise.all(entries.map((entry) =>
-        collectDroppedEntry(entry, "", walk)));
+      syncDropWalkCancelButton(true, seq);
+      try {
+        await collectDroppedEntries(entries, walk);
+      } finally {
+        syncDropWalkCancelButton(false, seq);
+      }
+      dropTooLarge = walk.tooLarge;
     } else if (hasFallbackFiles) {
       // No entry API (older browser): plain files only. A
       // dropped directory surfaces here as a zero-byte,
       // typeless File; never queue that as an upload.
-      items = Array.from(transfer.files)
-        .filter((file) => !(file.size === 0 && file.type === ""))
-        .map((file) => ({ file, relativePath: file.name }));
-      sawDirectory = items.length !== transfer.files.length;
+      if (transfer.files.length > MAX_DROP_ENTRIES) {
+        dropTooLarge = true;
+      } else {
+        items = Array.from(transfer.files)
+          .filter((file) => !(file.size === 0 && file.type === ""))
+          .map((file) => ({ file, relativePath: file.name }));
+        sawDirectory = items.length !== transfer.files.length;
+      }
     }
     if (seq !== dropWalkSeq) return; // superseded by a newer selection
     // Signed out while a large folder was being walked: the
     // selection belongs to the dead session, drop it.
     if (epoch !== authEpoch || !isAuthenticated) return;
+    if (dropTooLarge) {
+      toast("That drop contains more than " +
+        MAX_DROP_ENTRIES.toLocaleString("en") +
+        " files and folders, so nothing was selected. " +
+        "Drop it in smaller batches.", "error", 0, { persist: true });
+      resetFileLabel();
+      return;
+    }
     if (!items.length && !emptyDirs.length) {
       toast(sawDirectory
         ? "That folder contained no files to upload."
@@ -4944,13 +5125,21 @@ async function deleteItem(fileId, filename, isFolder = false) {
   }
   let sessionExpired = false;
   let deleted = false;
+  let uncertain = false;
   try {
     const res = await apiFetch(
       API_URL + "/api/files/" + encodeURIComponent(String(fileId)), {
       method: "DELETE",
       // A folder tree is enumerated and deleted item by item
-      // across owners; that legitimately takes minutes.
-      timeoutMs: isFolder ? 300000 : 60000
+      // across owners; a large one legitimately takes far
+      // longer than the old 5 minutes, and aborting it from
+      // the client could leave a partial tree behind a stale
+      // listing. There is no delete-status/polling endpoint to
+      // reconcile against, so: a 30-minute budget (the
+      // deleting indicator + beforeunload warning cover the
+      // wait), and a timeout is reported as uncertain with a
+      // listing reload below.
+      timeoutMs: isFolder ? 1800000 : 60000
     });
     if (!authEpochCurrent(epoch)) return;
     if (res.status === 401) {
@@ -4967,7 +5156,21 @@ async function deleteItem(fileId, filename, isFolder = false) {
     invalidateFolderCacheForId(fileId);
     toast("Deleted permanently: " + filename);
   } catch (err) {
-    if (authEpochCurrent(epoch) || sessionExpired) {
+    if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+      // Ambiguous: the delete may have finished, may still be
+      // running server-side, or may have stopped partway (a
+      // folder tree can be partially deleted). Never claim
+      // plain failure; the finally reloads the listing so the
+      // admin sees what actually remains.
+      uncertain = true;
+      invalidateFolderCacheForId(fileId);
+      showSuccessModal(
+        "Deleting '" + filename + "' timed out, so the result is " +
+        "uncertain: it may already be deleted" +
+        (isFolder ? ", still be deleting, or be partially deleted" : "") +
+        ". The listing has been refreshed — check what remains " +
+        "before retrying.", true);
+    } else if (authEpochCurrent(epoch) || sessionExpired) {
       showSuccessModal(err.message, true);
     }
   } finally {
@@ -4976,7 +5179,7 @@ async function deleteItem(fileId, filename, isFolder = false) {
       deletingFolders.delete(String(fileId));
       syncDeletingIndicator();
     }
-    if (deleted && authEpochCurrent(epoch)) {
+    if ((deleted || uncertain) && authEpochCurrent(epoch)) {
       // Focus already sits on the successor row (or breadcrumb);
       // the reload's preserve mechanism keeps it there.
       loadDirectory(navigationFolderId());
@@ -5074,7 +5277,17 @@ async function handleRenameSubmit(event) {
       loadDirectory(navigationFolderId());
     }
   } catch (err) {
-    if (authEpochCurrent(epoch) || sessionExpired) {
+    if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+      // Ambiguous: the rename may already be applied. Close
+      // the modal (its old name is stale either way) and reload
+      // the listing instead of reporting plain failure.
+      invalidateFolderCacheForId(targetId);
+      if (modalCurrent()) closeRenameModal();
+      toast("Renaming timed out, so the result is uncertain: the " +
+        "item may already have the new name. The listing has " +
+        "been refreshed.", "error", 0, { persist: true });
+      loadDirectory(navigationFolderId());
+    } else if (authEpochCurrent(epoch) || sessionExpired) {
       toast(err.message || "Failed to rename item.", "error");
     }
     if (btn && modalCurrent()) {
@@ -5479,7 +5692,18 @@ async function handleMoveHere() {
       loadDirectory(navigationFolderId());
     }
   } catch (err) {
-    if (authEpochCurrent(epoch) || sessionExpired) {
+    if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+      // Ambiguous: the move may already be applied. Close the
+      // picker and reload the listing instead of reporting
+      // plain failure over a stale destination.
+      invalidateFolderCacheForId(targetId);
+      if (targetName) invalidateFolderCacheKey(destinationId, targetName);
+      if (modalCurrent()) closeMoveModal();
+      toast("Moving timed out, so the result is uncertain: the " +
+        "item may already be in the destination folder. The " +
+        "listing has been refreshed.", "error", 0, { persist: true });
+      loadDirectory(navigationFolderId());
+    } else if (authEpochCurrent(epoch) || sessionExpired) {
       toast(err.message || "Failed to move item.", "error");
     }
     if (btn && modalCurrent()) btn.textContent = "Move here";
@@ -5805,7 +6029,7 @@ async function openWizard() {
     });
     if (seq !== wizardSeq) return; // wizard closed/reopened meanwhile
     if (res.ok) {
-      const data = await res.json();
+      const data = await readJsonOrEmpty(res);
       if (seq !== wizardSeq) return; // closed/reopened during the parse
       // A slow prefill must not overwrite what the admin typed
       // or validated meanwhile (round 23): once a validated
@@ -5896,7 +6120,7 @@ async function validateWizardCredentials() {
       clearExpiredSession();
       throw new Error("Your admin session expired. Sign in again.");
     }
-    const data = await res.json().catch(() => ({}));
+    const data = await readJsonOrEmpty(res);
     if (seq !== wizardSeq) return; // closed/reopened during the parse
     if (!res.ok) throw new Error(data.detail || "Validation failed.");
 
@@ -5978,7 +6202,7 @@ async function saveWizardCredentials() {
       clearExpiredSession();
       throw new Error("Your admin session expired. Sign in again.");
     }
-    const data = await res.json().catch(() => ({}));
+    const data = await readJsonOrEmpty(res);
     if (seq !== wizardSeq) return; // closed/reopened during the parse
     if (!res.ok) throw new Error(data.detail || "Failed to save credentials.");
     wizardValidatedPayload = null;
@@ -6070,7 +6294,7 @@ async function removeStorageAccount(email, button) {
     const res = await fetchWithStepUp(
       AUTH_URL + "/api/storage/accounts/" + encodeURIComponent(email),
       { method: "DELETE", timeoutMs: 60000 });
-    const data = await res.json().catch(() => ({}));
+    const data = await readJsonOrEmpty(res);
     if (!authEpochCurrent(epoch)) return;
     if (res.status === 401) {
       sessionExpired = true;
@@ -6822,7 +7046,31 @@ async function readTextPreviewCapped(res) {
 // transfer (and its ticket) ran to completion behind a closed
 // modal. Media elements stop via closePreview detaching src.
 let previewAbortController = null;
+// No thumbnail endpoint exists on the backend (checked round
+// 34: no thumbnail route), so an image preview always
+// downloads and decodes the full-size original. Above this
+// size the admin is warned and must confirm first, instead of
+// a stray Preview click pulling e.g. a 200 MB photo over a
+// slow link; async decoding keeps the panel responsive while
+// it loads. Residual: the transfer itself stays full-size
+// until the backend grows a thumbnail route.
+const LARGE_IMAGE_PREVIEW_BYTES = 25 * 1024 * 1024;
 async function previewFile(file) {
+  const previewMime = (file.mime_type || "").toLowerCase();
+  const previewSize = file.size == null ? NaN : Number(file.size);
+  if (previewMime.startsWith("image/") &&
+      Number.isFinite(previewSize) &&
+      previewSize > LARGE_IMAGE_PREVIEW_BYTES) {
+    const epochAtConfirm = authEpoch;
+    const ok = await showConfirmDialog({
+      title: "Large image preview",
+      message: "'" + file.name + "' is " + formatBytes(previewSize) +
+        ". There is no thumbnail, so previewing downloads and " +
+        "decodes the full-size image. Continue?",
+      okText: "Preview full-size"
+    });
+    if (!ok || !authEpochCurrent(epochAtConfirm)) return;
+  }
   const seq = ++previewSeq;
   previewAbortController?.abort();
   const abortController = new AbortController();
@@ -6879,10 +7127,9 @@ async function previewFile(file) {
     if (mime.startsWith("image/")) {
       el = document.createElement("img");
       el.alt = file.name;
-      // No thumbnail endpoint exists, so a huge image still
-      // downloads/decodes at full size (CSS only caps display);
-      // async decoding at least keeps the panel responsive
-      // while it does.
+      // Full-size original (see LARGE_IMAGE_PREVIEW_BYTES);
+      // async decoding keeps the panel responsive while it
+      // downloads/decodes, CSS caps only the display size.
       el.decoding = "async";
       el.referrerPolicy = "no-referrer";
       el.addEventListener("error", onMediaError);
@@ -7077,7 +7324,7 @@ async function handleRevokeSessions() {
     const res = await fetchWithStepUp(AUTH_URL + "/api/auth/revoke-sessions", { method: "POST" }, {});
     if (!authEpochCurrent(epoch)) return;
     if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
+      const data = await readJsonOrEmpty(res);
       if (!authEpochCurrent(epoch)) return;
       throw new Error(data.detail || "Failed to revoke sessions.");
     }
@@ -7107,7 +7354,7 @@ async function handleTOTPSetup() {
   const epoch = authEpoch;
   try {
     const res = await fetchWithStepUp(AUTH_URL + "/api/admin/totp/setup", { method: "POST" }, {});
-    const data = await res.json().catch(() => ({}));
+    const data = await readJsonOrEmpty(res);
     // Signed out while setup was in flight: never repopulate the
     // pending secret or its DOM text into the signed-out panel.
     if (!authEpochCurrent(epoch)) return;
@@ -7135,7 +7382,7 @@ async function handleTOTPEnable() {
     const res = await fetchWithStepUp(AUTH_URL + "/api/admin/totp/enable",
       { method: "POST" }, { secret: pendingTOTPSecret, code },
       { requirement: { password: true, totp: false } });
-    const data = await res.json().catch(() => ({}));
+    const data = await readJsonOrEmpty(res);
     if (!authEpochCurrent(epoch)) return;
     if (!res.ok) throw new Error(data.detail || "Failed to enable two-factor authentication.");
     clearTOTPSecretDom();
@@ -7165,7 +7412,7 @@ async function handleTOTPDisable() {
   if (code) payload.step_up_totp = code;
   try {
     const res = await fetchWithStepUp(AUTH_URL + "/api/admin/totp/disable", { method: "POST" }, payload);
-    const data = await res.json().catch(() => ({}));
+    const data = await readJsonOrEmpty(res);
     if (!authEpochCurrent(epoch)) return;
     if (!res.ok) throw new Error(data.detail || "Failed to disable two-factor authentication.");
     clearFieldValue("totp-disable-password");
@@ -7257,6 +7504,51 @@ function encodeBackupPassphrase(passphrase) {
   return btoa(binary);
 }
 
+// The passphrase strength checker lives in passphrase-check.js
+// (round 34), lazy-loaded when the export dialog opens instead
+// of riding in app.js for every panel load. Classic script
+// under CSP script-src 'self'; bump ?v= with the file. The
+// load is fail-safe: a failed/timed-out load rejects, the
+// dialog stays open with a clear error, and no export starts
+// (plaintext export and import never need the checker). A
+// failed load clears the cached promise so the next submit
+// retries instead of reusing the rejection forever.
+const PASSPHRASE_CHECK_SRC = "/passphrase-check.js?v=1";
+let passphraseCheckPromise = null;
+function loadPassphraseCheck() {
+  if (typeof window.__xarcvaultPassphraseWeak === "function") {
+    return Promise.resolve(window.__xarcvaultPassphraseWeak);
+  }
+  if (passphraseCheckPromise) return passphraseCheckPromise;
+  passphraseCheckPromise = new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = PASSPHRASE_CHECK_SRC;
+    script.async = true;
+    const timer = setTimeout(() => {
+      passphraseCheckPromise = null;
+      script.remove();
+      reject(new Error("passphrase checker load timed out"));
+    }, 30000);
+    script.addEventListener("load", () => {
+      clearTimeout(timer);
+      if (typeof window.__xarcvaultPassphraseWeak === "function") {
+        resolve(window.__xarcvaultPassphraseWeak);
+      } else {
+        passphraseCheckPromise = null;
+        reject(new Error("passphrase checker did not initialise"));
+      }
+    }, { once: true });
+    script.addEventListener("error", () => {
+      clearTimeout(timer);
+      passphraseCheckPromise = null;
+      script.remove();
+      reject(new Error("passphrase checker failed to load"));
+    }, { once: true });
+    document.head.appendChild(script);
+  });
+  return passphraseCheckPromise;
+}
+
 function promptBackupPassphrase(mode, invokerId = null) {
   return new Promise((resolve) => {
     if (backupPassphraseResolver) {
@@ -7288,6 +7580,10 @@ function promptBackupPassphrase(mode, invokerId = null) {
     error.textContent = "";
     error.classList.add("hidden");
     backupPassphraseResolver = resolve;
+    // Start the checker download now (export only) so it is
+    // ready by submit; a failure is reported at submit time,
+    // not as a surprise while the dialog is opening.
+    if (exporting) loadPassphraseCheck().catch(() => {});
     openGlassModal("backup-passphrase-modal");
     // Focus returns to the invoking Export/Import button on close;
     // the click may not have focused it (and import's RESTORE
@@ -7312,1149 +7608,9 @@ function resolveBackupPassphrase(value) {
   }
 }
 
-// backupPassphraseWeak mirrors the backend rule EXACTLY
-// (handlers/backup.go backupPassphraseWeak + helpers, same order,
-// round 9 spec): NFC, invisible padding + padding density
-// (Cf/Cc/Cn/noncharacters, single interior ASCII spaces only,
-// 3+ stacked marks, >2 private-use, joiner density; ZWNJ/ZWJ
-// allowed between letters or emoji bases, VS16 after an emoji
-// base), exact + near repetition (unit >= 4,
-// mismatches <= max(1, n/10)), common list (317 words) on the
-// NFKC + homoglyph (small capitals included) +
-// leet/separator-folded form including reversed words,
-// <=2-insertion subsequences either direction, and
-// edit-distance-1 (substitution/deletion) for alphabetic words
-// of 6+ letters, with the >=28-rune per-word waiver but NO
-// aggregate waiver: exact/reverse intervals plus
-// adjacency-supported mutated intervals (another listed word's
-// interval within 2 runes, distinct deduplicated by word
-// string) combined with word-sequence runs (18 lists incl.
-// month/weekday abbreviations and Indonesian colors, forward
-// AND reverse, gaps of 1 rune or 2-3 identical runes,
-// non-overlapping runs picked longest-first) — combined union
-// >=60%, or >=50% with 2+ words/runs, or >=40% with 3+, or a
-// sequence union >=50% / 2+ runs >=40%, or any 3+ run under 28
-// runes, is weak however long. Then the generalized word+year
-// shape + aggregate (any n, Nd/No digits in any script, cores
-// and digit runs split by separators/marks, 2-8 digits),
-// caseless-script sequences (loSequences: Chinese numerals,
-// Hangul order, gojuon; 4+ items, gaps of 0-3 non-letters),
-// all-words phrases however separated (2-3 tokens need 23+
-// letters, 4+ tokens 20+, unless every token looks random —
-// titlecase does not), core+reverse palindrome, length-scaled
-// classes on the effective (counted) length — marks and
-// private-use mint no class and are excluded from counted,
-// distinct and entropy; digit is Nd or No; caseless Lo is its
-// own class only at >=2 runes AND >=10% of letters;
-// Lo-dominant + longVaried waivers — sequence (step 1-4) +
-// keyboard row/column runs at limits 4/6/8 by counted length,
-// keyboard-graph walk (main + numpad adjacency and column/row
-// jumps) at limit 6 (counted < 20) / 8, distinct >= 6 and
-// entropy >= 40 (36 for exactly 12 counted runes with 4
-// classes) over the counted runes (marks/joiners/VS16/
-// private-use excluded).
-// All metrics rune-based (code points). Checked here so the
-// admin learns before burning a both-factors step-up on a
-// doomed export. Import never weak-checks.
-const HOMOGLYPH_FOLD = {
-  "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
-  "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u043a": "k",
-  "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
-  "\u0455": "s", "\u0456": "i", "\u0458": "j", "\u0501": "d",
-  "\u0261": "g", "\u217c": "l", "\u03bf": "o", "\u03b1": "a",
-  "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
-  "\u03ba": "k", "\u03bd": "v", "\u03b9": "i",
-  // Small capitals (NFKC leaves them alone; no small-capital X,
-  // U+02E3 modifier small x NFKC-folds to x already).
-  "\u1d00": "a", "\u0299": "b", "\u1d04": "c", "\u1d05": "d",
-  "\u1d07": "e", "\ua730": "f", "\u0262": "g", "\u029c": "h",
-  "\u026a": "i", "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
-  "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o", "\u1d18": "p",
-  "\ua7af": "q", "\u0280": "r", "\ua731": "s", "\u1d1b": "t",
-  "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
-  "\u1d22": "z",
-};
-
-function foldPassphraseForCommonCheck(passphrase) {
-  let out = "";
-  // NFKC first: fullwidth/compatibility forms fold to ASCII.
-  // Then homoglyphs NFKC leaves alone map to the Latin letter.
-  // Lowercase PER RUNE like Go strings.ToLower: whole-string
-  // JS toLowerCase is context-sensitive (final Sigma -> ς),
-  // which broke core+reverse detection for Greek passphrases
-  // the backend rejects (round 7).
-  for (let r of passphrase.normalize("NFKC")) {
-    r = r === "\u0130" ? "i" : [...r.toLowerCase()][0];
-    if (HOMOGLYPH_FOLD[r]) r = HOMOGLYPH_FOLD[r];
-    switch (r) {
-      case "@": case "4": out += "a"; break;
-      case "0": out += "o"; break;
-      case "1": case "!": case "|": out += "i"; break;
-      case "3": out += "e"; break;
-      case "5": case "$": out += "s"; break;
-      case "7": out += "t"; break;
-      case "8": out += "b"; break;
-      default:
-        if (/\p{L}|\p{Nd}/u.test(r)) out += r;
-        // Separators/punctuation are dropped entirely.
-    }
-  }
-  return out;
-}
-
-function longestSequenceRun(folded) {
-  if (!folded.length) return 0;
-  let best = 1, run = 1, step = 0;
-  for (let i = 1; i < folded.length; i++) {
-    const d = folded[i].codePointAt(0) - folded[i - 1].codePointAt(0);
-    if (d !== 0 && d >= -4 && d <= 4) {
-      if (d === step) run++; else { run = 2; step = d; }
-      if (run > best) best = run;
-    } else { run = 1; step = 0; }
-  }
-  return best;
-}
-
-const KEYBOARD_RUN_ROWS = ["1234567890", "qwertyuiop", "asdfghjkl",
-  "zxcvbnm", "1qaz", "2wsx", "3edc", "4rfv", "5tgb", "6yhn", "7ujm",
-  "8ik", "9ol", "0p"].map((row) => {
-    const pos = new Map();
-    [...row].forEach((r, ci) => pos.set(r, ci));
-    return pos;
-  });
-function longestKeyboardRun(folded) {
-  let best = 0;
-  for (const pos of KEYBOARD_RUN_ROWS) {
-    let run = 0, dir = 0, prev = -2;
-    for (const r of folded) {
-      const col = pos.get(r);
-      if (col === undefined) { run = 0; dir = 0; prev = -2; continue; }
-      if (col - prev === 1 || col - prev === -1) {
-        const d = col - prev;
-        if (d === dir) run++; else { run = 2; dir = d; }
-      } else { run = 1; dir = 0; }
-      prev = col;
-      if (run > best) best = run;
-    }
-  }
-  return best;
-}
-
-// insertionIntervals: every span where needle appears in
-// haystack as a subsequence with at most maxExtra extra runes
-// inserted inside the span. Greedy matching from each start,
-// as the span must stay local. Mirrors handlers/backup.go.
-function insertionIntervals(h, n, maxExtra) {
-  const out = [];
-  if (!n.length || h.length < n.length) return out;
-  for (let start = 0; start < h.length; start++) {
-    if (h[start] !== n[0]) continue;
-    let matched = 1, extra = 0, end = start + 1;
-    for (let i = start + 1; i < h.length && matched < n.length; i++) {
-      if (h[i] === n[matched]) matched++;
-      else if (++extra > maxExtra) break;
-      end = i + 1;
-    }
-    if (matched === n.length) out.push([start, end]);
-  }
-  return out;
-}
-
-// substitutionIntervals: every same-length window differing
-// from needle in exactly one position ("passwprd" for
-// "password"). Exact matches are the plain occurrence check.
-function substitutionIntervals(h, n) {
-  const out = [];
-  if (n.length < 2 || h.length < n.length) return out;
-  for (let start = 0; start + n.length <= h.length; start++) {
-    if (h[start] !== n[0] && h[start + 1] !== n[1]) continue;
-    let mismatches = 0;
-    for (let i = 0; i < n.length; i++) {
-      if (h[start + i] !== n[i] && ++mismatches > 1) break;
-    }
-    if (mismatches === 1) out.push([start, start + n.length]);
-  }
-  return out;
-}
-
-// deletionIntervals: every occurrence of needle with exactly
-// one rune deleted ("pasword" for "password"), from the
-// precomputed deletion variants. Identical variants (repeated
-// letters) count once.
-function deletionIntervals(haystack, deletions) {
-  const out = [];
-  const seen = new Set();
-  for (const variant of deletions) {
-    if (seen.has(variant)) continue;
-    seen.add(variant);
-    out.push(...runeOccurrences(haystack, [...variant]));
-  }
-  return out;
-}
-
-// isCorePlusReverse: normalized form, after trimming at most 4
-// runes from its two ends combined, is a palindrome of length
-// >= 12 (core of 6+ runes followed by its reverse).
-function isCorePlusReverse(normalized) {
-  const runes = [...normalized];
-  if (runes.length < 12) return false;
-  for (let trimLeft = 0; trimLeft <= 4; trimLeft++) {
-    for (let trimRight = 0; trimLeft + trimRight <= 4; trimRight++) {
-      const s = runes.slice(trimLeft, runes.length - trimRight);
-      if (s.length < 12) continue;
-      let palindrome = true;
-      for (let i = 0, j = s.length - 1; i < j; i++, j--) {
-        if (s[i] !== s[j]) { palindrome = false; break; }
-      }
-      if (palindrome) return true;
-    }
-  }
-  return false;
-}
-
-// Keyboard walk (round 6): adjacent-key steps on the main
-// QWERTY block and the numpad (Chebyshev distance 1 on either
-// layout, after shift-folding), plus column/row jump
-// transitions ("1qaz" -> "2wsx", numpad "147" -> "258").
-// Same key twice breaks the walk, as does any rune not on a
-// layout (spaces included). Mirrors longestKeyboardWalk in
-// handlers/backup.go, layouts and jump segments included.
-const KEYBOARD_SHIFT_FOLD = {
-  "~": "`", "!": "1", "@": "2", "#": "3", "$": "4", "%": "5",
-  "^": "6", "&": "7", "*": "8", "(": "9", ")": "0", "_": "-",
-  "+": "=", "{": "[", "}": "]", "|": "\\", ":": ";", "\"": "'",
-  "<": ",", ">": ".", "?": "/"
-};
-const KEYBOARD_LAYOUTS = [
-  ["`1234567890-=", "qwertyuiop[]\\", "asdfghjkl;'", "zxcvbnm,./"],
-  ["789", "456", "123", "0."]
-];
-const KEYBOARD_JUMP_SEGMENTS = [
-  ["1qaz", "2wsx", "3edc", "4rfv", "5tgb", "6yhn", "7ujm", "8ik", "9ol", "0p"],
-  ["zaq1", "xsw2", "cde3", "vfr4", "bgt5", "nhy6", "mju7", "ki8", "lo9", "p0"],
-  ["qaz", "wsx", "edc", "rfv", "tgb", "yhn", "ujm", "ik", "ol", "p"],
-  ["zaq", "xsw", "cde", "vfr", "bgt", "nhy", "mju", "ki", "lo", "p"],
-  ["147", "258", "369"],
-  ["741", "852", "963"],
-  ["789", "456", "123"],
-  ["987", "654", "321"]
-];
-const KEYBOARD_ADJACENT = (() => {
-  const adjacent = new Set();
-  const pair = (a, b) => a + "\u0000" + b;
-  for (const layout of KEYBOARD_LAYOUTS) {
-    const pos = new Map();
-    layout.forEach((row, y) => {
-      [...row].forEach((r, x) => pos.set(r, [x, y]));
-    });
-    for (const [a, pa] of pos) {
-      for (const [b, pb] of pos) {
-        if (a === b) continue;
-        if (Math.abs(pa[0] - pb[0]) <= 1 && Math.abs(pa[1] - pb[1]) <= 1) {
-          adjacent.add(pair(a, b));
-        }
-      }
-    }
-  }
-  for (const segments of KEYBOARD_JUMP_SEGMENTS) {
-    for (let i = 0; i + 1 < segments.length; i++) {
-      const from = [...segments[i]], to = [...segments[i + 1]];
-      adjacent.add(pair(from[from.length - 1], to[0]));
-    }
-  }
-  return adjacent;
-})();
-const KEYBOARD_KEYS = new Set(
-  KEYBOARD_LAYOUTS.flatMap((layout) => layout.flatMap((row) => [...row])));
-
-function longestKeyboardWalk(folded) {
-  let best = 0, run = 0, prev = "";
-  for (const r of folded) {
-    const k = KEYBOARD_SHIFT_FOLD[r] || r;
-    if (run > 0 && k !== prev &&
-        KEYBOARD_ADJACENT.has(prev + "\u0000" + k)) {
-      run++;
-    } else if (KEYBOARD_KEYS.has(k)) {
-      run = 1;
-    } else {
-      run = 0;
-    }
-    prev = k;
-    if (run > best) best = run;
-  }
-  return best;
-}
-
-
-// Word sequences (round 9): counting words, ordinals, NATO
-// alphabet, months/weekdays, colors, Indonesian counting /
-// months / weekdays / colors, and month/weekday abbreviations
-// in order — forward or reverse, separator-tolerant — are
-// sequences, not passphrases. Mirrors wordSequences in
-// handlers/backup.go, copied exactly.
-const WORD_SEQUENCES = [
-  ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"],
-  ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "eleventh", "twelfth"],
-  ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliett", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra", "tango", "uniform", "victor", "whiskey", "xray", "yankee", "zulu"],
-  ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"],
-  ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"],
-  ["red", "orange", "yellow", "green", "blue", "indigo", "violet"],
-  ["satu", "dua", "tiga", "empat", "lima", "enam", "tujuh", "delapan", "sembilan", "sepuluh"],
-  ["januari", "februari", "maret", "april", "mei", "juni", "juli", "agustus", "september", "oktober", "november", "desember"],
-  ["senin", "selasa", "rabu", "kamis", "jumat", "sabtu", "minggu"],
-  // Month/weekday abbreviations (English + Indonesian).
-  ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"],
-  ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sept", "oct", "nov", "dec"],
-  ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
-  ["mon", "tues", "wed", "thurs", "fri", "sat", "sun"],
-  ["jan", "feb", "mar", "apr", "mei", "jun", "jul", "agu", "sep", "okt", "nov", "des"],
-  ["jan", "feb", "mar", "apr", "mei", "jun", "jul", "ags", "sep", "okt", "nov", "des"],
-  ["sen", "sel", "rab", "kam", "jum", "sab", "min"],
-  // Indonesian rainbow colors.
-  ["merah", "jingga", "kuning", "hijau", "biru", "nila", "ungu"],
-  ["merah", "oranye", "kuning", "hijau", "biru", "nila", "ungu"]
-];
-
-// pickSequenceRuns selects non-overlapping runs, longest
-// (most items, then longest span, then earliest start) first,
-// and returns [intervals, union length, largest item count].
-// Shared by word sequences and Lo sequences so two separate
-// sequences sum in aggregate while overlapping alternatives
-// for the same span count once. Mirrors handlers/backup.go.
-function pickSequenceRuns(runs, total) {
-  runs.sort((a, b) => {
-    if (a.words !== b.words) return b.words - a.words;
-    if (a.end - a.start !== b.end - b.start) {
-      return (b.end - b.start) - (a.end - a.start);
-    }
-    return a.start - b.start;
-  });
-  const covered = new Array(total).fill(false);
-  const intervals = [];
-  let union = 0, maxItems = 0;
-  for (const run of runs) {
-    let overlap = false;
-    for (let i = run.start; i < run.end; i++) {
-      if (covered[i]) { overlap = true; break; }
-    }
-    if (overlap) continue;
-    intervals.push([run.start, run.end]);
-    if (run.words > maxItems) maxItems = run.words;
-    for (let i = run.start; i < run.end; i++) {
-      covered[i] = true;
-      union++;
-    }
-  }
-  return [intervals, union, maxItems];
-}
-
-// wordSequenceRuns returns the picked non-overlapping runs of
-// 3+ consecutive sequence words (either direction) in
-// normalized (rune array), their union coverage and the
-// longest run's word count. Between consecutive words a gap
-// of one rune (any: the "1" in "one1two", folded to i) or 2-3
-// identical runes ("onexx twoxx", "one11two11") is tolerated.
-// The span includes the gaps. Mirrors handlers/backup.go.
-function wordSequenceRuns(normalized) {
-  const runs = [];
-  for (const seq of WORD_SEQUENCES) {
-    for (const dir of [1, -1]) {
-      for (let start = 0; start < seq.length; start++) {
-        for (const occ of runeOccurrences(normalized, [...seq[start]])) {
-          let bestWords = 1, bestEnd = occ[1];
-          const extend = (idx, pos, words) => {
-            if (words > bestWords ||
-                (words === bestWords && pos > bestEnd)) {
-              bestWords = words;
-              bestEnd = pos;
-            }
-            const next = idx + dir;
-            if (next < 0 || next >= seq.length) return;
-            const nextWord = [...seq[next]];
-            for (let gap = 0; gap <= 3; gap++) {
-              const s = pos + gap;
-              const e = s + nextWord.length;
-              if (e > normalized.length) continue;
-              if (gap >= 2) {
-                let same = true;
-                for (let k = pos + 1; k < pos + gap; k++) {
-                  if (normalized[k] !== normalized[pos]) same = false;
-                }
-                if (!same) continue;
-              }
-              let match = true;
-              for (let k = 0; k < nextWord.length; k++) {
-                if (normalized[s + k] !== nextWord[k]) {
-                  match = false;
-                  break;
-                }
-              }
-              if (match) extend(next, e, words + 1);
-            }
-          };
-          extend(start, occ[1], 1);
-          if (bestWords >= 3) {
-            runs.push({ start: occ[0], end: bestEnd, words: bestWords });
-          }
-        }
-      }
-    }
-  }
-  return pickSequenceRuns(runs, normalized.length);
-}
-
-// Caseless-script sequences (round 9): ordered alphabets /
-// numerals whose consecutive runs are sequences, not text:
-// Chinese numerals, Hangul jamo and syllable order, hiragana
-// and katakana gojuon. Mirrors loSequences in
-// handlers/backup.go, copied exactly.
-const LO_SEQUENCES = [
-  [..."零一二三四五六七八九十百千万"],
-  [..."ㄱㄴㄷㄹㅁㅂㅅㅇㅈㅊㅋㅌㅍㅎ"],
-  [..."가나다라마바사아자차카타파하"],
-  [..."あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん"],
-  [..."アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲン"]
-];
-
-// loSequenceWeak: a caseless-script sequence run — 4+
-// consecutive list items (either direction, up to 3
-// non-letter runes between items, so spaced lists count) —
-// whose length is large for the effective (non-padding)
-// length (limits 4/6/8), or picked runs covering half the
-// effective length, or 2+ picked runs covering 40%.
-// Lo-dominance must not waive the alphabet in order.
-// Mirrors handlers/backup.go.
-function loSequenceWeak(runes) {
-  const isPadding = (r) => {
-    const cp = r.codePointAt(0);
-    return cp === 0x200c || cp === 0x200d || cp === 0xfe0f ||
-      /\p{M}|\p{Co}/u.test(r);
-  };
-  let effective = 0;
-  for (const r of runes) if (!isPadding(r)) effective++;
-  if (effective === 0) return false;
-  let limit = 4;
-  if (effective >= 20) limit = 6;
-  if (effective >= 32) limit = 8;
-  const runs = [];
-  for (const seq of LO_SEQUENCES) {
-    for (const dir of [1, -1]) {
-      for (let start = 0; start < seq.length; start++) {
-        for (let pos = 0; pos < runes.length; pos++) {
-          if (runes[pos] !== seq[start]) continue;
-          let bestItems = 1, bestEnd = pos + 1;
-          const extend = (idx, end, items) => {
-            if (items > bestItems ||
-                (items === bestItems && end > bestEnd)) {
-              bestItems = items;
-              bestEnd = end;
-            }
-            const next = idx + dir;
-            if (next < 0 || next >= seq.length) return;
-            for (let gap = 0; gap <= 3; gap++) {
-              const s = end + gap;
-              if (s >= runes.length || runes[s] !== seq[next]) continue;
-              let gapOK = true;
-              for (let k = end; k < s; k++) {
-                if (/\p{L}/u.test(runes[k])) { gapOK = false; break; }
-              }
-              if (gapOK) extend(next, s + 1, items + 1);
-            }
-          };
-          extend(start, pos + 1, 1);
-          if (bestItems >= 4) {
-            runs.push({ start: pos, end: bestEnd, words: bestItems });
-          }
-        }
-      }
-    }
-  }
-  const [intervals, , maxItems] = pickSequenceRuns(runs, runes.length);
-  if (maxItems >= limit) return true;
-  // Coverage over effective runes only: padding between items
-  // must not dilute it.
-  let union = 0;
-  for (const [from, to] of intervals) {
-    for (let i = from; i < to; i++) {
-      if (!isPadding(runes[i])) union++;
-    }
-  }
-  return union * 2 >= effective ||
-    (intervals.length >= 2 && union * 5 >= effective * 2);
-}
-
-// isPassphraseDigit: category Nd in any script, or No
-// (superscript, circled and similar digits). Mirrors
-// handlers/backup.go.
-function isPassphraseDigit(r) {
-  return /\p{Nd}|\p{No}/u.test(r);
-}
-
-// scanLetterChunk scans a letter chunk starting at start:
-// letters with combining marks attached (Indic/Thai/Hebrew/
-// Arabic cores are split by marks, not ended by them).
-// Returns [end index, letter count] (marks do not count).
-function scanLetterChunk(runes, start) {
-  let i = start, letters = 0;
-  while (i < runes.length &&
-      (/\p{L}/u.test(runes[i]) ||
-       (letters > 0 && /\p{M}/u.test(runes[i])))) {
-    if (/\p{L}/u.test(runes[i])) letters++;
-    i++;
-  }
-  return [i, letters];
-}
-
-// isCoreSeparator: a rune that can separate core, digits and
-// split chunks — neither letter, digit nor mark.
-function isCoreSeparator(r) {
-  return !/\p{L}/u.test(r) && !isPassphraseDigit(r) &&
-    !/\p{M}/u.test(r);
-}
-
-// skipCoreSeparators skips up to max separator runes.
-function skipCoreSeparators(runes, start, max) {
-  let i = start;
-  while (i < runes.length && i - start < max &&
-      isCoreSeparator(runes[i])) {
-    i++;
-  }
-  return i;
-}
-
-// letterCoreCandidates returns the letter core starting at
-// start, plain and split by 1-2 separators into two chunks
-// ("Ele phant", "Ele-phant"): splitting the core is the same
-// word. The split candidate comes first.
-function letterCoreCandidates(runes, start) {
-  const [end, letters] = scanLetterChunk(runes, start);
-  if (letters === 0) return [];
-  const out = [{ end, letters }];
-  const sepEnd = skipCoreSeparators(runes, end, 2);
-  if (sepEnd > end && sepEnd < runes.length &&
-      /\p{L}/u.test(runes[sepEnd])) {
-    const [end2, letters2] = scanLetterChunk(runes, sepEnd);
-    out.unshift({ end: end2, letters: letters + letters2 });
-  }
-  return out;
-}
-
-// parseDigitRun scans a digit run starting at start: digits
-// (Nd/No, marks attached as in keycap sequences) optionally
-// split by 1-2 separators into up to three chunks ("20-25",
-// "2025-01-01"). Returns [end index, digit count].
-function parseDigitRun(runes, start) {
-  let i = start, digits = 0;
-  for (let splits = 0; ; splits++) {
-    let chunk = 0;
-    while (i < runes.length &&
-        (isPassphraseDigit(runes[i]) ||
-         (chunk > 0 && /\p{M}/u.test(runes[i])))) {
-      if (isPassphraseDigit(runes[i])) { digits++; chunk++; }
-      i++;
-    }
-    if (chunk === 0) break;
-    const sepEnd = skipCoreSeparators(runes, i, 2);
-    if (splits < 2 && sepEnd > i && sepEnd < runes.length &&
-        isPassphraseDigit(runes[sepEnd])) {
-      i = sepEnd; // the split separators
-      continue;
-    }
-    break;
-  }
-  return [i, digits];
-}
-
-// isWordYearShape (round 9): word+year/digits shape anchored
-// to the whole passphrase, either order, optional symbol
-// prefix (up to 6 runes), up to three separators between core
-// and digits, small tail — judged on the original runes at
-// ANY length. Cores/digit runs may be split by separators or
-// combining marks; 2-letter cores count; 2-8 digits (Nd/No,
-// any script). Mirrors isWordYearShape in handlers/backup.go.
-function isWordYearShape(runes) {
-  const n = runes.length;
-  const start = skipCoreSeparators(runes, 0, 6);
-  // Core-first: core, up to three separators, digits, tail.
-  for (const core of letterCoreCandidates(runes, start)) {
-    if (core.letters < 2) continue;
-    const j = skipCoreSeparators(runes, core.end, 3);
-    const [end, digits] = parseDigitRun(runes, j);
-    if (digits >= 2 && digits <= 8) {
-      const tail = n - end;
-      if (tail <= 3 || (core.letters <= 5 && digits >= 4 && tail <= 8)) {
-        return true;
-      }
-    }
-  }
-  // Digits-first: digits, up to three separators, core, tail.
-  const [end, digits] = parseDigitRun(runes, start);
-  if (digits >= 2 && digits <= 8) {
-    const j = skipCoreSeparators(runes, end, 3);
-    for (const core of letterCoreCandidates(runes, j)) {
-      if (core.letters < 2) continue;
-      const tail = n - core.end;
-      if (tail <= 4 || (core.letters <= 5 && digits >= 4 && tail <= 8)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-// wordYearAggregateWeak: 2+ occurrences of (core, up to three
-// separators, 2-8 digits) covering at least half the
-// passphrase, or 3+ covering at least 40% — filler dilution
-// does not save it. A 2-letter core needs a 4+ digit run in
-// aggregate. Scanned left to right, non-overlapping.
-// Mirrors handlers/backup.go.
-function wordYearAggregateWeak(runes) {
-  const n = runes.length;
-  let occurrences = 0, covered = 0;
-  for (let i = 0; i < n;) {
-    if (!/\p{L}/u.test(runes[i])) { i++; continue; }
-    let matched = false;
-    for (const core of letterCoreCandidates(runes, i)) {
-      if (core.letters < 2) continue;
-      const j = skipCoreSeparators(runes, core.end, 3);
-      const [end, digits] = parseDigitRun(runes, j);
-      if (digits >= 2 && digits <= 8 &&
-          (core.letters >= 3 || digits >= 4)) {
-        occurrences++;
-        covered += end - i;
-        i = end;
-        matched = true;
-        break;
-      }
-    }
-    if (!matched) {
-      const [end] = scanLetterChunk(runes, i);
-      i = end;
-    }
-  }
-  return (occurrences >= 2 && covered * 2 >= n) ||
-    (occurrences >= 3 && covered * 5 >= n * 2);
-}
-
-// allWordsWeak judges the all-letter-tokens shape, however
-// separated: tokens are letter chunks (marks attached, not
-// counted as letters) and every separator run must look like
-// a word separator — a single non-letter rune (space,
-// punctuation, symbol or digit: "correct.horse.battery",
-// "correct1horse1battery"), or 2-4 runes of space/
-// punctuation, all digits, or one repeated rune. Leading/
-// trailing separator runs of up to 6 runes count. 2-3 tokens
-// need 23+ total letters unless every token looks random;
-// 4+ tokens need 20+ total letters unless every token looks
-// random. Mirrors handlers/backup.go.
-function allWordsWeak(runes) {
-  const tokens = [];
-  const tokenLetters = [];
-  let i = 0, leading = 0;
-  while (i < runes.length && !/\p{L}/u.test(runes[i])) {
-    i++;
-    leading++;
-  }
-  if (leading > 6) return false;
-  while (i < runes.length) {
-    const start = i;
-    const [end, letters] = scanLetterChunk(runes, i);
-    tokens.push(runes.slice(start, end));
-    tokenLetters.push(letters);
-    i = end;
-    if (i >= runes.length) break;
-    const sepStart = i;
-    while (i < runes.length && !/\p{L}/u.test(runes[i])) i++;
-    const sep = runes.slice(sepStart, i);
-    if (i >= runes.length) {
-      if (sep.length > 6) return false;
-      break;
-    }
-    if (!allWordsSeparatorOK(sep)) return false;
-  }
-  if (tokens.length < 2) return false;
-  const total = tokenLetters.reduce((sum, c) => sum + c, 0);
-  if (tokens.length <= 3) {
-    if (total >= 23) return false;
-    for (let idx = 0; idx < tokens.length; idx++) {
-      if (tokenLetters[idx] < 6 || !tokenLooksRandom(tokens[idx])) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (total >= 20) return false;
-  for (let idx = 0; idx < tokens.length; idx++) {
-    if (tokenLetters[idx] < 3 || !tokenLooksRandom(tokens[idx])) {
-      return true;
-    }
-  }
-  return false;
-}
-
-// allWordsSeparatorOK: see allWordsWeak.
-function allWordsSeparatorOK(sep) {
-  if (sep.length === 1) return true;
-  if (sep.length > 4) return false;
-  let spacePunct = true, digits = true, same = true;
-  for (const r of sep) {
-    if (!/\p{White_Space}|\p{P}/u.test(r)) spacePunct = false;
-    if (!isPassphraseDigit(r)) digits = false;
-    if (r !== sep[0]) same = false;
-  }
-  return spacePunct || digits || same;
-}
-
-// tokenLooksRandom: non-titlecase mixed case (an uppercase
-// letter after the first, with lowercase present), or a vowel
-// ratio at most 20% (vowels aeiou, either case) — "Xkqzvpr"
-// and "mQwztbn" yes, "Correct" (titlecase is just a
-// capitalized word) and "correct" no.
-function tokenLooksRandom(tok) {
-  let lower = false, upperAfterFirst = false, vowels = 0, letters = 0;
-  for (const r of tok) {
-    if (!/\p{L}/u.test(r)) continue;
-    if (/\p{Ll}/u.test(r)) lower = true;
-    if (/\p{Lu}/u.test(r) && letters > 0) upperAfterFirst = true;
-    letters++;
-    if ("aeiouAEIOU".includes(r)) vowels++;
-  }
-  return (lower && upperAfterFirst) || vowels * 5 <= letters;
-}
-
-// isEmojiBase: can flank a ZWJ / carry VS16 in a legitimate
-// emoji sequence (category So, misc-symbols/dingbats block, or
-// the pictographic planes). Mirrors handlers/backup.go.
-function isEmojiBase(r) {
-  const cp = r.codePointAt(0);
-  return /\p{So}/u.test(r) ||
-    (cp >= 0x2600 && cp <= 0x27bf) ||
-    (cp >= 0x1f000 && cp <= 0x1faff);
-}
-
-// runeOccurrences: every [start, end) interval where needle
-// (rune array) occurs in haystack (rune array), overlapping
-// included. Mirrors handlers/backup.go.
-function runeOccurrences(haystack, needle) {
-  const out = [];
-  if (!needle.length || haystack.length < needle.length) return out;
-  for (let i = 0; i + needle.length <= haystack.length; i++) {
-    let match = true;
-    for (let j = 0; j < needle.length; j++) {
-      if (haystack[i + j] !== needle[j]) { match = false; break; }
-    }
-    if (match) out.push([i, i + needle.length]);
-  }
-  return out;
-}
-
-// Common-word table, precomputed once (round 9 perf): the
-// list mirrors commonPassphraseWords in handlers/backup.go
-// exactly (order + duplicates); reversed forms, rune arrays
-// and deletion variants are built once instead of per check.
-const COMMON_PASSPHRASE_WORDS = [
-    "password", "passwd", "qwerty", "letmein", "welcome", "admin",
-    "changeme", "xarcvault", "xarchive", "123456", "654321", "123456789",
-    "987654321", "abc123", "iloveyou", "monkey", "dragon", "football",
-    "sunshine", "master", "shadow", "hello", "jakarta", "bismillah",
-    "indonesia", "superman", "batman", "princess", "qwertyuiop", "asdfghjkl",
-    "zxcvbnm", "abcdef", "fedcba", "january", "february", "march", "april",
-    "august", "september", "october", "november", "december", "januari",
-    "februari", "maret", "agustus", "oktober", "desember", "monday",
-    "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
-    "senin", "selasa", "kamis", "jumat", "sabtu", "minggu", "michael",
-    "jordan", "james", "robert", "david", "william", "richard", "joseph",
-    "thomas", "charles", "daniel", "matthew", "anthony", "donald", "steven",
-    "andrew", "joshua", "kevin", "brian", "george", "edward", "ronald",
-    "timothy", "jason", "jeffrey", "jacob", "nicholas", "jonathan",
-    "stephen", "larry", "justin", "scott", "frank", "brandon", "benjamin",
-    "samuel", "gregory", "alexander", "patrick", "dennis", "jerry", "tyler",
-    "aaron", "nathan", "henry", "douglas", "zachary", "ethan", "jeremy",
-    "harold", "keith", "christian", "roger", "terry", "austin", "gerald",
-    "jordan", "bryan", "billy", "bruce", "albert", "willie", "wayne",
-    "elijah", "randy", "patricia", "jennifer", "linda", "elizabeth",
-    "barbara", "susan", "jessica", "sarah", "karen", "nancy", "betty",
-    "margaret", "sandra", "ashley", "kimberly", "emily", "michelle",
-    "amanda", "melissa", "deborah", "stephanie", "rebecca", "sharon",
-    "laura", "cynthia", "kathleen", "angela", "shirley", "brenda", "pamela",
-    "nicole", "helen", "samantha", "katherine", "christine", "debra",
-    "rachel", "carolyn", "janet", "maria", "olivia", "heather", "diane",
-    "julie", "joyce", "victoria", "kelly", "christina", "lauren", "evelyn",
-    "judith", "andrea", "hannah", "megan", "cheryl", "jacqueline", "martha",
-    "madison", "teresa", "gloria", "janice", "grace", "julia", "theresa",
-    "beverly", "denise", "marilyn", "amber", "danielle", "abigail",
-    "brittany", "diana", "natalie", "sophia", "alexis", "kayla", "bambang",
-    "slamet", "sutrisno", "supardi", "suparman", "suryadi", "wahyudi",
-    "hidayat", "nugroho", "pratama", "saputra", "saputri", "lestari",
-    "rahmawati", "fitriani", "anggraini", "puspita", "yanti", "surabaya",
-    "bandung", "medan", "semarang", "makassar", "palembang", "tangerang",
-    "depok", "bekasi", "bogor", "yogyakarta", "jogja", "malang", "batam",
-    "pekanbaru", "denpasar", "lombok", "garuda", "merdeka", "pancasila",
-    "nusantara", "archipelago", "sayang", "cinta", "kasih", "selamat",
-    "bahagia", "sejahtera", "makmur", "sentosa", "abadi", "facebook",
-    "google", "youtube", "instagram", "twitter", "tiktok", "whatsapp",
-    "telegram", "netflix", "amazon", "apple", "microsoft", "samsung",
-    "tokopedia", "shopee", "gojek", "computer", "internet", "freedom",
-    "liberty", "victory", "champion", "warrior", "hunter", "killer",
-    "golden", "silver", "diamond", "crystal", "thunder", "lightning",
-    "storm", "ocean", "river", "mountain", "forest", "garden", "flower",
-    "rainbow", "sunset", "sunrise", "winter", "summer", "autumn", "spring",
-    "season", "holiday", "birthday", "family", "friend", "forever", "always",
-    "never", "secret", "private", "public", "access", "system", "server",
-    "network", "security", "quick", "brown", "jumps", "lazy",
-    "elephant"].map((word) => {
-  const runes = [...word];
-  const reversedRunes = [...runes].reverse();
-  const deletions = (arr) => arr.map((_, i) =>
-    arr.slice(0, i).join("") + arr.slice(i + 1).join(""));
-  return {
-    word,
-    runes,
-    reversed: reversedRunes.join(""),
-    reversedRunes,
-    wordRunes: runes.length,
-    alpha: /^\p{L}+$/u.test(word),
-    deletions: deletions(runes),
-    reversedDeletions: deletions(reversedRunes)
-  };
-});
-
-function backupPassphraseWeak(passphrase) {
-  // Raw-length cap before normalize/spread (round 8 perf): a
-  // giant paste must not freeze the tab. 8192 UTF-16 units is
-  // far above any 1024-code-point passphrase that could pass.
-  if (passphrase.length > 8192) return true;
-  passphrase = passphrase.normalize("NFC");
-  const runes = [...passphrase];
-  const n = runes.length;
-  if (n === 0) return true;
-  // Length cap before the O(n^2) repetition scans: a giant paste
-  // must not freeze the tab (backend cap note for integrator).
-  if (n > 1024) return true;
-  // Invisible padding: format characters, variation selectors,
-  // soft hyphens, line/paragraph separators, and leading/
-  // trailing whitespace inflate length without guesswork.
-  // Go strings.TrimSpace, not JS trim(): Go also strips U+0085
-  // (NEL), which JS trim leaves — that divergence let a
-  // NEL-padded passphrase pass here and burn a step-up on the
-  // backend's 400 (round 6).
-  const goTrimmed = passphrase.replace(
-    /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g, "");
-  if (goTrimmed !== passphrase) return true;
-  // Padding density (round 8): private-use runes and joiners
-  // between letters are legitimate in small numbers but
-  // inflate length/distinct/entropy when stacked; emoji
-  // ZWJ/VS16 sequences are legitimate text. Stacked combining
-  // marks (3+ in a row) likewise inflate without guesswork.
-  let letters = 0, joiners = 0, privateUse = 0, markRun = 0;
-  for (let i = 0; i < n; i++) {
-    const r = runes[i];
-    const cp = r.codePointAt(0);
-    if (/\p{L}/u.test(r)) letters++;
-    if (/\p{M}/u.test(r)) {
-      if (++markRun >= 3) return true;
-    } else {
-      markRun = 0;
-    }
-    if (cp === 0x200c || cp === 0x200d) {
-      // ZWNJ/ZWJ: legitimate between letters (a mark may
-      // precede, as in Indic consonant+virama+ZWJ+consonant)
-      // or between emoji bases; at an end or next to
-      // digits/symbols/spaces they are padding again.
-      if (i === 0 || i === n - 1) return true;
-      const prev = runes[i - 1], next = runes[i + 1];
-      if (isEmojiBase(prev) && isEmojiBase(next)) continue;
-      if ((/\p{L}|\p{M}/u.test(prev)) && /\p{L}/u.test(next)) {
-        joiners++;
-        continue;
-      }
-      return true;
-    }
-    if (cp === 0xfe0f) {
-      // VS16: emoji presentation selector, only after an
-      // emoji base.
-      if (i > 0 && isEmojiBase(runes[i - 1])) continue;
-      return true;
-    }
-    if (/\p{Co}/u.test(r)) {
-      if (++privateUse > 2) return true;
-      continue;
-    }
-    if (/\p{White_Space}/u.test(r)) {
-      // Only single interior ASCII spaces: tabs, newlines,
-      // NBSP and doubled spaces are invisible length.
-      if (r !== " " || (i > 0 && runes[i - 1] === " ")) return true;
-      continue;
-    }
-    if (/\p{Cf}|\p{Cc}|\p{Cn}/u.test(r) ||
-        (cp >= 0xfe00 && cp <= 0xfe0e) ||
-        (cp >= 0xe0100 && cp <= 0xe01ef) ||
-        (cp >= 0x180b && cp <= 0x180f) ||
-        (cp >= 0xfdd0 && cp <= 0xfdef) ||
-        (cp & 0xfffe) === 0xfffe ||
-        cp === 0x00ad || cp === 0x034f || cp === 0x17b4 ||
-        cp === 0x17b5 || cp === 0x2028 || cp === 0x2029 ||
-        cp === 0x2800 || cp === 0xfffc || cp === 0x115f ||
-        cp === 0x1160 || cp === 0x3164 || cp === 0xffa0) {
-      return true;
-    }
-  }
-  if (3 * joiners > letters) return true;
-  // Repetition of a shorter unit, exact or case-folded. Fold
-  // per rune like Go strings.ToLower: JS toLowerCase expands
-  // U+0130 (İ) to two code points, shifting the repetition
-  // scan and missing an exact repeat (round 6).
-  const folded = runes.map((r) => {
-    if (r === "\u0130") return "i";
-    const lower = [...r.toLowerCase()];
-    return lower.length === 1 ? lower[0] : lower[0];
-  });
-  for (let unit = 1; unit * 2 <= n; unit++) {
-    if (n % unit !== 0) continue;
-    let repeats = true;
-    for (let i = unit; i < n; i++) {
-      if (folded[i] !== folded[i % unit]) { repeats = false; break; }
-    }
-    if (repeats) return true;
-  }
-  // Near-repetition: unit >= 4 repeated with a few characters
-  // changed, mismatch budget max(1, n/10).
-  for (let unit = 4; unit * 2 <= n; unit++) {
-    let mismatches = 0;
-    for (let i = unit; i < n; i++) {
-      if (folded[i] !== folded[i % unit]) mismatches++;
-    }
-    if (mismatches <= Math.max(1, Math.floor(n / 10))) return true;
-  }
-  // Common patterns on the NFKC + homoglyph + leet/separator-
-  // folded form, including reversed words and words with up to
-  // two inserted characters.
-  const normalized = foldPassphraseForCommonCheck(passphrase);
-  const normalizedArr = [...normalized];
-  const normalizedRunes = normalizedArr.length;
-  // NFKC expansion cap (round 9 perf): a 1024-rune paste of
-  // compatibility ligatures expands ~11x in the folded form
-  // and the 317-word fuzzy scans froze the tab for seconds.
-  // Such a passphrase is padding-shaped anyway; fail it here
-  // (before any step-up) instead of scanning it.
-  if (normalizedRunes > 4096) return true;
-  // Aggregate dictionary coverage (rounds 8-9): the per-word
-  // waiver judges each listed word alone, so a passphrase
-  // CONSTRUCTED from listed words (exact or mutated by one
-  // character each) waived every word individually.
-  // Exact/reverse AND mutated (insertion / edit-1) occurrence
-  // intervals are collected and judged in aggregate after the
-  // loop, with no waiver. A mutated interval counts only when
-  // adjacency-supported — another listed word's interval
-  // (exact or mutated, different word) starts within 2 runes
-  // after it ends or ends within 2 runes before it starts, as
-  // tiling a construction does. Distinct counting is
-  // deduplicated by word string (the list contains "jordan"
-  // twice).
-  const exactIntervals = [];
-  const mutatedIntervals = [];
-  for (const entry of COMMON_PASSPHRASE_WORDS) {
-    const exact = [
-      ...runeOccurrences(normalizedArr, entry.runes),
-      ...runeOccurrences(normalizedArr, entry.reversedRunes)];
-    const mutated = [
-      ...insertionIntervals(normalizedArr, entry.runes, 2),
-      ...insertionIntervals(normalizedArr, entry.reversedRunes, 2)];
-    if (entry.word.length >= 6 && entry.alpha) {
-      // Edit distance 1 (substitution/deletion), either
-      // direction, alphabetic words of 6+ letters only.
-      mutated.push(
-        ...substitutionIntervals(normalizedArr, entry.runes),
-        ...substitutionIntervals(normalizedArr, entry.reversedRunes),
-        ...deletionIntervals(normalizedArr, entry.deletions),
-        ...deletionIntervals(normalizedArr, entry.reversedDeletions));
-    }
-    if (exact.length + mutated.length === 0) continue;
-    // Waiver: a long passphrase merely containing a common
-    // word, where the word covers at most 30% of the folded
-    // form and at least 20 folded runes remain outside it.
-    // Waived words still count toward aggregate coverage.
-    const wordRunes = entry.wordRunes;
-    if (n < 28 || wordRunes > 0.30 * normalizedRunes ||
-        normalizedRunes - wordRunes < 20) {
-      return true;
-    }
-    for (const [from, to] of exact) {
-      exactIntervals.push({ word: entry.word, start: from, end: to });
-    }
-    for (const [from, to] of mutated) {
-      mutatedIntervals.push({ word: entry.word, start: from, end: to });
-    }
-  }
-  const covered = new Array(normalizedRunes).fill(false);
-  let coveredRunes = 0, distinctCovered = 0;
-  const distinctCoveredWords = new Set();
-  const coverInterval = (iv) => {
-    if (!distinctCoveredWords.has(iv.word)) {
-      distinctCoveredWords.add(iv.word);
-      distinctCovered++;
-    }
-    for (let i = iv.start; i < iv.end; i++) {
-      if (!covered[i]) { covered[i] = true; coveredRunes++; }
-    }
-  };
-  for (const iv of exactIntervals) coverInterval(iv);
-  // Adjacency support for mutated intervals, via the words of
-  // intervals starting/ending at each position.
-  const startWords = new Map();
-  const endWords = new Map();
-  for (const iv of [...exactIntervals, ...mutatedIntervals]) {
-    if (!startWords.has(iv.start)) startWords.set(iv.start, new Set());
-    startWords.get(iv.start).add(iv.word);
-    if (!endWords.has(iv.end)) endWords.set(iv.end, new Set());
-    endWords.get(iv.end).add(iv.word);
-  }
-  for (const iv of mutatedIntervals) {
-    let supported = false;
-    for (let d = 0; d <= 2 && !supported; d++) {
-      for (const word of startWords.get(iv.end + d) || []) {
-        if (word !== iv.word) supported = true;
-      }
-      for (const word of endWords.get(iv.start - d) || []) {
-        if (word !== iv.word) supported = true;
-      }
-    }
-    if (supported) coverInterval(iv);
-  }
-  // Word sequences, judged in aggregate (round 9): two
-  // sequences summed, or a sequence used as predictable filler
-  // diluting dictionary coverage, is the same construction as
-  // one long run. Short passphrases are condemned by any
-  // 3-word run; longer ones by coverage.
-  const [seqIntervals, seqUnion, seqMaxWords] =
-    wordSequenceRuns(normalizedArr);
-  if (seqMaxWords >= 3 && n < 28) return true;
-  if (normalizedRunes > 0) {
-    const combined = [...covered];
-    let combinedRunes = coveredRunes;
-    for (const [from, to] of seqIntervals) {
-      for (let i = from; i < to; i++) {
-        if (!combined[i]) { combined[i] = true; combinedRunes++; }
-      }
-    }
-    // >= 60% dictionary/sequence-built; >= 50% with at least
-    // two contributing words/runs; 3+ distinct listed words /
-    // sequence runs covering >= 40%; a sequence union alone
-    // covering >= 50%, or 2+ sequence runs covering >= 40%:
-    // construction, not coincidence.
-    if (combinedRunes * 5 >= normalizedRunes * 3 ||
-        (distinctCovered + seqIntervals.length >= 2 &&
-          combinedRunes * 2 >= normalizedRunes) ||
-        (distinctCovered + seqIntervals.length >= 3 &&
-          combinedRunes * 5 >= normalizedRunes * 2) ||
-        seqUnion * 2 >= normalizedRunes ||
-        (seqIntervals.length >= 2 &&
-          seqUnion * 5 >= normalizedRunes * 2)) {
-      return true;
-    }
-  }
-  // Step 5b (round 9): word+year/digit shape generically (any
-  // core word, listed or not, either order, Nd/No digits in
-  // any script, split cores/years) at any length, plus the
-  // occurrence aggregate; caseless-script sequences;
-  // all-words phrases however separated.
-  if (isWordYearShape(runes) || wordYearAggregateWeak(runes)) {
-    return true;
-  }
-  if (loSequenceWeak(runes)) return true;
-  if (allWordsWeak(runes)) return true;
-  // Core+reverse palindrome on the normalized form.
-  if (isCorePlusReverse(normalized)) return true;
-  // Character classes, length-scaled by effective length.
-  // Caseless letters (category Lo: CJK, Arabic, Hebrew, Thai,
-  // Hangul, ...) are their own letter class, not "symbol",
-  // but only when Lo runes >= 2 AND >= 10% of letters: token
-  // Lo runes among Latin/digits do not mint a class.
-  // Combining marks mint no class at all (round 9): a mark
-  // after every base rune inflated length, distinct count,
-  // entropy and the symbol class without guesswork. Marks are
-  // padding-excluded universally — classes, distinct, entropy
-  // and effective length — while legitimate pointed Hebrew/
-  // Arabic, Thai and Indic text is judged on its base
-  // letters. Private-use runes likewise mint no class.
-  // Digits are Nd or No.
-  let lower = false, upper = false, digit = false, symbol = false;
-  let loRunes = 0;
-  for (const r of runes) {
-    if (/\p{M}/u.test(r)) { /* padding: no class credit */ }
-    else if (/\p{Ll}/u.test(r)) lower = true;
-    else if (/\p{Lu}/u.test(r)) upper = true;
-    else if (isPassphraseDigit(r)) digit = true;
-    else if (/\p{Lo}/u.test(r)) loRunes++;
-    else if (/\p{Co}/u.test(r)) { /* padding: no class credit */ }
-    else symbol = true;
-  }
-  const caseless = loRunes >= 2 && letters > 0 &&
-    loRunes * 10 >= letters;
-  const classes = [lower, upper, digit, symbol, caseless]
-    .filter(Boolean).length;
-  const words = passphrase.split(
-    /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/u)
-    .filter(Boolean).length;
-  // Distinct/entropy and the effective length (counted)
-  // exclude padding runes (marks, joiners, VS16, private-use):
-  // they must not inflate any of those metrics, nor push the
-  // passphrase over a length threshold.
-  const counts = new Map();
-  let counted = 0;
-  for (const r of runes) {
-    const cp = r.codePointAt(0);
-    if (cp === 0x200c || cp === 0x200d || cp === 0xfe0f ||
-        /\p{M}|\p{Co}/u.test(r)) {
-      continue;
-    }
-    counts.set(r, (counts.get(r) || 0) + 1);
-    counted++;
-  }
-  // A long passphrase with many distinct runes carries its
-  // strength in length+variety even in one class and with no
-  // spaces; Lo-dominant text (spaceless CJK phrase) is judged
-  // on length+distinct+entropy, not Latin class counts.
-  // Entropy below still applies to both.
-  const distinctRunes = counts.size;
-  const longVaried = counted >= 24 && distinctRunes >= 12;
-  const loDominant = letters > 0 && loRunes * 5 >= letters * 3 &&
-    counted >= 12 && distinctRunes >= 10;
-  if (counted < 16 && classes < 3 && !loDominant) return true;
-  if (counted < 24 && classes < 2 && !longVaried && !loDominant) {
-    return true;
-  }
-  if (counted >= 24 && classes < 2 && words < 4 && !longVaried &&
-      !loDominant) return true;
-  // Sequence runs, length-scaled by effective length.
-  let seqLimit = 4;
-  if (counted >= 20) seqLimit = 6;
-  if (counted >= 32) seqLimit = 8;
-  if (longestSequenceRun(folded) >= seqLimit) return true;
-  if (longestKeyboardRun(folded) >= seqLimit) return true;
-  // Keyboard walk limit deliberately does not scale like
-  // seqLimit (a column is at most 4 keys): 6 for short
-  // passphrases, 8 from counted >= 20.
-  if (longestKeyboardWalk(folded) >= (counted >= 20 ? 8 : 6)) {
-    return true;
-  }
-  // Distinct runes + per-rune Shannon entropy over the
-  // counted (non-padding) runes.
-  if (counts.size < 6 || counted === 0) return true;
-  let entropyPerRune = 0;
-  for (const c of counts.values()) {
-    const p = c / counted;
-    entropyPerRune -= p * Math.log2(p);
-  }
-  // Exactly 12 counted runes with 4 classes: sample-entropy
-  // ceiling is ~43 bits, so the floor relaxes to 36 for that
-  // shape only.
-  const entropyFloor = (counted === 12 && classes === 4) ? 36 : 40;
-  return entropyPerRune * counted < entropyFloor;
-}
-
-function submitBackupPassphrase(event) {
+async function submitBackupPassphrase(event) {
   event.preventDefault();
+  if (backupPassphraseSubmitting) return;
   const passphrase = document.getElementById("backup-passphrase").value;
   const error = document.getElementById("backup-passphrase-error");
   const fail = (message, focusId) => {
@@ -8498,7 +7654,59 @@ function submitBackupPassphrase(event) {
         fail("Passphrase must be at most 1024 characters.", "backup-passphrase");
         return;
       }
-      if (backupPassphraseWeak(passphrase)) {
+      // Weak check via the lazy-loaded checker. The dialog
+      // stays open and usable throughout: Cancel still works
+      // (the resolver identity check drops this completion),
+      // and a load failure is a clear in-dialog error with
+      // the export not started — never a locked UI. Inputs
+      // disable during the load so the checked passphrase is
+      // the submitted one.
+      const resolverAtSubmit = backupPassphraseResolver;
+      const submitBtn = document.getElementById("backup-passphrase-submit-btn");
+      const lockIds = ["backup-passphrase", "backup-passphrase-confirm",
+        "backup-plaintext-confirm"];
+      backupPassphraseSubmitting = true;
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = "Checking...";
+      }
+      lockIds.forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.disabled = true;
+      });
+      let passphraseWeak;
+      try {
+        passphraseWeak = await loadPassphraseCheck();
+      } catch (loadError) {
+        backupPassphraseSubmitting = false;
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = "Continue";
+        }
+        lockIds.forEach((id) => {
+          const el = document.getElementById(id);
+          if (el) el.disabled = false;
+        });
+        if (backupPassphraseResolver === resolverAtSubmit) {
+          fail("Could not load the passphrase strength checker, so " +
+            "the export was not started. Check your connection and " +
+            "try again.", "backup-passphrase");
+        }
+        return;
+      }
+      backupPassphraseSubmitting = false;
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Continue";
+      }
+      lockIds.forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.disabled = false;
+      });
+      // Canceled (or reopened for another prompt) while the
+      // checker loaded: drop this completion untouched.
+      if (backupPassphraseResolver !== resolverAtSubmit) return;
+      if (passphraseWeak(passphrase)) {
         fail("Passphrase is too weak: use a longer, less repetitive passphrase.",
           "backup-passphrase");
         return;
@@ -8524,6 +7732,55 @@ function submitBackupPassphrase(event) {
   });
 }
 
+// Backup transfer budget (round 34): export/import used to run
+// with timeoutMs: 0, so a hung connection left every security
+// button disabled until reload. 10 minutes total (the timeout
+// signal also covers the body phase), plus stall detection on
+// the export download: the backup body is at most a few MiB,
+// so 60s without a single byte is a dead connection, not a
+// slow one.
+const BACKUP_TIMEOUT_MS = 600000;
+const BACKUP_STALL_MS = 60000;
+async function readBackupBlob(res) {
+  if (!res.body || typeof res.body.getReader !== "function") {
+    return res.blob();
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  try {
+    for (;;) {
+      let stallTimer = null;
+      const stall = new Promise((resolve, reject) => {
+        stallTimer = setTimeout(() => {
+          const err = new Error(
+            "Backup download stalled (no data for " +
+            Math.round(BACKUP_STALL_MS / 1000) +
+            " seconds). Check your connection and try again.");
+          err.name = "TimeoutError";
+          reject(err);
+        }, BACKUP_STALL_MS);
+      });
+      let result;
+      try {
+        result = await Promise.race([reader.read(), stall]);
+      } catch (err) {
+        try { await reader.cancel(); } catch (error) {}
+        throw err;
+      } finally {
+        clearTimeout(stallTimer);
+      }
+      if (result.done) break;
+      if (result.value && result.value.byteLength) {
+        chunks.push(result.value);
+      }
+    }
+  } finally {
+    try { reader.releaseLock(); } catch (error) {}
+  }
+  return new Blob(chunks,
+    { type: res.headers.get("Content-Type") || "application/json" });
+}
+
 async function handleBackupExport() {
   const epoch = authEpoch;
   const prompt = await promptBackupPassphrase("export", "backup-export-btn");
@@ -8542,11 +7799,11 @@ async function handleBackupExport() {
       ? { "X-Backup-Passphrase-B64": encodeBackupPassphrase(passphrase) }
       : { "X-Backup-Confirm-Plaintext": "contains-secrets" };
     const res = await fetchWithStepUp(AUTH_URL + "/api/admin/backup",
-      { headers, timeoutMs: 0 }, null,
+      { headers, timeoutMs: BACKUP_TIMEOUT_MS }, null,
       bothFactorsStepUpHint());
     if (!authEpochCurrent(epoch)) return;
     if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
+      const data = await readJsonOrEmpty(res);
       if (!authEpochCurrent(epoch)) return;
       // An error/409 body may carry warnings alongside the
       // refusal detail; show both, not just the detail.
@@ -8554,7 +7811,7 @@ async function handleBackupExport() {
         backupWarningsFrom(data, res.headers));
       throw new Error(data.detail || "Failed to export backup.");
     }
-    const blob = await res.blob();
+    const blob = await readBackupBlob(res);
     // Signed out while the backup streamed in: drop it instead of
     // downloading the secret-bearing file into a signed-out panel.
     if (!authEpochCurrent(epoch)) return;
@@ -8638,9 +7895,9 @@ async function handleBackupImport() {
           : {})
       },
       body: file,
-      timeoutMs: 0
+      timeoutMs: BACKUP_TIMEOUT_MS
     }, null, bothFactorsStepUpHint());
-    const data = await res.json().catch(() => ({}));
+    const data = await readJsonOrEmpty(res);
     // Signed out while the import ran: the panel is already reset;
     // do not reset again or toast the result/warnings into it.
     if (!authEpochCurrent(epoch)) return;
@@ -8668,7 +7925,34 @@ async function handleBackupImport() {
       backupWarningsFrom(data, res.headers));
     loadDirectory(null);
   } catch (err) {
-    if (authEpochCurrent(epoch)) {
+    if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+      // Ambiguous: the import may already have replaced the
+      // config and revoked this session. Probe auth state
+      // instead of claiming failure over a possibly-restored
+      // panel; a dead session here means it almost certainly
+      // went through.
+      let sessionGone = false;
+      try {
+        const me = await apiFetch(AUTH_URL + "/api/auth/me",
+          { timeoutMs: 15000 });
+        sessionGone = me.status === 401;
+        if (me.ok) await readJsonOrEmpty(me).catch(() => ({}));
+      } catch (probeError) { /* uncertain either way */ }
+      if (!authEpochCurrent(epoch)) return;
+      if (sessionGone) {
+        resetAuthedUi();
+        toast("Importing the backup timed out, and this session " +
+          "has ended, so the restore likely completed. Sign in " +
+          "again and verify the settings and accounts.",
+          "error", 0, { persist: true });
+        loadDirectory(null);
+      } else {
+        toast("Importing the backup timed out, so the result is " +
+          "uncertain: it may or may not have been applied. " +
+          "Verify the settings and accounts before importing again.",
+          "error", 0, { persist: true });
+      }
+    } else if (authEpochCurrent(epoch)) {
       toast(err.message || "Failed to import backup.", "error");
     }
   }

@@ -251,46 +251,50 @@ func (p *Pool) applyPendingDeductionsLocked(email string, val AccountQuota) Acco
 	return val
 }
 
-// CancelPendingQuotaDeduction cancels up to bytes of an account's
-// pending completed-upload deductions after a PERMANENT delete of
-// that many bytes (round 33 M2): the deleted bytes free quota
-// immediately, so keeping the full pending deduction made the
-// account look full for the rest of the deduction TTL even though
-// the delete already invalidated the cached quota for a re-probe.
-// Only the permanent-delete paths call this, capped at the pending
-// total; oldest entries cancel first. It also marks any in-flight
-// StorageStatus round stale for the account, like an invalidation.
-func (p *Pool) CancelPendingQuotaDeduction(email string, bytes int64) {
+// CreditQuotaAfterDelete credits permanently-deleted bytes
+// against the account's CACHED quota row (round 34, replacing
+// round 33's cancel-pending + invalidate): pending upload
+// deductions stay intact and the cache is NOT invalidated.
+// The old scheme double-counted: cancelling pending by the
+// deleted bytes and then re-probing meant the fresh probe
+// (whose usage already reflected the delete) had the reduced
+// pending subtracted, advertising the deleted bytes as free
+// TWICE for the rest of the pending TTL and over-admitting
+// uploads. Crediting the cached row is relative and exact:
+// cached Usage already includes pending deductions and prior
+// adjustments, so Usage -= freed / Free += freed is the true
+// post-delete row. Returns false when there is no usable
+// cached row (absent/expired/error): the caller then
+// invalidates, and the fresh probe -- delete reflected,
+// pending intact -- is likewise exact. The generation bump
+// discards any pre-delete probe still in flight so it cannot
+// overwrite the credit.
+func (p *Pool) CreditQuotaAfterDelete(email string, bytes int64) bool {
 	if bytes <= 0 || email == "" {
-		return
+		return false
 	}
+	now := time.Now()
 	p.quotaMu.Lock()
-	p.prunePendingAccountLocked(email, time.Now())
-	list, ok := p.pendingDeductions[email]
-	if ok && list.total > 0 {
-		remaining := bytes
-		for remaining > 0 && len(list.entries) > 0 {
-			if list.entries[0].bytes <= remaining {
-				remaining -= list.entries[0].bytes
-				list.total -= list.entries[0].bytes
-				list.entries = list.entries[1:]
-			} else {
-				list.entries[0].bytes -= remaining
-				list.total -= remaining
-				remaining = 0
-			}
-		}
-		if list.total < 0 {
-			list.total = 0
-		}
-		if len(list.entries) == 0 {
-			delete(p.pendingDeductions, email)
-		} else {
-			p.pendingDeductions[email] = list
-		}
+	hit, ok := p.quota[email]
+	if !ok || hit.val.Free < 0 || !now.Before(hit.expires) {
+		p.quotaMu.Unlock()
+		return false
 	}
+	delete(p.quotaBackoff, email)
+	p.bumpBackoffClearGenLocked(email)
+	p.bumpQuotaAcctGenLocked(email)
+	hit.val.Usage -= bytes
+	if hit.val.Usage < 0 {
+		hit.val.Usage = 0
+	}
+	hit.val.Free += bytes
+	if hit.val.Limit > 0 && hit.val.Free > hit.val.Limit {
+		hit.val.Free = hit.val.Limit
+	}
+	p.quota[email] = hit
 	p.quotaMu.Unlock()
 	p.markStorageStatusStale(email)
+	return true
 }
 
 // markStorageStatusStale flags accounts whose quota changed while
@@ -530,7 +534,7 @@ func (p *Pool) storeQuotaGenLocked(email string, val AccountQuota, gen quotaGenS
 	// invalidation otherwise served the old grant's row, error
 	// rows included, to the new grant.
 	p.quota[email] = quotaEntry{val: val, expires: time.Now().Add(quotaCacheTTL(val)),
-		epoch: stamp.epoch, gen: stamp.gen, stamped: stamp.Email != ""}
+		epoch: stamp.epoch, gen: stamp.gen, stamped: stamp.captured}
 	return val
 }
 
@@ -611,11 +615,12 @@ func (p *Pool) storeQuotaProbeExStamp(stamp HealthStamp, val AccountQuota, gen q
 		// applied to the value it acts on.
 		return p.applyPendingDeductionsLocked(email, val)
 	}
-	// Unstamped store (email-only caller): stamp.Email is set but
-	// epoch/gen are zero, which would falsely pin the row to
-	// generation 0 — pass an empty stamp so it stays unstamped.
+	// Unstamped store (email-only caller): not captured from
+	// the pool, so pass an empty stamp and the row stays
+	// unstamped. A captured stamp may legitimately have
+	// epoch==gen==0 (first grant) and must pin the row.
 	storeStamp := stamp
-	if stamp.epoch == 0 && stamp.gen == 0 {
+	if !stamp.captured {
 		storeStamp = HealthStamp{}
 	}
 	return p.storeQuotaGenLocked(email, val, gen, cacheable, storeStamp)

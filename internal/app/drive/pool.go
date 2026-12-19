@@ -380,6 +380,12 @@ type HealthStamp struct {
 	Email string
 	epoch uint64
 	gen   uint64
+	// captured distinguishes a stamp taken from the pool
+	// (epoch/gen may legitimately both be 0 for the first
+	// grant) from an email-only placeholder (round 34 low:
+	// quota store treated epoch==0&&gen==0 as unstamped, so
+	// a first-grant row could be served to a later grant).
+	captured bool
 }
 
 // oauthTokenHTTPTimeout bounds one token-endpoint request made by a
@@ -403,7 +409,33 @@ func OAuthHTTPContext() context.Context {
 // its own overall deadline).
 func WithOAuthHTTPClient(ctx context.Context) context.Context {
 	return context.WithValue(ctx, oauth2.HTTPClient,
-		&http.Client{Timeout: oauthTokenHTTPTimeout})
+		&http.Client{Timeout: oauthTokenHTTPTimeout, Transport: driveTransport})
+}
+
+// driveTransport is the shared transport for every pooled
+// Drive client (round 34 perf): the default transport keeps
+// only 2 idle connections per host, so parallel delete /
+// enumeration / scan workers (up to 32) constantly re-dialed
+// TLS to www.googleapis.com / upload.googleapis.com. 32 idle
+// per host matches delete parallelism; sharing one transport
+// across accounts pools connections to the same Google hosts
+// instead of fragmenting them per client. No client Timeout:
+// callers bound each call with contexts (uploads/downloads
+// are long streams).
+var driveTransport = func() *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConnsPerHost = 32
+	tr.MaxIdleConns = 128
+	return tr
+}()
+
+// NewDriveService builds a Drive client around ts on the
+// shared transport. Equivalent to option.WithTokenSource
+// (which wraps the default transport) with the idle pool
+// widened.
+func NewDriveService(ctx context.Context, ts oauth2.TokenSource) (*gdrive.Service, error) {
+	client := &http.Client{Transport: &oauth2.Transport{Source: ts, Base: driveTransport}}
+	return gdrive.NewService(ctx, option.WithHTTPClient(client))
 }
 
 type ancestryEntry struct {
@@ -1384,7 +1416,15 @@ func normalizedTokenAccountsEx(tokens map[string]TokenRecord) ([]tokenAccountCan
 		groups[email] = append(groups[email], variant{raw, rec})
 	}
 	sort.Strings(skipped)
-	for _, raw := range skipped {
+	// Round 34 low: cap the per-key log spam -- a token store
+	// stuffed with thousands of unusable keys previously
+	// logged one long line each on every Load.
+	const maxUnusableKeyLogs = 8
+	for i, raw := range skipped {
+		if i >= maxUnusableKeyLogs {
+			log.Printf("Skipping %d more OAuth accounts with unusable token-store keys (same fix as above)", len(skipped)-maxUnusableKeyLogs)
+			break
+		}
 		log.Printf("Skipping OAuth account with unusable token-store key %s: it is not a valid email address, so the panel cannot show or remove it; fix the key in oauth_tokens.json to the account's email (or delete that record) and restart — the record is preserved on disk until then, and backup export will refuse it", safeKeyForLog(raw))
 	}
 	emails := make([]string, 0, len(groups))
@@ -1403,6 +1443,17 @@ func normalizedTokenAccountsEx(tokens map[string]TokenRecord) ([]tokenAccountCan
 				}
 				return variants[i].raw < variants[j].raw
 			})
+		}
+		// Round 34 low: cap spelling variants tried per
+		// account -- thousands of case/whitespace variants
+		// of one email previously each got a client-build
+		// attempt (and decryption) on every Load. The
+		// canonical-first ordering keeps the freshest
+		// grants; extras stay on disk untouched.
+		const maxTokenVariantsPerAccount = 4
+		if len(variants) > maxTokenVariantsPerAccount {
+			log.Printf("OAuth account %s has %d token-store key variants; trying the first %d and ignoring the rest -- remove stray variants from oauth_tokens.json", email, len(variants), maxTokenVariantsPerAccount)
+			variants = variants[:maxTokenVariantsPerAccount]
 		}
 		acct := tokenAccountCandidates{email: email, records: make([]TokenRecord, len(variants))}
 		for i, v := range variants {
@@ -1533,7 +1584,7 @@ func (p *Pool) buildServiceAccountClient(ctx context.Context, cand saCandidate) 
 		log.Printf("Failed to build an auth client from the service account: %v", err)
 		return nil
 	}
-	svc, err := gdrive.NewService(ctx, option.WithTokenSource(googleCreds.TokenSource))
+	svc, err := NewDriveService(ctx, googleCreds.TokenSource)
 	if err != nil {
 		log.Printf("Failed to build an auth client from the service account: %v", err)
 		return nil
@@ -1736,7 +1787,7 @@ func (p *Pool) loadOAuthClient(ctx context.Context, email string, rec TokenRecor
 		inner:   conf.TokenSource(OAuthHTTPContext(), tok),
 		current: refreshToken,
 	}
-	svc, err := gdrive.NewService(ctx, option.WithTokenSource(source))
+	svc, err := NewDriveService(ctx, source)
 	if err != nil {
 		log.Printf("Failed to load OAuth2 account %s: %v", email, err)
 		return nil

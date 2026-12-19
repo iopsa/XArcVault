@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"unicode/utf8"
 	"xarcvault/internal/app/config"
 	"xarcvault/internal/app/crypto"
 	"xarcvault/internal/app/drive"
@@ -235,7 +236,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// forced default-password change, which shares this path):
 		// an existing shorter password keeps working at login,
 		// which has no length check.
-		if password != "" && len(password) < 12 {
+		if password != "" && utf8.RuneCountInString(password) < 12 {
 			writeErr(w, http.StatusBadRequest, "Admin password must be at least 12 characters.")
 			return
 		}

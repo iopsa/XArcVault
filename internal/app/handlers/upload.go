@@ -415,13 +415,33 @@ func (d *diskStagingReservation) grow(target int64) error {
 			// have moved, but others' unwritten
 			// promises are recomputed fresh here.
 			if target > d.promised {
-				need := middleware.SaturatingAdd(target-d.promised, d.othersUnwrittenLocked())
+				// Round the promise up to reserveChunkBytes
+				// increments (round 34 low): chunked uploads
+				// previously statfsed on EVERY 256KiB staging
+				// flush (4096 statfs/GiB, some under the
+				// global mutex on the churn fallback). Now
+				// statfs runs once per 8MiB of growth; the
+				// rounded promise is what other uploads see.
+				// Exact-fit fallback: if the rounded promise
+				// does not fit but the exact target does,
+				// promise exactly the target.
+				desired := middleware.SaturatingAdd(target, reserveChunkBytes-1) / reserveChunkBytes * reserveChunkBytes
+				if desired < target {
+					desired = target
+				}
+				others := d.othersUnwrittenLocked()
+				need := middleware.SaturatingAdd(desired-d.promised, others)
 				need = middleware.SaturatingAdd(need, diskSafetyMargin)
 				if avail < need {
-					diskStagingMu.Unlock()
-					return errDiskFull
+					exactNeed := middleware.SaturatingAdd(target-d.promised, others)
+					exactNeed = middleware.SaturatingAdd(exactNeed, diskSafetyMargin)
+					if avail < exactNeed {
+						diskStagingMu.Unlock()
+						return errDiskFull
+					}
+					desired = target
 				}
-				d.promised = target
+				d.promised = desired
 				diskStagingGen++
 			}
 			d.lastTarget = target
@@ -1093,7 +1113,12 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// file types either.
 			if mediaType, _, merr := mime.ParseMediaType(mimeType); merr != nil ||
 				len(mimeType) > 255 || mediaType == drive.FolderMimeType ||
-				mediaType == shortcutMimeType {
+				mediaType == shortcutMimeType ||
+				// Google-native types cannot be created by
+				// media upload (round 34 low): reject before
+				// staging instead of after the whole file
+				// is buffered and the leg fails at Google.
+				strings.HasPrefix(mediaType, "application/vnd.google-apps.") {
 				failPart(part, http.StatusBadRequest, "Invalid file Content-Type.")
 				return
 			}
@@ -1404,7 +1429,59 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// landed-lookup path below.
 		var uploaded *gdrive.File
 		legTried := map[string]bool{}
-		for attempt := 0; ; attempt++ {
+		// Round 34: the twin registration is acquired ONCE
+		// for the whole leg sequence, not per attempt. A
+		// per-attempt acquire overlapped the previous
+		// attempt's tombstone, so the retry's snapshot was
+		// skipped and its landed claim suppressed -- an
+		// ambiguous retry then reported failure for a file
+		// that landed, and a manual retry duplicated it.
+		// The deferred release also covers panics in the
+		// leg (round 34 low: a panic leaked the twin entry
+		// as permanently active). twinClean=false only
+		// while a leg outcome is ambiguous/unknown.
+		var twin *uploadTwinHandle
+		twinClean := true
+		defer func() {
+			if twin == nil {
+				return
+			}
+			if twinClean {
+				twin.ReleaseClean()
+			} else {
+				twin.Release()
+			}
+		}()
+		// pickNextLegAccount claims the staged bytes on
+		// another pooled account (skipping legTried) and
+		// points svc/stamp/target at it.
+		pickNextLegAccount := func() bool {
+			for {
+				tried = map[string]bool{}
+				for email := range legTried {
+					tried[email] = true
+				}
+				if !pickTarget(func(_ string, free int64) int64 {
+					if free < stagedSize {
+						return middleware.SaturatingAdd(free, 1)
+					}
+					return stagedSize
+				}) {
+					return false
+				}
+				nextSvc, nextStamp := pool.ClientByEmailStamped(target.email)
+				if nextSvc == nil {
+					legTried[target.email] = true
+					continue
+				}
+				svc, stamp = nextSvc, nextStamp
+				target.stamp = stamp
+				return true
+			}
+		}
+		legAttempts := 0
+		destRetries := 0
+		for {
 			// The account may have switched during
 			// staging (or on a leg retry), and the
 			// destination may have been trashed/moved
@@ -1415,6 +1492,22 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// must not land the file in a folder that
 			// is no longer in the archive.
 			if status, detail, ok := checkDestFolderFresh(ctx, cfg, pool, svc, uploadFolder, stamp); !ok {
+				// Round 34 low: an UNCERTAIN verdict
+				// (503/502: this account cannot prove
+				// the destination) on a retry account
+				// must not end the upload when another
+				// pooled account may see the folder
+				// fine. Definitive verdicts
+				// (410/403/400) stop immediately.
+				if (status == http.StatusServiceUnavailable || status == http.StatusBadGateway) &&
+					destRetries < pool.Size() && ctx.Err() == nil {
+					destRetries++
+					legTried[target.email] = true
+					log.Printf("[Upload] destination check uncertain via %s (%d); trying another account", target.email, status)
+					if pickNextLegAccount() {
+						continue
+					}
+				}
 				removeTmp()
 				fail(status, detail)
 				return
@@ -1426,6 +1519,13 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// mid-leg however long Google takes between
 			// chunk reads.
 			if !target.reservation.Ensure(ctx) {
+				if destRetries < pool.Size() && ctx.Err() == nil {
+					destRetries++
+					legTried[target.email] = true
+					if pickNextLegAccount() {
+						continue
+					}
+				}
 				removeTmp()
 				fail(http.StatusRequestEntityTooLarge,
 					"Storage is fully reserved by uploads already in progress. Try again shortly.")
@@ -1443,10 +1543,11 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 			// Idle-progress watchdog for the Drive leg +
 			// reservation heartbeat. Progress touches on
-			// every chunk read AND every chunk ack
-			// (ProgressUpdater), with 1MiB chunks (see
-			// resumeUpload), so a slow-but-progressing
-			// leg is not killed (round 33 M3).
+			// every chunk read, every chunk ack
+			// (ProgressUpdater), and via touchReader's
+			// grace ticker during a chunk transfer
+			// (round 34), so a slow-but-progressing leg
+			// is not killed.
 			uploadCtx, uploadCancel := context.WithCancel(ctx)
 			var lastProgress atomic.Int64
 			lastProgress.Store(time.Now().UnixNano())
@@ -1473,45 +1574,43 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 					}
 				}
 			}()
-			// Snapshot pre-existing candidate ids +
-			// twin registration per attempt (round 11
-			// M4 / round 12 M3; see lookupLandedUpload).
-			// When a twin already overlaps, the landed
-			// claim is suppressed regardless, so the
-			// snapshot list call is skipped (round 33
-			// low).
-			twin := acquireUploadTwin(uploadFolder, filename)
+			// Twin registration once (above); snapshot
+			// pre-existing candidate ids per attempt
+			// through the attempting account. When a
+			// twin already overlaps, the landed claim
+			// is suppressed regardless, so the snapshot
+			// list call is skipped (round 33 low).
+			if twin == nil {
+				twin = acquireUploadTwin(uploadFolder, filename)
+			}
 			var landedSnap landedSnapshot
 			if !twin.Overlapped() {
 				landedSnap = snapshotLandedCandidates(ctx, svc, uploadFolder, filename, stagedSize)
 			}
 			driveLegStart := time.Now()
+			twinClean = false
+			legAttempts++
+			tr := &touchReader{r: src, touch: progress, chunkSize: uploadChunkBytes}
 			legUploaded, uerr := resumeUpload(uploadCtx, svc, gdrive.File{
 				Name:    filename,
 				Parents: []string{uploadFolder},
-			}, &touchReader{r: src, touch: progress}, mimeType, "id, name, size, webContentLink", progress)
+			}, tr, mimeType, "id, name, size, webContentLink", progress)
+			tr.Close()
 			close(watchdogDone)
 			uploadCancel()
 			src.Close()
 			unpin()
 			if uerr == nil {
 				uploaded = legUploaded
-				twin.ReleaseClean()
+				twinClean = true
 				break
 			}
 			ambiguous := isAmbiguousDriveUploadError(uerr)
 			if ambiguous || isQuotaExceeded(uerr) {
-				// The file may have landed despite the
-				// error (round 10), or the account is
-				// full: cached quota can no longer be
-				// trusted either way.
 				pool.InvalidateQuota(target.email)
 			}
 			pool.HandleAuthError(target.stamp, uerr)
 			if ambiguous {
-				// Detect a landed upload and report it
-				// as the success it is (detached from
-				// the client context, bounded inside).
 				if landed := lookupLandedUploadGated(context.WithoutCancel(ctx), svc,
 					uploadFolder, filename, stagedSize,
 					driveLegStart.Add(-landedUploadClockSkew), landedSnap, twin); landed != nil {
@@ -1521,51 +1620,29 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				}
 			}
 			if !ambiguous || uploaded != nil {
-				twin.ReleaseClean()
-			} else {
-				twin.Release()
+				twinClean = true
 			}
 			if uploaded != nil {
 				break
 			}
-			if attempt+1 >= uploadLegMaxAttempts || ambiguous ||
+			if legAttempts >= uploadLegMaxAttempts || ambiguous ||
 				!isDefinitiveQuotaAuthUploadError(uerr) || ctx.Err() != nil {
 				removeTmp()
-				// Never relay Google's error verbatim.
 				log.Printf("[Upload] Google Drive upload failed: %v", uerr)
 				fail(http.StatusBadGateway, "Failed to upload the file to Google Drive.")
 				return
 			}
 			// Definitive quota/auth refusal: claim the
 			// staged bytes on another account and retry
-			// the leg. pickTarget releases the failed
-			// account's reservation only once the
-			// successor claims the bytes.
+			// the leg (same twin registration).
 			legTried[target.email] = true
 			log.Printf("[Upload] Drive leg definitively refused on %s (%v); retrying on another account", target.email, uerr)
-			tried = map[string]bool{}
-			for email := range legTried {
-				tried[email] = true
-			}
-			if !pickTarget(func(_ string, free int64) int64 {
-				if free < stagedSize {
-					return middleware.SaturatingAdd(free, 1)
-				}
-				return stagedSize
-			}) {
+			if !pickNextLegAccount() {
 				removeTmp()
 				log.Printf("[Upload] Google Drive upload failed (no other account fits): %v", uerr)
 				fail(http.StatusBadGateway, "Failed to upload the file to Google Drive.")
 				return
 			}
-			nextSvc, nextStamp := pool.ClientByEmailStamped(target.email)
-			if nextSvc == nil {
-				removeTmp()
-				fail(http.StatusInternalServerError, "Upload preparation failed: the upload account is no longer available.")
-				return
-			}
-			svc, stamp = nextSvc, nextStamp
-			target.stamp = stamp
 		}
 
 		// Round 13 M1 post-leg recheck: a delete claim on the
@@ -1664,27 +1741,122 @@ type uploadResponse struct {
 
 // touchReader reports read progress (reservation heartbeat +
 // Drive-leg idle watchdog) while the uploader pulls chunks.
+//
+// Round 34: the googleapi MediaBuffer reads a whole chunk
+// into memory, then transfers it -- during the transfer the
+// source reader is never touched and ProgressUpdater only
+// fires on chunk ack, so a slow-but-progressing chunk
+// transfer looked idle to the watchdog for its whole
+// duration (worse at the new 4MiB chunk size). When a chunk
+// boundary (or EOF: the final partial chunk) is delivered,
+// a bounded grace ticker keeps touching the watchdog during
+// that chunk's transfer, for at most
+// uploadChunkTransferGrace; a genuinely stalled transfer
+// still trips the watchdog once grace + idle timeout pass
+// with no ack. The next Read (next chunk load) or Close
+// stops the ticker.
 type touchReader struct {
-	r     io.Reader
-	touch func()
+	r         io.Reader
+	touch     func()
+	chunkSize int64
+
+	mu     sync.Mutex
+	total  int64
+	stop   chan struct{}
+	closed bool
 }
 
+// uploadChunkTransferGrace bounds watchdog touches during
+// one chunk transfer (see touchReader). Vars so tests can
+// shrink them.
+var (
+	uploadChunkTransferGrace   = 4 * time.Minute
+	uploadChunkGraceTouchEvery = 30 * time.Second
+)
+
 func (t *touchReader) Read(p []byte) (int, error) {
+	t.stopGrace()
 	n, err := t.r.Read(p)
-	if n > 0 && t.touch != nil {
-		t.touch()
+	if n > 0 {
+		t.mu.Lock()
+		t.total += int64(n)
+		total := t.total
+		t.mu.Unlock()
+		if t.touch != nil {
+			t.touch()
+		}
+		if t.chunkSize > 0 && total%t.chunkSize == 0 && err == nil {
+			t.startGrace()
+		}
+	}
+	if err == io.EOF {
+		t.mu.Lock()
+		total := t.total
+		t.mu.Unlock()
+		if total > 0 {
+			t.startGrace()
+		}
 	}
 	return n, err
 }
 
+func (t *touchReader) startGrace() {
+	if t.touch == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.closed || t.stop != nil {
+		t.mu.Unlock()
+		return
+	}
+	stop := make(chan struct{})
+	t.stop = stop
+	t.mu.Unlock()
+	go func() {
+		deadline := time.Now().Add(uploadChunkTransferGrace)
+		ticker := time.NewTicker(uploadChunkGraceTouchEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case now := <-ticker.C:
+				if now.After(deadline) {
+					return
+				}
+				t.touch()
+			}
+		}
+	}()
+}
+
+func (t *touchReader) stopGrace() {
+	t.mu.Lock()
+	if t.stop != nil {
+		close(t.stop)
+		t.stop = nil
+	}
+	t.mu.Unlock()
+}
+
+// Close stops any grace ticker; called when the leg ends.
+func (t *touchReader) Close() {
+	t.mu.Lock()
+	t.closed = true
+	t.mu.Unlock()
+	t.stopGrace()
+}
+
 // uploadChunkBytes is the Drive leg chunk size (round 33
-// M3): 1MiB instead of the library default 16MiB, so each
-// in-flight upload pins ~1MiB of chunk buffer instead of
-// 16MiB, and chunk acks (ProgressUpdater) arrive often
-// enough that a slow-but-progressing leg keeps touching the
-// idle watchdog. Files up to one chunk go as a single
-// multipart request; larger files use a resumable session.
-const uploadChunkBytes = 1 << 20
+// M3, raised round 34): 4MiB instead of the library default
+// 16MiB, so each in-flight upload pins ~4MiB of chunk buffer
+// instead of 16MiB, while per-chunk RTT overhead (the 1MiB
+// size was RTT-bound on fast links) drops 4x. The watchdog
+// stays fed during a chunk transfer by touchReader's grace
+// ticker, not by chunk acks alone. Files up to one chunk go
+// as a single multipart request; larger files use a
+// resumable session.
+const uploadChunkBytes = 4 << 20
 
 // uploadLegMaxAttempts bounds Drive-leg attempts across
 // accounts for definitive quota/auth failures (round 33

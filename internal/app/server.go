@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"xarcvault/internal/app/config"
 	"xarcvault/internal/app/crypto"
@@ -197,6 +198,17 @@ func Run() {
 		log.Printf("WARNING: %v; continuing WITHOUT the credentials lock. Do not run a second server sharing this credentials directory.", credErr)
 	}
 
+	// Ensure the staging dir exists with 0700 at startup
+	// (round 34): production points UPLOAD_TMP_DIR at a
+	// disk-backed dir under the app home, which may not
+	// exist on first deploy. MkdirAll is a no-op for an
+	// existing dir (never chmods a shared /tmp); failure is
+	// a warning here -- the upload handler re-checks and
+	// answers 500 -- so a read-only staging config does not
+	// block panel login/recovery.
+	if err := os.MkdirAll(cfg.UploadTmpDir(), 0o700); err != nil {
+		log.Printf("WARNING: upload staging dir %s unavailable: %v", cfg.UploadTmpDir(), err)
+	}
 	cleanupStaleUploadTemps(cfg.UploadTmpDir(), 24*time.Hour)
 	// With the instance lock held, no other xarcvault process can be
 	// mid-write, so any atomic-write temp left in the config /
@@ -353,13 +365,25 @@ func cleanupStaleUploadTemps(dir string, maxAge time.Duration) {
 			continue
 		}
 		info, err := e.Info()
-		if err != nil || info.ModTime().After(cutoff) {
+		if err != nil || !info.Mode().IsRegular() || info.ModTime().After(cutoff) {
 			continue
 		}
-		if handlers.UploadTempActive(filepath.Join(dir, e.Name())) {
+		path := filepath.Join(dir, e.Name())
+		if handlers.UploadTempActive(path) {
 			continue // in-flight upload owns it (round 33 low)
 		}
-		if err := os.Remove(filepath.Join(dir, e.Name())); err == nil {
+		// TOCTOU guard (round 34 low): re-stat immediately
+		// before removing and require the SAME file (a
+		// same-named temp created by a new upload, or a
+		// swapped symlink, since the listing must not be
+		// deleted), still stale, still not active.
+		again, err := os.Lstat(path)
+		if err != nil || !again.Mode().IsRegular() ||
+			!os.SameFile(info, again) || again.ModTime().After(cutoff) ||
+			handlers.UploadTempActive(path) {
+			continue
+		}
+		if err := os.Remove(path); err == nil {
 			removed++
 		}
 	}
@@ -411,6 +435,11 @@ func cleanupStaleSecretTemps(configPath, credDir string) {
 		}
 		for _, e := range entries {
 			if e.IsDir() || !isStaleSecretTempName(e.Name(), bases, saJSON) {
+				continue
+			}
+			// Never remove through a symlink swapped in
+			// under a temp name (round 34 low).
+			if info, err := e.Info(); err != nil || !info.Mode().IsRegular() {
 				continue
 			}
 			if err := os.Remove(filepath.Join(dir, e.Name())); err == nil {
@@ -578,7 +607,9 @@ func runSetPassword(cfgPath string, args []string) {
 		}
 		password = strings.TrimRight(line, "\r\n")
 	}
-	if len(password) < 12 || len(password) > 72 {
+	// Min 12 counts runes, not bytes (round 34, matching
+	// Settings/forced-change); max 72 stays bytes (bcrypt).
+	if utf8.RuneCountInString(password) < 12 || len(password) > 72 {
 		log.Fatalf("Password must be 12-72 characters.")
 	}
 	if password == config.DefaultAdminPassword {
@@ -696,10 +727,15 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 	mux := http.NewServeMux()
 
+	// Pre-compress panel assets (brotli+gzip) in the
+	// background so the first load is warm (round 34).
+	handlers.WarmStaticAssets(cfg)
+
 	// Shared static assets.
 	mux.Handle("GET /style.css", handlers.StaticFile(cfg, "style.css"))
 	mux.Handle("GET /favicon.svg", handlers.StaticFile(cfg, "favicon.svg"))
 	mux.Handle("GET /theme-init.js", handlers.StaticFile(cfg, "theme-init.js"))
+	mux.Handle("GET /passphrase-check.js", handlers.StaticFile(cfg, "passphrase-check.js"))
 	mux.Handle("GET /fonts/ubuntu-400.woff2", handlers.StaticFile(cfg, "fonts/ubuntu-400.woff2"))
 	mux.Handle("GET /fonts/ubuntu-500.woff2", handlers.StaticFile(cfg, "fonts/ubuntu-500.woff2"))
 
@@ -851,6 +887,7 @@ func floodExempt(r *http.Request) bool {
 	// routes the exemption exists for.
 	switch r.URL.Path {
 	case "/", "/app.js", "/style.css", "/favicon.svg", "/theme-init.js",
+		"/passphrase-check.js",
 		"/config.js", "/fonts/ubuntu-400.woff2", "/fonts/ubuntu-500.woff2",
 		"/api/health":
 		return r.Method == http.MethodGet || r.Method == http.MethodHead
