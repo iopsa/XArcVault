@@ -22,7 +22,11 @@ func trimMapSample[K comparable, V any](m map[K]V, max int) {
 	if len(m) <= max {
 		return
 	}
-	target := max * 3 / 4
+	trimMapSampleTo(m, max*3/4)
+}
+
+// trimMapSampleTo evicts arbitrary entries until len(m) <= target.
+func trimMapSampleTo[K comparable, V any](m map[K]V, target int) {
 	for k := range m {
 		if len(m) <= target {
 			break
@@ -32,7 +36,15 @@ func trimMapSample[K comparable, V any](m map[K]V, max int) {
 }
 
 // trimCacheMap is trimMapSample for TTL entry maps: expired
-// entries go first, then an arbitrary sample down to 3/4 of max.
+// entries go first, then an arbitrary sample down to 3/4 of
+// max — ALWAYS down to 3/4 once the cap was crossed, even
+// when the expired scan alone brought the map back under
+// max. Dropping only to max left no headroom in steady-state
+// churn (one entry expiring per store): every following store
+// crossed the cap again and re-scanned all max entries under
+// the cache lock, O(max) per store. Evicting to 3/4 makes
+// the scan amortized O(1) per store (one scan per max/4
+// stores); the extra evicted entries only cost a refetch.
 func trimCacheMap[K comparable, V any](m map[K]V, max int, expired func(V) bool) {
 	if len(m) <= max {
 		return
@@ -42,7 +54,7 @@ func trimCacheMap[K comparable, V any](m map[K]V, max int, expired func(V) bool)
 			delete(m, k)
 		}
 	}
-	trimMapSample(m, max)
+	trimMapSampleTo(m, max*3/4)
 }
 
 // deleteTombstones scopes a cache delete to ONE file id: each
@@ -66,6 +78,12 @@ type deleteTombstones[K comparable] struct {
 	// the consumed prefix is compacted away periodically.
 	queue []tombstoneQueueEntry[K]
 	head  int
+	// lastPrune throttles opportunistic pruning from read
+	// paths (maybePruneLocked): marks prune on every delete,
+	// but if deletes stop, aged marks and the queue/map
+	// capacity they grew would otherwise linger forever —
+	// nothing else ever pruned them.
+	lastPrune time.Time
 }
 
 type tombstoneMark struct {
@@ -117,8 +135,26 @@ func (t *deleteTombstones[K]) mark(id K) {
 // id, cleared map entry) are popped whenever they reach the
 // front. Each entry pops once: amortized O(1) per mark.
 // Caller holds the owning cache's mutex.
+// tombstonePruneInterval throttles read-path pruning: aged
+// marks only become prunable tombstoneMinLifetime after they
+// were made, so checking once a minute loses nothing and
+// keeps the read path at one time comparison.
+const tombstonePruneInterval = time.Minute
+
+// maybePruneLocked is pruneLocked throttled for read paths:
+// the caller already holds the owning cache's mutex and has
+// a clock reading, so the common case costs one comparison.
+func (t *deleteTombstones[K]) maybePruneLocked(now time.Time) {
+	if len(t.queue) == 0 || now.Sub(t.lastPrune) < tombstonePruneInterval {
+		return
+	}
+	t.pruneLocked(now)
+}
+
 func (t *deleteTombstones[K]) pruneLocked(now time.Time) {
+	t.lastPrune = now
 	cutoff := now.Add(-tombstoneMinLifetime)
+	deleted := 0
 	for t.head < len(t.queue) {
 		front := t.queue[t.head]
 		live := t.byID[front.id].seq == front.seq
@@ -127,18 +163,42 @@ func (t *deleteTombstones[K]) pruneLocked(now time.Time) {
 		}
 		if live {
 			delete(t.byID, front.id)
+			deleted++
 		}
 		t.head++
 	}
 	// Compact the consumed prefix so the queue slice itself
-	// stays proportional to live marks.
-	if t.head > 1024 && t.head*2 >= len(t.queue) {
+	// stays proportional to live marks, and SHRINK the
+	// backing array when it is mostly dead capacity: plain
+	// compaction kept the burst-peak capacity allocated for
+	// the life of the process.
+	live := len(t.queue) - t.head
+	switch {
+	case live == 0:
+		t.queue = nil
+		t.head = 0
+		if len(t.byID) == 0 {
+			t.byID = nil // release the map's buckets too
+		}
+	case cap(t.queue) > 4096 && live*4 < cap(t.queue):
+		kept := make([]tombstoneQueueEntry[K], live, live*2)
+		copy(kept, t.queue[t.head:])
+		t.queue = kept
+		t.head = 0
+	case t.head > 1024 && t.head*2 >= len(t.queue):
 		t.queue = append(t.queue[:0], t.queue[t.head:]...)
 		t.head = 0
 	}
-	if t.head == len(t.queue) {
-		t.queue = t.queue[:0]
-		t.head = 0
+	// Go maps never shrink on delete: after a mass expiry
+	// the bucket array stays at burst-peak size. Rebuild
+	// when this prune deleted at least 4x what remains
+	// (the copy is then amortized against the deletes).
+	if deleted >= 1024 && len(t.byID)*4 <= deleted {
+		kept := make(map[K]tombstoneMark, len(t.byID))
+		for id, mark := range t.byID {
+			kept[id] = mark
+		}
+		t.byID = kept
 	}
 }
 
@@ -148,6 +208,7 @@ func (t *deleteTombstones[K]) reset() {
 	t.byID = nil
 	t.queue = nil
 	t.head = 0
+	t.lastPrune = time.Time{}
 }
 
 // deletedAfter reports whether id was deleted after the
@@ -169,9 +230,25 @@ func anyProofDeletedAfter(t *deleteTombstones[string], proof proofSet, snapshot 
 	if proof.overflow {
 		return true
 	}
-	for id := range proof.ids {
-		if t.byID[id].seq > snapshot {
+	// Iterative traversal; the stack slice is only allocated
+	// when a multi-parent union node is actually met — a
+	// plain ancestor chain walks the next pointers directly.
+	var stack []*proofNode
+	for node := proof.head; node != nil; {
+		if t.byID[node.id].seq > snapshot {
 			return true
+		}
+		if len(node.sets) > 0 {
+			for _, set := range node.sets {
+				if set.head != nil {
+					stack = append(stack, set.head)
+				}
+			}
+		}
+		node = node.next
+		if node == nil && len(stack) > 0 {
+			node = stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
 		}
 	}
 	return false
@@ -179,15 +256,34 @@ func anyProofDeletedAfter(t *deleteTombstones[string], proof proofSet, snapshot 
 
 // proofSet is the set of nodes a verdict depends on, capped:
 // unioning proof maps at every node of a wide multi-parent DAG
-// was O(nodes^2) map copying. Past proofMaxNodes the set
-// overflows to a conservative "depends on everything" marker:
-// any later delete invalidates it (a refetch/Uncertain, never
-// a stale answer), and unioning an overflowed set is O(1).
-// Sets are immutable once built (proofWith copies), so memoized
-// results and cache entries may share them.
+// was O(nodes^2) map copying, and even a plain 25-deep chain
+// copied a growing map at every level (~86 allocations /
+// 16KB per cached walk). A proof is instead a persistent
+// chain: proofWith allocates ONE node pointing at the child
+// proof(s), which are shared immutably with memoized results
+// and cache entries. Past proofMaxNodes counted nodes the
+// set overflows to a conservative "depends on everything"
+// marker: any later delete invalidates it (a refetch/
+// Uncertain, never a stale answer), and unioning an
+// overflowed set is O(1). Duplicate nodes (a shared subtree
+// reached via two parents) are counted and traversed as-is:
+// the count cap bounds traversal, and duplicates only make
+// overflow trigger earlier (conservative), never a stale
+// answer.
 type proofSet struct {
-	ids      map[string]bool
+	head     *proofNode
+	size     int // counted nodes, duplicates included
 	overflow bool
+}
+
+type proofNode struct {
+	id string
+	// next is the single child chain (the common parent-chain
+	// case: traversal is a plain loop, no stack allocation).
+	next *proofNode
+	// sets holds the child proofs of a multi-parent union;
+	// copied at union time so the caller's slice may be reused.
+	sets []proofSet
 }
 
 // proofMaxNodes caps a stored proof set. Real chains are at
@@ -202,7 +298,7 @@ func proofWith(id string, sets ...proofSet) proofSet {
 		if set.overflow {
 			return proofSet{overflow: true}
 		}
-		total += len(set.ids)
+		total += set.size
 	}
 	if total > proofMaxNodes {
 		// The union might still fit after dedupe, but counting
@@ -210,18 +306,15 @@ func proofWith(id string, sets ...proofSet) proofSet {
 		// overflow conservatively.
 		return proofSet{overflow: true}
 	}
-	// Fast path: id already in the single set — share it.
-	if len(sets) == 1 && sets[0].ids[id] {
-		return sets[0]
+	node := &proofNode{id: id}
+	switch len(sets) {
+	case 0:
+	case 1:
+		node.next = sets[0].head
+	default:
+		node.sets = append([]proofSet(nil), sets...)
 	}
-	out := make(map[string]bool, total)
-	out[id] = true
-	for _, set := range sets {
-		for node := range set.ids {
-			out[node] = true
-		}
-	}
-	return proofSet{ids: out}
+	return proofSet{head: node, size: total}
 }
 
 // --- ancestry cache (implements lines 469-487) ---
@@ -244,12 +337,14 @@ func (p *Pool) ancestryGet(email, id, root string) (bool, bool) {
 func (p *Pool) ancestryGetProof(email, id, root string) (bool, proofSet, bool) {
 	p.ancestryMu.Lock()
 	defer p.ancestryMu.Unlock()
+	now := time.Now()
+	p.ancestryDeletes.maybePruneLocked(now)
 	key := accountNodeKey{email, id}
 	hit, ok := p.ancestry[key]
 	if !ok {
 		return false, proofSet{}, false
 	}
-	if time.Now().After(hit.expires) || hit.root != root ||
+	if now.After(hit.expires) || hit.root != root ||
 		p.ancestryDeletes.deletedAfter(id, hit.deleteSeq) ||
 		anyProofDeletedAfter(&p.ancestryDeletes, hit.proof, hit.deleteSeq) {
 		delete(p.ancestry, key)
@@ -463,12 +558,14 @@ func (p *Pool) MarkInArchive(id string) {
 func (p *Pool) metaGet(email, id string) ([]string, bool) {
 	p.metaMu.Lock()
 	defer p.metaMu.Unlock()
+	now := time.Now()
+	p.metaDeletes.maybePruneLocked(now)
 	key := accountNodeKey{email, id}
 	hit, ok := p.meta[key]
 	if !ok {
 		return nil, false
 	}
-	if time.Now().After(hit.expires) || p.metaDeletes.deletedAfter(id, hit.deleteSeq) {
+	if now.After(hit.expires) || p.metaDeletes.deletedAfter(id, hit.deleteSeq) {
 		delete(p.meta, key)
 		return nil, false
 	}
@@ -627,6 +724,11 @@ func (p *Pool) ClearCaches() {
 	p.quotaBackoff = map[string]quotaBackoffEntry{}
 	// Prune per-account quota bookkeeping (see
 	// InvalidateQuotaAll for why this cannot resurrect stores).
+	// quotaBackoffClearGen values come from a monotonic
+	// counter, so resetting the map cannot reissue a value a
+	// pre-clear probe snapshotted (its backoff write also
+	// fails the quotaGen/cacheEpoch guards).
+	p.quotaBackoffClearGen = map[string]uint64{}
 	p.quotaAcctGen = map[string]uint64{}
 	p.quotaProbeSeq = map[string]uint64{}
 	p.quotaInvalidateAt = map[string]quotaInvalidateMark{}
@@ -702,10 +804,13 @@ type nodeMetaKey struct {
 var (
 	nodeMetaMu    sync.Mutex
 	nodeMetaCache = map[nodeMetaKey]nodeMeta{}
-	// nodeMetaGen is the per-pool CLEAR generation for the side
-	// cache (nodeMetaClearPool); deletes scope per file via
-	// nodeMetaDeletes tombstones instead of bumping it pool-wide.
-	nodeMetaGen     = map[*Pool]uint64{}
+	// The per-pool CLEAR generation for the side cache lives
+	// on the Pool (Pool.nodeMetaClearGen, guarded by
+	// nodeMetaMu), not in a package-global map[*Pool]uint64:
+	// that map grew by one entry per Pool ever created and
+	// its pointer keys kept every discarded Pool alive.
+	// Deletes scope per file via nodeMetaDeletes tombstones
+	// instead of bumping the clear generation pool-wide.
 	nodeMetaDeletes deleteTombstones[nodeDeleteKey]
 	// nodeMetaSeq is the per-key fetch sequence (see
 	// beginAncestryFetch): only the latest-started fetch of a node
@@ -731,15 +836,17 @@ type nodeMetaGenSnapshot struct {
 func nodeMetaGeneration(p *Pool) nodeMetaGenSnapshot {
 	nodeMetaMu.Lock()
 	defer nodeMetaMu.Unlock()
-	return nodeMetaGenSnapshot{clear: nodeMetaGen[p], deletes: nodeMetaDeletes.counter}
+	return nodeMetaGenSnapshot{clear: p.nodeMetaClearGen, deletes: nodeMetaDeletes.counter}
 }
 
 func nodeMetaGet(p *Pool, email, id string) (nodeMeta, bool) {
 	nodeMetaMu.Lock()
 	defer nodeMetaMu.Unlock()
+	now := time.Now()
+	nodeMetaDeletes.maybePruneLocked(now)
 	key := nodeMetaKey{p, email, id}
 	hit, ok := nodeMetaCache[key]
-	if !ok || time.Now().After(hit.expires) ||
+	if !ok || now.After(hit.expires) ||
 		nodeMetaDeletes.deletedAfter(nodeDeleteKey{p, id}, hit.deleteSeq) {
 		delete(nodeMetaCache, key)
 		return nodeMeta{}, false
@@ -771,7 +878,7 @@ func nextNodeMetaSeqLocked(p *Pool, email, id string) uint64 {
 func nodeMetaSetGen(p *Pool, email, id string, m nodeMeta, gen nodeMetaGenSnapshot) {
 	nodeMetaMu.Lock()
 	defer nodeMetaMu.Unlock()
-	if gen.clear != nodeMetaGen[p] || nodeMetaDeletes.deletedAfter(nodeDeleteKey{p, id}, gen.deletes) {
+	if gen.clear != p.nodeMetaClearGen || nodeMetaDeletes.deletedAfter(nodeDeleteKey{p, id}, gen.deletes) {
 		return
 	}
 	nextNodeMetaSeqLocked(p, email, id)
@@ -794,7 +901,7 @@ func nodeMetaSetSeqStamp(p *Pool, stamp HealthStamp, id string, m nodeMeta, gen 
 	p.withCurrentStamp(stamp, func() {
 		nodeMetaMu.Lock()
 		defer nodeMetaMu.Unlock()
-		if gen.clear != nodeMetaGen[p] || seq != nodeMetaSeq[nodeMetaKey{p, stamp.Email, id}] ||
+		if gen.clear != p.nodeMetaClearGen || seq != nodeMetaSeq[nodeMetaKey{p, stamp.Email, id}] ||
 			nodeMetaDeletes.deletedAfter(nodeDeleteKey{p, id}, gen.deletes) {
 			return
 		}
@@ -847,7 +954,12 @@ func nodeMetaClearPool(p *Pool) {
 			delete(nodeMetaDeletes.byID, k)
 		}
 	}
-	nodeMetaGen[p]++
+	// The queue entries for the marks just deleted are stale
+	// now; prune opportunistically so they (and the capacity
+	// behind them) do not linger behind a young live mark
+	// from another pool any longer than the throttle allows.
+	nodeMetaDeletes.maybePruneLocked(time.Now())
+	p.nodeMetaClearGen++
 	nodeMetaMu.Unlock()
 }
 
@@ -1245,7 +1357,9 @@ func (p *Pool) cachedParentsMode(ctx context.Context, svc *gdrive.Service, id st
 	if err != nil {
 		return nil, err
 	}
-	return append([]string(nil), m.parents...), nil
+	// cachedNodeMode already returns a caller-owned copy of
+	// parents on every path; copying again here was pure waste.
+	return m.parents, nil
 }
 
 // NodeInfo is the exported snapshot of one Drive node used by handlers for
@@ -1273,7 +1387,9 @@ func (p *Pool) nodeInfoMode(ctx context.Context, svc *gdrive.Service, id string,
 		return NodeInfo{}, err
 	}
 	return NodeInfo{
-		Parents:  append([]string(nil), m.parents...),
+		// m.parents is already a caller-owned copy (see
+		// cachedParentsMode).
+		Parents:  m.parents,
 		Trashed:  m.trashed,
 		MimeType: m.mime,
 		IsFolder: m.mime == FolderMimeType,
@@ -1597,13 +1713,23 @@ type withinResult struct {
 // later, shallower path to the same node with a false negative (or a
 // spurious trashed verdict). Uncertain nodes are simply re-walked.
 func (p *Pool) withinRootInner(ctx context.Context, svc *gdrive.Service, id string, stamp HealthStamp, root string, depth int, visiting map[string]bool, memo map[string]withinResult, allowTrashed bool, gen ancestryGenSnapshot, fresh bool, budget *ancestryBudget) withinResult {
-	// Respect the walk deadline and the node budget at every node:
-	// cached nodes return without touching Drive, so without this
-	// check a walk over cache hits could run far past its context
-	// deadline, and a wide multi-parent DAG could expand without
-	// bound. Both yield an uncertain verdict (never cached).
-	if ctx.Err() != nil || !budget.take() {
+	// Respect the walk deadline at every node: cached nodes
+	// return without touching Drive, so without this check a
+	// walk over cache hits could run far past its context
+	// deadline. An expired deadline yields an uncertain
+	// verdict (never cached).
+	if ctx.Err() != nil {
 		return withinResult{}
+	}
+	// Memo BEFORE the visiting/depth/budget checks: only
+	// certain (depth- and path-independent) results are
+	// memoized, so a memo hit is a proven verdict however
+	// this path reached the node. Checking depth/budget
+	// first turned a proven verdict uncertain when a wide
+	// DAG re-reached the node deep or late, and charged the
+	// node budget for expansions that never happen.
+	if res, ok := memo[id]; ok {
+		return res
 	}
 	if visiting[id] {
 		return withinResult{}
@@ -1616,8 +1742,8 @@ func (p *Pool) withinRootInner(ctx context.Context, svc *gdrive.Service, id stri
 	if depth >= ancestryMaxDepth && id != root {
 		return withinResult{}
 	}
-	if res, ok := memo[id]; ok {
-		return res
+	if !budget.take() {
+		return withinResult{}
 	}
 	// Per-key sequencing for the ancestry verdict store below: a
 	// newer walk touching this (account, id) supersedes this
@@ -1649,6 +1775,26 @@ func (p *Pool) withinRootInner(ctx context.Context, svc *gdrive.Service, id stri
 	}
 	visiting[id] = true
 	defer delete(visiting, id)
+	// Bound the parents list BEFORE dedupe/recursion: a
+	// crafted node claiming unbounded parents made dedupe
+	// allocate a map of that size and the loop below iterate
+	// every entry (each a budget check at best) under no cap.
+	// The root parent, if present, is explored first (it is
+	// the membership proof); unexplored parents past the cap
+	// make a negative/trashed verdict uncertain, never
+	// certain — an allowed proof among the explored parents
+	// still stands.
+	parentsTruncated := false
+	if len(node.parents) > ancestryMaxNodes {
+		for i, parent := range node.parents {
+			if parent == root {
+				node.parents[0], node.parents[i] = node.parents[i], node.parents[0]
+				break
+			}
+		}
+		node.parents = node.parents[:ancestryMaxNodes]
+		parentsTruncated = true
+	}
 	node.parents = dedupeStrings(node.parents)
 	if len(node.parents) == 0 {
 		proof := proofWith(id)
@@ -1657,12 +1803,12 @@ func (p *Pool) withinRootInner(ctx context.Context, svc *gdrive.Service, id stri
 		memo[id] = res
 		return res
 	}
-	certain := true
+	certain := !parentsTruncated
 	trashed := false
 	// proofCertain: every parent chain resolved definitively
 	// (certain, or proven-trashed). Trash is only proven when
 	// no chain is left uncertain.
-	proofCertain := true
+	proofCertain := !parentsTruncated
 	var parentProofs []proofSet
 	for _, parent := range node.parents {
 		res := p.withinRootInner(ctx, svc, parent, stamp, root, depth+1, visiting, memo, allowTrashed, gen, fresh, budget)
@@ -1718,6 +1864,12 @@ var errAncestryTooDeep = errors.New("ancestry walk exceeded maximum depth")
 // cap, the answer is unknown and callers fail closed.
 var errAncestryTooLarge = errors.New("ancestry walk exceeded maximum node count")
 
+// errArchiveRootChanged means the archive root changed while a
+// descendant walk was stopping at the old root: a negative
+// answer computed against it must not be served under the new
+// root. Callers fail closed.
+var errArchiveRootChanged = errors.New("archive root changed during ancestry walk")
+
 func (p *Pool) IsDescendantOrSelf(ctx context.Context, svc *gdrive.Service, ancestorID, id string, stamp HealthStamp) (bool, error) {
 	return p.isDescendantOrSelf(ctx, svc, ancestorID, id, stamp, false)
 }
@@ -1755,11 +1907,26 @@ func (p *Pool) isDescendantOrSelf(ctx context.Context, svc *gdrive.Service, ance
 func (p *Pool) isDescendantOfSet(ctx context.Context, svc *gdrive.Service, ancestorIDs map[string]bool, id string, stamp HealthStamp, fresh bool) (result bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, ancestryWalkTimeout)
 	defer cancel()
+	// The walk stops at the archive root (below): ancestors
+	// ABOVE the root are outside the archive and can neither
+	// prove nor disprove descent from a registered tree root
+	// inside it — walking past the root wasted Drive calls
+	// and could false-positive on an id above the archive.
+	root := ""
+	if p.cfg != nil {
+		root = p.cfg.RootFolderID()
+	}
 	// Grant change during the walk voids the answer (old
 	// grant's visibility); fail closed like any walk error.
+	// A root change voids a NEGATIVE answer the same way
+	// (the walk stopped at the old root); a proven positive
+	// is real ancestry under any root and stands.
 	defer func() {
 		if err == nil && !p.stampCurrent(stamp) {
 			result, err = false, errStaleHealthStamp
+		} else if err == nil && !result && p.cfg != nil &&
+			p.cfg.RootFolderID() != root {
+			result, err = false, errArchiveRootChanged
 		}
 	}()
 	visited := map[string]bool{}
@@ -1769,44 +1936,95 @@ func (p *Pool) isDescendantOfSet(ctx context.Context, svc *gdrive.Service, ances
 	}
 	stack := []frame{{id, 0}}
 	budget := &ancestryBudget{remaining: ancestryMaxNodes}
+	// unresolved records the first branch that could not be
+	// fully explored (Drive error, depth/node cap, deadline).
+	// One bad branch must not abort the walk: another parent
+	// chain may still PROVE descent, and a proof blocks the
+	// caller regardless of the failed branch. The error is
+	// only reported when no proof was found and at least one
+	// branch stayed unresolved (fail closed, never a false
+	// "not a descendant").
+	var unresolved error
 	for len(stack) > 0 {
-		// Deadline + node budget at every expansion: cached nodes
-		// never touch Drive, so the context would otherwise go
-		// unobserved for a whole cache-hit walk.
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		if ancestorIDs[cur.id] {
 			return true, nil
 		}
+		if cur.id == root && root != "" {
+			continue // archive root: branch resolved, stop here
+		}
 		if visited[cur.id] {
 			continue
 		}
+		// Deadline + node budget at every expansion: cached
+		// nodes never touch Drive, so the context would
+		// otherwise go unobserved for a whole cache-hit walk.
+		// On either limit the branch is unresolved, but the
+		// remaining stack is still scanned for a proof node
+		// (membership needs no fetch).
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if unresolved == nil {
+				unresolved = ctxErr
+			}
+			continue
+		}
 		if !budget.take() {
-			return false, errAncestryTooLarge
+			if unresolved == nil {
+				unresolved = errAncestryTooLarge
+			}
+			continue
 		}
 		visited[cur.id] = true
-		parents, err := p.cachedParentsMode(ctx, svc, cur.id, stamp, fresh)
-		if err != nil {
-			return false, err
+		parents, ferr := p.cachedParentsMode(ctx, svc, cur.id, stamp, fresh)
+		if ferr != nil {
+			if unresolved == nil {
+				unresolved = ferr
+			}
+			continue
 		}
-		parents = dedupeStrings(parents)
-		if cur.depth >= ancestryMaxDepth && len(parents) > 0 {
-			// Unexplored parents beyond the cap could still lead to
-			// ancestorID: fail closed rather than answer false.
-			return false, errAncestryTooDeep
+		// A parent that IS an ancestor proves descent even
+		// when this node sits at/past the depth cap or claims
+		// more parents than the walk budget: check membership
+		// over the raw list before any cap truncates it. (An
+		// ancestor exactly one level above the depth cap used
+		// to answer errAncestryTooDeep instead of true.)
+		for _, parent := range parents {
+			if ancestorIDs[parent] {
+				return true, nil
+			}
+		}
+		if cur.depth >= ancestryMaxDepth {
+			if len(parents) > 0 && unresolved == nil {
+				// Unexplored parents beyond the cap could
+				// still lead to an ancestor: unresolved,
+				// not a proven negative.
+				unresolved = errAncestryTooDeep
+			}
+			continue
 		}
 		if len(parents) > ancestryMaxNodes {
-			// One node claiming more parents than the whole walk
-			// budget: pushing them all would grow the stack
-			// without bound before the budget could fire.
-			return false, errAncestryTooLarge
+			// One node claiming more parents than the whole
+			// walk budget: explore a bounded prefix (a proof
+			// may still surface) and mark the rest
+			// unresolved instead of growing the stack — and
+			// the dedupe map — without bound.
+			parents = parents[:ancestryMaxNodes]
+			if unresolved == nil {
+				unresolved = errAncestryTooLarge
+			}
 		}
-		for _, parent := range parents {
-			stack = append(stack, frame{parent, cur.depth + 1})
+		for _, parent := range dedupeStrings(parents) {
+			if parent == root && root != "" {
+				continue // resolved at the root; do not queue it
+			}
+			if !visited[parent] {
+				stack = append(stack, frame{parent, cur.depth + 1})
+			}
 		}
+	}
+	if unresolved != nil {
+		return false, unresolved
 	}
 	return false, nil
 }
@@ -1818,6 +2036,24 @@ func (p *Pool) isDescendantOfSet(ctx context.Context, svc *gdrive.Service, ances
 func dedupeStrings(in []string) []string {
 	if len(in) < 2 {
 		return in
+	}
+	if len(in) <= 8 {
+		// Parents lists are almost always tiny: a linear
+		// scan avoids the map allocation entirely.
+		out := in[:0]
+		for _, v := range in {
+			dup := false
+			for _, kept := range out {
+				if kept == v {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				out = append(out, v)
+			}
+		}
+		return out
 	}
 	seen := make(map[string]bool, len(in))
 	out := in[:0]

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -221,6 +222,27 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 		defer unlockGrant()
+		// Round 13 low (scan bound / lock scope): scan the
+		// credentials directory read-only under accountGrantMu
+		// ONLY — it serializes against import/callback
+		// installing new grants, so the matched set cannot grow
+		// behind us — instead of holding the config-write lock
+		// across the whole bounded scan. A scan failure here
+		// also burns no step-up proof (confirmLocked is below).
+		// The scan fails closed: if the directory cannot be
+		// read (other than simply absent), a .json candidate
+		// cannot be read, or a scan bound is exceeded, we
+		// cannot prove no same-email service account would
+		// survive the deletion, so the whole removal aborts
+		// with 500 — OAuth grant kept and not revoked — instead
+		// of reporting success while access silently remains.
+		matchedSA, scanErr := scanServiceAccountsForDeleteDir(cfg.CredentialsDir(), email)
+		if scanErr != nil {
+			lockCancel()
+			log.Printf("Failed to scan stored account credentials for removal: %v", scanErr)
+			writeErr(w, http.StatusInternalServerError, "Failed to update stored account credentials.")
+			return
+		}
 		unlockWrites, lockErr := cfg.LockWritesContext(lockCtx)
 		lockCancel()
 		if lockErr != nil {
@@ -241,21 +263,14 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		// Find service-account files for this email (case-folded)
-		// and stage them aside by rename, still under the write
-		// lock and the step-up proof: if the token mutation then
+		// Stage the matched service-account files aside by
+		// rename, under the write lock and the step-up proof
+		// (re-validated at staging): if the token mutation then
 		// fails, they are renamed back and nothing is lost; on
-		// success the staged copies are deleted. A service-account-
-		// only account (no OAuth grant) is removable the same way.
-		//
-		// The scan fails closed: if the credentials directory
-		// cannot be read (other than simply absent) or a .json
-		// candidate cannot be read, we cannot prove no same-email
-		// service account would survive the deletion, so the
-		// whole removal aborts with 500 — staged files restored,
-		// OAuth grant kept and not revoked — instead of reporting
-		// success while access silently remains pooled.
-		staged, restored, serr := stageServiceAccountsForDeleteRestored(cfg.CredentialsDir(), email)
+		// success the staged copies are deleted. A service-
+		// account-only account (no OAuth grant) is removable
+		// the same way.
+		staged, restored, serr := stageMatchedServiceAccounts(cfg.CredentialsDir(), email, matchedSA, drive.ReadServiceAccountCandidate)
 		if serr != nil {
 			unlockWrites()
 			if restored {
@@ -422,30 +437,178 @@ func restoreStagedServiceAccounts(staged []stagedServiceAccount) {
 	}
 }
 
-// stageServiceAccountsForDelete scans dir for service-account files
-// belonging to email (case-folded) and stages each aside by rename
-// to a .sa-delete-* temp name. On any failure the already-staged
-// files are restored before returning the error, so the caller can
-// abort without losing or half-removing anything. A missing
-// credentials directory is not an error (nothing to stage; the
-// token mutation decides the outcome); every other read failure —
-// the directory itself, or any .json candidate that might be the
-// same-email service account — is.
+// Credential-scan bounds (round 13 low): the credentials
+// directory normally holds a handful of files, but the scan
+// previously read every .json candidate with no count/byte
+// bound while holding the grant + config-write locks — a
+// directory stuffed with candidates (or a huge one) stalled
+// every config writer for the whole scan. The scan is now
+// bounded (entries read in batches, candidate count, total
+// bytes; exceeding a bound fails closed like an unreadable
+// candidate) and split from staging: DeleteAccount scans
+// read-only under accountGrantMu only (which serializes
+// against import/callback installing new grants), then stages
+// just the matched files under the write lock after the
+// step-up proof is confirmed. Vars so tests can shrink them.
+var (
+	maxCredentialScanEntries    = 4096
+	maxCredentialScanCandidates = 1024
+	maxCredentialScanBytes      = int64(16 << 20)
+)
+
+// scanServiceAccountsForDelete reads the credentials directory
+// in batches via nextBatch (nil, nil = exhausted) and returns
+// the paths of service-account files belonging to email
+// (case-folded). A missing directory is not an error (nothing
+// to stage; the token mutation decides the outcome); every
+// other read failure — the directory itself, any .json
+// candidate that might be the same-email service account, or
+// a scan bound — is, so the caller aborts rather than report
+// success while access silently remains pooled.
+func scanServiceAccountsForDelete(dir, email string,
+	nextBatch func() ([]os.DirEntry, error),
+	readFile func(string) ([]byte, error)) ([]string, error) {
+	var matched []string
+	entriesSeen, candidatesSeen := 0, 0
+	var bytesSeen int64
+	for {
+		entries, err := nextBatch()
+		if err != nil {
+			if os.IsNotExist(err) {
+				return matched, nil
+			}
+			return nil, fmt.Errorf("reading credentials directory: %w", err)
+		}
+		if len(entries) == 0 {
+			return matched, nil
+		}
+		for _, entry := range entries {
+			entriesSeen++
+			if entriesSeen > maxCredentialScanEntries {
+				return nil, fmt.Errorf("credentials directory has more than %d entries; refusing to scan unbounded", maxCredentialScanEntries)
+			}
+			name := entry.Name()
+			if entry.IsDir() || !drive.IsServiceAccountCandidateFilename(name) {
+				continue
+			}
+			candidatesSeen++
+			if candidatesSeen > maxCredentialScanCandidates {
+				return nil, fmt.Errorf("credentials directory has more than %d service-account candidates; refusing to scan unbounded", maxCredentialScanCandidates)
+			}
+			path := filepath.Join(dir, name)
+			data, ferr := readFile(path)
+			if ferr != nil {
+				return nil, fmt.Errorf("reading credential file %s: %w", name, ferr)
+			}
+			bytesSeen += int64(len(data))
+			if bytesSeen > maxCredentialScanBytes {
+				return nil, fmt.Errorf("service-account candidates exceed %d bytes in total; refusing to scan unbounded", maxCredentialScanBytes)
+			}
+			var creds struct {
+				Type        string `json:"type"`
+				ClientEmail string `json:"client_email"`
+			}
+			if json.Unmarshal(data, &creds) != nil || creds.Type != "service_account" ||
+				drive.NormalizeAccountEmail(creds.ClientEmail) != email {
+				continue
+			}
+			matched = append(matched, path)
+		}
+	}
+}
+
+// scanServiceAccountsForDeleteDir is scanServiceAccountsForDelete
+// over the real directory, read in batches so a huge directory
+// is never materialized at once, with the bounded candidate
+// reader (a FIFO/device/huge .json fails the scan closed
+// instead of blocking the delete forever or exhausting memory).
+func scanServiceAccountsForDeleteDir(dir, email string) ([]string, error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("reading credentials directory: %w", err)
+	}
+	defer f.Close()
+	var pendingErr error
+	return scanServiceAccountsForDelete(dir, email, func() ([]os.DirEntry, error) {
+		if pendingErr != nil {
+			err := pendingErr
+			pendingErr = nil
+			return nil, err
+		}
+		entries, err := f.ReadDir(256)
+		if err != nil && !errors.Is(err, io.EOF) {
+			if len(entries) == 0 {
+				return nil, err
+			}
+			pendingErr = err // surface after this batch
+		}
+		return entries, nil
+	}, drive.ReadServiceAccountCandidate)
+}
+
+// stageMatchedServiceAccounts stages each matched file aside by
+// rename to a .sa-delete-* temp name, re-reading and
+// re-validating it first (the scan ran before the write lock;
+// a file swapped since must not be staged on stale proof —
+// import is serialized by accountGrantMu, so this is defence
+// against manual filesystem changes). On any failure the
+// already-staged files are restored; the bool reports whether
+// anything was staged-and-restored, so the caller knows a pool
+// reload is needed to undo a concurrent Load's staged-window
+// snapshot (see DeleteAccount).
+func stageMatchedServiceAccounts(dir, email string, matched []string,
+	readFile func(string) ([]byte, error)) ([]stagedServiceAccount, bool, error) {
+	var staged []stagedServiceAccount
+	fail := func(err error) ([]stagedServiceAccount, bool, error) {
+		restoreStagedServiceAccounts(staged)
+		return nil, len(staged) > 0, err
+	}
+	for _, path := range matched {
+		data, ferr := readFile(path)
+		if ferr != nil {
+			return fail(fmt.Errorf("reading credential file %s: %w", filepath.Base(path), ferr))
+		}
+		var creds struct {
+			Type        string `json:"type"`
+			ClientEmail string `json:"client_email"`
+		}
+		if json.Unmarshal(data, &creds) != nil || creds.Type != "service_account" ||
+			drive.NormalizeAccountEmail(creds.ClientEmail) != email {
+			return fail(fmt.Errorf("credential file %s changed during account removal", filepath.Base(path)))
+		}
+		tmp, terr := os.CreateTemp(dir, ".sa-delete-*")
+		if terr != nil {
+			return fail(fmt.Errorf("staging service account %s: %w", filepath.Base(path), terr))
+		}
+		tmpName := tmp.Name()
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		if rerr := os.Rename(path, tmpName); rerr != nil {
+			return fail(fmt.Errorf("staging service account %s: %w", filepath.Base(path), rerr))
+		}
+		staged = append(staged, stagedServiceAccount{from: path, to: tmpName})
+	}
+	return staged, false, nil
+}
+
+// stageServiceAccountsForDelete scans dir for service-account
+// files belonging to email and stages each aside. Kept as the
+// scan+stage composition for tests; DeleteAccount uses the
+// split form for lock scope (see above).
 func stageServiceAccountsForDelete(dir, email string) ([]stagedServiceAccount, error) {
 	staged, _, err := stageServiceAccountsForDeleteRestored(dir, email)
 	return staged, err
 }
 
-// stageServiceAccountsForDeleteRestored is
-// stageServiceAccountsForDelete plus whether any file was staged
-// aside and then restored on failure, so the caller knows a pool
-// reload is needed to undo a concurrent Load's staged-window
-// snapshot (see DeleteAccount).
 func stageServiceAccountsForDeleteRestored(dir, email string) ([]stagedServiceAccount, bool, error) {
-	// Bounded candidate reader: a FIFO/device/huge .json fails the
-	// scan closed (500, grant kept) instead of blocking the delete
-	// forever or exhausting memory.
-	return stageServiceAccountsForDeleteWithRestored(dir, email, os.ReadDir, drive.ReadServiceAccountCandidate)
+	matched, err := scanServiceAccountsForDeleteDir(dir, email)
+	if err != nil {
+		return nil, false, err
+	}
+	return stageMatchedServiceAccounts(dir, email, matched, drive.ReadServiceAccountCandidate)
 }
 
 // stageServiceAccountsForDeleteWith is stageServiceAccountsForDelete
@@ -462,49 +625,18 @@ func stageServiceAccountsForDeleteWith(dir, email string,
 func stageServiceAccountsForDeleteWithRestored(dir, email string,
 	readDir func(string) ([]os.DirEntry, error),
 	readFile func(string) ([]byte, error)) ([]stagedServiceAccount, bool, error) {
-	entries, err := readDir(dir)
+	served := false
+	matched, err := scanServiceAccountsForDelete(dir, email, func() ([]os.DirEntry, error) {
+		if served {
+			return nil, nil
+		}
+		served = true
+		return readDir(dir)
+	}, readFile)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, false, nil
-		}
-		return nil, false, fmt.Errorf("reading credentials directory: %w", err)
+		return nil, false, err
 	}
-	var staged []stagedServiceAccount
-	fail := func(err error) ([]stagedServiceAccount, bool, error) {
-		restoreStagedServiceAccounts(staged)
-		return nil, len(staged) > 0, err
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !drive.IsServiceAccountCandidateFilename(name) {
-			continue
-		}
-		path := filepath.Join(dir, name)
-		data, ferr := readFile(path)
-		if ferr != nil {
-			return fail(fmt.Errorf("reading credential file %s: %w", name, ferr))
-		}
-		var creds struct {
-			Type        string `json:"type"`
-			ClientEmail string `json:"client_email"`
-		}
-		if json.Unmarshal(data, &creds) != nil || creds.Type != "service_account" ||
-			drive.NormalizeAccountEmail(creds.ClientEmail) != email {
-			continue
-		}
-		tmp, terr := os.CreateTemp(dir, ".sa-delete-*")
-		if terr != nil {
-			return fail(fmt.Errorf("staging service account %s: %w", name, terr))
-		}
-		tmpName := tmp.Name()
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		if rerr := os.Rename(path, tmpName); rerr != nil {
-			return fail(fmt.Errorf("staging service account %s: %w", name, rerr))
-		}
-		staged = append(staged, stagedServiceAccount{from: path, to: tmpName})
-	}
-	return staged, false, nil
+	return stageMatchedServiceAccounts(dir, email, matched, readFile)
 }
 
 // accountNotFound signals the 404 path inside MutateTokens.

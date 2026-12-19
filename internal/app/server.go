@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -610,7 +611,7 @@ func runSetPassword(cfgPath string, args []string) {
 //
 // Rate limiting: authenticated routes place their limiter AFTER auth, so
 // unauthenticated noise gets 401 without burning the admin's budget.
-// Buckets: login (failures only), read, general write, download, health,
+// Buckets: login (failures only), logout, read, general write, download, health,
 // OAuth callback, and strict buckets for TOTP proof attempts, backup
 // export/import, OAuth credential validation/storage, and settings
 // changes / session revocation. Uploads additionally pass a concurrency
@@ -628,9 +629,15 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	auth := func(next http.Handler) http.Handler {
 		return requireAuth(handlers.MustChangePasswordGate(cfg, next))
 	}
-	downloadAuth := middleware.RequireDownloadAuth(cfg)
+	downloadAuth := middleware.RequireDownloadAuthWithMustChange(cfg, mustChangeEffectiveProbe(cfg))
 
 	loginLimiter := middleware.NewLimiter(5, 15*time.Minute, "Too many login attempts. Try again in 15 minutes.", true)
+	// Logout gets its own bucket (round 13 low): it is reachable
+	// unauthenticated, so sharing the general write bucket let
+	// unauthenticated logout spam burn the admin's write budget
+	// (and, behind a shared egress IP, lock real writes out).
+	// 60/min is far above any human logout rate.
+	logoutLimiter := middleware.NewLimiter(60, time.Minute, "Too many requests. Try again shortly.", false)
 	readLimiter := middleware.NewLimiter(120, time.Minute, "Too many requests. Try again shortly.", false)
 	writeLimiter := middleware.NewLimiter(240, time.Minute, "Too many requests. Try again shortly.", false)
 	// Weighted: full download = 10, Range/inline = 1 (middleware.DownloadCost),
@@ -685,9 +692,10 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	mux.Handle("GET /api/health", healthLimiter.Wrap(handlers.Health(cfg, pool)))
 
 	// Auth. Login is limited before auth (there is no session yet);
-	// logout only clears a cookie but still gets the write budget.
+	// logout only clears a cookie but still gets its own budget
+	// (see logoutLimiter).
 	mux.Handle("POST /api/auth/login", loginLimiter.Wrap(smallBody(handlers.Login(cfg))))
-	mux.Handle("POST /api/auth/logout", writeLimiter.Wrap(ignoredBody(handlers.Logout(cfg))))
+	mux.Handle("POST /api/auth/logout", logoutLimiter.Wrap(ignoredBody(handlers.Logout(cfg))))
 	mux.Handle("POST /api/auth/revoke-sessions", auth(settingsLimiter.Wrap(smallBody(handlers.RevokeSessions(cfg)))))
 	mux.Handle("GET /api/auth/me", auth(readLimiter.Wrap(handlers.Me(cfg))))
 	mux.Handle("GET /api/auth/google/login", auth(writeLimiter.Wrap(handlers.OAuthLogin(cfg, pool))))
@@ -756,6 +764,62 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 		flooded.ServeHTTP(w, r)
 	}))
 }
+
+// mustChangeEffectiveProbe returns the effective forced-change
+// verdict for RequireDownloadAuth: cfg's persisted/override flag
+// OR the handlers-level in-memory override set when a legacy
+// ChangeMe login could not persist the flag (round 13 M2 — the
+// download route previously consulted cfg alone, so a session
+// gated everywhere else by the in-memory override could still
+// download). The override itself is unexported in handlers (which
+// imports middleware, so middleware cannot read it), but the
+// exported MustChangePasswordGate already embodies the effective
+// verdict, so the probe runs the gate against a sentinel handler:
+// reaching the sentinel means no forced change is pending, being
+// refused means one is. The probe request is a fixed download
+// path (never one of the gate's allowed me/settings paths) and is
+// only ever read by the gate, so one instance is shared across
+// goroutines; the per-call writer is the only allocation, and the
+// check runs only when an admin session actually presents on the
+// download route (ticket downloads skip it). If handlers ever
+// exports the effective verdict directly, replace this probe with
+// that accessor.
+func mustChangeEffectiveProbe(cfg *config.Config) func() bool {
+	gate := handlers.MustChangePasswordGate(cfg, http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			if pw, ok := w.(*mustChangeProbeWriter); ok {
+				pw.passed = true
+			}
+		}))
+	probeReq := &http.Request{
+		Method: http.MethodGet,
+		URL:    &url.URL{Path: "/api/download/probe"},
+		Header: http.Header{},
+	}
+	return func() bool {
+		pw := &mustChangeProbeWriter{}
+		gate.ServeHTTP(pw, probeReq)
+		return !pw.passed
+	}
+}
+
+// mustChangeProbeWriter is the discard ResponseWriter for
+// mustChangeEffectiveProbe: the gate's refusal body goes nowhere,
+// and passed records whether the sentinel was reached.
+type mustChangeProbeWriter struct {
+	header http.Header
+	passed bool
+}
+
+func (w *mustChangeProbeWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = http.Header{}
+	}
+	return w.header
+}
+
+func (w *mustChangeProbeWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *mustChangeProbeWriter) WriteHeader(int)             {}
 
 // floodExempt reports whether r skips the flood limiter (see
 // NewRouter): panel shell + static assets, health, and login.

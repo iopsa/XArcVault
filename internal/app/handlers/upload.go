@@ -620,7 +620,11 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// MultipartReader note above): invalid multipart, a
 		// missing file, or a bad folder_id must not probe or
 		// invalidate quota. Returns the failure status/detail.
-		selectInitialTarget := func() (int, string, bool) {
+		// allowQuotaInvalidation gates the chunked fresh-quota
+		// retry's pool-wide quota invalidation (round 13 M7/low):
+		// only a destination already proven good may churn the
+		// quota cache; an uncertain destination verdict must not.
+		selectInitialTarget := func(allowQuotaInvalidation bool) (int, string, bool) {
 			if pool.Size() == 0 {
 				if !pool.ReloadDirty() || !pool.ReloadThrottled(ctx) || pool.Size() == 0 {
 					return http.StatusServiceUnavailable, "No Google Drive account is connected.", false
@@ -641,7 +645,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				// pool-wide quota invalidation below (round 10):
 				// the retry exists for a live upload facing a
 				// stale snapshot, not as a cache-flush lever.
-				if declaredBytes <= 0 && ctx.Err() == nil {
+				if declaredBytes <= 0 && allowQuotaInvalidation && ctx.Err() == nil {
 					// Invalidate only the accounts actually tried:
 					// dropping every account's cache also dropped
 					// completed-upload deductions pool-wide (now
@@ -1029,26 +1033,54 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// through the primary client when one exists;
 			// only definitive verdicts (410/403/400) reject
 			// here. An uncertain verdict (503/500: the
-			// primary may simply be unable to see the
+			// checker may simply be unable to see the
 			// folder) falls through to the authoritative
 			// check through the selected upload account
-			// below, and an empty pool falls through to
-			// selection's reload/503 handling.
-			if primarySvc, primaryStamp, perr := pool.PrimaryClientStamped(); perr == nil {
+			// below — but it does not earn the chunked
+			// quota-invalidation retry (round 13 low).
+			//
+			// Round 13 M7: no primary client is not a reason
+			// to skip this check (previously a chunked
+			// upload with no primary went straight to
+			// selection, invalidating quota for a
+			// destination never validated). An empty-but-
+			// dirty pool is reloaded first, and any pooled
+			// client can serve as checker — checking needs
+			// no quota probe. Only a pool with no client at
+			// all falls through to selection's 503.
+			destProven := false
+			checkerSvc, checkerStamp, perr := pool.PrimaryClientStamped()
+			if perr != nil && pool.Size() == 0 && pool.ReloadDirty() {
+				withUploadHeartbeat(func() { pool.ReloadThrottled(ctx) })
+				checkerSvc, checkerStamp, perr = pool.PrimaryClientStamped()
+			}
+			if perr != nil {
+				for _, email := range pool.Emails() {
+					if svc, stamp := pool.ClientByEmailStamped(email); svc != nil {
+						checkerSvc, checkerStamp, perr = svc, stamp, nil
+						break
+					}
+				}
+			}
+			if perr == nil && checkerSvc != nil {
 				// Ancestor-chain registry check (round 12
 				// H1): destination may sit below a deleting
 				// tree even when its own id is unregistered
 				// (enumeration has not reached it yet).
+				// Round 13 M7: only a PROVEN blocked verdict
+				// rejects pre-staging; an uncertain ancestor
+				// walk (ancErr) falls through like an
+				// uncertain destination verdict — the
+				// authoritative pre-leg registry check
+				// still fails closed before anything lands.
 				var ancBlocked bool
 				var ancErr error
 				withUploadHeartbeat(func() {
-					ancBlocked, ancErr = folderDeleteBlocks(ctx, pool, primarySvc, primaryStamp, uploadFolder)
+					ancBlocked, ancErr = folderDeleteBlocks(ctx, pool, checkerSvc, checkerStamp, uploadFolder)
 				})
 				if ancErr != nil {
-					reject(http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
-					return
-				}
-				if ancBlocked {
+					log.Printf("[Upload] pre-staging ancestor check uncertain for %s (falling through): %v", uploadFolder, ancErr)
+				} else if ancBlocked {
 					reject(http.StatusConflict, "Destination folder is being deleted. Try again shortly.")
 					return
 				}
@@ -1056,7 +1088,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				var preDetail string
 				var preOK bool
 				withUploadHeartbeat(func() {
-					preStatus, preDetail, preOK = checkDestFolder(ctx, cfg, pool, primarySvc, uploadFolder, primaryStamp)
+					preStatus, preDetail, preOK = checkDestFolder(ctx, cfg, pool, checkerSvc, uploadFolder, checkerStamp)
 				})
 				if !preOK && (preStatus == http.StatusGone ||
 					preStatus == http.StatusForbidden ||
@@ -1064,6 +1096,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 					reject(preStatus, preDetail)
 					return
 				}
+				destProven = preOK
 				if respondedNow() {
 					return
 				}
@@ -1076,7 +1109,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			var selDetail string
 			var selOK bool
 			withUploadHeartbeat(func() {
-				selStatus, selDetail, selOK = selectInitialTarget()
+				selStatus, selDetail, selOK = selectInitialTarget(destProven)
 			})
 			if !selOK {
 				if ctx.Err() != nil {
@@ -1235,6 +1268,17 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// Round 11 M1 / round 12 H1 re-check immediately
 		// before the Drive leg: the destination's (or an
 		// ancestor's) delete may have started while staging.
+		// Round 13 M1: the re-check and registering the
+		// destination as upload-in-flight are atomic against
+		// a delete claim registering (mutationGate): check
+		// outside the gate, re-check under its read side only
+		// if the claim registry changed since (generation),
+		// register, release the gate. From here a folder
+		// delete claiming this destination (or enumerating
+		// down to it) conflicts honestly instead of deleting
+		// under the leg; the registration is released after
+		// the post-leg recheck below.
+		gen := deleteRegistryGeneration()
 		if blocked, berr := folderDeleteBlocks(ctx, pool, svc, stamp, uploadFolder); berr != nil {
 			removeTmp()
 			fail(http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
@@ -1244,6 +1288,23 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			fail(http.StatusConflict, "Destination folder is being deleted. Try again shortly.")
 			return
 		}
+		mutationGate.RLock()
+		if deleteRegistryGeneration() != gen {
+			if blocked, berr := folderDeleteBlocks(ctx, pool, svc, stamp, uploadFolder); berr != nil {
+				mutationGate.RUnlock()
+				removeTmp()
+				fail(http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
+				return
+			} else if blocked {
+				mutationGate.RUnlock()
+				removeTmp()
+				fail(http.StatusConflict, "Destination folder is being deleted. Try again shortly.")
+				return
+			}
+		}
+		releaseUploadDest := registerUploadDest(uploadFolder)
+		mutationGate.RUnlock()
+		defer releaseUploadDest()
 
 		// Re-validate/extend the reservation right before the Drive leg
 		// (it may have been idle-swept while staging finished), then pin
@@ -1308,8 +1369,18 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// the same folder poisons BOTH landed claims: its
 		// file is a new id created during our leg, exactly
 		// what the snapshot cannot distinguish from ours.
-		releaseTwin, twinOverlapped := acquireUploadTwin(uploadFolder, filename)
-		defer releaseTwin()
+		twin := acquireUploadTwin(uploadFolder, filename)
+		// Definitive leg outcome releases a clean tombstone;
+		// an ambiguous unproven outcome poisons successors
+		// briefly (see Release/ReleaseClean).
+		twinClean := false
+		defer func() {
+			if twinClean {
+				twin.ReleaseClean()
+			} else {
+				twin.Release()
+			}
+		}()
 		landedSnap := snapshotLandedCandidates(ctx, svc, uploadFolder, filename, stagedSize)
 		driveLegStart := time.Now()
 		uploaded, uerr := resumeUpload(uploadCtx, svc, gdrive.File{
@@ -1340,11 +1411,14 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				// landed bytes matters. Bounded inside.
 				if landed := lookupLandedUploadGated(context.WithoutCancel(ctx), svc,
 					uploadFolder, filename, stagedSize,
-					driveLegStart.Add(-landedUploadClockSkew), landedSnap, twinOverlapped); landed != nil {
+					driveLegStart.Add(-landedUploadClockSkew), landedSnap, twin); landed != nil {
 					log.Printf("[Upload] Drive leg errored (%v) but '%s' landed as %s; treating as success",
 						uerr, filename, landed.Id)
 					uploaded = landed
 				}
+			}
+			if !ambiguous || uploaded != nil {
+				twinClean = true
 			}
 			if uploaded == nil {
 				removeTmp()
@@ -1353,6 +1427,51 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				fail(http.StatusBadGateway, "Failed to upload the file to Google Drive.")
 				return
 			}
+		}
+
+		twinClean = true // leg outcome definitive from here
+		// Round 13 M1 post-leg recheck: a delete claim on the
+		// destination (or an ancestor) that registered during
+		// the leg despite the in-flight registry — e.g. the
+		// destination folder was invisible to enumeration, so
+		// its claim never conflicted — must not turn this into
+		// a success report for a file about to be deleted with
+		// the tree. Clean the landed file up and report the
+		// conflict honestly. Detached + bounded so a client
+		// disconnect does not skip the cleanup. An uncertain
+		// recheck keeps the file (it did land; failing here
+		// would invite a duplicate retry) and is logged.
+		{
+			recheckCtx, recheckCancel := context.WithTimeout(context.WithoutCancel(ctx), driveCallTimeout)
+			blocked, berr := folderDeleteBlocks(recheckCtx, pool, svc, stamp, uploadFolder)
+			if berr != nil {
+				log.Printf("[Upload] post-leg delete-registry recheck uncertain for %s: %v", uploadFolder, berr)
+			} else if blocked {
+				recheckCancel()
+				// Separate budget: the recheck walk may have
+				// consumed most of its own.
+				delCtx, delCancel := context.WithTimeout(context.WithoutCancel(ctx), driveCallTimeout)
+				delErr := svc.Files.Delete(uploaded.Id).SupportsAllDrives(true).Context(delCtx).Do()
+				delCancel()
+				pool.InvalidateQuota(target.email)
+				removeTmp()
+				if delErr != nil && driveErrorStatus(delErr) != http.StatusNotFound {
+					pool.HandleAuthError(target.stamp, delErr)
+					log.Printf("[Upload] destination %s claimed by delete during leg; cleanup of %s failed: %v",
+						uploadFolder, uploaded.Id, delErr)
+					auditLog(cfg, "upload_delete_conflict_cleanup_failed", filename+" -> "+target.email)
+					fail(http.StatusConflict, "The destination folder started being deleted during the upload, and the uploaded file could not be removed. It may be deleted with the folder.")
+					return
+				}
+				pool.AncestryDelete(uploaded.Id)
+				pool.MetaDelete(uploaded.Id)
+				drive.FindCacheDelete(uploaded.Id)
+				log.Printf("[Upload] destination %s claimed by delete during leg; removed landed file %s", uploadFolder, uploaded.Id)
+				auditLog(cfg, "upload_delete_conflict", filename+" -> "+target.email)
+				fail(http.StatusConflict, "The destination folder started being deleted during the upload, so the uploaded file was removed. Try again shortly.")
+				return
+			}
+			recheckCancel()
 		}
 
 		// Account the uploaded bytes against the cached quota now, so
@@ -1517,16 +1636,26 @@ func landedCandidateMatch(f *gdrive.File, parent, name string, size int64) bool 
 // transient error (network / 408 / 429 / 5xx — the same
 // classification as an ambiguous upload error); a definitive
 // 4xx is returned immediately.
-func listLandedCandidates(ctx context.Context, svc *gdrive.Service, parent, name string, size int64) (candidates []*gdrive.File, complete bool, err error) {
+// idsOnly (the pre-leg snapshot) requests just ids: the query
+// already filters parent+name+trashed, and a superset of
+// pre-existing ids is a safe exclusion set (a landed file's id
+// is new either way), so the snapshot every upload pays for
+// skips decoding full candidate metadata (performance pass).
+func listLandedCandidates(ctx context.Context, svc *gdrive.Service, parent, name string, size int64, idsOnly bool) (candidates []*gdrive.File, complete bool, err error) {
 	query := "'" + escapeDriveQueryValue(parent) + "' in parents" +
 		" and name = '" + escapeDriveQueryValue(name) + "'" +
 		" and trashed = false"
+	fields := "nextPageToken, files(id, name, size, webContentLink, parents, trashed, mimeType, createdTime)"
+	if idsOnly {
+		fields = "nextPageToken, files(id)"
+	}
 	pageToken := ""
+	seen := map[string]struct{}{}
 	for page := 0; page < landedListMaxPages; page++ {
 		var list *gdrive.FileList
 		for attempt := 0; ; attempt++ {
 			call := svc.Files.List().Q(query).PageSize(100).
-				Fields("nextPageToken, files(id, name, size, webContentLink, parents, trashed, mimeType, createdTime)").
+				Fields(googleapi.Field(fields)).
 				Context(ctx)
 			if pageToken != "" {
 				call = call.PageToken(pageToken)
@@ -1545,7 +1674,17 @@ func listLandedCandidates(ctx context.Context, svc *gdrive.Service, parent, name
 			}
 		}
 		for _, f := range list.Files {
-			if landedCandidateMatch(f, parent, name, size) {
+			if f == nil || f.Id == "" {
+				continue
+			}
+			// Dedupe by id (round 13 low): overlapping pages
+			// can repeat an entry, and a duplicated candidate
+			// otherwise reads as two ambiguous matches.
+			if _, dup := seen[f.Id]; dup {
+				continue
+			}
+			if idsOnly || landedCandidateMatch(f, parent, name, size) {
+				seen[f.Id] = struct{}{}
 				candidates = append(candidates, f)
 			}
 		}
@@ -1571,60 +1710,158 @@ type landedSnapshot struct {
 // entry's lifetime: if a second same-name leg starts while the
 // first runs, neither may make a landed claim, because each
 // one's file is a new id in the other's leg window.
+//
+// Round 13 M6: release leaves a short tombstone instead of
+// deleting the entry. A leg that starts within the tombstone
+// window after a same-name leg released is poisoned too: the
+// earlier file may not have been visible in its pre-leg
+// snapshot yet (list-visibility lag), so it could surface
+// during the new leg and be claimed as the new upload's.
+// Tombstones make the registry size-aware (low): entries are
+// capped, expired tombstones pruned on acquire, oldest
+// tombstones evicted past the cap; active entries are never
+// evicted. The key is a struct (no string-concat allocation)
+// and the handle is one small allocation instead of two
+// closures (performance pass).
+type uploadTwinKey struct{ parent, name string }
+
 var uploadTwinRegistry = struct {
 	sync.Mutex
-	byKey map[string]*uploadTwinEntry
-}{byKey: map[string]*uploadTwinEntry{}}
+	byKey map[uploadTwinKey]*uploadTwinEntry
+}{byKey: map[uploadTwinKey]*uploadTwinEntry{}}
 
 type uploadTwinEntry struct {
 	count      int
 	overlapped bool
+	releasedAt time.Time // when count last reached 0 (tombstone start)
 }
 
-// acquireUploadTwin registers a Drive leg; the returned func
-// reports whether any concurrent same parent+name leg overlapped
-// at any point, and release unregisters.
-func acquireUploadTwin(parent, name string) (release func(), overlapped func() bool) {
-	key := parent + "\x00" + name
+// uploadTwinTombstoneTTL is how long a released leg poisons a
+// same parent+name successor. Covers Drive list-visibility lag
+// (the landed lookup itself retries over ~seconds) without
+// blocking legitimate sequential same-name uploads for long —
+// it only suppresses the ambiguous-error landed claim, never
+// the upload. A var so tests can shrink it.
+var uploadTwinTombstoneTTL = 10 * time.Second
+
+// uploadTwinRegistryMax caps retained entries (active +
+// tombstones). A var so tests can shrink it.
+var uploadTwinRegistryMax = 1024
+
+type uploadTwinHandle struct {
+	key   uploadTwinKey
+	entry *uploadTwinEntry
+	once  sync.Once
+}
+
+// acquireUploadTwin registers a Drive leg for parent+name.
+func acquireUploadTwin(parent, name string) *uploadTwinHandle {
+	key := uploadTwinKey{parent: parent, name: name}
 	uploadTwinRegistry.Lock()
 	entry, ok := uploadTwinRegistry.byKey[key]
 	if !ok {
+		if len(uploadTwinRegistry.byKey) >= uploadTwinRegistryMax {
+			pruneUploadTwinRegistryLocked(time.Now())
+		}
 		entry = &uploadTwinEntry{}
 		uploadTwinRegistry.byKey[key] = entry
+	} else if entry.count == 0 {
+		if entry.overlapped &&
+			time.Since(entry.releasedAt) < uploadTwinTombstoneTTL {
+			// Successor inside a poisoned tombstone window:
+			// the predecessor's file may surface mid-leg.
+			entry.overlapped = true
+		} else {
+			entry.overlapped = false
+		}
 	}
 	entry.count++
 	if entry.count > 1 {
 		entry.overlapped = true
 	}
 	uploadTwinRegistry.Unlock()
-	var once sync.Once
-	release = func() {
-		once.Do(func() {
-			uploadTwinRegistry.Lock()
-			entry.count--
-			if entry.count == 0 {
-				delete(uploadTwinRegistry.byKey, key)
+	return &uploadTwinHandle{key: key, entry: entry}
+}
+
+// pruneUploadTwinRegistryLocked bounds the registry: expired
+// tombstones go first, then oldest tombstones until there is
+// room for one more entry. Active entries are never evicted
+// (if everything is active the registry grows past the cap —
+// bounded in practice by upload concurrency). Caller holds
+// the registry lock; runs only when at the cap, so the scan
+// is amortized away from the fast path.
+func pruneUploadTwinRegistryLocked(now time.Time) {
+	for key, entry := range uploadTwinRegistry.byKey {
+		if entry.count == 0 && now.Sub(entry.releasedAt) >= uploadTwinTombstoneTTL {
+			delete(uploadTwinRegistry.byKey, key)
+		}
+	}
+	for len(uploadTwinRegistry.byKey) >= uploadTwinRegistryMax {
+		var oldestKey uploadTwinKey
+		var oldestAt time.Time
+		found := false
+		for key, entry := range uploadTwinRegistry.byKey {
+			if entry.count == 0 && (!found || entry.releasedAt.Before(oldestAt)) {
+				oldestKey, oldestAt, found = key, entry.releasedAt, true
 			}
-			uploadTwinRegistry.Unlock()
-		})
+		}
+		if !found {
+			return
+		}
+		delete(uploadTwinRegistry.byKey, oldestKey)
 	}
-	overlapped = func() bool {
+}
+
+// Overlapped reports whether any concurrent (or
+// tombstone-window predecessor) same parent+name leg poisons
+// this leg's landed claim.
+func (h *uploadTwinHandle) Overlapped() bool {
+	uploadTwinRegistry.Lock()
+	defer uploadTwinRegistry.Unlock()
+	return h.entry.overlapped
+}
+
+// Release unregisters the leg, leaving a POISONED tombstone:
+// the leg ended ambiguously (its file may have landed unseen),
+// so a same-name successor inside the tombstone window must
+// not make a landed claim either.
+func (h *uploadTwinHandle) Release() { h.release(true) }
+
+// ReleaseClean unregisters a leg whose outcome is definitive
+// (landed id known, definitive rejection, or landed file
+// cleaned up): its tombstone does not poison a successor, so
+// sequential same-name uploads keep their landed detection.
+func (h *uploadTwinHandle) ReleaseClean() { h.release(false) }
+
+func (h *uploadTwinHandle) release(poison bool) {
+	h.once.Do(func() {
 		uploadTwinRegistry.Lock()
-		defer uploadTwinRegistry.Unlock()
-		return entry.overlapped
-	}
-	return release, overlapped
+		h.entry.count--
+		if h.entry.count == 0 {
+			h.entry.releasedAt = time.Now()
+			h.entry.overlapped = poison
+		}
+		uploadTwinRegistry.Unlock()
+	})
 }
 
 // lookupLandedUploadGated is lookupLandedUpload suppressed when
 // a concurrent same parent+name upload overlapped the leg
 // (round 12 M3): the candidate could be the twin's file.
-func lookupLandedUploadGated(ctx context.Context, svc *gdrive.Service, parent, name string, size int64, notBefore time.Time, snap landedSnapshot, overlapped func() bool) *gdrive.File {
-	if overlapped != nil && overlapped() {
+// Round 13 M6: overlapped is rechecked AFTER the lookup too —
+// a twin starting during the lookup (its file surfacing in a
+// later list attempt) poisons the claim just the same.
+func lookupLandedUploadGated(ctx context.Context, svc *gdrive.Service, parent, name string, size int64, notBefore time.Time, snap landedSnapshot, twin *uploadTwinHandle) *gdrive.File {
+	if twin != nil && twin.Overlapped() {
 		log.Printf("[Upload] landed claim suppressed: concurrent same-name upload into %s", parent)
 		return nil
 	}
-	return lookupLandedUpload(ctx, svc, parent, name, size, notBefore, snap)
+	landed := lookupLandedUpload(ctx, svc, parent, name, size, notBefore, snap)
+	if landed != nil && twin != nil && twin.Overlapped() {
+		log.Printf("[Upload] landed claim suppressed: same-name upload into %s started during lookup", parent)
+		return nil
+	}
+	return landed
 }
 
 // snapshotLandedCandidates records the pre-existing candidate
@@ -1634,7 +1871,7 @@ func lookupLandedUploadGated(ctx context.Context, svc *gdrive.Service, parent, n
 func snapshotLandedCandidates(ctx context.Context, svc *gdrive.Service, parent, name string, size int64) landedSnapshot {
 	ctx, cancel := context.WithTimeout(ctx, landedSnapshotTimeout)
 	defer cancel()
-	candidates, complete, err := listLandedCandidates(ctx, svc, parent, name, size)
+	candidates, complete, err := listLandedCandidates(ctx, svc, parent, name, size, true)
 	if err != nil {
 		log.Printf("[Upload] landed-upload snapshot failed (no landed claim possible): %v", err)
 		return landedSnapshot{}
@@ -1666,6 +1903,9 @@ func pickLandedUpload(files []*gdrive.File, parent, name string, size int64, not
 			continue
 		}
 		if match != nil {
+			if match.Id == f.Id {
+				continue // same file listed twice (page overlap)
+			}
 			return nil // two candidates: ambiguous, claim neither
 		}
 		match = f
@@ -1698,7 +1938,7 @@ func lookupLandedUpload(ctx context.Context, svc *gdrive.Service, parent, name s
 				return nil
 			}
 		}
-		candidates, complete, err := listLandedCandidates(ctx, svc, parent, name, size)
+		candidates, complete, err := listLandedCandidates(ctx, svc, parent, name, size, false)
 		if err != nil {
 			log.Printf("[Upload] landed-upload lookup failed: %v", err)
 			if !isAmbiguousDriveUploadError(err) {

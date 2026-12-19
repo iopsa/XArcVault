@@ -316,54 +316,65 @@ var backupArgon2Sessions = struct {
 // a var so tests can shorten it.
 var backupArgon2Wait = 5 * time.Second
 
-// backupPresentedSessionToken extracts the session token
-// exactly as middleware.RequireAuth does (sessionToken there):
-// a NON-EMPTY Bearer token wins, and an empty one ("Bearer "
-// with nothing after it) falls back to the session cookie.
-// adminSessionToken (oauth.go) does not replicate that fallback
-// — its else-if treats a present-but-empty Bearer header as
-// authoritative and never consults the cookie — so backup must
-// not use it for the argon2 per-session cap or the export
-// session recheck: one session presented cookie-only keyed on
-// its jti while the same session with an empty Bearer header
-// keyed on the client IP, letting it occupy both global slots.
-// Implemented locally because oauth.go/login.go are outside
-// this change's scope; if adminSessionToken is fixed to match
-// the middleware, this helper can collapse into it.
-func backupPresentedSessionToken(r *http.Request) string {
-	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-		if token := h[len("Bearer "):]; token != "" {
-			return token
+// backupSessionCandidates extracts the presented session tokens
+// exactly as middleware.RequireAuth (sessionCandidates there)
+// and adminSessionToken (oauth.go) do: Bearer first
+// (case-insensitive scheme, spaces/tabs after it), then the
+// session cookie, each tried in turn — an empty or invalid
+// Bearer token does not shadow a valid cookie session. Backup
+// must judge the same session RequireAuth authenticated: the
+// old single-token extraction (exact "Bearer " prefix, Bearer
+// wins outright) keyed the argon2 per-session cap differently
+// from the authenticated session for lowercase/tab spellings
+// and refused the session recheck for an invalid-Bearer +
+// valid-cookie request RequireAuth had accepted.
+func backupSessionCandidates(r *http.Request) []string {
+	var out []string
+	if h := r.Header.Get("Authorization"); h != "" {
+		if i := strings.IndexAny(h, " \t"); i > 0 &&
+			strings.EqualFold(h[:i], "Bearer") {
+			if token := strings.TrimSpace(h[i+1:]); token != "" {
+				out = append(out, token)
+			}
 		}
 	}
-	if v, ok := middleware.SessionCookieValue(r); ok {
-		return v
+	if v, ok := middleware.SessionCookieValue(r); ok && v != "" {
+		if len(out) == 0 || out[0] != v {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// backupPresentedSessionToken is the first presented candidate,
+// for presence checks only; verification tries every candidate
+// (backupAdminSessionClaims).
+func backupPresentedSessionToken(r *http.Request) string {
+	if candidates := backupSessionCandidates(r); len(candidates) > 0 {
+		return candidates[0]
 	}
 	return ""
 }
 
-// backupAdminSessionClaims verifies the presented token (per
-// backupPresentedSessionToken) as a full, unrevoked admin
-// session at call time.
+// backupAdminSessionClaims verifies a presented candidate (per
+// backupSessionCandidates, in RequireAuth's order) as a full,
+// unrevoked admin session at call time.
 func backupAdminSessionClaims(cfg *config.Config, r *http.Request) (*crypto.Claims, bool) {
 	if cfg == nil {
 		return nil, false
 	}
-	token := backupPresentedSessionToken(r)
-	if token == "" {
-		return nil, false
+	for _, token := range backupSessionCandidates(r) {
+		claims, err := crypto.Verify(cfg.SecretKey(), token)
+		if err == nil && claims.Scope == "" && claims.Sub == "admin" &&
+			claims.SessionVersion == cfg.SessionVersion() && !cfg.IsTokenRevoked(claims.JTI) {
+			return claims, true
+		}
 	}
-	claims, err := crypto.Verify(cfg.SecretKey(), token)
-	if err != nil || claims.Scope != "" || claims.Sub != "admin" ||
-		claims.SessionVersion != cfg.SessionVersion() || cfg.IsTokenRevoked(claims.JTI) {
-		return nil, false
-	}
-	return claims, true
+	return nil, false
 }
 
 // requireBackupSessionStillValid is the backup-local session
-// recheck (middleware-matching extraction, unlike
-// requireSessionStillValid via adminSessionToken): a presented
+// recheck (middleware-matching candidate extraction): a presented
 // session that no longer verifies — revoked, expired, session
 // version bumped — is refused, as is the must-change gate. A
 // request presenting no token at all never passed RequireAuth
@@ -2675,6 +2686,36 @@ var (
 	errUnpairedSurrogateTopLevelKey = errors.New("unpaired surrogate escape in top-level key")
 )
 
+// maxExportStateFileBytes bounds one config/token file read
+// for export by stat before reading: the assembled backup is
+// capped at maxBackupBytes, so a state file far beyond it can
+// only be whitespace padding or a planted huge file the export
+// must not slurp inside the locks.
+const maxExportStateFileBytes = 16 << 20
+
+// errStateFileTooLarge marks a stat-cap refusal naming the file.
+var errStateFileTooLarge = errors.New("state file too large")
+
+// readStateFileCapped reads path refusing (by stat first, then
+// on actual length) a regular file over maxBytes.
+func readStateFileCapped(path string, maxBytes int64) ([]byte, error) {
+	if info, err := os.Stat(path); err == nil {
+		if info.Mode().IsRegular() && info.Size() > maxBytes {
+			return nil, fmt.Errorf("%w: %q is %d bytes, over the %d-byte limit for a backup snapshot; shrink or restore %s and try again", errStateFileTooLarge, filepath.Base(path), info.Size(), maxBytes, filepath.Base(path))
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%w: %q grew past %d bytes while being read; shrink or restore %s and try again", errStateFileTooLarge, filepath.Base(path), maxBytes, filepath.Base(path))
+	}
+	return data, nil
+}
+
 // readRawObject reads a config/token store as a raw top-level
 // object for backup export. Before decoding into a map it checks
 // the raw bytes for top-level keys a map decode would silently
@@ -2682,7 +2723,7 @@ var (
 // first would already have collapsed them, and no later check on
 // the decoded map could tell anything was dropped.
 func readRawObject(path string) (map[string]json.RawMessage, error) {
-	data, err := os.ReadFile(path)
+	data, err := readStateFileCapped(path, maxExportStateFileBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return map[string]json.RawMessage{}, nil
@@ -3463,6 +3504,30 @@ func isServiceAccountJSON(data []byte) bool {
 	return json.Unmarshal(data, &probe) == nil && probe.Type == "service_account"
 }
 
+// Aggregate service-account snapshot bounds. The per-file
+// candidate reader caps one file at 1 MiB, but nothing bounded
+// the SET: a credentials directory planted with a thousand
+// 1 MiB .json candidates made export/import read ~1 GiB into
+// memory inside the config+token locks. The caps are judged
+// from stat BEFORE any file is read (count + total bytes), and
+// again on actual bytes read (a file can grow between stat and
+// read). They sit far above any restorable set (backup
+// validation allows 100 service accounts of 64 KiB) while
+// bounding the snapshot to tens of MiB.
+const (
+	maxServiceAccountCandidates     = 1024
+	maxServiceAccountAggregateBytes = 32 << 20
+	// Collision probing reads only entries folded-matching the
+	// incoming set (<=100 names); its aggregate is tighter.
+	maxServiceAccountCollisionEntries = 256
+	maxServiceAccountCollisionBytes   = 16 << 20
+)
+
+// errServiceAccountAggregateTooLarge marks a predictable
+// aggregate-cap refusal, so export/import answer 409 with the
+// actionable message instead of a generic 500.
+var errServiceAccountAggregateTooLarge = errors.New("service account aggregate too large")
+
 // readServiceAccounts snapshots credentials service-account
 // candidate files (the shared folded definition, see
 // drive.IsServiceAccountCandidateFilename) by filename.
@@ -3470,7 +3535,9 @@ func isServiceAccountJSON(data []byte) bool {
 // skipped so export can warn instead of silently omitting them.
 // Candidates are read through the bounded shared reader: a FIFO,
 // device or huge .json errors the backup instead of blocking it or
-// exhausting memory (and is never silently omitted either).
+// exhausting memory (and is never silently omitted either). The
+// candidate set as a whole is stat-capped first (see
+// maxServiceAccountCandidates / maxServiceAccountAggregateBytes).
 func readServiceAccounts(dir string) (files map[string][]byte, skipped []string, err error) {
 	files = map[string][]byte{}
 	entries, err := os.ReadDir(dir)
@@ -3480,14 +3547,44 @@ func readServiceAccounts(dir string) (files map[string][]byte, skipped []string,
 		}
 		return nil, nil, err
 	}
+	var candidates []string
 	for _, entry := range entries {
 		name := entry.Name()
 		if entry.IsDir() || !drive.IsServiceAccountCandidateFilename(name) {
 			continue
 		}
+		candidates = append(candidates, name)
+	}
+	if len(candidates) > maxServiceAccountCandidates {
+		return nil, nil, fmt.Errorf("%w: the credentials directory holds %d service-account candidate .json files, over the %d-file snapshot limit; remove the extra .json files from the credentials directory and try again", errServiceAccountAggregateTooLarge, len(candidates), maxServiceAccountCandidates)
+	}
+	// Stat pass before reading anything: total regular-file
+	// bytes (following symlinks, as the reader does). A
+	// non-regular candidate (FIFO/device) contributes no size
+	// here; the read loop refuses it via the bounded reader.
+	var totalBytes int64
+	for _, name := range candidates {
+		info, serr := os.Stat(filepath.Join(dir, name))
+		if serr != nil {
+			return nil, nil, serr
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if info.Size() > maxServiceAccountAggregateBytes-totalBytes {
+			return nil, nil, fmt.Errorf("%w: service-account candidate files in the credentials directory total over %d bytes (file %q pushes the snapshot past the limit); remove or shrink oversized .json files in the credentials directory and try again", errServiceAccountAggregateTooLarge, maxServiceAccountAggregateBytes, name)
+		}
+		totalBytes += info.Size()
+	}
+	var readBytes int64
+	for _, name := range candidates {
 		data, rerr := drive.ReadServiceAccountCandidate(filepath.Join(dir, name))
 		if rerr != nil {
 			return nil, nil, rerr
+		}
+		readBytes += int64(len(data))
+		if readBytes > maxServiceAccountAggregateBytes {
+			return nil, nil, fmt.Errorf("%w: service-account candidate files grew past %d bytes while being read (file %q); remove or shrink oversized .json files in the credentials directory and try again", errServiceAccountAggregateTooLarge, maxServiceAccountAggregateBytes, name)
 		}
 		if !isServiceAccountJSON(data) {
 			skipped = append(skipped, name)
@@ -3577,14 +3674,11 @@ func validateExportCredentialFilenames(saFiles map[string][]byte, skipped []stri
 // A count/key mismatch therefore refuses the export instead of
 // handing out a backup that restores less than was exported.
 func validateExportRoundTrip(backup *backupFile, data []byte) error {
-	// The exact bytes must also pass import's raw-key check
-	// (round 24): a stored token record / config / service
-	// account carrying a duplicate or case-variant secret key
-	// travels verbatim into the export, and handing out a file
-	// import would refuse — or worse, one whose plaintext shadow
-	// validation never saw — breaks the unrestorable-backup rule.
-	// The export wording (round 25) names the stored file to fix
-	// instead of a backup file that does not exist yet.
+	// The exact bytes must also pass import's raw-key check: a
+	// stored record carrying a duplicate or case-variant secret
+	// key travels verbatim into the export, and handing out a
+	// file import would refuse breaks the unrestorable-backup
+	// rule. The export wording names the stored file to fix.
 	if err := checkExportBackupRawKeys(data); err != nil {
 		return err
 	}
@@ -3595,6 +3689,17 @@ func validateExportRoundTrip(backup *backupFile, data []byte) error {
 	if _, err := validateBackup(&roundTripped); err != nil {
 		return err
 	}
+	return validateExportRoundTripIdentity(backup, &roundTripped)
+}
+
+// validateExportRoundTripIdentity is the key/warning identity
+// half of validateExportRoundTrip, split out so the export
+// handler — which already ran the raw-key check on the exact
+// bytes and validateBackup on the assembled backup — does not
+// pay for both a second time on the round-tripped copy. The
+// identity comparison is the part only the round trip can
+// judge (encoding loss collapsing/renaming keys).
+func validateExportRoundTripIdentity(backup, roundTripped *backupFile) error {
 	sameKeys := func(kind string, want, got map[string]json.RawMessage) error {
 		if len(want) != len(got) {
 			return fmt.Errorf("exported backup would lose %s entries when encoded as JSON (%d exported, %d restorable); a filename or key is probably not valid UTF-8 — rename it and export again", kind, len(want), len(got))
@@ -3624,6 +3729,96 @@ func validateExportRoundTrip(backup *backupFile, data []byte) error {
 		}
 	}
 	return nil
+}
+
+// errExportBackupMarshal marks a marshal failure (a stored raw
+// value that is not valid JSON) as distinct from a validation
+// refusal, so the handler keeps its 500/409 split.
+var errExportBackupMarshal = errors.New("encoding backup for export")
+
+// errExportBackupTooLarge marks the assembled backup exceeding
+// the import size limit (handler code backup_too_large).
+var errExportBackupTooLarge = errors.New("backup too large")
+
+// marshalAndValidateExportBackup marshals the assembled backup
+// ONCE and validates those exact bytes: raw-key check (naming
+// the stored file to fix, before validateBackup's generic
+// record error can mask it), validateBackup on the assembled
+// backup, the import size limit, and the round-trip key/
+// warning identity. The previous sequence marshaled twice
+// (preliminary compact + indented), raw-key-scanned twice and
+// ran validateBackup twice, all inside the config+token locks
+// on up to 5 MiB — the redundant passes are gone, every check
+// still runs exactly once on the bytes being handed out.
+func marshalAndValidateExportBackup(backup *backupFile) ([]byte, error) {
+	data, err := json.MarshalIndent(backup, "", "  ")
+	if err != nil {
+		// A stored raw value that will not marshal is a
+		// validation refusal if the validator can name it;
+		// only an unnamed marshal failure is a 500.
+		if _, verr := validateBackup(backup); verr != nil {
+			return nil, verr
+		}
+		return nil, fmt.Errorf("%w: %w", errExportBackupMarshal, err)
+	}
+	if err := checkExportBackupRawKeys(data); err != nil {
+		return nil, err
+	}
+	// validateBackup normalizes the backup in place (padded
+	// identifiers trimmed, token records rewritten); the old
+	// sequence validated before the final marshal, so the
+	// exported bytes carried the normalized form. Snapshot
+	// the maps shallowly and re-marshal only if validation
+	// actually mutated something (the rare padded-stored-
+	// config case) — the normal path keeps one marshal.
+	snapshot := func(m map[string]json.RawMessage) map[string]json.RawMessage {
+		out := make(map[string]json.RawMessage, len(m))
+		for k, v := range m {
+			out[k] = v
+		}
+		return out
+	}
+	beforeConfig := snapshot(backup.Config)
+	beforeTokens := snapshot(backup.Tokens)
+	beforeSAs := snapshot(backup.ServiceAccounts)
+	if _, err := validateBackup(backup); err != nil {
+		return nil, err
+	}
+	mutated := func(before, after map[string]json.RawMessage) bool {
+		if len(before) != len(after) {
+			return true
+		}
+		for k, v := range before {
+			if !bytes.Equal(v, after[k]) {
+				return true
+			}
+		}
+		return false
+	}
+	if mutated(beforeConfig, backup.Config) ||
+		mutated(beforeTokens, backup.Tokens) ||
+		mutated(beforeSAs, backup.ServiceAccounts) {
+		data, err = json.MarshalIndent(backup, "", "  ")
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", errExportBackupMarshal, err)
+		}
+		if err := checkExportBackupRawKeys(data); err != nil {
+			return nil, err
+		}
+	}
+	// +1 for the trailing newline written by the handler: the
+	// exported file must fit the import limit as downloaded.
+	if len(data)+1 > maxBackupBytes {
+		return nil, fmt.Errorf("%w: Backup would be %d bytes, over the %d-byte import limit, so it was not exported: it could not be restored. Remove service accounts or oversized stored values and export again.", errExportBackupTooLarge, len(data)+1, maxBackupBytes)
+	}
+	var roundTripped backupFile
+	if err := json.Unmarshal(data, &roundTripped); err != nil {
+		return nil, fmt.Errorf("exported backup does not decode: %w", err)
+	}
+	if err := validateExportRoundTripIdentity(backup, &roundTripped); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 // validateServiceAccounts checks the backup's service-account set:
@@ -3793,8 +3988,79 @@ func validateServiceAccountPrivateKey(pemText string) error {
 // installing would destroy that file, and rollback (which only captures
 // service accounts) could not restore it. A case- or
 // normalization-variant service-account file is not a collision —
-// it is the same account slot being replaced.
+// it is the same account slot being replaced. Matching entries
+// are stat-capped in aggregate before any is read (a directory
+// planted with folded duplicates of one incoming name must not
+// make the probe read unbounded bytes inside the locks).
 func serviceAccountCollision(dir string, files map[string][]byte) (string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	want := map[string]string{}
+	for name := range files {
+		want[foldServiceAccountFilename(name)] = name
+	}
+	type match struct {
+		entryName, incoming string
+		isDir               bool
+	}
+	var matches []match
+	for _, entry := range entries {
+		name, collides := want[foldServiceAccountFilename(entry.Name())]
+		if !collides {
+			continue
+		}
+		matches = append(matches, match{entry.Name(), name, entry.IsDir()})
+	}
+	if len(matches) > maxServiceAccountCollisionEntries {
+		return "", fmt.Errorf("%w: %d credentials files collide (folded) with the backup service-account names, over the %d-entry probe limit; remove the duplicate .json files from the credentials directory and import again", errServiceAccountAggregateTooLarge, len(matches), maxServiceAccountCollisionEntries)
+	}
+	var totalBytes int64
+	for _, m := range matches {
+		if m.isDir {
+			continue
+		}
+		info, serr := os.Stat(filepath.Join(dir, m.entryName))
+		if serr != nil {
+			return "", serr
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if info.Size() > maxServiceAccountCollisionBytes-totalBytes {
+			return "", fmt.Errorf("%w: credentials files colliding with the backup service-account names total over %d bytes (file %q pushes the probe past the limit); remove or shrink the oversized .json files in the credentials directory and import again", errServiceAccountAggregateTooLarge, maxServiceAccountCollisionBytes, m.entryName)
+		}
+		totalBytes += info.Size()
+	}
+	for _, m := range matches {
+		if m.isDir {
+			return m.incoming, nil
+		}
+		data, rerr := drive.ReadServiceAccountCandidate(filepath.Join(dir, m.entryName))
+		if rerr != nil {
+			return "", rerr
+		}
+		if !isServiceAccountJSON(data) {
+			return m.incoming, nil
+		}
+	}
+	return "", nil
+}
+
+// installCollisionFromSnapshot is serviceAccountCollision
+// judged from the snapshot installServiceAccounts just read,
+// instead of re-reading every colliding file a second time:
+// an entry in the snapshot is a service account (same slot,
+// no collision); a folded-matching candidate absent from the
+// snapshot was read and classified non-service-account (or
+// appeared after the snapshot — refusing is the safe side);
+// a directory is a collision. The import preflight still uses
+// serviceAccountCollision, which has no snapshot to reuse.
+func installCollisionFromSnapshot(dir string, existing map[string][]byte, files map[string][]byte) (string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -3814,13 +4080,10 @@ func serviceAccountCollision(dir string, files map[string][]byte) (string, error
 		if entry.IsDir() {
 			return name, nil
 		}
-		data, rerr := drive.ReadServiceAccountCandidate(filepath.Join(dir, entry.Name()))
-		if rerr != nil {
-			return "", rerr
+		if _, isSA := existing[entry.Name()]; isSA {
+			continue
 		}
-		if !isServiceAccountJSON(data) {
-			return name, nil
-		}
+		return name, nil
 	}
 	return "", nil
 }
@@ -3844,7 +4107,7 @@ func installServiceAccounts(dir string, files map[string][]byte) error {
 	if err != nil {
 		return err
 	}
-	if collision, cerr := serviceAccountCollision(dir, files); cerr != nil {
+	if collision, cerr := installCollisionFromSnapshot(dir, existing, files); cerr != nil {
 		return fmt.Errorf("checking service account %s: %w", collision, cerr)
 	} else if collision != "" {
 		return fmt.Errorf("credentials file %s already exists and is not a service account; refusing to overwrite it", collision)
@@ -3884,6 +4147,11 @@ func installServiceAccounts(dir string, files map[string][]byte) error {
 // and the fix; anything else stays a 500 read failure.
 func writeExportReadError(w http.ResponseWriter, what string, err error) {
 	switch {
+	case errors.Is(err, errStateFileTooLarge):
+		writeJSON(w, http.StatusConflict, map[string]interface{}{
+			"detail": "Backup export refused: " + strings.TrimPrefix(err.Error(), errStateFileTooLarge.Error()+": ") + ". Nothing was exported.",
+			"code":   "state_file_too_large",
+		})
 	case errors.Is(err, errDuplicateTopLevelKey):
 		writeJSON(w, http.StatusConflict, map[string]interface{}{
 			"detail": "Backup export refused: " + err.Error(),
@@ -4045,6 +4313,13 @@ func ExportBackup(cfg *config.Config) http.Handler {
 		}
 		saFiles, skipped, err := readServiceAccounts(cfg.CredentialsDir())
 		if err != nil {
+			if errors.Is(err, errServiceAccountAggregateTooLarge) {
+				writeJSON(w, http.StatusConflict, map[string]interface{}{
+					"detail": "Backup export refused: " + strings.TrimPrefix(err.Error(), errServiceAccountAggregateTooLarge.Error()+": ") + ". Nothing was exported.",
+					"code":   "service_accounts_too_large",
+				})
+				return
+			}
 			writeBackup500(w, "reading service accounts for export", err)
 			return
 		}
@@ -4093,38 +4368,25 @@ func ExportBackup(cfg *config.Config) http.Handler {
 			ServiceAccounts: saRaw,
 			Warnings:        warnings,
 		}
-		// Raw-key pre-check on the assembled bytes first, so a
-		// stored duplicate/case-variant secret key is refused
-		// naming the stored file to fix (validateBackup's generic
-		// record error would mask which key/file is at fault).
-		if preliminary, merr := json.Marshal(backup); merr == nil {
-			if kerr := checkExportBackupRawKeys(preliminary); kerr != nil {
+		// Marshal once and validate the exact bytes (raw-key
+		// check, import validator, size limit, round-trip
+		// identity — see marshalAndValidateExportBackup).
+		data, err := marshalAndValidateExportBackup(&backup)
+		if err != nil {
+			switch {
+			case errors.Is(err, errExportBackupMarshal):
+				writeBackup500(w, "encoding backup for export", err)
+			case errors.Is(err, errExportBackupTooLarge):
 				writeJSON(w, http.StatusConflict, map[string]interface{}{
-					"detail": "Backup would not be restorable, so it was not exported: " + kerr.Error() + ". Fix the stored configuration first (see the server log / set-password), then export again.",
+					"detail": strings.TrimPrefix(err.Error(), errExportBackupTooLarge.Error()+": "),
+					"code":   "backup_too_large",
+				})
+			default:
+				writeJSON(w, http.StatusConflict, map[string]interface{}{
+					"detail": "Backup would not be restorable, so it was not exported: " + err.Error() + ". Fix the stored configuration first (see the server log / set-password), then export again.",
 					"code":   "backup_not_restorable",
 				})
-				return
 			}
-		}
-		if _, err := validateBackup(&backup); err != nil {
-			writeJSON(w, http.StatusConflict, map[string]interface{}{
-				"detail": "Backup would not be restorable, so it was not exported: " + err.Error() + ". Fix the stored configuration first (see the server log / set-password), then export again.",
-				"code":   "backup_not_restorable",
-			})
-			return
-		}
-		data, err := json.MarshalIndent(backup, "", "  ")
-		if err != nil {
-			writeBackup500(w, "encoding backup for export", err)
-			return
-		}
-		// +1 for the trailing newline written below: the exported
-		// file must fit the import limit exactly as downloaded.
-		if len(data)+1 > maxBackupBytes {
-			writeJSON(w, http.StatusConflict, map[string]interface{}{
-				"detail": fmt.Sprintf("Backup would be %d bytes, over the %d-byte import limit, so it was not exported: it could not be restored. Remove service accounts or oversized stored values and export again.", len(data)+1, maxBackupBytes),
-				"code":   "backup_too_large",
-			})
 			return
 		}
 		// Encrypted-size precheck, still before the argon2 slot
@@ -4142,20 +4404,6 @@ func ExportBackup(cfg *config.Config) http.Handler {
 				})
 				return
 			}
-		}
-		// Validate the exact marshaled bytes (unmarshal ->
-		// import validator -> key/warning identity), not only
-		// the in-memory backup above: JSON encoding loss (e.g.
-		// invalid UTF-8 rewritten to U+FFFD, collapsing two
-		// service-account keys into one) is invisible before
-		// marshaling and would silently drop an account at
-		// restore time.
-		if err := validateExportRoundTrip(&backup, data); err != nil {
-			writeJSON(w, http.StatusConflict, map[string]interface{}{
-				"detail": "Backup would not be restorable, so it was not exported: " + err.Error() + ". Fix the stored configuration first (see the server log / set-password), then export again.",
-				"code":   "backup_not_restorable",
-			})
-			return
 		}
 		encrypted := passphrase != ""
 		accountCount, saCount := len(tokensRaw), len(saRaw)
@@ -5255,6 +5503,13 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 			collision, cerr := serviceAccountCollision(cfg.CredentialsDir(), saFiles)
 			if cerr != nil {
+				if errors.Is(cerr, errServiceAccountAggregateTooLarge) {
+					writeJSON(w, http.StatusConflict, map[string]interface{}{
+						"detail": "Backup import refused: " + strings.TrimPrefix(cerr.Error(), errServiceAccountAggregateTooLarge.Error()+": ") + ". Nothing was changed.",
+						"code":   "service_accounts_too_large",
+					})
+					return
+				}
 				writeBackup500(w, "checking existing service accounts before import", cerr)
 				return
 			}
@@ -5381,20 +5636,47 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 
 		tokensPath := filepath.Join(cfg.CredentialsDir(), "oauth_tokens.json")
-		prevConfig, prevConfigErr := os.ReadFile(cfg.ConfigPath())
+		// Stat-capped reads: the journal holds these bytes
+		// base64 under a 64 MiB cap, so a state file past
+		// ~48 MiB can never be snapshotted — refuse by stat
+		// (409, naming the file) instead of slurping it inside
+		// the locks and failing journal validation after.
+		const maxPrevStateFileBytes = 48 << 20
+		prevConfig, prevConfigErr := readStateFileCapped(cfg.ConfigPath(), maxPrevStateFileBytes)
 		if prevConfigErr != nil && !os.IsNotExist(prevConfigErr) {
 			// Never proceed (and never delete the live file in a
 			// rollback) when the previous state cannot be captured.
+			if errors.Is(prevConfigErr, errStateFileTooLarge) {
+				writeJSON(w, http.StatusConflict, map[string]interface{}{
+					"detail": "Backup import refused: " + strings.TrimPrefix(prevConfigErr.Error(), errStateFileTooLarge.Error()+": ") + ". Nothing was changed.",
+					"code":   "state_file_too_large",
+				})
+				return
+			}
 			writeBackup500(w, "reading current config before import", prevConfigErr)
 			return
 		}
-		prevTokens, prevTokensErr := os.ReadFile(tokensPath)
+		prevTokens, prevTokensErr := readStateFileCapped(tokensPath, maxPrevStateFileBytes)
 		if prevTokensErr != nil && !os.IsNotExist(prevTokensErr) {
+			if errors.Is(prevTokensErr, errStateFileTooLarge) {
+				writeJSON(w, http.StatusConflict, map[string]interface{}{
+					"detail": "Backup import refused: " + strings.TrimPrefix(prevTokensErr.Error(), errStateFileTooLarge.Error()+": ") + ". Nothing was changed.",
+					"code":   "state_file_too_large",
+				})
+				return
+			}
 			writeBackup500(w, "reading current token store before import", prevTokensErr)
 			return
 		}
 		prevSAs, _, prevSAErr := readServiceAccounts(cfg.CredentialsDir())
 		if prevSAErr != nil {
+			if errors.Is(prevSAErr, errServiceAccountAggregateTooLarge) {
+				writeJSON(w, http.StatusConflict, map[string]interface{}{
+					"detail": "Backup import refused: " + strings.TrimPrefix(prevSAErr.Error(), errServiceAccountAggregateTooLarge.Error()+": ") + ". Nothing was changed.",
+					"code":   "service_accounts_too_large",
+				})
+				return
+			}
 			writeBackup500(w, "reading current service accounts before import", prevSAErr)
 			return
 		}
@@ -5430,10 +5712,14 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 
 		// Crash journal snapshot, built before the TOTP consume
-		// so its size can be prechecked: a snapshot over the
-		// recovery cap is a predictable refusal and must not
-		// burn the one-time code (WriteImportJournal re-checks
-		// as the backstop after the post-consume refresh).
+		// so it can be FULLY validated first: every predictable
+		// journal refusal — oversized snapshot, folded-duplicate
+		// or non-UTF-8 service-account filenames in the current
+		// state, an empty config/token store, a non-service-
+		// account payload — is a 409 naming the problem file
+		// that must not burn the one-time code.
+		// WriteImportJournal re-validates as the backstop after
+		// the post-consume refresh.
 		journal := &config.ImportJournal{
 			ConfigPath:             cfg.ConfigPath(),
 			ConfigExists:           prevConfigErr == nil,
@@ -5450,10 +5736,14 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// not carry a snapshot recovery would restore.
 			journal.ServiceAccounts = prevSAs
 		}
-		if err := config.ValidateImportJournalSize(journal); err != nil {
+		if err := config.ValidateImportJournal(journal); err != nil {
+			code := "import_journal_invalid"
+			if errors.Is(err, config.ErrImportJournalTooLarge) {
+				code = "import_journal_too_large"
+			}
 			writeJSON(w, http.StatusConflict, map[string]interface{}{
 				"detail": "Backup import refused: " + err.Error() + ". Nothing was changed.",
-				"code":   "import_journal_too_large",
+				"code":   code,
 			})
 			return
 		}
@@ -5471,6 +5761,16 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// pre-consume counter and the step-up code could
 			// replay within its validity window.
 			if fresh, ferr := os.ReadFile(cfg.ConfigPath()); ferr == nil {
+				if len(fresh) == 0 {
+					// The one journal field the refresh can
+					// invalidate (full validation already ran
+					// pre-consume on the other fields).
+					writeJSON(w, http.StatusConflict, map[string]interface{}{
+						"detail": "Backup import refused: the current config file \"" + filepath.Base(cfg.ConfigPath()) + "\" is empty (0 bytes), so it cannot be snapshotted for import rollback; restore it from a backup and import again. Nothing was changed.",
+						"code":   "import_journal_invalid",
+					})
+					return
+				}
 				prevConfig, prevConfigErr = fresh, nil
 				journal.Config, journal.ConfigExists = prevConfig, true
 			} else if !os.IsNotExist(ferr) {

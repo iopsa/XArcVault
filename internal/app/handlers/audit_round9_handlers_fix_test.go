@@ -5,7 +5,6 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -402,7 +401,7 @@ func TestRound9GzipCacheValidation(t *testing.T) {
 	if data, ok := gzippedStatic(path, info1); ok {
 		t.Fatalf("stale-info gzip validated (%d bytes): bytes do not match the ETag", len(data))
 	}
-	key1 := fmt.Sprintf("%s|%d|%d", path, info1.Size(), info1.ModTime().UnixNano())
+	key1 := gzipCacheKeyFor(path, info1)
 	gzipCache.mu.Lock()
 	_, cached := gzipCache.entries[key1]
 	_, negative := gzipCache.negative[key1]
@@ -463,7 +462,7 @@ func TestRound9GzipWaiterContextCancel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := fmt.Sprintf("%s|%d|%d", path, info.Size(), info.ModTime().UnixNano())
+	key := gzipCacheKeyFor(path, info)
 	call := &gzipCall{done: make(chan struct{})}
 	gzipCache.mu.Lock()
 	gzipCache.inflight[key] = call

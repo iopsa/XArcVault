@@ -643,8 +643,10 @@ func findCacheGeneration() findGenSnapshot {
 func findCacheGet(fileID string) (*Found, bool) {
 	findCacheMu.Lock()
 	defer findCacheMu.Unlock()
+	now := time.Now()
+	findDeletes.maybePruneLocked(now)
 	hit, ok := findCache[fileID]
-	if !ok || nowSec() > hit.expires {
+	if !ok || now.Unix() > hit.expires {
 		delete(findCache, fileID)
 		return nil, false
 	}

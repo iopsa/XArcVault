@@ -109,6 +109,11 @@ type quotaBackoffEntry struct {
 	until time.Time
 	epoch uint64
 	gen   uint64
+	// cacheEpoch is the pool cache epoch (ClearCaches) the
+	// probe that wrote this row started against: a row from
+	// before a clear must never be served after it, even if
+	// its write landed in the clear's tail window.
+	cacheEpoch uint64
 }
 
 // pendingQuotaDeduction is one completed upload's bytes that a
@@ -252,6 +257,25 @@ func (p *Pool) applyQuotaCap(q AccountQuota) AccountQuota {
 		q.Free = 0
 	}
 	return q
+}
+
+// quotaFreeCurrentCap is applyQuotaCap's Free recompute
+// without the Cap pointer copies: internal reservation
+// checks read only Free, and paying two allocations per
+// Grow/ReserveUpload for a pointer nobody reads was waste.
+func (p *Pool) quotaFreeCurrentCap(q AccountQuota) int64 {
+	if p.cfg == nil || q.Free < 0 || q.ActualLimit <= 0 {
+		return q.Free
+	}
+	effective := q.ActualLimit
+	if cap := p.quotaCap(); cap > 0 && cap < effective {
+		effective = cap
+	}
+	free := effective - q.Usage
+	if free < 0 {
+		return 0
+	}
+	return free
 }
 
 // overlayQuotaHealth applies the account's CURRENT recorded
@@ -512,11 +536,50 @@ func (p *Pool) quotaReturn(stamp HealthStamp, val AccountQuota) AccountQuota {
 // waiter — is sequenced through transformQuota (current cap +
 // current health overlay), so no caller acts on a row that
 // predates a cap change or a reconnect mark.
+// quotaCached serves a fresh cached quota row or an
+// unexpired probe-backoff row for stamp's exact grant
+// without probing, reporting false when neither applies
+// (the caller then goes through quotaFor's singleflight
+// probe). Account selection and StorageStatus try this
+// synchronously per account first: with every row cache-
+// fresh they spawn no goroutine, timer or semaphore wait
+// per account at all. A ClearCaches landing during the read
+// reports false instead of serving the pre-clear row; the
+// caller's quotaFor re-read then sees the cleared cache.
+func (p *Pool) quotaCached(stamp HealthStamp) (AccountQuota, bool) {
+	epoch := p.cacheEpoch.Load()
+	p.quotaMu.Lock()
+	if hit, ok := p.quota[stamp.Email]; ok && time.Now().Before(hit.expires) {
+		val := hit.val
+		p.quotaMu.Unlock()
+		if p.cacheEpoch.Load() != epoch {
+			return AccountQuota{}, false
+		}
+		return p.quotaReturn(stamp, val), true
+	}
+	if backoff, ok := p.quotaBackoff[stamp.Email]; ok &&
+		backoff.cacheEpoch == epoch &&
+		backoff.epoch == stamp.epoch && backoff.gen == stamp.gen &&
+		time.Now().Before(backoff.until) {
+		val := backoff.val
+		p.quotaMu.Unlock()
+		if p.cacheEpoch.Load() != epoch {
+			return AccountQuota{}, false
+		}
+		return p.quotaReturn(stamp, val), true
+	}
+	p.quotaMu.Unlock()
+	return AccountQuota{}, false
+}
+
 func (p *Pool) quotaFor(ctx context.Context, stamp HealthStamp, svc *gdrive.Service) AccountQuota {
 	email := stamp.Email
 	if err := ctx.Err(); err != nil {
 		return AccountQuota{Email: email, Free: -1, Health: HealthError,
 			HealthMessage: "Quota check cancelled: " + err.Error()}
+	}
+	if val, ok := p.quotaCached(stamp); ok {
+		return val
 	}
 	key := quotaCallKey{email: email, epoch: stamp.epoch, gen: stamp.gen}
 	epochRetried := false
@@ -546,10 +609,24 @@ func (p *Pool) quotaFor(ctx context.Context, stamp HealthStamp, svc *gdrive.Serv
 		// fresh grant's backoff (it probes instead, and its
 		// store/backoff writes are stamp-gated).
 		if backoff, ok := p.quotaBackoff[email]; ok {
-			if time.Now().Before(backoff.until) {
+			if backoff.cacheEpoch != epoch {
+				// Written by a probe from before a
+				// ClearCaches: never served after the
+				// clear, and useless to every grant.
+				delete(p.quotaBackoff, email)
+			} else if time.Now().Before(backoff.until) {
 				if backoff.epoch == stamp.epoch && backoff.gen == stamp.gen {
 					val := backoff.val
 					p.quotaMu.Unlock()
+					// Same epoch recheck as the cache-hit
+					// path above: a ClearCaches landing
+					// while the row was read must not let
+					// the pre-clear backoff answer after
+					// the swap.
+					if p.cacheEpoch.Load() != epoch && !epochRetried {
+						epochRetried = true
+						continue
+					}
 					return p.quotaReturn(stamp, val)
 				}
 			} else {
@@ -651,7 +728,15 @@ func (p *Pool) runQuotaProbe(probeCtx context.Context, key quotaCallKey, call *q
 			defer p.quotaMu.Unlock()
 			if p.quotaBackoffClearGen[stamp.Email] != call.backoffClearGen ||
 				gen.global != p.quotaGen ||
+				gen.epoch != p.cacheEpoch.Load() ||
 				(!revoked && !p.quotaGenCurrentLocked(stamp.Email, gen)) {
+				// The cacheEpoch check covers a probe
+				// registered in ClearCaches' tail window
+				// (quota map already cleared, epoch not
+				// yet bumped): its quotaGen already
+				// matches, but the row it would write
+				// describes the pre-clear grant and must
+				// not be served after the clear.
 				return
 			}
 			if p.quotaBackoff == nil {
@@ -659,7 +744,7 @@ func (p *Pool) runQuotaProbe(probeCtx context.Context, key quotaCallKey, call *q
 			}
 			p.quotaBackoff[stamp.Email] = quotaBackoffEntry{
 				val: stored, until: time.Now().Add(quotaProbeBackoff),
-				epoch: stamp.epoch, gen: stamp.gen,
+				epoch: stamp.epoch, gen: stamp.gen, cacheEpoch: gen.epoch,
 			}
 		})
 	} else if err == nil {
@@ -897,48 +982,71 @@ func staleRows(rows []AccountQuota) []AccountQuota {
 
 func (p *Pool) storageStatusProbe(ctx context.Context) []AccountQuota {
 	emails := p.Emails()
-	removable := p.ObservableRemovable()
 	// Rows carry the pool's degraded state (json:"-": handlers
 	// surface it via LoadStatus; see AccountQuota.Degraded).
+	// Every pooled account is removable (see
+	// RemovableEmailSet), so no per-round removable map.
 	degraded := p.LoadStatus().Degraded
 	results := make([]AccountQuota, len(emails))
+	// Cache-fresh rows are served synchronously (quotaCached):
+	// a panel poll inside quotaTTL spawns no goroutine, timer
+	// or semaphore wait per account. Only misses fan out.
+	type miss struct {
+		i     int
+		email string
+		svc   *gdrive.Service
+		stamp HealthStamp
+	}
+	var misses []miss
+	for i, email := range emails {
+		svc, stamp := p.ClientByEmailStamped(email)
+		if svc == nil {
+			results[i] = p.overlayQuotaHealth(AccountQuota{Email: email, Free: -1, Health: HealthError,
+				Removable: true, Degraded: degraded,
+				HealthMessage: "Account client unavailable."})
+			continue
+		}
+		if q, ok := p.quotaCached(stamp); ok {
+			q.Removable = true
+			q.Degraded = degraded
+			results[i] = q
+			continue
+		}
+		misses = append(misses, miss{i, email, svc, stamp})
+	}
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, parallelScanLimit)
-	for i, email := range emails {
+	for _, m := range misses {
 		wg.Add(1)
-		go func(i int, email string) {
+		go func(m miss) {
 			defer wg.Done()
 			if !acquireScanSlot(ctx, sem) {
-				results[i] = p.overlayQuotaHealth(AccountQuota{Email: email, Free: -1, Health: HealthError,
-					Removable: removable[email], Degraded: degraded,
+				results[m.i] = p.overlayQuotaHealth(AccountQuota{Email: m.email, Free: -1, Health: HealthError,
+					Removable: true, Degraded: degraded,
 					HealthMessage: "Quota check timed out."})
 				return
 			}
 			defer func() { <-sem }()
-			svc, stamp := p.ClientByEmailStamped(email)
-			if svc == nil {
-				results[i] = p.overlayQuotaHealth(AccountQuota{Email: email, Free: -1, Health: HealthError,
-					Removable: removable[email], Degraded: degraded,
-					HealthMessage: "Account client unavailable."})
-				return
-			}
-			// Per-account timeout: one hung account gets an error row,
-			// the rest of the round proceeds. quotaFor serves the
-			// 60s quota cache when fresh: StorageStatus used to
-			// bypass it and re-probe every account on every panel
-			// poll (12 About.Get per click, two clicks = 24),
-			// while BestUploadAccount already trusted the cache.
-			// Uploads/completion invalidate or adjust the cache,
-			// so a cached row is at most quotaTTL old.
+			// Per-account timeout: one hung account gets an
+			// error row, the rest of the round proceeds.
+			// quotaFor serves the 60s quota cache when fresh
+			// (a row may have landed since the fast path
+			// above): StorageStatus used to bypass it and
+			// re-probe every account on every panel poll
+			// (12 About.Get per click, two clicks = 24),
+			// while BestUploadAccount already trusted the
+			// cache. Uploads/completion invalidate or adjust
+			// the cache, so a cached row is at most quotaTTL
+			// old.
 			pctx, cancel := context.WithTimeout(ctx, quotaProbeTimeout)
 			// quotaFor already overlays current health and
 			// recomputes against the current cap.
-			q := p.quotaFor(pctx, stamp, svc)
+			q := p.quotaFor(pctx, m.stamp, m.svc)
 			cancel()
-			q.Removable = removable[email]
+			q.Removable = true
 			q.Degraded = degraded
-			results[i] = q
-		}(i, email)
+			results[m.i] = q
+		}(m)
 	}
 	wg.Wait()
 	return results
@@ -951,41 +1059,69 @@ func (p *Pool) ObservableRemovable() map[string]bool { return p.RemovableEmailSe
 // BestUploadAccount mirrors getBestUploadAccount() with a 60s quota cache:
 // the account with the most effective free bytes wins.
 func (p *Pool) BestUploadAccount(ctx context.Context) (string, int64, error) {
+	return p.bestUploadAccountExcluding(ctx, nil)
+}
+
+// bestUploadAccountExcluding is BestUploadAccount skipping
+// excluded emails (the upload handler retries the next
+// account when reserving on the best one fails). Cache-fresh
+// quota rows are read synchronously (quotaCached); only
+// misses fan out to goroutines, so the common all-cached
+// selection spawns nothing.
+func (p *Pool) bestUploadAccountExcluding(ctx context.Context, exclude map[string]bool) (string, int64, error) {
 	if p.Size() == 0 {
 		return "", 0, ErrPoolEmpty
 	}
+	// Reclaim idle-expired reservations before selecting, so
+	// an abandoned upload does not skew the choice forever
+	// (throttled; see SweepExpiredReservations).
+	p.sweepExpiredReservationsOpportunistic()
 	ctx, cancel := context.WithTimeout(ctx, scanTimeout)
 	defer cancel()
 	emails := p.Emails()
 	results := make([]AccountQuota, len(emails))
+	type miss struct {
+		i     int
+		svc   *gdrive.Service
+		stamp HealthStamp
+	}
+	var misses []miss
+	for i, email := range emails {
+		if exclude[email] {
+			continue
+		}
+		svc, stamp := p.ClientByEmailStamped(email)
+		if svc == nil {
+			continue
+		}
+		if q, ok := p.quotaCached(stamp); ok {
+			results[i] = q
+			continue
+		}
+		misses = append(misses, miss{i, svc, stamp})
+	}
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, parallelScanLimit)
-	for i, email := range emails {
+	for _, m := range misses {
 		wg.Add(1)
-		go func(i int, email string) {
+		go func(m miss) {
 			defer wg.Done()
 			if !acquireScanSlot(ctx, sem) {
 				return
 			}
 			defer func() { <-sem }()
-			svc, stamp := p.ClientByEmailStamped(email)
-			if svc == nil {
-				return
-			}
 			cctx, ccancel := context.WithTimeout(ctx, lookupTimeout)
 			defer ccancel()
-			results[i] = p.quotaFor(cctx, stamp, svc)
-		}(i, email)
+			results[m.i] = p.quotaFor(cctx, m.stamp, m.svc)
+		}(m)
 	}
 	wg.Wait()
 
+	// chooseBestAccount is pure CPU over the results: run it
+	// under quotaMu instead of copying the reserved map.
 	p.quotaMu.Lock()
-	reserved := make(map[string]int64, len(p.reserved))
-	for k, v := range p.reserved {
-		reserved[k] = v
-	}
+	bestEmail, maxFree := chooseBestAccount(results, p.reserved, 0)
 	p.quotaMu.Unlock()
-	bestEmail, maxFree := chooseBestAccount(results, reserved, 0)
 	if bestEmail == "" || maxFree <= 0 {
 		return "", 0, ErrStorageFull
 	}
@@ -1023,11 +1159,17 @@ func (p *Pool) ReserveUpload(email string, bytes int64) bool {
 	}
 	p.quotaMu.Lock()
 	defer p.quotaMu.Unlock()
-	if hit, ok := p.quota[email]; ok {
+	if hit, ok := p.quota[email]; ok && time.Now().Before(hit.expires) {
 		// Current-cap recompute, as in Grow: the cached Free
-		// embeds the probe-time cap.
-		if val := p.applyQuotaCap(hit.val); val.Free >= 0 &&
-			val.Free-p.reserved[email] < bytes {
+		// embeds the probe-time cap. An EXPIRED row is treated
+		// like an empty cache (the documented legacy
+		// behaviour above): its Free may be arbitrarily stale
+		// in either direction, so it must neither block a
+		// reservation the account now fits nor prove room it
+		// no longer has — the strict UploadReservation path
+		// is the one that re-probes and fails closed.
+		if free := p.quotaFreeCurrentCap(hit.val); free >= 0 &&
+			free-p.reserved[email] < bytes {
 			return false
 		}
 	}
@@ -1092,7 +1234,13 @@ func (p *Pool) bumpBackoffClearGenLocked(email string) {
 		p.quotaBackoffClearGen = map[string]uint64{}
 	}
 	trimMapSample(p.quotaBackoffClearGen, quotaProbeSeqMax)
-	p.quotaBackoffClearGen[email]++
+	// Monotonic counter, never a per-account increment: an
+	// entry evicted by the trim (or reset by a clear) and
+	// then re-bumped must not reissue the exact value a
+	// pre-trim probe snapshotted, or that probe's backoff
+	// write would land after the explicit clear (ABA).
+	p.quotaBackoffClearGenCounter++
+	p.quotaBackoffClearGen[email] = p.quotaBackoffClearGenCounter
 }
 
 // invalidateQuota is InvalidateQuota; clearBackoffEpoch=false
@@ -1195,6 +1343,9 @@ func (p *Pool) InvalidateQuotaAll() {
 	p.quotaAcctGen = map[string]uint64{}
 	p.quotaProbeSeq = map[string]uint64{}
 	p.quotaInvalidateAt = map[string]quotaInvalidateMark{}
+	// Monotonic-counter values (see bumpBackoffClearGenLocked):
+	// resetting cannot resurrect a pre-clear backoff write.
+	p.quotaBackoffClearGen = map[string]uint64{}
 	p.quotaMu.Unlock()
 	p.invalidateStorageStatus()
 }

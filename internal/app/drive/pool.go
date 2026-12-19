@@ -535,6 +535,12 @@ type Pool struct {
 	metaMu  sync.Mutex
 	meta    map[accountNodeKey]metaEntry
 	metaGen uint64 // clear generation only (ClearCaches)
+	// nodeMetaClearGen is the nodeMeta side cache's per-pool
+	// clear generation, guarded by nodeMetaMu (cache.go). It
+	// lives here instead of a package-global map[*Pool]uint64
+	// that grew per Pool ever created and kept discarded
+	// pools alive through its pointer keys.
+	nodeMetaClearGen uint64
 	// Per-file delete tombstones for the parents cache, same
 	// scoping as ancestryDeletes.
 	metaDeletes deleteTombstones[string]
@@ -593,7 +599,14 @@ type Pool struct {
 	// be undone by it. The revoked grant's self-invalidation
 	// (HandleAuthError) deliberately does not bump it.
 	quotaBackoffClearGen map[string]uint64
-	reserved             map[string]int64 // bytes promised to in-flight uploads, per account
+	// quotaBackoffClearGenCounter issues quotaBackoffClearGen
+	// values from one monotonic counter (guarded by quotaMu),
+	// like quotaAcctGenCounter: trimming or resetting the map
+	// can never reissue a value a pre-trim probe snapshotted,
+	// which would let its backoff write land after an
+	// explicit clear (ABA).
+	quotaBackoffClearGenCounter uint64
+	reserved                    map[string]int64 // bytes promised to in-flight uploads, per account
 	// pendingDeductions are completed-upload bytes Google's quota
 	// probe may not reflect yet (see quota.go): fresh probes have
 	// them subtracted until they expire, so invalidating the quota
@@ -1218,6 +1231,29 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 				delete(p.health, email)
 			}
 		}
+		// Prune per-account health bookkeeping for accounts
+		// no longer pooled, so the maps stay proportional to
+		// the pool instead of every account ever seen.
+		// revokedBackoff entries for removed accounts are
+		// dead weight (lookups only consult pooled stamps).
+		for email := range p.revokedBackoff {
+			if _, ok := clients[email]; !ok {
+				delete(p.revokedBackoff, email)
+			}
+		}
+		// healthGen tombstones for removed accounts cannot
+		// simply be deleted: a stamp captured while the
+		// account was pooled (generation possibly 0) would
+		// match the absent entry again if the account
+		// reappeared. Only past account scale, prune them
+		// together with an epoch bump, which invalidates
+		// every outstanding stamp regardless of generation
+		// (in-flight probes fail closed and retry) — the
+		// same trade ClearAllHealth makes.
+		p.pruneHealthGenLocked(func(email string) bool {
+			_, ok := clients[email]
+			return ok
+		})
 		p.healthMu.Unlock()
 		// Account set changed (connect/reconnect/remove): cached
 		// quotas, ancestry verdicts and lookups may reference dead
@@ -1349,16 +1385,18 @@ func normalizedTokenAccountsEx(tokens map[string]TokenRecord) ([]tokenAccountCan
 	out := make([]tokenAccountCandidates, 0, len(emails))
 	for _, email := range emails {
 		variants := groups[email]
-		sort.Slice(variants, func(i, j int) bool {
-			ti, tj := tokenKeyTier(email, variants[i].raw), tokenKeyTier(email, variants[j].raw)
-			if ti != tj {
-				return ti < tj
-			}
-			return variants[i].raw < variants[j].raw
-		})
-		acct := tokenAccountCandidates{email: email}
-		for _, v := range variants {
-			acct.records = append(acct.records, v.rec)
+		if len(variants) > 1 {
+			sort.Slice(variants, func(i, j int) bool {
+				ti, tj := tokenKeyTier(email, variants[i].raw), tokenKeyTier(email, variants[j].raw)
+				if ti != tj {
+					return ti < tj
+				}
+				return variants[i].raw < variants[j].raw
+			})
+		}
+		acct := tokenAccountCandidates{email: email, records: make([]TokenRecord, len(variants))}
+		for i, v := range variants {
+			acct.records[i] = v.rec
 		}
 		out = append(out, acct)
 	}
@@ -1465,8 +1503,13 @@ func (p *Pool) parseServiceAccountCandidate(path string) saCandidate {
 	// purposes. Field order in the file does not matter for a
 	// Google-issued file; a hand-reordered file is a new
 	// identity once, which only bumps health generation.
-	sum := sha256.Sum256(append([]byte("sa\x00"+email+"\x00"), data...))
-	return saCandidate{data: data, email: email, fp: hex.EncodeToString(sum[:]), ok: true}
+	// Stream into the hash: appending the whole credential
+	// JSON (private key included) to a prefix copied it on
+	// every Load for no reason.
+	h := sha256.New()
+	_, _ = io.WriteString(h, "sa\x00"+email+"\x00")
+	_, _ = h.Write(data)
+	return saCandidate{data: data, email: email, fp: hex.EncodeToString(h.Sum(nil)), ok: true}
 }
 
 // buildServiceAccountClient constructs the Drive client for a

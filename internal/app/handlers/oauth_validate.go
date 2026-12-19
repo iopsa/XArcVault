@@ -122,6 +122,16 @@ func ValidateOAuth(cfg *config.Config) http.Handler {
 	})
 }
 
+// probeHTTPClient is shared across probes (http.Client is safe
+// for concurrent use; the transport already was the shared
+// default). Redirects are never followed: see below.
+var probeHTTPClient = &http.Client{
+	Timeout: 10 * time.Second,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 // probeGoogleCredentials asks Google's token endpoint whether the client
 // credentials work. It sends an authorization_code request with a bogus code:
 // Google authenticates the client first, so invalid_client means the
@@ -136,48 +146,57 @@ func ValidateOAuth(cfg *config.Config) http.Handler {
 // as a failure. ctx bounds the whole exchange (caller sets the
 // timeout; the client timeout is a second belt).
 func probeGoogleCredentials(ctx context.Context, clientID, clientSecret, redirectURI string) (bool, string) {
-	form := url.Values{}
-	form.Set("grant_type", "authorization_code")
-	form.Set("code", "xarcvault-setup-validation")
-	form.Set("redirect_uri", redirectURI)
-	form.Set("client_id", clientID)
-	form.Set("client_secret", clientSecret)
+	// Hand-built form body: url.Values.Encode allocates a map
+	// and sorts keys for five fixed fields.
+	var form strings.Builder
+	form.Grow(128 + len(clientID) + len(clientSecret) + len(redirectURI))
+	form.WriteString("grant_type=authorization_code&code=xarcvault-setup-validation&redirect_uri=")
+	form.WriteString(url.QueryEscape(redirectURI))
+	form.WriteString("&client_id=")
+	form.WriteString(url.QueryEscape(clientID))
+	form.WriteString("&client_secret=")
+	form.WriteString(url.QueryEscape(clientSecret))
 
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, googleTokenURL,
-		strings.NewReader(form.Encode()))
+		strings.NewReader(form.String()))
 	if err != nil {
 		return false, "Could not reach Google: " + err.Error()
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := client.Do(req)
+	resp, err := probeHTTPClient.Do(req)
 	if err != nil {
 		return false, "Could not reach Google: " + err.Error()
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-
+	// Stream-decode the (small) error object instead of
+	// buffering up to 64KiB and scanning it twice; the limit
+	// still bounds a hostile/broken endpoint's body.
 	var parsed struct {
 		Error       string `json:"error"`
 		Description string `json:"error_description"`
 	}
-	_ = json.Unmarshal(data, &parsed)
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&parsed)
 	return classifyProbeResult(resp.StatusCode, parsed.Error, parsed.Description)
 }
 
 // classifyProbeResult maps the token endpoint's answer to a verdict.
 // Success is only: a 2xx with no error field, or the known
 // invalid_grant answer to the bogus code (Google authenticated the
-// client, then rejected the code). A non-2xx with no/unknown error —
-// a 5xx HTML page, a proxy error, an unrecognized code — is a
-// FAILURE, never "accepted": previously any body without an "error"
-// field (including a 500) reported valid credentials.
+// client, then rejected the code). The error verdicts are only
+// trusted on the HTTP status Google actually sends them with
+// (400 for invalid_grant/redirect_uri_mismatch/invalid_request,
+// 400/401 for invalid_client/unauthorized_client): an
+// invalid_grant body riding a 3xx (redirect not followed) or a
+// 5xx (proxy/upstream failure) proves nothing about the
+// credentials and must not report them valid. A non-2xx with
+// no/unknown error is likewise a FAILURE, never "accepted".
 func classifyProbeResult(status int, probeErr, description string) (bool, string) {
+	if probeErr != "" && (status >= 300 && status < 400 || status >= 500) {
+		// Redirect (not followed) or upstream/proxy failure:
+		// any error body is not Google's verdict on these
+		// credentials.
+		return false, "Google's token endpoint answered HTTP " + strconv.Itoa(status) + " without confirming the credentials; try again."
+	}
 	switch probeErr {
 	case "":
 		if status >= 200 && status < 300 {
@@ -185,6 +204,9 @@ func classifyProbeResult(status int, probeErr, description string) (bool, string
 		}
 		return false, "Google's token endpoint answered HTTP " + strconv.Itoa(status) + " without confirming the credentials; try again."
 	case "invalid_grant":
+		if status != http.StatusBadRequest {
+			return false, "Google's token endpoint answered HTTP " + strconv.Itoa(status) + " without confirming the credentials; try again."
+		}
 		return true, "Google accepted the client credentials (the test code was rejected as expected)."
 	case "invalid_client":
 		return false, "Google rejected the client ID or client secret."

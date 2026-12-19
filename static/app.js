@@ -80,18 +80,23 @@ function auditTimeFormatter() {
   return auditTimeFormatterInstance;
 }
 
+const archiveDateCache = new Map();
 function formatArchiveDate(value) {
   if (!value) return "—";
+  const cached = archiveDateCache.get(value);
+  if (cached !== undefined) return cached;
   // Drive metadata is not guaranteed parseable: an invalid date
   // must render as "—", not throw RangeError out of the row
   // builder and break the whole listing render.
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "—";
-  try {
-    return archiveDateFormatter().format(date);
-  } catch (error) {
-    return "—";
+  let formatted = "—";
+  if (!Number.isNaN(date.getTime())) {
+    try { formatted = archiveDateFormatter().format(date); } catch (error) {}
   }
+  // Bounded: a huge folder must not grow this without limit.
+  if (archiveDateCache.size >= 2000) archiveDateCache.clear();
+  archiveDateCache.set(value, formatted);
+  return formatted;
 }
 
 // Audit timestamps arrive as ISO UTC; show them in the admin's
@@ -113,7 +118,7 @@ function ensureToastContainer() {
     container = document.createElement("div");
     container.id = "toast-container";
     container.setAttribute("aria-live", "polite");
-    container.setAttribute("aria-atomic", "true");
+    container.setAttribute("aria-atomic", "false");
     document.body.appendChild(container);
   }
   return container;
@@ -150,11 +155,32 @@ const toastSeqById = new Map();
 // before toast(), not with the health poll that reads them.
 let healthDegradedToastSurfaced = false;
 let healthReloadFailedToastSurfaced = false;
+// Toast icons parsed once and cloned (perf pass round 13):
+// innerHTML SVG parsing per toast churned the parser on every
+// notification, same fix as the directory row icons.
+const toastIconTemplates = {};
+function toastIcon(type) {
+  const key = type === "success" || type === "error" ? type : "info";
+  if (!toastIconTemplates[key]) {
+    const holder = document.createElement("span");
+    holder.innerHTML = {
+      success: '<svg class="glass-toast-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>',
+      error: '<svg class="glass-toast-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m0 3.75h.008v.008H12V16.5zm9-4.5a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>',
+      info: '<svg class="glass-toast-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path stroke-linecap="round" stroke-linejoin="round" d="M11.25 11.25h.008v.008H11.25v-.008zM12 15.75h.008v.008H12v-.008zM12 6.75a.75.75 0 100 1.5.75.75 0 000-1.5z"/><path stroke-linecap="round" stroke-linejoin="round" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>'
+    }[key];
+    toastIconTemplates[key] = holder.firstChild;
+  }
+  return toastIconTemplates[key].cloneNode(true);
+}
 function toast(message, type = "success", duration = 2800, options = {}) {
   const container = ensureToastContainer();
   const el = document.createElement("div");
   el.className = "glass-toast " + type +
     (options.className ? " " + options.className : "");
+  // Per-toast live region (round 13): the container is
+  // aria-atomic=false, so a persistent toast is not re-announced
+  // whenever another toast arrives or leaves.
+  el.setAttribute("role", "status");
   if (options.id) {
     document.getElementById(options.id)?.remove();
     el.id = options.id;
@@ -166,14 +192,15 @@ function toast(message, type = "success", duration = 2800, options = {}) {
     }
   }
 
-  const icons = {
-    success: '<svg class="glass-toast-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>',
-    error: '<svg class="glass-toast-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m0 3.75h.008v.008H12V16.5zm9-4.5a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>',
-    info: '<svg class="glass-toast-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path stroke-linecap="round" stroke-linejoin="round" d="M11.25 11.25h.008v.008H11.25v-.008zM12 15.75h.008v.008H12v-.008zM12 6.75a.75.75 0 100 1.5.75.75 0 000-1.5z"/><path stroke-linecap="round" stroke-linejoin="round" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>'
-  };
-
-  el.innerHTML = (icons[type] || icons.info) + '<div class="glass-toast-body"></div><button class="glass-toast-close" type="button" aria-label="Close">×</button>';
-  const body = el.querySelector(".glass-toast-body");
+  el.appendChild(toastIcon(type));
+  const body = document.createElement("div");
+  body.className = "glass-toast-body";
+  const closeBtn = document.createElement("button");
+  closeBtn.className = "glass-toast-close";
+  closeBtn.type = "button";
+  closeBtn.setAttribute("aria-label", "Close");
+  closeBtn.textContent = "\u00d7";
+  el.append(body, closeBtn);
   const items = Array.isArray(options.items)
     ? options.items.filter((item) => typeof item === "string" && item.trim() !== "")
     : [];
@@ -227,7 +254,7 @@ function toast(message, type = "success", duration = 2800, options = {}) {
     schedule();
   });
 
-  el.querySelector(".glass-toast-close").addEventListener("click", remove);
+  closeBtn.addEventListener("click", remove);
   schedule();
 }
 
@@ -251,6 +278,32 @@ function dismissToastById(id, createdBeforeOrAtSeq = null) {
 }
 function poolWarningToastExists(id) {
   return !!document.getElementById(id);
+}
+
+// syncDeletingIndicator (round 13): exactly one persistent,
+// pointer-events-none indicator for all folder deletes in
+// flight — "Deleting folder 'X'…" for one, "Deleting N
+// folders…" for several — updated in place (no DOM churn, no
+// aria re-announce) and dismissed when none remain. Called on
+// delete start/settle and from checkAuthStatus, so logging back
+// in while a delete still runs recreates it.
+function syncDeletingIndicator() {
+  const existing = document.getElementById("deleting-indicator");
+  if (!deletingFolders.size) {
+    if (existing) dismissToastById("deleting-indicator");
+    return;
+  }
+  const names = Array.from(deletingFolders.values());
+  const message = names.length === 1
+    ? "Deleting folder '" + names[0] + "' and everything inside it\u2026"
+    : "Deleting " + names.length + " folders and everything inside them\u2026";
+  if (existing) {
+    const body = existing.querySelector(".glass-toast-body");
+    if (body && body.textContent !== message) body.textContent = message;
+    return;
+  }
+  toast(message, "info", 0, { id: "deleting-indicator",
+    className: "deleting-toast", persist: true });
 }
 
 function showSuccessModal(message, isError = false) {
@@ -484,6 +537,11 @@ let auditSeq = 0;
 // take minutes) or audit-log clear must not be started twice, and
 // the row being deleted must not accept rename/move/open meanwhile.
 const deletingFileIds = new Set();
+// Folder deletes in flight, id -> name (round 13): one aggregate
+// indicator instead of a persistent toast per folder, and the
+// names let it be recreated after logout/login clears toasts
+// while the delete (and its guard) keeps running.
+const deletingFolders = new Map();
 let clearAuditInFlight = false;
 // Modal generation guards (round 21): the folder/rename/move
 // modals stay closable while their request runs and can be
@@ -1959,6 +2017,9 @@ function checkAuthStatus() {
     document.getElementById("tab-btn-storage")?.setAttribute("aria-selected", "false");
     if (document.getElementById("tab-btn-files")) document.getElementById("tab-btn-files").tabIndex = 0;
     if (document.getElementById("tab-btn-storage")) document.getElementById("tab-btn-storage").tabIndex = -1;
+    // A folder delete may still be running across a logout/login
+    // (its guard survives resetAuthedUi, its toast did not).
+    syncDeletingIndicator();
     updateRamPill();
   } else {
     settingsBtn?.classList.add("hidden");
@@ -2722,11 +2783,14 @@ async function clearAuditLog() {
   // then parked on the stable Refresh button while the request
   // runs and restored to Clear log on settle. Disabling before
   // the confirm dropped focus to <body> for keyboard users.
-  const keyboardFocus = lastInputWasKeyboard &&
-    document.activeElement === clearBtn;
+  // Park based on where focus actually is, not the last input
+  // modality (round 13): Tab to the button then clicking the
+  // confirm with the mouse still returns focus to the invoker,
+  // and disabling it then dropped focus to <body>.
+  const keyboardFocus = document.activeElement === clearBtn;
   let parkedFocus = null;
+  const epoch = authEpoch;
   try {
-    const epoch = authEpoch;
     const ok = await showConfirmDialog({
       title: "Clear audit log",
       message: "Delete all audit log entries? This cannot be undone.",
@@ -2764,9 +2828,14 @@ async function clearAuditLog() {
     if (clearBtn) {
       clearBtn.disabled = false;
       clearBtn.removeAttribute("aria-disabled");
-      // Restore keyboard focus to the invoker unless the user
-      // deliberately moved it elsewhere meanwhile.
-      if (keyboardFocus && parkedFocus &&
+      // Restore focus to the invoker unless the user deliberately
+      // moved it elsewhere meanwhile — and only while this
+      // session is still live and Settings is actually visible
+      // (round 13): a reset/new session must not have focus
+      // stolen into a hidden modal.
+      if (keyboardFocus && parkedFocus && authEpochCurrent(epoch) &&
+          !document.getElementById("settings-modal")
+            ?.classList.contains("hidden") &&
           (document.activeElement === parkedFocus ||
            document.activeElement === document.body)) {
         clearBtn.focus({ preventScroll: true });
@@ -3095,12 +3164,14 @@ function appendDirectoryChunk() {
   currentListing.truncatedRow?.remove();
   currentListing.truncatedRow = null;
   const start = currentListing.rendered || 0;
-  const chunk = currentListing.files.slice(start, start + DIRECTORY_RENDER_PAGE);
+  const end = Math.min(start + DIRECTORY_RENDER_PAGE,
+    currentListing.files.length);
   // Build the whole chunk off-DOM and append once: per-row
   // appendChild into the live list churned layout 200x per chunk.
   const fragment = document.createDocumentFragment();
   let firstNewRow = null;
-  chunk.forEach((file, offset) => {
+  for (let index = start; index < end; index++) {
+    const file = currentListing.files[index];
     if (currentListing.mixed) {
       const section = file.is_folder ? "Folders" : "Files";
       if (currentListing.section !== section) {
@@ -3112,11 +3183,11 @@ function appendDirectoryChunk() {
         fragment.appendChild(sec);
       }
     }
-    const row = createAdminDirectoryRow(file, start + offset);
+    const row = createAdminDirectoryRow(file, index);
     if (!firstNewRow) firstNewRow = row;
     fragment.appendChild(row);
-  });
-  currentListing.rendered = start + chunk.length;
+  }
+  currentListing.rendered = end;
   const remaining = currentListing.files.length - currentListing.rendered;
   if (remaining > 0) {
     const row = document.createElement("div");
@@ -3598,12 +3669,13 @@ function handleParentNavigation() {
   loadDirectory(null);
 }
 
+const FORMAT_BYTES_SIZES = ["Bytes", "KB", "MB", "GB", "TB", "PB"];
 function formatBytes(bytes, decimals = 2) {
   const n = Number(bytes);
   if (bytes == null || !Number.isFinite(n) || n < 0) return "—";
   if (n === 0) return "0 Bytes";
   const k = 1024, dm = decimals < 0 ? 0 : decimals;
-  const sizes = ["Bytes", "KB", "MB", "GB", "TB", "PB"];
+  const sizes = FORMAT_BYTES_SIZES;
   const i = Math.min(sizes.length - 1, Math.max(0, Math.floor(Math.log(n) / Math.log(k))));
   return parseFloat((n / Math.pow(k, i)).toFixed(dm)) + " " + sizes[i];
 }
@@ -4438,23 +4510,19 @@ async function deleteItem(fileId, filename, isFolder = false) {
   });
   if (!ok || !authEpochCurrent(epoch)) return;
   if (deletingFileIds.has(String(fileId))) return;
-  // Park keyboard focus on a successor row before the deleting
-  // row's buttons are disabled (round 12); mouse users keep
-  // their focus/scroll untouched.
-  const parkedFocus = lastInputWasKeyboard
-    ? parkDeleteFocus(fileId) : null;
+  // Park focus on a successor row before the deleting row's
+  // buttons are disabled (round 12), based on where focus
+  // actually is (round 13): parkDeleteFocus no-ops unless focus
+  // is in the deleting row, so mixed keyboard/mouse use is
+  // covered and mouse-only users are untouched.
+  const parkedFocus = parkDeleteFocus(fileId);
   deletingFileIds.add(String(fileId));
   syncDeletingRows(fileId);
-  // Persistent progress indicator (round 12): a cross-owner tree
-  // delete can run for minutes, long past a timed toast. It has
-  // no close button (see .deleting-toast) and is dismissed in
-  // the finally below when the delete settles.
-  const deletingToastId = isFolder
-    ? "deleting-toast-" + String(fileId) : null;
-  if (deletingToastId) {
-    toast("Deleting folder '" + filename + "' and everything inside it\u2026",
-      "info", 0, { id: deletingToastId, className: "deleting-toast",
-        persist: true });
+  // One aggregate persistent indicator for all folder deletes
+  // (round 13), updated/dismissed by syncDeletingIndicator.
+  if (isFolder) {
+    deletingFolders.set(String(fileId), filename);
+    syncDeletingIndicator();
   }
   let sessionExpired = false;
   let deleted = false;
@@ -4482,7 +4550,10 @@ async function deleteItem(fileId, filename, isFolder = false) {
     }
   } finally {
     deletingFileIds.delete(String(fileId));
-    if (deletingToastId) dismissToastById(deletingToastId);
+    if (isFolder) {
+      deletingFolders.delete(String(fileId));
+      syncDeletingIndicator();
+    }
     if (deleted && authEpochCurrent(epoch)) {
       // Focus already sits on the successor row (or breadcrumb);
       // the reload's preserve mechanism keeps it there.
@@ -6185,6 +6256,7 @@ function toastWithAction(message, actionLabel, onAction, duration = 8000) {
   // icon, so without its own column layout the message body was
   // squeezed into that 20px column.
   el.className = "glass-toast glass-toast-with-action info";
+  el.setAttribute("role", "status");
   const body = document.createElement("div");
   body.className = "glass-toast-body";
   body.textContent = message;

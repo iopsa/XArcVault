@@ -45,10 +45,14 @@ func Login(cfg *config.Config) http.Handler {
 		snap := cfg.AuthSnapshot()
 		// The hostCheck middleware already limits the host to the app domain
 		// or loopback; admin_domain_only additionally blocks loopback access.
+		// Host classification is request-fixed: compute it once
+		// instead of re-parsing the Host header at every gate
+		// recheck below (the AdminDomainOnly read stays fresh).
+		localHost := isLocalHost(hostHeader(r))
 		domainBlocked := func() bool {
-			return cfg.AdminDomainOnly() && isLocalHost(hostHeader(r))
+			return localHost && cfg.AdminDomainOnly()
 		}
-		if snap.AdminDomainOnly && isLocalHost(hostHeader(r)) {
+		if snap.AdminDomainOnly && localHost {
 			auditLogReq(cfg, r, "login_domain_blocked", snap.AdminUsername)
 			writeErr(w, http.StatusForbidden, "Access denied.")
 			return
@@ -183,7 +187,13 @@ func Login(cfg *config.Config) http.Handler {
 			if password == config.DefaultAdminPassword {
 				mustChange = true
 				if !snap.MustChangePassword {
-					if err := cfg.MarkMustChangePassword(); err != nil {
+					if err := cfg.MarkMustChangePassword(); config.IsConfigWriteLanded(err) {
+						// Flag landed in memory+disk; only
+						// crash durability is unconfirmed.
+						// That is success for this login
+						// (the gate is up), not a refusal.
+						log.Printf("persisting must_change_password: %v", err)
+					} else if err != nil {
 						mustChangeOverride.Store(true)
 						globalAuthBudget.release(slot)
 						log.Printf("persisting must_change_password: %v", err)
@@ -432,7 +442,13 @@ func Logout(cfg *config.Config) http.Handler {
 		if len(entries) > 0 {
 			// One persist for the whole batch (Bearer + both
 			// cookie variants), not one config rewrite each.
-			if err := cfg.RevokeJTIs(entries); err != nil {
+			if err := cfg.RevokeJTIs(entries); config.IsConfigWriteLanded(err) {
+				// Revocation landed in memory+disk; only
+				// crash durability is unconfirmed. The
+				// token is dead now — report success.
+				log.Printf("revoking session on logout: %v", err)
+				revoked = true
+			} else if err != nil {
 				revokeErr = err
 			} else {
 				revoked = true
@@ -1132,6 +1148,20 @@ func sessionPresented(r *http.Request) bool {
 }
 
 func requireSessionStillValid(cfg *config.Config, w http.ResponseWriter, r *http.Request) bool {
+	// Domain-only flip recheck: route auth judged the host
+	// before this handler queued for LockWrites / verified
+	// step-up; if admin_domain_only was switched on in that
+	// window, a loopback session must not mutate (confirm-only
+	// actions like clearing the audit log have no step-up, so
+	// this recheck is their whole authorization). Mirrors the
+	// RequireAuth domain gate. The settings save that flips
+	// the gate ON does not come through here (it checks
+	// sessionStillValid itself), so enabling it from loopback
+	// stays possible.
+	if cfg.AdminDomainOnly() && isLocalHost(hostHeader(r)) {
+		writeErr(w, http.StatusForbidden, "Access denied.")
+		return false
+	}
 	// Enforced when a session token is presented: behind
 	// RequireAuth one always is, and this recheck catches its
 	// revocation/expiry during the unlocked phase. A request

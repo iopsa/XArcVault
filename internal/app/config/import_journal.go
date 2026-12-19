@@ -181,7 +181,7 @@ func canonicalJournalDirOfFile(path string) (string, error) {
 func validateServiceAccountSnapshotName(name, configPath string) error {
 	if name == "" || !utf8.ValidString(name) || name != filepath.Base(name) ||
 		strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, 0) {
-		return fmt.Errorf("journal service account filename %q is invalid", name)
+		return fmt.Errorf("service account filename %q is invalid (not valid UTF-8 or not a plain filename), so it cannot be snapshotted for import rollback; rename the file in the credentials directory to a plain UTF-8 .json name, then restart or import again", name)
 	}
 	for i := 0; i < len(name); i++ {
 		if name[i] < 0x20 || name[i] == 0x7f {
@@ -224,30 +224,44 @@ func (j *ImportJournal) validate() error {
 	if tokensPath != filepath.Join(credDir, "oauth_tokens.json") {
 		return fmt.Errorf("journal tokens path %q is not inside its credentials directory %q", j.TokensPath, j.CredentialsDir)
 	}
-	if j.ConfigExists != (len(j.Config) > 0) {
-		return fmt.Errorf("journal config snapshot is inconsistent (exists=%v, %d bytes)", j.ConfigExists, len(j.Config))
+	if j.ConfigExists && len(j.Config) == 0 {
+		return fmt.Errorf("config file %q is empty (0 bytes), so it cannot be snapshotted for import rollback; restore %s from a backup (or remove the empty file for a fresh install), then restart or import again", filepath.Base(j.ConfigPath), filepath.Base(j.ConfigPath))
 	}
-	if j.TokensExists != (len(j.Tokens) > 0) {
-		return fmt.Errorf("journal token snapshot is inconsistent (exists=%v, %d bytes)", j.TokensExists, len(j.Tokens))
+	if !j.ConfigExists && len(j.Config) > 0 {
+		return fmt.Errorf("journal config snapshot is inconsistent (exists=false, %d bytes)", len(j.Config))
+	}
+	if j.TokensExists && len(j.Tokens) == 0 {
+		return fmt.Errorf("token store %q is empty (0 bytes), so it cannot be snapshotted for import rollback; restore oauth_tokens.json from a backup (or remove the empty file if no accounts are connected), then restart or import again", filepath.Base(j.TokensPath))
+	}
+	if !j.TokensExists && len(j.Tokens) > 0 {
+		return fmt.Errorf("journal token snapshot is inconsistent (exists=false, %d bytes)", len(j.Tokens))
 	}
 	if !j.ServiceAccountsManaged && len(j.ServiceAccounts) > 0 {
 		return fmt.Errorf("journal carries service accounts but is not marked as managing them")
 	}
 	seen := map[string]string{}
-	for name, data := range j.ServiceAccounts {
+	// Sorted: the refusal must deterministically name the same
+	// problem file, not whichever the map yielded first.
+	names := make([]string, 0, len(j.ServiceAccounts))
+	for name := range j.ServiceAccounts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		data := j.ServiceAccounts[name]
 		if err := validateServiceAccountSnapshotName(name, j.ConfigPath); err != nil {
 			return err
 		}
 		folded := foldJournalFilename(name)
 		if prev, dup := seen[folded]; dup {
-			return fmt.Errorf("journal service account filenames %q and %q collide on a case- or normalization-insensitive filesystem", prev, name)
+			return fmt.Errorf("service account files %q and %q collide on a case- or normalization-insensitive filesystem, so the pre-import state cannot be snapshotted safely; rename or remove one of them in the credentials directory, then restart or import again", prev, name)
 		}
 		seen[folded] = name
 		var probe struct {
 			Type string `json:"type"`
 		}
 		if json.Unmarshal(data, &probe) != nil || probe.Type != "service_account" {
-			return fmt.Errorf("journal service account %q does not hold service-account JSON", name)
+			return fmt.Errorf("service account file %q does not hold service-account JSON, so it cannot be snapshotted for import rollback; fix or remove %q in the credentials directory, then restart or import again", name, name)
 		}
 	}
 	return nil
@@ -347,7 +361,22 @@ func writeFileAtomicSyncNoReplace(path string, data []byte) error {
 		return err
 	}
 	tmp := tmpFile.Name()
-	defer os.Remove(tmp)
+	// The temp holds the full journal (every stored secret):
+	// its removal is fsynced, or a crash could resurrect it
+	// beside the journal. After a successful link the journal
+	// entry is synced first (below), then the temp name is
+	// removed and synced again; on failure paths the deferred
+	// removal+sync is best-effort (startup stale-temp cleanup
+	// is the backstop).
+	landed := false
+	defer func() {
+		if landed {
+			return // removed + synced on the success path
+		}
+		if err := os.Remove(tmp); err == nil {
+			_ = syncDir(dir)
+		}
+	}()
 	if err := tmpFile.Chmod(0o600); err != nil {
 		tmpFile.Close()
 		return err
@@ -386,33 +415,183 @@ func writeFileAtomicSyncNoReplace(path string, data []byte) error {
 		// "nothing was touched" abort.
 		return fmt.Errorf("%w (journal written but fsyncing directory %s failed: %v)", ErrImportJournalExists, dir, err)
 	}
+	landed = true
+	// Remove the temp name (a second hard link to the journal
+	// inode) and fsync that removal: without it a crash can
+	// resurrect the secret-bearing temp. A failure here is not
+	// an import failure — the journal is durable — so warn and
+	// let stale-temp cleanup finish it.
+	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
+		log.Printf("WARNING: could not remove import journal temp %s (%v); it contains secrets and will be cleaned at next startup", tmp, err)
+	} else if err := syncDir(dir); err != nil {
+		log.Printf("WARNING: fsyncing directory %s after removing import journal temp failed (%v); the temp may reappear after a crash and will be cleaned at next startup", dir, err)
+	}
 	return nil
+}
+
+// cleanupStaleImportJournalTemps removes leftover journal
+// atomic-write temps (".<config>.import-journal.tmp-<random>")
+// beside the journal. The server's stale-secret-temp cleanup
+// covers the config/token/service-account bases but not the
+// journal base, so a crash mid-journal-write (or a temp whose
+// removal fsync failed) left a full secret snapshot behind
+// indefinitely; recovery — which runs under the instance /
+// credentials lock at startup, when no live import owns a
+// temp — cleans exactly that shape and fsyncs the removal.
+// Only the journal base is matched: a user's own
+// ".notes.tmp-1" in a shared directory is never touched.
+func cleanupStaleImportJournalTemps(configPath string) {
+	dir := filepath.Dir(configPath)
+	prefix := "." + filepath.Base(ImportJournalPath(configPath)) + ".tmp-"
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	removed := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		suffix := name[len(prefix):]
+		if suffix == "" {
+			continue
+		}
+		ours := true
+		for i := 0; i < len(suffix); i++ {
+			c := suffix[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+				ours = false
+				break
+			}
+		}
+		if !ours {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err == nil {
+			removed++
+		} else {
+			log.Printf("WARNING: could not remove stale import journal temp %s (%v); it contains secrets — remove it manually", name, err)
+		}
+	}
+	if removed > 0 {
+		if err := syncDir(dir); err != nil {
+			log.Printf("WARNING: removed %d stale import journal temp(s) but fsyncing %s failed (%v); they may reappear after a crash", removed, dir, err)
+		} else {
+			log.Printf("WARNING: removed %d stale import journal temp file(s) (interrupted backup import write)", removed)
+		}
+	}
+}
+
+// journalSizeBounds returns lower/upper bounds on the marshaled
+// journal size (+ trailing newline) without marshaling: []byte
+// fields marshal as exact-length base64, strings marshal to at
+// least their length and at most 6 bytes per input byte
+// (\u00XX escaping; invalid UTF-8 becomes the 6-byte \ufffd),
+// plus fixed field-name overhead. The cheap precheck matters:
+// the snapshot can approach the 64 MiB cap, and fully marshaling
+// it just to discover it is over the cap allocates the very
+// memory the cap exists to bound (twice, with the pre-consume
+// check). Only a snapshot whose bounds straddle the cap pays
+// for the exact marshal.
+func (j *ImportJournal) journalSizeBounds() (lower, upper int64) {
+	b64 := func(n int) int64 {
+		if n == 0 {
+			return 0
+		}
+		return int64((n + 2) / 3 * 4)
+	}
+	str := func(s string) {
+		lower += int64(len(s)) + 2
+		upper += int64(len(s))*6 + 2
+	}
+	// Fixed overhead: field names, punctuation, numbers,
+	// booleans, trailing newline. Deliberately generous for
+	// the upper bound, minimal for the lower.
+	lower, upper = 64, 512
+	str(j.Phase)
+	str(j.ConfigPath)
+	str(j.TokensPath)
+	str(j.CredentialsDir)
+	lower += b64(len(j.Config)) + b64(len(j.Tokens))
+	upper += b64(len(j.Config)) + b64(len(j.Tokens))
+	for name, data := range j.ServiceAccounts {
+		str(name)
+		lower += b64(len(data)) + 2
+		upper += b64(len(data)) + 2
+	}
+	return lower, upper
+}
+
+func (j *ImportJournal) tooLargeError(size int64) error {
+	return fmt.Errorf("%w: %d bytes, over the %d-byte recovery cap; remove service accounts or shrink the token store/config and import again", ErrImportJournalTooLarge, size, maxImportJournalBytes)
 }
 
 // marshalCapped marshals the journal exactly as written to disk
 // (trailing newline included) and refuses a result over
 // maxImportJournalBytes: recovery caps its read at that size, so
 // an oversized journal on disk could never be recovered from.
+// The lower-bound precheck refuses a predictably oversized
+// snapshot before allocating its full marshal.
 func (j *ImportJournal) marshalCapped() ([]byte, error) {
+	if lower, _ := j.journalSizeBounds(); lower > maxImportJournalBytes {
+		return nil, j.tooLargeError(lower)
+	}
 	data, err := json.Marshal(j)
 	if err != nil {
 		return nil, err
 	}
 	if len(data)+1 > maxImportJournalBytes {
-		return nil, fmt.Errorf("%w: %d bytes, over the %d-byte recovery cap; remove service accounts or shrink the token store/config and import again", ErrImportJournalTooLarge, len(data)+1, maxImportJournalBytes)
+		return nil, j.tooLargeError(int64(len(data) + 1))
 	}
 	return append(data, '\n'), nil
 }
 
+// ValidateImportJournal reports whether WriteImportJournal
+// would refuse j — full validation (paths, snapshot-name
+// validity and folded uniqueness, payload/Exists consistency,
+// service-account JSON) plus the size cap — without writing
+// anything or mutating j. The importer checks it before
+// consuming its step-up TOTP code, so every predictable refusal
+// (a folded-duplicate or non-UTF-8 service-account filename in
+// the current state, an empty token store, an oversized
+// snapshot) is a clean refusal that does not burn the one-time
+// code; WriteImportJournal re-validates as the backstop. The
+// size check uses journalSizeBounds and only marshals when the
+// bounds straddle the cap.
+func ValidateImportJournal(j *ImportJournal) error {
+	probe := *j
+	probe.Version = 1
+	probe.Phase = ImportJournalPrepared
+	if err := probe.validate(); err != nil {
+		return err
+	}
+	lower, upper := probe.journalSizeBounds()
+	if lower > maxImportJournalBytes {
+		return probe.tooLargeError(lower)
+	}
+	if upper <= maxImportJournalBytes {
+		return nil
+	}
+	_, err := probe.marshalCapped()
+	return err
+}
+
 // ValidateImportJournalSize reports whether WriteImportJournal
 // would refuse j for size, without writing anything or mutating
-// j. The importer checks it before consuming its step-up TOTP
-// code, so a predictably oversized snapshot does not burn the
-// code; WriteImportJournal re-checks as the backstop.
+// j. Kept for callers that only need the size verdict; the
+// importer uses ValidateImportJournal (full validation).
 func ValidateImportJournalSize(j *ImportJournal) error {
 	probe := *j
 	probe.Version = 1
 	probe.Phase = ImportJournalPrepared
+	lower, upper := probe.journalSizeBounds()
+	if lower > maxImportJournalBytes {
+		return probe.tooLargeError(lower)
+	}
+	if upper <= maxImportJournalBytes {
+		return nil
+	}
 	_, err := probe.marshalCapped()
 	return err
 }
@@ -785,6 +964,11 @@ func recoverPendingImportState(configPath string) (journalRecoveryState, error) 
 func recoverPendingImportUnderCredentialsLock(configPath, credDir string) (journalRecoveryState, error) {
 	if _, err := os.Lstat(ImportJournalPath(configPath)); os.IsNotExist(err) {
 		if _, merr := os.Lstat(ImportJournalCommittedMarkerPath(configPath)); os.IsNotExist(merr) {
+			// No journal/marker, but a crash mid-journal-write
+			// can still have left a secret-bearing journal
+			// temp; startup (instance lock held by the
+			// caller) is when it is cleaned.
+			cleanupStaleImportJournalTemps(configPath)
 			return journalRecoveryState{}, nil
 		}
 	}
@@ -825,6 +1009,11 @@ func recoverPendingImportUnderCredentialsLock(configPath, credDir string) (journ
 // possibly mixed state silently would be worse than refusing to
 // start with instructions.
 func recoverPendingImport(configPath, expectedCredDir string) (journalRecoveryState, error) {
+	// Journal-base stale temps first (see
+	// cleanupStaleImportJournalTemps): recovery runs at
+	// startup under the instance/credentials lock, so no live
+	// import owns one.
+	cleanupStaleImportJournalTemps(configPath)
 	path := ImportJournalPath(configPath)
 	markerPath := ImportJournalCommittedMarkerPath(configPath)
 	data, err := readJournalFile(path)

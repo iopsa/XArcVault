@@ -1,6 +1,9 @@
 package drive
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestChooseBestAccountSubtractsReservations(t *testing.T) {
 	results := []AccountQuota{
@@ -25,7 +28,7 @@ func TestChooseBestAccountSubtractsReservations(t *testing.T) {
 func TestReserveReleaseUpload(t *testing.T) {
 	p, _ := testPool(t)
 	p.quotaMu.Lock()
-	p.quota["a@example.com"] = quotaEntry{val: AccountQuota{Email: "a@example.com", Free: 100}}
+	p.quota["a@example.com"] = quotaEntry{val: AccountQuota{Email: "a@example.com", Free: 100}, expires: time.Now().Add(time.Hour)}
 	p.quotaMu.Unlock()
 
 	if !p.ReserveUpload("a@example.com", 60) {

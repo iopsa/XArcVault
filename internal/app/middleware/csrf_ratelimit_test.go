@@ -217,7 +217,7 @@ func TestLimiterAmortizedGC(t *testing.T) {
 	old := time.Now().Add(-2 * time.Minute)
 	for i := 0; i < 500; i++ {
 		key := "198.51.100." + itoa(i)
-		limiter.hits[key] = []limiterHit{{at: old, weight: 1}}
+		limiter.hits[key] = &limiterBucket{hits: []limiterHit{{at: old, weight: 1}}, weight: 1}
 		limiter.gcQueue = append(limiter.gcQueue, key)
 	}
 	limiter.mu.Unlock()

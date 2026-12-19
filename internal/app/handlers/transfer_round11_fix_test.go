@@ -184,10 +184,11 @@ func TestUploadDestDeleteInProgress409NoQuota(t *testing.T) {
 	fake := &round10FakeDrive{}
 	pool := drive.NewPool(cfg)
 	pool.SetClient("a@example.com", newRound10FakeDrive(t, fake))
-	if !acquireFolderDelete("abc") {
+	deleteToken := nextDeleteToken()
+	if claimFolderDelete("abc", deleteToken, nil) != claimOK {
 		t.Fatal("could not register delete-in-progress")
 	}
-	defer releaseFolderDelete("abc")
+	defer releaseFolderDeleteToken(deleteToken, []string{"abc"})
 	for _, chunked := range []bool{true, false} {
 		rec := httptest.NewRecorder()
 		Upload(cfg, pool).ServeHTTP(rec, uploadToFolderRequest(t, "", chunked))
@@ -284,18 +285,25 @@ func TestDownloadMultiRangeInlinePreviewCapped(t *testing.T) {
 	pool.SetClient("a@example.com", newAuditFakeDrive(t, fake))
 	drive.ClearFindCache()
 	defer drive.ClearFindCache()
-	// Multi-range + inline text preview (round 12 low): the
-	// preview cap applies — the panel only renders the first
-	// chunk, so a multi-range header must not stream the
-	// whole giant text file. Single explicit ranges are
-	// still honoured (seeking).
+	// Multi-range + inline (round 13 low, RFC-correct): the
+	// Range is ignored and the full body served with 200 —
+	// never a substituted 0..cap-1 206 the client did not ask
+	// for. The no-Range inline preview still caps (panel path),
+	// and a single explicit range is still honoured.
 	req := downloadReq("big1", "?inline=1")
 	req.Header.Set("Range", "bytes=0-1,3-4")
 	rec := httptest.NewRecorder()
 	Download(cfg, pool).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.Len() != len(body) ||
+		rec.Header().Get("Content-Range") != "" {
+		t.Fatalf("multi-range inline: %d len=%d CR=%q, want 200 full %d",
+			rec.Code, rec.Body.Len(), rec.Header().Get("Content-Range"), len(body))
+	}
+	rec = httptest.NewRecorder()
+	Download(cfg, pool).ServeHTTP(rec, downloadReq("big1", "?inline=1"))
 	if rec.Code != http.StatusPartialContent || rec.Body.Len() != textPreviewCapBytes {
-		t.Fatalf("multi-range inline: %d len=%d CR=%q, want 206 capped at %d",
-			rec.Code, rec.Body.Len(), rec.Header().Get("Content-Range"), textPreviewCapBytes)
+		t.Fatalf("no-range inline: %d len=%d, want 206 capped at %d",
+			rec.Code, rec.Body.Len(), textPreviewCapBytes)
 	}
 }
 

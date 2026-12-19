@@ -92,6 +92,17 @@ func TOTPEnable(cfg *config.Config) http.Handler {
 			writeErr(w, http.StatusConflict, "Two-factor authentication is already enabled.")
 			return
 		}
+		// Secret shape before step-up: a malformed candidate
+		// is a predictable refusal and must not burn a bcrypt
+		// compare (same ordering as OAuth credential format
+		// checks). 16..64 decoded bytes: at least 128 bits,
+		// and capped so an oversized client-supplied secret
+		// cannot bloat the encrypted config / every HMAC.
+		secret := strings.TrimSpace(body["secret"])
+		if n, err := crypto.TOTPSecretBytes(secret); err != nil || n < 16 || n > 64 {
+			writeErr(w, http.StatusBadRequest, "The two-factor secret is too weak; use the generated secret.")
+			return
+		}
 		// Snapshot proof before the write lock, confirmed under
 		// it (journal + credential generation + session), so a
 		// concurrent password change / revocation / import
@@ -109,13 +120,9 @@ func TOTPEnable(cfg *config.Config) http.Handler {
 			writeErr(w, http.StatusConflict, "Two-factor authentication is already enabled.")
 			return
 		}
-		if !proof.confirmLocked(cfg, w, r) || !requireSessionStillValid(cfg, w, r) {
-			return
-		}
-		secret := strings.TrimSpace(body["secret"])
-		// Reject weak client-supplied secrets: at least 128 bits.
-		if n, err := crypto.TOTPSecretBytes(secret); err != nil || n < 16 {
-			writeErr(w, http.StatusBadRequest, "The two-factor secret is too weak; use the generated secret.")
+		// confirmLocked already rechecks session + must-change
+		// + domain-only under the lock; no second recheck.
+		if !proof.confirmLocked(cfg, w, r) {
 			return
 		}
 		counter, valid := crypto.VerifyTOTPCounter(secret, body["code"], time.Now())

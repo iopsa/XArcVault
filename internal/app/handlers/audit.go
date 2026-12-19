@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"xarcvault/internal/app/config"
 	"xarcvault/internal/app/middleware"
@@ -63,36 +65,161 @@ func auditLog(cfg *config.Config, event, detail string) {
 	auditLogEntry(cfg, event, detail, "")
 }
 
-// Audit filesystem state cached under auditMu: every audit line
-// used to pay MkdirAll (a stat per path component), a Stat for
-// the rotation check, and an f.Stat for the mode check. The
-// credentials dir, the log size, and the mode verdict only
-// change through this package (rotation, clear) or a write
-// error, so they are cached and invalidated at exactly those
-// points. An open that fails ENOENT (dir removed externally)
-// invalidates the dir cache and retries once through MkdirAll.
+// Audit filesystem state cached under auditMu. The steady-state
+// write path is two syscalls — one Stat of the path and one
+// append Write on a cached descriptor — instead of
+// open+write+close (plus MkdirAll) per entry. The per-entry
+// Stat is load-bearing, not overhead: it re-tightens a mode
+// loosened externally since the last entry, gives the true
+// size for the rotation check, and (against the identity
+// captured at open) detects the file being deleted/replaced
+// externally, which a bare cached descriptor would silently
+// append past. The descriptor is dropped on any write error,
+// rotation, clear, or path switch.
 var (
-	auditDirEnsured  string
-	auditSizeKnown   bool
-	auditSize        int64
-	auditModeChecked bool
+	auditDirEnsured string
+	auditCachedPath string
+	auditSizeKnown  bool
+	auditSize       int64
+	auditFile       *os.File
+	auditFilePath   string
+	auditFileInfo   os.FileInfo
+	// auditLineBuf is the reused encode buffer (auditMu
+	// serializes writers, so one buffer serves all entries).
+	auditLineBuf []byte
 	// auditNeedsNewline is set when a write landed partially and
-	// the repair newline could not be appended either: the file
-	// ends mid-entry, so the next entry must be prefixed with a
+	// the repair newline could not be appended either, or a
+	// close failed after writes were accepted: the file may
+	// end mid-entry, so the next entry must be prefixed with a
 	// newline or it would fuse onto the corrupt partial line
 	// and be lost to the tail parser as well.
 	auditNeedsNewline bool
 )
 
-// resetAuditCacheLocked forgets the cached size/mode state.
-// Caller holds auditMu. Every caller is starting a fresh file
-// generation (rotation, clear, dir recreated), so a pending
-// repair newline for the old generation is dropped with it.
+// closeAuditFileLocked drops the cached descriptor. A close
+// failure after accepted writes (e.g. NFS flush) means the
+// tail may be partial, so the next entry owes a repair
+// newline; fresh-generation callers (rotation, clear) clear
+// that flag again via resetAuditCacheLocked. Caller holds
+// auditMu.
+func closeAuditFileLocked() {
+	if auditFile == nil {
+		return
+	}
+	if err := auditFile.Close(); err != nil {
+		log.Printf("audit log close failed: %v", err)
+		auditSizeKnown = false
+		auditNeedsNewline = true
+	}
+	auditFile = nil
+	auditFilePath = ""
+	auditFileInfo = nil
+}
+
+// resetAuditCacheLocked forgets the cached size state and
+// descriptor. Caller holds auditMu. Every caller is starting a
+// fresh file generation (rotation, clear, dir recreated), so a
+// pending repair newline for the old generation is dropped
+// with it.
 func resetAuditCacheLocked() {
+	closeAuditFileLocked()
 	auditSizeKnown = false
 	auditSize = 0
-	auditModeChecked = false
 	auditNeedsNewline = false
+}
+
+// openAuditFileLocked (re)opens the append descriptor for path
+// and captures its identity. An ENOENT (credentials dir removed
+// externally) recreates the dir and retries once instead of
+// dropping audit lines until restart. Caller holds auditMu.
+func openAuditFileLocked(cfg *config.Config, path string) error {
+	closeAuditFileLocked()
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		dir := cfg.CredentialsDir()
+		auditDirEnsured = ""
+		if merr := os.MkdirAll(dir, 0o700); merr == nil {
+			auditDirEnsured = dir
+			f, err = os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	info, serr := f.Stat()
+	if serr != nil {
+		_ = f.Close()
+		return serr
+	}
+	auditFile, auditFilePath, auditFileInfo = f, path, info
+	return nil
+}
+
+// appendAuditJSONString appends s as a JSON string literal.
+// Event/detail reach here control/Cf-stripped and truncated;
+// the escaper still handles quotes, backslashes, any residual
+// control, and invalid UTF-8 (as U+FFFD, like encoding/json).
+func appendAuditJSONString(buf []byte, s string) []byte {
+	const hexDigits = "0123456789abcdef"
+	buf = append(buf, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < 0x80 {
+			if c >= 0x20 && c != '"' && c != '\\' {
+				i++
+				continue
+			}
+			buf = append(buf, s[start:i]...)
+			switch c {
+			case '"', '\\':
+				buf = append(buf, '\\', c)
+			default:
+				buf = append(buf, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xf])
+			}
+			i++
+			start = i
+			continue
+		}
+		// Multi-byte: copy valid runes verbatim, replace
+		// invalid bytes like encoding/json does.
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == 0xFFFD && size == 1 {
+			buf = append(buf, s[start:i]...)
+			buf = append(buf, "\\ufffd"...)
+			i++
+			start = i
+			continue
+		}
+		i += size
+	}
+	buf = append(buf, s[start:]...)
+	return append(buf, '"')
+}
+
+// encodeAuditLine renders one entry into the reused buffer:
+// the same field order/omitempty shape json.Marshal produced
+// for auditEntry, without reflection or a fresh allocation.
+func encodeAuditLine(event, detail, ip string, prefixed bool) []byte {
+	buf := auditLineBuf[:0]
+	if prefixed {
+		buf = append(buf, '\n')
+	}
+	buf = append(buf, `{"time":"`...)
+	buf = time.Now().UTC().AppendFormat(buf, time.RFC3339)
+	buf = append(buf, `","event":`...)
+	buf = appendAuditJSONString(buf, truncateRunes(stripAuditUnsafe(event), auditMaxEventRunes))
+	if detail = truncateRunes(stripAuditUnsafe(detail), auditMaxDetailRunes); detail != "" {
+		buf = append(buf, `,"detail":`...)
+		buf = appendAuditJSONString(buf, detail)
+	}
+	if ip != "" {
+		buf = append(buf, `,"ip":`...)
+		buf = appendAuditJSONString(buf, ip)
+	}
+	buf = append(buf, '}', '\n')
+	auditLineBuf = buf
+	return buf
 }
 
 // auditLogEntry appends one entry and reports whether it landed.
@@ -118,77 +245,80 @@ func auditLogEntryLocked(cfg *config.Config, event, detail, ip string) error {
 			return err
 		}
 		auditDirEnsured = dir
+		auditCachedPath = ""
 		resetAuditCacheLocked()
 	}
-	line, err := json.Marshal(auditEntry{
-		Time:   time.Now().UTC().Format(time.RFC3339),
-		Event:  truncateRunes(stripAuditUnsafe(event), auditMaxEventRunes),
-		Detail: truncateRunes(stripAuditUnsafe(detail), auditMaxDetailRunes),
-		IP:     ip,
-	})
-	if err != nil {
-		return err
-	}
-	line = append(line, '\n')
 	prefixed := auditNeedsNewline
-	if prefixed {
-		// Terminate the previous partial entry first (see
-		// auditNeedsNewline). Counted in the rotation size
-		// below; stripped again if rotation starts a fresh
-		// file, where the prefix would only be a blank line.
-		line = append([]byte{'\n'}, line...)
+	line := encodeAuditLine(event, detail, ip, prefixed)
+	// Cached path string: filepath.Join per entry was a
+	// steady-state allocation for a value that only changes
+	// with the credentials dir.
+	path := auditCachedPath
+	if path == "" || filepath.Dir(path) != dir {
+		path = auditPath(cfg)
+		auditCachedPath = path
 	}
-	rotateAuditIfNeeded(cfg, int64(len(line)))
-	if prefixed && auditSizeKnown && auditSize == 0 && len(line) > 1 {
-		line = line[1:]
-	}
-	f, err := os.OpenFile(auditPath(cfg), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil && errors.Is(err, os.ErrNotExist) {
-		// The ensured dir vanished externally: recreate it
-		// and retry once instead of dropping audit lines
-		// until restart.
-		auditDirEnsured = ""
-		resetAuditCacheLocked()
-		if len(line) > 1 && line[0] == '\n' {
-			// Fresh dir, fresh file: the repair prefix for
-			// the vanished generation is not needed.
-			line = line[1:]
-		}
-		if merr := os.MkdirAll(dir, 0o700); merr == nil {
-			auditDirEnsured = dir
-			f, err = os.OpenFile(auditPath(cfg), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if auditFile == nil || auditFilePath != path {
+		if err := openAuditFileLocked(cfg, path); err != nil {
+			log.Printf("audit log open failed: %v", err)
+			return err
 		}
 	}
-	if err != nil {
-		log.Printf("audit log open failed: %v", err)
-		return err
+	// One Stat per entry: mode re-tightening, true size, and
+	// external delete/replace detection (see the state
+	// comment above).
+	info, err := os.Stat(path)
+	if err != nil || !os.SameFile(info, auditFileInfo) {
+		// Deleted or replaced externally (or unstatable):
+		// reopen so the entry lands in the file at the path,
+		// not in an unlinked/replaced inode.
+		if oerr := openAuditFileLocked(cfg, path); oerr != nil {
+			log.Printf("audit log open failed: %v", oerr)
+			return oerr
+		}
+		info = auditFileInfo
 	}
-	if !auditModeChecked {
-		// Tighten a pre-existing audit.log that predates 0600
-		// handling. Once per file generation: rotation/clear
-		// reset the flag, and replacing the file requires
-		// write access to the 0700 credentials dir.
-		auditModeChecked = true
-		if info, serr := f.Stat(); serr == nil && info.Mode().Perm()&0o077 != 0 {
-			_ = f.Chmod(0o600)
+	if info.Mode().Perm()&0o077 != 0 {
+		// Re-tighten every entry: a mode loosened after the
+		// previous write must not persist. Failure is
+		// retried on the next entry (best-effort, like the
+		// log itself; /dev/full-style targets ignore it).
+		_ = auditFile.Chmod(0o600)
+	}
+	auditSize, auditSizeKnown = info.Size(), true
+	if rotateAuditIfNeeded(cfg, int64(len(line))) {
+		// Fresh generation: the repair prefix would only be
+		// a blank line, and the descriptor was reopened by
+		// the rotation.
+		if prefixed && len(line) > 1 {
+			copy(line, line[1:])
+			line = line[:len(line)-1]
+			auditLineBuf = line
+		}
+		prefixed = false
+	}
+	if auditFile == nil {
+		if err := openAuditFileLocked(cfg, path); err != nil {
+			log.Printf("audit log open failed: %v", err)
+			return err
 		}
 	}
-	n, werr := f.Write(line)
+	n, werr := auditFile.Write(line)
 	if werr == nil && n < len(line) {
 		werr = io.ErrShortWrite
 	}
 	if werr != nil {
 		log.Printf("audit log write failed: %v", werr)
 		// Partial write: the true size is unknown, re-stat
-		// on the next rotation check. The entry is lost
-		// either way; what must not happen is the NEXT entry
-		// fusing onto this unterminated partial line (the
-		// tail parser would drop both). Append the missing
-		// newline now if the disk allows it; if even that
-		// fails, flag the next entry to prefix its own.
+		// on the next entry. The entry is lost either way;
+		// what must not happen is the NEXT entry fusing onto
+		// this unterminated partial line (the tail parser
+		// would drop both). Append the missing newline now
+		// if the disk allows it; if even that fails, flag
+		// the next entry to prefix its own.
 		auditSizeKnown = false
 		if n > 0 {
-			if _, rerr := f.Write([]byte{'\n'}); rerr == nil {
+			if _, rerr := auditFile.Write([]byte{'\n'}); rerr == nil {
 				auditNeedsNewline = false
 			} else {
 				auditNeedsNewline = true
@@ -196,21 +326,17 @@ func auditLogEntryLocked(cfg *config.Config, event, detail, ip string) error {
 		}
 		// n == 0: nothing landed, so a previously pending
 		// repair newline is still owed (flag untouched).
-		_ = f.Close()
+		// Drop the descriptor: its target may be the reason
+		// the write failed (full/replaced device), and the
+		// next entry must re-resolve the path. Preserve the
+		// repair flag across the close.
+		needsNewline := auditNeedsNewline
+		closeAuditFileLocked()
+		auditNeedsNewline = needsNewline
 		return fmt.Errorf("writing audit entry: %w", werr)
 	}
 	auditNeedsNewline = false
-	if auditSizeKnown {
-		auditSize += int64(n)
-	}
-	if cerr := f.Close(); cerr != nil {
-		// The bytes were accepted by Write but the close
-		// failed (e.g. NFS flush): do not claim the entry
-		// landed, and re-stat the size next time.
-		log.Printf("audit log close failed: %v", cerr)
-		auditSizeKnown = false
-		return cerr
-	}
+	auditSize += int64(n)
 	return nil
 }
 
@@ -219,19 +345,14 @@ func auditLogEntryLocked(cfg *config.Config, event, detail, ip string) error {
 // the normal cap (below), but only up to this multiple of it.
 const auditJournalHardCapFactor = 2
 
-// rotateAuditIfNeeded moves audit.log to audit.log.1 when appending nextBytes
-// would exceed the cap. Caller holds auditMu. Best-effort like the log itself.
-func rotateAuditIfNeeded(cfg *config.Config, nextBytes int64) {
-	if !auditSizeKnown {
-		// First write of this generation (or after a write
-		// error): one Stat seeds the cached size that
-		// auditLogEntry then maintains incrementally.
-		auditSize = 0
-		if info, err := os.Stat(auditPath(cfg)); err == nil {
-			auditSize = info.Size()
-		}
-		auditSizeKnown = true
-	}
+// rotateAuditIfNeeded moves audit.log to audit.log.1 when
+// appending nextBytes would exceed the cap, reopening the
+// descriptor on the fresh file. Reports whether a fresh
+// generation started. Caller holds auditMu and has just
+// Stat-ed the true size into auditSize. Best-effort like the
+// log itself: a failed rotation/truncate leaves the entry to
+// append to the existing file rather than dropping it.
+func rotateAuditIfNeeded(cfg *config.Config, nextBytes int64) bool {
 	capBytes := auditMaxBytes
 	if cfg.JournalPending() {
 		// Defer rotation while an import journal is pending
@@ -246,28 +367,34 @@ func rotateAuditIfNeeded(cfg *config.Config, nextBytes int64) {
 		capBytes = auditMaxBytes * auditJournalHardCapFactor
 	}
 	if auditSize+nextBytes <= capBytes {
-		return
+		return false
 	}
-	rotated := auditPath(cfg) + ".1"
+	path := auditPath(cfg)
+	rotated := path + ".1"
+	// Close before rename/truncate (required on Windows,
+	// and the identity cache must not describe the old
+	// generation afterwards).
+	closeAuditFileLocked()
 	_ = os.Remove(rotated)
-	if err := os.Rename(auditPath(cfg), rotated); err != nil {
+	if err := os.Rename(path, rotated); err != nil {
 		// Rotation failed: truncate in place so the size cap
 		// still holds instead of growing without bound.
 		log.Printf("audit log rotation failed (%v); truncating", err)
-		if terr := os.Truncate(auditPath(cfg), 0); terr != nil {
+		if terr := os.Truncate(path, 0); terr != nil {
 			log.Printf("audit log truncate failed: %v", terr)
 			auditSizeKnown = false
-			return
+			return false
 		}
 		auditSize = 0
-		auditModeChecked = false
 		auditNeedsNewline = false
-		return
+		_ = openAuditFileLocked(cfg, path)
+		return true
 	}
 	_ = os.Chmod(rotated, 0o600)
 	auditSize = 0
-	auditModeChecked = false
 	auditNeedsNewline = false
+	_ = openAuditFileLocked(cfg, path)
+	return true
 }
 
 // auditTailEntries returns the last `want` valid entries of one
@@ -294,17 +421,17 @@ func auditTailEntries(f *os.File, want int) []auditEntry {
 		if _, err := f.ReadAt(buf, start); err != nil {
 			return nil
 		}
-		lines := strings.Split(string(buf), "\n")
+		lines := bytes.Split(buf, []byte{'\n'})
 		if start > 0 && len(lines) > 0 {
 			lines = lines[1:] // partial first line
 		}
-		var entries []auditEntry
+		entries := make([]auditEntry, 0, want)
 		for _, line := range lines {
-			if line == "" {
+			if len(line) == 0 {
 				continue
 			}
 			var e auditEntry
-			if json.Unmarshal([]byte(line), &e) == nil {
+			if json.Unmarshal(line, &e) == nil {
 				entries = append(entries, e)
 			}
 		}
@@ -401,6 +528,10 @@ func ClearAuditTrail(cfg *config.Config) http.Handler {
 		// did it (round 11 L1/L2). auditMu is separate from
 		// LockWrites, so this cannot deadlock.
 		auditMu.Lock()
+		// Drop the cached append descriptor before removing
+		// (required on Windows; also keeps the identity cache
+		// from describing the removed generation).
+		closeAuditFileLocked()
 		var clearErr error
 		// Rotated generation first: if it cannot be removed the
 		// main log is still there to record the partial clear in.

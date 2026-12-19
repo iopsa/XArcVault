@@ -80,11 +80,16 @@ func trustedOriginURL(raw string) string {
 }
 
 // panelGate returns 403 only when the panel is restricted to domain hosts
-// (admin_domain_only) and the request comes from loopback (localhost,
-// 127.0.0.1 or [::1]). The hostCheck middleware already limits every
-// request to the app domain or loopback, so any other host is allowed here.
+// (admin_domain_only) and the request comes from a local host. The
+// local-host definition is middleware.IsLocalHost — the same one
+// the login gate and the API auth gates use (localhost, any
+// loopback IP literal such as 127.0.0.2, *.localhost) — so the
+// shell is not served on a spelling login would refuse (round 13
+// low; this gate previously used the narrower IsLoopbackHost).
+// The hostCheck middleware already limits every request to the app
+// domain or loopback, so any other host is allowed here.
 func panelGate(cfg *config.Config, w http.ResponseWriter, r *http.Request) bool {
-	if cfg.AdminDomainOnly() && middleware.IsLoopbackHost(hostHeader(r)) {
+	if cfg.AdminDomainOnly() && middleware.IsLocalHost(hostHeader(r)) {
 		writeErr(w, http.StatusForbidden, "Access denied.")
 		return false
 	}
@@ -124,21 +129,34 @@ type gzipCall struct {
 	ok   bool
 }
 
+// gzipCacheKey identifies one asset version. A struct key
+// (performance pass): the old fmt.Sprintf("%s|%d|%d", ...) key
+// allocated on every static request, cache hit included.
+type gzipCacheKey struct {
+	path  string
+	size  int64
+	mtime int64 // UnixNano
+}
+
+func gzipCacheKeyFor(path string, info os.FileInfo) gzipCacheKey {
+	return gzipCacheKey{path: path, size: info.Size(), mtime: info.ModTime().UnixNano()}
+}
+
 type gzipCacheT struct {
 	mu       sync.Mutex
-	entries  map[string][]byte
-	order    []string // FIFO insertion order of entries keys
+	entries  map[gzipCacheKey][]byte
+	order    []gzipCacheKey // FIFO insertion order of entries keys
 	bytes    int
-	inflight map[string]*gzipCall
+	inflight map[gzipCacheKey]*gzipCall
 	// negative caches failed compressions by key until the
 	// expiry time (see gzipNegativeTTL). Lazily initialized:
 	// tests construct gzipCacheT without it.
-	negative map[string]time.Time
+	negative map[gzipCacheKey]time.Time
 }
 
 var gzipCache = &gzipCacheT{
-	entries:  make(map[string][]byte),
-	inflight: make(map[string]*gzipCall),
+	entries:  make(map[gzipCacheKey][]byte),
+	inflight: make(map[gzipCacheKey]*gzipCall),
 }
 
 // compressibleStaticExt reports whether path's type is worth
@@ -164,7 +182,7 @@ func gzippedStaticCtx(ctx context.Context, path string, info os.FileInfo) ([]byt
 	if !compressibleStaticExt(path) {
 		return nil, false
 	}
-	key := fmt.Sprintf("%s|%d|%d", path, info.Size(), info.ModTime().UnixNano())
+	key := gzipCacheKeyFor(path, info)
 	gzipCache.mu.Lock()
 	if hit, ok := gzipCache.entries[key]; ok {
 		gzipCache.mu.Unlock()
@@ -208,9 +226,9 @@ func gzippedStaticCtx(ctx context.Context, path string, info os.FileInfo) ([]byt
 // storeNegativeLocked records a failed compression for
 // gzipNegativeTTL, pruning expired entries and bounding the map.
 // Caller holds mu.
-func (c *gzipCacheT) storeNegativeLocked(key string) {
+func (c *gzipCacheT) storeNegativeLocked(key gzipCacheKey) {
 	if c.negative == nil {
-		c.negative = make(map[string]time.Time)
+		c.negative = make(map[gzipCacheKey]time.Time)
 	}
 	now := time.Now()
 	if len(c.negative) >= gzipNegativeMax {
@@ -232,7 +250,7 @@ func (c *gzipCacheT) storeNegativeLocked(key string) {
 // storeLocked inserts data under key, evicting oldest entries
 // until both bounds hold. A single entry larger than the byte
 // bound is served but never retained. Caller holds mu.
-func (c *gzipCacheT) storeLocked(key string, data []byte) {
+func (c *gzipCacheT) storeLocked(key gzipCacheKey, data []byte) {
 	if len(data) > gzipCacheMaxBytes {
 		return
 	}
@@ -486,6 +504,18 @@ func etagListContains(headers []string, weakOK bool, etags ...string) bool {
 			budget -= len(part) + 1
 			candidates++
 			candidate := strings.TrimSpace(part)
+			if candidate == "" {
+				// An empty list element (e.g. If-Match: ",")
+				// must never match the empty-string sentinel
+				// callers pass for "no such variant" (round 13
+				// low: it previously satisfied If-Match on
+				// Range requests, where the gzip ETag is
+				// passed as "").
+				if !terminated {
+					break
+				}
+				continue
+			}
 			if strings.HasPrefix(candidate, "W/") {
 				if !weakOK {
 					if !terminated {
@@ -499,7 +529,7 @@ func etagListContains(headers []string, weakOK bool, etags ...string) bool {
 				return true
 			}
 			for _, etag := range etags {
-				if candidate == etag {
+				if etag != "" && candidate == etag {
 					return true
 				}
 			}
@@ -549,7 +579,7 @@ func staticPreconditionFailed(r *http.Request, plainETag, gzipETag string, modTi
 // negative entry), gzipped which one. Used to put a
 // variant-correct ETag on an If-Modified-Since 304 (round 11).
 func gzipVariantKnown(path string, info os.FileInfo) (known, gzipped bool) {
-	key := fmt.Sprintf("%s|%d|%d", path, info.Size(), info.ModTime().UnixNano())
+	key := gzipCacheKeyFor(path, info)
 	gzipCache.mu.Lock()
 	defer gzipCache.mu.Unlock()
 	if _, ok := gzipCache.entries[key]; ok {

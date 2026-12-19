@@ -551,17 +551,17 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		// Inline text preview without an explicit range: serve only the
 		// first chunk the panel can render, as a proper 206. Any
-		// Range header suppresses the cap (round 11): a valid
-		// multi-range is ignored above (full body), and answering
-		// it with an unrelated single 0..cap-1 range instead
-		// would hand a range client bytes it never asked for.
+		// Range header suppresses the cap: a single range is
+		// honoured (seeking), and a valid multi-range is ignored
+		// above, serving the full body with 200 (RFC 9110 allows
+		// ignoring Range). Round 13 low: never substitute an
+		// unrelated 0..cap-1 206 for a multi-range request — a
+		// range client must get the ranges it asked for or the
+		// full representation, not different bytes labelled as
+		// its answer. The panel preview sends no Range, so the
+		// cap still applies to it.
 		inline := r.URL.Query().Get("inline") == "1"
-		// Round 12 low: a multi-range header on an inline text
-		// preview previously suppressed the cap and streamed
-		// the whole file; the preview client only renders the
-		// first chunk, so cap it like a no-range preview. A
-		// single explicit range is still honoured (seeking).
-		if inline && !present &&
+		if inline && !present && r.Header.Get("Range") == "" &&
 			totalSize > textPreviewCapBytes && isTextPreviewMime(mimeType) {
 			rng = byteRange{start: 0, end: textPreviewCapBytes - 1}
 			present = true
@@ -705,6 +705,14 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		copied, err := copyIdleProgress(w, resp.Body, downloadIdleTimeout, func() {
 			_ = rc.SetWriteDeadline(time.Now().Add(downloadIdleTimeout))
 		})
+		if fromShortcutCache && expectedLen >= 0 && copied < expectedLen {
+			// Short body through a cached shortcut resolution
+			// (round 13 low): the cached target/metadata no
+			// longer matches what Drive serves, so evict —
+			// the next request re-resolves instead of
+			// repeating the truncated answer for the TTL.
+			shortcutCacheDelete(shortcutKey)
+		}
 		if err == nil && expectedLen >= 0 && copied < expectedLen {
 			// Upstream ended early despite promising expectedLen bytes
 			// (headers already sent): treat as a mid-stream failure so

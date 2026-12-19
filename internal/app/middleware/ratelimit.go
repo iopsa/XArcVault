@@ -1,9 +1,12 @@
 package middleware
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"math"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -30,7 +33,7 @@ type Limiter struct {
 	message      string
 	failuresOnly bool
 	mu           sync.Mutex
-	hits         map[string][]limiterHit
+	hits         map[string]*limiterBucket
 	// gcQueue holds bucket keys in insertion order for amortized GC:
 	// each record/reserve prunes a bounded number of queued keys instead
 	// of scanning the whole map, so a flood of distinct IPs cannot turn
@@ -72,6 +75,39 @@ type limiterHit struct {
 	weight int
 }
 
+// limiterBucket is one client's sliding window. weight is the
+// running sum of hits' weights, maintained on every append, prune
+// and release: the previous shape re-summed the whole window on
+// every reserve (up to ~600 hits for the download bucket) under
+// the limiter mutex, which is exactly the lock a flood contends.
+type limiterBucket struct {
+	hits   []limiterHit
+	weight int
+}
+
+// prune drops expired hits from the front, keeping weight exact.
+func (b *limiterBucket) prune(now time.Time, window time.Duration) {
+	i := 0
+	for i < len(b.hits) && now.Sub(b.hits[i].at) > window {
+		b.weight -= b.hits[i].weight
+		i++
+	}
+	if i > 0 {
+		// Zero the expired prefix so the backing array does not
+		// pin timestamps past their window, then reslice.
+		clear(b.hits[:i])
+		b.hits = b.hits[i:]
+	}
+}
+
+// limiterSlot identifies one reserved hit for release: timestamp
+// plus weight, so two same-timestamp hits of different weights
+// (a full download beside a range seek) release the right one.
+type limiterSlot struct {
+	at     time.Time
+	weight int
+}
+
 // gcBudgetPerCall bounds how many queued buckets one limiter call prunes.
 const gcBudgetPerCall = 64
 
@@ -94,7 +130,7 @@ func NewLimiter(max int, window time.Duration, message string, failuresOnly bool
 		window:       window,
 		message:      message,
 		failuresOnly: failuresOnly,
-		hits:         map[string][]limiterHit{},
+		hits:         map[string]*limiterBucket{},
 		inQueue:      map[string]bool{},
 		maxBuckets:   defaultMaxLimiterBuckets,
 	}
@@ -265,9 +301,21 @@ func (l *Limiter) wrap(next http.Handler, cost func(*http.Request) int) http.Han
 		}
 		flag := &limiterNeutralFlag{}
 		r = r.WithContext(context.WithValue(r.Context(), limiterNeutralKey{}, flag))
+		if !l.failuresOnly {
+			// Count-every-call buckets never read the status:
+			// skip the recorder allocation and let the handler
+			// see the writer as-is (io.Copy sendfile path and
+			// Flush/Hijack type assertions included). Only a
+			// neutral outcome releases the slot.
+			next.ServeHTTP(w, r)
+			if flag.neutral {
+				l.release(ip, slot)
+			}
+			return
+		}
 		rec := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
 		next.ServeHTTP(rec, r)
-		if flag.neutral || (l.failuresOnly && rec.code < 400) {
+		if flag.neutral || rec.code < 400 {
 			l.release(ip, slot)
 		}
 	})
@@ -295,15 +343,25 @@ func (l *Limiter) allow(key string, weight int) bool {
 	defer l.mu.Unlock()
 	now := time.Now()
 	l.gcLocked(now)
-	arr := pruneWindow(l.hits[key], now, l.window)
-	if windowWeight(arr)+weight > l.max {
-		l.storePrunedLocked(key, arr)
+	bucket := l.hits[key]
+	if bucket != nil {
+		bucket.prune(now, l.window)
+		if bucket.weight+weight > l.max {
+			l.storePrunedLocked(key, bucket)
+			return false
+		}
+	} else if weight > l.max {
 		return false
 	}
 	if !l.admitLocked(key, now) {
 		return false
 	}
-	l.storeLocked(key, append(arr, limiterHit{at: now, weight: weight}))
+	if bucket == nil {
+		bucket = &limiterBucket{}
+	}
+	bucket.hits = append(bucket.hits, limiterHit{at: now, weight: weight})
+	bucket.weight += weight
+	l.storeLocked(key, bucket)
 	return true
 }
 
@@ -339,16 +397,14 @@ func (l *Limiter) admitLocked(key string, now time.Time) bool {
 	}
 	l.lastFullScan = now
 	freed := 0
-	for k, arr := range l.hits {
-		arr = pruneWindow(arr, now, l.window)
-		if len(arr) == 0 {
+	for k, bucket := range l.hits {
+		bucket.prune(now, l.window)
+		if len(bucket.hits) == 0 {
 			delete(l.hits, k)
 			freed++
 			if len(l.hits) < l.bucketCap() {
 				break
 			}
-		} else {
-			l.hits[k] = arr
 		}
 	}
 	l.lastScanFreed = freed
@@ -358,19 +414,19 @@ func (l *Limiter) admitLocked(key string, now time.Time) bool {
 // storePrunedLocked writes back a pruned bucket, deleting it
 // outright when nothing live remains instead of leaving an empty
 // bucket occupying cap space until GC reaches it.
-func (l *Limiter) storePrunedLocked(key string, arr []limiterHit) {
-	if len(arr) == 0 {
+func (l *Limiter) storePrunedLocked(key string, bucket *limiterBucket) {
+	if len(bucket.hits) == 0 {
 		delete(l.hits, key)
 		return
 	}
-	l.storeLocked(key, arr)
+	l.storeLocked(key, bucket)
 }
 
 // storeLocked writes a bucket, enqueueing the key for amortized GC
 // unless it already has a queue entry (see inQueue).
-func (l *Limiter) storeLocked(key string, arr []limiterHit) {
+func (l *Limiter) storeLocked(key string, bucket *limiterBucket) {
 	l.enqueueLocked(key)
-	l.hits[key] = arr
+	l.hits[key] = bucket
 }
 
 // enqueueLocked adds key to the GC queue at most once at a time.
@@ -385,67 +441,66 @@ func (l *Limiter) enqueueLocked(key string) {
 }
 
 // reserve atomically prunes the window and, if below the limit, appends a
-// provisional hit. The returned timestamp identifies the slot so release
+// provisional hit. The returned slot identifies the hit so release
 // can remove exactly it. Reserving up front bounds concurrent attempts:
 // in-flight requests already occupy window slots.
-func (l *Limiter) reserve(key string) (time.Time, bool) {
+func (l *Limiter) reserve(key string) (limiterSlot, bool) {
 	return l.reserveWeighted(key, 1)
 }
 
-func (l *Limiter) reserveWeighted(key string, weight int) (time.Time, bool) {
+func (l *Limiter) reserveWeighted(key string, weight int) (limiterSlot, bool) {
 	key = clientBucketKey(key)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
 	l.gcLocked(now)
-	arr := pruneWindow(l.hits[key], now, l.window)
-	if windowWeight(arr)+weight > l.max {
-		l.storePrunedLocked(key, arr)
-		return time.Time{}, false
+	bucket := l.hits[key]
+	if bucket != nil {
+		bucket.prune(now, l.window)
+		if bucket.weight+weight > l.max {
+			l.storePrunedLocked(key, bucket)
+			return limiterSlot{}, false
+		}
+	} else if weight > l.max {
+		return limiterSlot{}, false
 	}
 	if !l.admitLocked(key, now) {
-		return time.Time{}, false
+		return limiterSlot{}, false
 	}
-	l.storeLocked(key, append(arr, limiterHit{at: now, weight: weight}))
-	return now, true
+	if bucket == nil {
+		bucket = &limiterBucket{}
+	}
+	bucket.hits = append(bucket.hits, limiterHit{at: now, weight: weight})
+	bucket.weight += weight
+	l.storeLocked(key, bucket)
+	return limiterSlot{at: now, weight: weight}, true
 }
 
 // release removes one reserved slot (successful or neutral outcome). Prior
-// failures stay recorded.
-func (l *Limiter) release(key string, slot time.Time) {
+// failures stay recorded. The scan runs from the newest hit back:
+// a released slot is almost always the most recent reservation, so
+// the common case is O(1) instead of a full-window scan.
+func (l *Limiter) release(key string, slot limiterSlot) {
 	key = clientBucketKey(key)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	arr := l.hits[key]
-	for i, h := range arr {
-		if h.at.Equal(slot) {
-			arr = append(arr[:i], arr[i+1:]...)
+	bucket := l.hits[key]
+	if bucket == nil {
+		return
+	}
+	for i := len(bucket.hits) - 1; i >= 0; i-- {
+		h := bucket.hits[i]
+		if h.weight == slot.weight && h.at.Equal(slot.at) {
+			bucket.hits = append(bucket.hits[:i], bucket.hits[i+1:]...)
+			bucket.weight -= h.weight
 			// An emptied bucket is deleted at once, freeing cap
 			// space; its stale GC-queue entry is skipped there.
-			if len(arr) == 0 {
+			if len(bucket.hits) == 0 {
 				delete(l.hits, key)
-			} else {
-				l.hits[key] = arr
 			}
 			return
 		}
 	}
-}
-
-func pruneWindow(arr []limiterHit, now time.Time, window time.Duration) []limiterHit {
-	i := 0
-	for i < len(arr) && now.Sub(arr[i].at) > window {
-		i++
-	}
-	return arr[i:]
-}
-
-func windowWeight(arr []limiterHit) int {
-	n := 0
-	for _, h := range arr {
-		n += h.weight
-	}
-	return n
 }
 
 // gcLocked prunes at most gcBudgetPerCall queued buckets: expired buckets
@@ -457,16 +512,15 @@ func (l *Limiter) gcLocked(now time.Time) {
 		key := l.gcQueue[l.gcHead]
 		l.gcHead++
 		delete(l.inQueue, key)
-		arr, ok := l.hits[key]
+		bucket, ok := l.hits[key]
 		if !ok {
 			continue
 		}
-		arr = pruneWindow(arr, now, l.window)
-		if len(arr) == 0 {
+		bucket.prune(now, l.window)
+		if len(bucket.hits) == 0 {
 			delete(l.hits, key)
 			continue
 		}
-		l.hits[key] = arr
 		l.enqueueLocked(key)
 	}
 	// Compact the consumed queue prefix so it cannot grow unboundedly.
@@ -476,17 +530,70 @@ func (l *Limiter) gcLocked(now time.Time) {
 	}
 }
 
-// statusRecorder captures the response status for failuresOnly limiters.
-// Unwrap lets http.ResponseController reach Flush/Hijack/deadlines on the
-// underlying writer.
+// statusRecorder captures the response status for failuresOnly
+// limiters. Only the FIRST final status counts — the one net/http
+// actually sends: a superfluous second WriteHeader(200) after a
+// 404 previously overwrote the recorded code and released the
+// flood slot for an error response. Informational 1xx responses
+// pass through without deciding the outcome. Flush/ReadFrom apply
+// the implicit-200 decision before delegating (io.Copy keeps its
+// sendfile path); Hijack/Push delegate down the Unwrap chain, and
+// Unwrap lets http.ResponseController reach deadlines.
 type statusRecorder struct {
 	http.ResponseWriter
-	code int
+	code  int
+	wrote bool
 }
 
 func (s *statusRecorder) WriteHeader(code int) {
-	s.code = code
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		s.ResponseWriter.WriteHeader(code)
+		return
+	}
+	if !s.wrote {
+		s.wrote = true
+		s.code = code
+	}
 	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusRecorder) Write(p []byte) (int, error) {
+	if !s.wrote {
+		s.WriteHeader(http.StatusOK)
+	}
+	return s.ResponseWriter.Write(p)
+}
+
+func (s *statusRecorder) ReadFrom(src io.Reader) (int64, error) {
+	if !s.wrote {
+		s.WriteHeader(http.StatusOK)
+	}
+	return readFromDelegate(s.ResponseWriter, src)
+}
+
+func (s *statusRecorder) Flush() {
+	if !s.wrote {
+		s.WriteHeader(http.StatusOK)
+	}
+	_ = http.NewResponseController(s.ResponseWriter).Flush()
+}
+
+func (s *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return http.NewResponseController(s.ResponseWriter).Hijack()
+}
+
+func (s *statusRecorder) Push(target string, opts *http.PushOptions) error {
+	for rw := s.ResponseWriter; rw != nil; {
+		if pusher, ok := rw.(http.Pusher); ok {
+			return pusher.Push(target, opts)
+		}
+		uw, ok := rw.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			break
+		}
+		rw = uw.Unwrap()
+	}
+	return http.ErrNotSupported
 }
 
 func (s *statusRecorder) Unwrap() http.ResponseWriter {

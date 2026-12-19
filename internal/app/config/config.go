@@ -277,6 +277,15 @@ type Config struct {
 	// the next persist instead of bricking every write — including
 	// the TOTP replay-counter persist — until a restart.
 	fileCanonical string
+	// fileRawKeysClean: the file bytes at fileHash already
+	// passed checkConfigRawKeys (or were written by this
+	// process from a decoded map, so they cannot carry
+	// duplicate/repaired keys). persistLocked skips the full
+	// raw-key token scan for those exact bytes — it ran on
+	// every persist (every TOTP consume) over a file this
+	// process itself wrote. Any fingerprint change (load,
+	// formatting-only external rewrite, reload) clears it.
+	fileRawKeysClean bool
 	// durabilityPending: a persist/ensureSecrets rename landed
 	// but its directory fsync failed, so the new file is live
 	// yet may not survive a crash. The fingerprint was adopted
@@ -1250,8 +1259,13 @@ func LoadStrict(cfgPath string) (*Config, error) {
 		len(cfg.secretKey) < 32 {
 		return nil, fmt.Errorf("config has no usable secret_key (minimum 32 characters)")
 	}
-	if cfg.tokenKey == "" {
-		return nil, fmt.Errorf("config has no token_encryption_key")
+	if len(cfg.tokenKey) < 32 {
+		// Refusing here is safe: LoadStrict only trial-loads a
+		// backup being imported (a NEW config for this
+		// install), and backup validation already requires
+		// >=32 — no existing install is locked out by it.
+		// The live load path only warns (loadConfigFile).
+		return nil, fmt.Errorf("config has no usable token_encryption_key (minimum 32 characters)")
 	}
 	return cfg, nil
 }
@@ -1365,8 +1379,14 @@ func validateEnv() error {
 			}
 		}
 	}
-	if v := os.Getenv("TOKEN_ENCRYPTION_KEY"); TrimIdentifier(v) != "" && len(v) < 32 {
-		log.Printf("WARNING: TOKEN_ENCRYPTION_KEY is shorter than 32 characters; backups require a key of at least 32 characters and export will fail until it is lengthened (rotating it makes stored tokens undecryptable).")
+	if v := os.Getenv("TOKEN_ENCRYPTION_KEY"); TrimIdentifier(v) != "" &&
+		(len(v) < 32 || crypto.WeakSecretKey(v)) {
+		// Warn strongly, never refuse: an existing install
+		// sealed under this key must keep starting (refusing
+		// would lock it out of its own token store with no
+		// in-band recovery). A NEW key should be generated:
+		// 64 hex characters, as minted on fresh installs.
+		log.Printf("WARNING: TOKEN_ENCRYPTION_KEY is shorter than 32 characters or looks low-entropy/human-chosen; it is brute-forceable against leaked ciphertexts and backups require a key of at least 32 characters (export will fail until it is replaced). Replace it with a generated key of at least 32 random characters (64 hex) and reconnect accounts, since rotating it makes stored tokens undecryptable.")
 	}
 	return nil
 }
@@ -1675,8 +1695,10 @@ func (c *Config) loadConfigFile() error {
 		raw = parsed
 		c.fileHash, c.fileExists = configFileHash(data), true
 		c.fileCanonical = canonicalJSONValue(raw)
+		c.fileRawKeysClean = false
 	case os.IsNotExist(err):
 		c.fileHash, c.fileExists, c.fileCanonical = "", false, ""
+		c.fileRawKeysClean = false
 
 		// Fresh install: defaults + environment apply; ensureSecrets
 		// creates the file with generated keys.
@@ -1945,12 +1967,32 @@ func (c *Config) loadConfigFile() error {
 		}
 	}
 
+	// A short/weak token_encryption_key (file or env) is warned
+	// about strongly but never refused on the live load path:
+	// refusing would lock an existing install out of every
+	// token sealed under it. The floor is enforced where a NEW
+	// key enters — backup import validation and LoadStrict
+	// (>=32) and fresh-install minting (64 hex) — and export
+	// refuses to hand out a backup carrying a short key.
+	// Strict trial loads skip the warning: LoadStrict refuses
+	// the short key outright, and a warning on the throwaway
+	// config would only duplicate that refusal in the log.
+	if !c.strictTrial && c.tokenKey != "" &&
+		(len(c.tokenKey) < 32 || crypto.WeakSecretKey(c.tokenKey)) {
+		c.warnfKey("token_encryption_key", "token_encryption_key is shorter than 32 characters or looks low-entropy/human-chosen; it is brute-forceable against leaked ciphertexts and backup export will fail until it is replaced with a generated key of at least 32 random characters (64 hex, as minted on fresh installs) — rotating it makes stored tokens undecryptable, so reconnect accounts after rotating")
+	}
+
 	// client_secret / totp_secret are stored encrypted at rest
 	// (AES-256-GCM, same key as the token store). Legacy plaintext is
 	// readable as-is and re-encrypted on the next write. An encrypted
 	// value that cannot be opened means the encryption key does not
 	// match the stored data: fail fast instead of silently dropping
 	// the credential.
+	// One AEAD for both fields (key derivation + AES schedule
+	// once, not per field).
+	var loadAEAD cipher.AEAD
+	var loadAEADErr error
+	loadAEADBuilt := false
 	for _, field := range []struct {
 		name          string
 		binding       string
@@ -1964,7 +2006,11 @@ func (c *Config) loadConfigFile() error {
 		if !crypto.IsEncryptedSecret(*field.dst) {
 			continue
 		}
-		aead, aerr := crypto.NewSecretAEAD(c.secretKeyForEncryption())
+		if !loadAEADBuilt {
+			loadAEAD, loadAEADErr = crypto.NewSecretAEAD(c.secretKeyForEncryption())
+			loadAEADBuilt = true
+		}
+		aead, aerr := loadAEAD, loadAEADErr
 		if aerr == nil {
 			var dec string
 			// Bound open with legacy fallback: a ciphertext
@@ -2358,6 +2404,7 @@ func (c *Config) externalChangeLocked() ([]byte, error) {
 				// Formatting only: adopt the new bytes as the
 				// fingerprint baseline and continue.
 				c.fileHash = configFileHash(data)
+				c.fileRawKeysClean = false
 				return data, nil
 			}
 		}
@@ -2671,6 +2718,18 @@ func (c *Config) ensureSecrets() error {
 	// token key. Already-bound values are left untouched so a
 	// normal startup does not rewrite the config.
 	var resealedFields []string
+	// One AEAD for the reseal loop below.
+	var resealAEAD cipher.AEAD
+	resealAEADFor := func() (cipher.AEAD, error) {
+		if resealAEAD == nil {
+			var aerr error
+			resealAEAD, aerr = crypto.NewSecretAEAD(c.secretKeyForEncryption())
+			if aerr != nil {
+				return nil, aerr
+			}
+		}
+		return resealAEAD, nil
+	}
 	// Numeric/boolean spellings of the non-encrypted secret
 	// fields (secret_key, token_encryption_key,
 	// admin_password_hash) migrate to their string form in the
@@ -2720,7 +2779,7 @@ func (c *Config) ensureSecrets() error {
 			// persist. Force the reseal below.
 			stored = ""
 			if _, present := raw[field.key]; present {
-				aead, aerr := crypto.NewSecretAEAD(c.secretKeyForEncryption())
+				aead, aerr := resealAEADFor()
 				if aerr != nil {
 					return aerr
 				}
@@ -2734,7 +2793,7 @@ func (c *Config) ensureSecrets() error {
 				continue
 			}
 		}
-		aead, aerr := crypto.NewSecretAEAD(c.secretKeyForEncryption())
+		aead, aerr := resealAEADFor()
 		if aerr != nil {
 			return aerr
 		}
@@ -2814,6 +2873,7 @@ func (c *Config) ensureSecrets() error {
 			// can silently revert the minted/resealed state.
 			c.fileHash, c.fileExists = configFileHash(out), true
 			c.fileCanonical = canonicalJSONValue(raw)
+			c.fileRawKeysClean = true
 			if c.mustChangePasswordOverride {
 				c.mustChangePassword = true
 			}
@@ -2828,6 +2888,7 @@ func (c *Config) ensureSecrets() error {
 	}
 	c.fileHash, c.fileExists = configFileHash(out), true
 	c.fileCanonical = canonicalJSONValue(raw)
+	c.fileRawKeysClean = true
 	// This write's directory fsync succeeded, confirming any
 	// earlier landed rename in the same directory too.
 	c.durabilityPending = false
@@ -3752,8 +3813,17 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 	}
 	parsed := map[string]interface{}{}
 	if data != nil {
-		if kerr := checkConfigRawKeys(data); kerr != nil {
-			return kerr
+		// Skip the raw-key scan only for the exact bytes
+		// already proven clean (see fileRawKeysClean); a
+		// hand-edited file with duplicate/repaired keys has
+		// a different fingerprint and is always scanned.
+		if !(c.fileRawKeysClean && c.fileExists &&
+			configFileHash(data) == c.fileHash) {
+			if kerr := checkConfigRawKeys(data); kerr != nil {
+				return kerr
+			}
+			c.fileRawKeysClean = true
+			c.fileHash, c.fileExists = configFileHash(data), true
 		}
 		var perr error
 		parsed, perr = decodeRawObject(data)
@@ -3874,6 +3944,7 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 			// no later write may silently revert this one.
 			c.fileHash, c.fileExists = configFileHash(out), true
 			c.fileCanonical = rawCanonical
+			c.fileRawKeysClean = true
 			if c.mustChangePasswordOverride {
 				c.mustChangePassword = true
 			}
@@ -3885,6 +3956,7 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 	}
 	c.fileHash, c.fileExists = configFileHash(out), true
 	c.fileCanonical = rawCanonical
+	c.fileRawKeysClean = true
 	// This write's directory fsync succeeded, which also
 	// confirms any earlier landed-but-unsynced rename in the
 	// same directory.
@@ -4066,8 +4138,14 @@ func (c *Config) encryptedSecretReuseLocked(aead cipher.AEAD, plain, binding str
 	if plain == "" {
 		return "", nil
 	}
-	if stored, ok := storedRaw.(string); ok && stored != "" && aead != nil &&
-		!crypto.SecretNeedsReseal(aead, stored, binding) {
+	// One strict bound decrypt decides reuse: a value in
+	// current bound-v2 form opens under exactly this binding
+	// (SecretNeedsReseal + a second decrypt opened it twice
+	// per secret per persist). Plaintext/v1/v2-unbound/
+	// transplanted values fail the prefix or the open and are
+	// re-sealed below, exactly as the two-check form judged.
+	if stored, ok := storedRaw.(string); ok && aead != nil &&
+		strings.HasPrefix(stored, crypto.EncPrefixV2) {
 		if dec, derr := crypto.DecryptSecretAAD(aead, stored, binding); derr == nil && dec == plain {
 			return stored, nil
 		}
@@ -4945,6 +5023,7 @@ func (c *Config) ReloadFromDiskLocked() error {
 	c.envAuthURLValue = fresh.envAuthURLValue
 	c.envCapValue = fresh.envCapValue
 	c.fileHash, c.fileExists, c.fileCanonical = fresh.fileHash, fresh.fileExists, fresh.fileCanonical
+	c.fileRawKeysClean = fresh.fileRawKeysClean
 	c.secretKey = fresh.secretKey
 	c.tokenKey = fresh.tokenKey
 	c.rootFolderID = fresh.rootFolderID

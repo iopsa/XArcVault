@@ -43,6 +43,18 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 				"The default password must be changed before connecting a Drive account. Change it in Settings, then connect again.")
 			return
 		}
+		// Domain-only gate: this route bypasses RequireAuth
+		// (and its domain check), so enforce it here — a
+		// loopback session started before the gate was
+		// switched on must not complete a connect. Checked
+		// before the code exchange (no grant is minted for a
+		// refused callback) and again under LockWrites
+		// before the grant is stored.
+		if cfg.AdminDomainOnly() && isLocalHost(hostHeader(r)) {
+			htmlError(w, http.StatusForbidden,
+				"Access denied. Connect the Drive account from the panel domain.")
+			return
+		}
 		if cfg.JournalPending() {
 			// Storing a grant now would be rolled back (or a
 			// revoked grant resurrected) by journal recovery
@@ -187,6 +199,15 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 			accountGrantMu.Unlock()
 			htmlError(w, http.StatusForbidden,
 				"The default password must be changed before connecting a Drive account. Nothing was saved.")
+			return
+		}
+		if cfg.AdminDomainOnly() && isLocalHost(hostHeader(r)) {
+			// Gate flipped on while the exchange ran: the
+			// loopback session cannot complete the connect.
+			unlockWrites()
+			accountGrantMu.Unlock()
+			htmlError(w, http.StatusForbidden,
+				"Access denied. Connect the Drive account from the panel domain. Nothing was saved.")
 			return
 		}
 		currentToken, sessionOK := adminSessionToken(cfg, r)

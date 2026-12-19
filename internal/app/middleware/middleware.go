@@ -34,6 +34,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"xarcvault/internal/app/config"
@@ -45,6 +46,18 @@ type M struct {
 	// trustCF is this router's CF-Connecting-IP decision, stamped
 	// on every request in Wrap (see clientip.go).
 	trustCF bool
+	// domain is the normalised APP_DOMAIN, computed once in New:
+	// the value is fixed at config load (settings cannot change
+	// it), so re-normalising it on every request (host check +
+	// secure-request check) was pure waste. domainCached
+	// distinguishes "computed, and it is empty" from an M built
+	// without New (tests), which falls back to computing live.
+	domain       string
+	domainCached bool
+	// derived caches the origin-derived strings (allowed origins,
+	// CSP, frame-ancestors) keyed by the raw BACKEND_URL/AUTH_URL
+	// they were built from; see derivedState.
+	derived atomic.Pointer[derivedState]
 	// rejectLimiter is the light flood bucket for responses the
 	// middleware chain itself generates before the mux flood
 	// limiter (wired inside Wrap in server.go) can see them:
@@ -60,16 +73,25 @@ func New(cfg *config.Config) *M {
 	// clientip.go). Per-router via request context: building a
 	// second router (tests, a second listener) must not flip
 	// this router's trust decision process-wide.
-	return &M{
+	m := &M{
 		cfg:           cfg,
 		trustCF:       cfg != nil && cfg.TrustCFConnectingIP(),
+		domainCached:  true,
 		rejectLimiter: NewLimiter(300, time.Minute, "Too many requests. Try again shortly.", true),
 	}
+	if cfg != nil {
+		m.domain = NormalizeAppDomain(cfg.TrustedAppDomain())
+	}
+	return m
 }
 
-// Wrap chains middlewares: strip untrusted forwarded headers ->
-// security headers -> rejection flood guard -> CORS -> host check ->
-// CSRF check -> routes.
+// Wrap chains middlewares: slow-body guard -> strip untrusted
+// forwarded headers -> security headers -> rejection flood guard ->
+// CORS -> host check -> CSRF check -> routes. The slow-body guard
+// (slowbody.go) is outermost so every early answer in the chain —
+// preflight, host/CSRF 403, rejection-guard 429 — closes the
+// connection instead of draining a trickling body; it is a no-op
+// for requests without a body.
 // Security headers sit OUTSIDE CORS so a CORS preflight (answered by
 // the cors layer without reaching the routes) still carries CSP /
 // nosniff / framing / HSTS; CSRF semantics are unchanged (preflights
@@ -77,7 +99,7 @@ func New(cfg *config.Config) *M {
 func (m *M) Wrap(next http.Handler) http.Handler {
 	inner := m.stripUntrustedForwarded(m.securityHeaders(m.rejectionGuard(m.cors(m.hostCheck(m.csrf(next))))))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		inner.ServeHTTP(w, WithTrustCFConnectingIP(r, m.trustCF))
+		guardSlowBody(w, stampRequest(r, m.trustCF), inner)
 	})
 }
 
@@ -276,6 +298,9 @@ func NormalizeAppDomain(raw string) string {
 // which is the safe fresh-install posture. Test fixtures therefore
 // use vault.test, never example.com, as the app domain.
 func (m *M) appDomain() string {
+	if m.domainCached {
+		return m.domain
+	}
 	return NormalizeAppDomain(m.cfg.TrustedAppDomain())
 }
 
@@ -309,10 +334,53 @@ func exactOrigin(raw string) string {
 	return scheme + "://" + host
 }
 
+// derivedState is everything the middleware derives from the
+// configured origins: the credentialed-CORS origin set, the
+// frame-ancestors source list and the default CSP. BACKEND_URL /
+// AUTH_URL can change at runtime through the settings panel, so the
+// cache is keyed by their raw values and rebuilt the first request
+// after a change — a settings save takes effect on the very next
+// request, exactly as the previous rebuild-per-request did, while
+// the steady state is two config reads, two string compares and an
+// atomic load instead of two URL parses, a map build and a CSP
+// string join per request. APP_DOMAIN and PORT are fixed at config
+// load, so they need no place in the key. A published derivedState
+// is immutable (the origins map is only ever read after publish);
+// concurrent rebuilds build identical values and the last store
+// wins.
+type derivedState struct {
+	backend, auth  string
+	origins        map[string]bool
+	frameAncestors string
+	cspNone        string
+}
+
+func (m *M) derivedState() *derivedState {
+	backend, auth := m.cfg.BackendURL(), m.cfg.AuthURL()
+	if d := m.derived.Load(); d != nil && d.backend == backend && d.auth == auth {
+		return d
+	}
+	origins := m.buildAllowedOrigins(backend, auth)
+	ancestors := buildFrameAncestors(origins)
+	d := &derivedState{
+		backend:        backend,
+		auth:           auth,
+		origins:        origins,
+		frameAncestors: ancestors,
+		cspNone:        buildCSP(backend, auth, "'none'"),
+	}
+	m.derived.Store(d)
+	return d
+}
+
 // allowedOrigins enumerates every exact browser origin trusted with
-// credentialed CORS. It is rebuilt per request because BACKEND_URL/AUTH_URL
-// can change at runtime through the settings panel; the set is tiny.
+// credentialed CORS (see derivedState for caching/invalidation).
+// The returned map is shared and must not be mutated.
 func (m *M) allowedOrigins() map[string]bool {
+	return m.derivedState().origins
+}
+
+func (m *M) buildAllowedOrigins(backend, auth string) map[string]bool {
 	origins := map[string]bool{}
 	if domain := m.appDomain(); domain != "" {
 		origins["https://"+domain] = true
@@ -323,7 +391,7 @@ func (m *M) allowedOrigins() map[string]bool {
 		// control (dangling DNS, another tenant) must not inherit
 		// credentialed access to the admin session.
 	}
-	for _, raw := range []string{m.cfg.BackendURL(), m.cfg.AuthURL()} {
+	for _, raw := range []string{backend, auth} {
 		if o := exactOrigin(raw); o != "" {
 			origins[o] = true
 		}
@@ -502,7 +570,7 @@ func secureRequest(r *http.Request, domain string, anyNonLoopbackHost bool) bool
 	if r.TLS != nil {
 		return true
 	}
-	host := HostOnly(r.Host)
+	host := hostOnlyFor(r)
 	if !IsLoopbackHost(host) && !strings.HasPrefix(host, "\x00") {
 		if anyNonLoopbackHost {
 			return true
@@ -671,6 +739,15 @@ func (w *inlineCORPWriter) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 
+// ReadFrom applies the header decision before delegating, so
+// io.Copy keeps the underlying sendfile path without bypassing it.
+func (w *inlineCORPWriter) ReadFrom(src io.Reader) (int64, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return readFromDelegate(w.ResponseWriter, src)
+}
+
 // Flush/Unwrap mirror inlinePreviewWriter so ResponseController
 // (flush, write deadlines) still reaches the underlying writer.
 func (w *inlineCORPWriter) Flush() {
@@ -757,6 +834,15 @@ func (w *inlinePreviewWriter) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 
+// ReadFrom applies the framing decision before delegating, so
+// io.Copy keeps the underlying sendfile path without bypassing it.
+func (w *inlinePreviewWriter) ReadFrom(src io.Reader) (int64, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return readFromDelegate(w.ResponseWriter, src)
+}
+
 // Flush sends headers (applying the framing decision first) before
 // flushing, so a handler that flushes before an explicit WriteHeader
 // cannot bypass the check via the underlying writer.
@@ -788,8 +874,12 @@ func isInlineDisposition(v string) bool {
 // still renders. No subdomain wildcard: a sibling subdomain must not
 // be able to frame a ticketed preview. Sorted for determinism.
 func (m *M) frameAncestors() string {
-	origins := make([]string, 0, len(m.allowedOrigins()))
-	for origin := range m.allowedOrigins() {
+	return m.derivedState().frameAncestors
+}
+
+func buildFrameAncestors(allowed map[string]bool) string {
+	origins := make([]string, 0, len(allowed))
+	for origin := range allowed {
 		origins = append(origins, origin)
 	}
 	sort.Strings(origins)
@@ -821,11 +911,20 @@ const permissionsPolicy = "accelerometer=(), autoplay=(), bluetooth=(), " +
 // attributes or <style> elements (dynamic widths/colours go through
 // CSSOM el.style.*, which CSP does not govern), and the one page
 // with inline styles (the OAuth callback) overrides this CSP with
-// its own. Rebuilt per request so settings changes apply.
+// its own. The default (frame-ancestors 'none') form is cached in
+// derivedState, keyed by the raw backend/auth URLs so a settings
+// change applies on the next request.
 func (m *M) csp(frameAncestors string) string {
+	if frameAncestors == "'none'" {
+		return m.derivedState().cspNone
+	}
+	return buildCSP(m.cfg.BackendURL(), m.cfg.AuthURL(), frameAncestors)
+}
+
+func buildCSP(backend, auth, frameAncestors string) string {
 	extra := []string{}
 	seen := map[string]bool{}
-	for _, raw := range []string{m.cfg.BackendURL(), m.cfg.AuthURL()} {
+	for _, raw := range []string{backend, auth} {
 		if o := exactOrigin(raw); o != "" && !seen[o] {
 			seen[o] = true
 			extra = append(extra, o)
@@ -859,7 +958,7 @@ func (m *M) csp(frameAncestors string) string {
 // cross-origin trust is the stricter exact-origin CORS list above.
 func (m *M) hostCheck(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host := HostOnly(r.Host)
+		host := hostOnlyFor(r)
 		// A loopback/empty Host is only a local-dev signal when
 		// the direct peer is loopback too. A remote client (or a
 		// misconfigured proxy forwarding a foreign request) that
@@ -900,6 +999,35 @@ func IsLoopbackHost(host string) bool {
 		return true
 	}
 	return false
+}
+
+// IsLocalHost reports whether a HostOnly-normalised host names this
+// machine under ANY spelling a client can reach the panel by:
+// IsLoopbackHost, any other loopback IP literal (127.0.0.2, the
+// whole 127/8, [::1] variants), or a *.localhost name (which
+// resolvers map to loopback). This is the admin_domain_only gate's
+// definition, shared by the login gate, RequireAuth /
+// RequireDownloadAuth / IsAdminRequest (domainOnlyBlocked) and the
+// panel shell gate (handlers.panelGate) — panelGate previously
+// used the narrower IsLoopbackHost, so 127.0.0.2 / dev.localhost
+// served the shell while login and the API refused the same host
+// (round 13 low). It is deliberately NOT folded into
+// IsLoopbackHost: that narrower set also decides host-check
+// admission and secure-request forcing, where trusting every
+// *.localhost spelling would widen trust instead of narrowing it.
+func IsLocalHost(host string) bool {
+	if IsLoopbackHost(host) || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	// Only IP-shaped hosts can parse; skip the parse (and its
+	// allocation) for ordinary domain names, the common case on
+	// the domain-only check.
+	if host == "" || !(host[0] == '[' || host[0] == ':' ||
+		(host[0] >= '0' && host[0] <= '9')) {
+		return false
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 
 // validHostPort reports whether port is a usable TCP port spelling

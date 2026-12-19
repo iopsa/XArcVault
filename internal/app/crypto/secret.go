@@ -11,8 +11,10 @@ import (
 	"io"
 	"log"
 	"math"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // EncPrefix marks a stored secret as encrypted with the legacy v1
@@ -86,16 +88,18 @@ func secretVersion(stored string) (int, bool) {
 // high-entropy (generated) key: a human-chosen or short key is
 // brute-forceable offline against any leaked ciphertext. Such keys
 // are still accepted (rejecting them would lock an existing install
-// out of its own store) but warned about once per process; see
-// WeakSecretKey.
+// out of its own store) but warned about once per distinct weak
+// key (a rotation to a different weak key warns again; see
+// WeakSecretKey).
 func NewSecretAEAD(key string) (cipher.AEAD, error) {
 	if key == "" {
 		return nil, errors.New("encryption key is not configured")
 	}
 	if WeakSecretKey(key) {
-		weakKeyWarnOnce.Do(func() {
+		sum := sha256.Sum256([]byte(key))
+		if _, loaded := weakEncryptionKeyWarned.LoadOrStore(sum, struct{}{}); !loaded {
 			log.Printf("WARNING: the secret encryption key looks short or low-entropy (human-chosen keys are brute-forceable against leaked ciphertexts); use a generated key of at least 32 random characters. Existing secrets remain readable; rotating the key makes stored secrets undecryptable until re-entered.")
-		})
+		}
 	}
 	sum := sha256.Sum256([]byte(key))
 	block, err := aes.NewCipher(sum[:])
@@ -105,22 +109,54 @@ func NewSecretAEAD(key string) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
-var weakKeyWarnOnce sync.Once
+// weakEncryptionKeyWarned holds hashes of weak encryption keys
+// already warned about, once per distinct key per process (the
+// old once-per-process warning hid a rotation to a second weak
+// key, and a weak token key behind a weak secret_key).
+var weakEncryptionKeyWarned sync.Map // [32]byte -> struct{}
 
 // WeakSecretKey reports whether key looks human-chosen or short:
-// under 32 characters, a known placeholder, or under ~128 bits of
+// under 32 characters, a known placeholder, under ~128 bits of
 // estimated entropy (per-character Shannon entropy of the key
-// itself times its length). Generated keys pass easily — the
-// minted secret_key/token_encryption_key are 64 hex characters
-// (32 random bytes, ~256 estimated bits) — while passphrases and
-// repeated-character strings do not. An exactly periodic key
-// ("passwordpassword…") is judged by one period: the per-character
-// estimator would otherwise credit every repetition with fresh
-// entropy it does not have.
+// itself times its length), an exact repetition judged by one
+// period, or a predictable pattern the entropy estimator credits
+// with randomness it does not have — an alphabet/digit sequence
+// ("abcdefghijklmnopqrstuvwxyz0123456789", either direction, with
+// or without separators), a keyboard walk ("qwertyuiopasdf…",
+// "1qaz2wsx3edc…"), or a construction mostly covered by common
+// dictionary words ("correcthorsebatterystaple…", leet spellings
+// folded). Generated keys pass easily — the minted
+// secret_key/token_encryption_key are 64 hex characters (32
+// random bytes, ~256 estimated bits) — while passphrases and
+// repeated-character strings do not. Pattern checks judge
+// coverage/longest run, not mere presence, so a generated key
+// that happens to contain "abc" or one dictionary word is not
+// condemned for it. Results are cached by key hash (bounded):
+// WarnIfWeakSigningKey runs on every sign/verify, and re-scanning
+// the same config key each time is pure waste.
 func WeakSecretKey(key string) bool {
 	if len(key) < 32 {
 		return true
 	}
+	sum := sha256.Sum256([]byte(key))
+	if cached, ok := weakSecretKeyCache.Load(sum); ok {
+		return cached.(bool)
+	}
+	weak := weakSecretKeyUncached(key)
+	if weakSecretKeyCacheSize.Add(1) <= 256 {
+		weakSecretKeyCache.Store(sum, weak)
+	} else {
+		weakSecretKeyCacheSize.Add(-1)
+	}
+	return weak
+}
+
+var (
+	weakSecretKeyCache     sync.Map // [32]byte -> bool
+	weakSecretKeyCacheSize atomic.Int64
+)
+
+func weakSecretKeyUncached(key string) bool {
 	// Known placeholders / change-me spellings are public values
 	// however long they are; a generated key never contains them.
 	if lower := strings.ToLower(key); strings.Contains(lower, "change_me") ||
@@ -131,10 +167,309 @@ func WeakSecretKey(key string) bool {
 	if estimatedEntropyBits(key) < 128 {
 		return true
 	}
-	if period := smallestPeriod(key); period > 0 {
-		return estimatedEntropyBits(key[:period]) < 128
+	if period := smallestPeriod(key); period > 0 &&
+		estimatedEntropyBits(key[:period]) < 128 {
+		return true
 	}
-	return false
+	return predictableKeyPattern(key)
+}
+
+// predictableKeyPattern detects sequence / keyboard-walk /
+// dictionary constructions (see WeakSecretKey). All scans are
+// linear in the key except the dictionary occurrence search,
+// which is words × key with strings.Index (both small for real
+// keys; the result is cached by WeakSecretKey).
+func predictableKeyPattern(key string) bool {
+	// Alphanumeric form, lowercased, separators dropped: a
+	// sequence or walk does not stop being one because the
+	// human typed dashes between its characters.
+	alnum := make([]byte, 0, len(key))
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		switch {
+		case 'a' <= c && c <= 'z', '0' <= c && c <= '9':
+			alnum = append(alnum, c)
+		case 'A' <= c && c <= 'Z':
+			alnum = append(alnum, c+'a'-'A')
+		}
+	}
+	if len(alnum) >= 8 {
+		if longest, covered := sequenceRuns(alnum); longest >= 10 ||
+			(longest >= 8 && longest*2 >= len(alnum)) ||
+			(covered >= 12 && covered*5 >= len(alnum)*3) {
+			return true
+		}
+		if longest, covered := keyboardWalkRuns(key); longest >= 12 ||
+			(longest >= 8 && longest*2 >= len(alnum)) ||
+			(covered >= 15 && covered*5 >= len(alnum)*3) {
+			return true
+		}
+	}
+	return dictionaryCovered(key)
+}
+
+// sequenceRuns returns the longest constant-step run (step
+// ±1/±2 within letters or within digits, wrapping z→a / 9→0, so
+// "xyzabc" and "789012" count) and the total length covered by
+// runs of 4+ (so "abcdef123456…" is judged in aggregate).
+func sequenceRuns(alnum []byte) (longest, covered int) {
+	stepOf := func(a, b byte) int {
+		var mod int
+		switch {
+		case 'a' <= a && a <= 'z' && 'a' <= b && b <= 'z':
+			mod = 26
+		case '0' <= a && a <= '9' && '0' <= b && b <= '9':
+			mod = 10
+		default:
+			return 0
+		}
+		diff := (int(b) - int(a)) % mod
+		if diff < 0 {
+			diff += mod
+		}
+		switch diff {
+		case 1, 2:
+			return diff
+		case mod - 1:
+			return -1
+		case mod - 2:
+			return -2
+		}
+		return 0
+	}
+	run, step := 1, 0
+	finish := func() {
+		if run > longest {
+			longest = run
+		}
+		if run >= 4 {
+			covered += run
+		}
+	}
+	for i := 1; i < len(alnum); i++ {
+		s := stepOf(alnum[i-1], alnum[i])
+		if s != 0 && s == step {
+			run++
+			continue
+		}
+		finish()
+		if s != 0 {
+			run, step = 2, s
+		} else {
+			run, step = 1, 0
+		}
+	}
+	finish()
+	return longest, covered
+}
+
+// keyboardRows is the QWERTY layout rows used for walk
+// detection; shifted spellings fold to their unshifted key.
+var keyboardRows = []string{
+	"1234567890-=",
+	"qwertyuiop[]\\",
+	"asdfghjkl;'",
+	"zxcvbnm,./",
+}
+
+var keyboardPos = func() map[byte][2]int {
+	pos := map[byte][2]int{}
+	for row, keys := range keyboardRows {
+		for col := 0; col < len(keys); col++ {
+			pos[keys[col]] = [2]int{row, col}
+		}
+	}
+	shifted := map[byte]byte{
+		'!': '1', '@': '2', '#': '3', '$': '4', '%': '5',
+		'^': '6', '&': '7', '*': '8', '(': '9', ')': '0',
+		'_': '-', '+': '=', '{': '[', '}': ']', ':': ';',
+		'"': '\'', '<': ',', '>': '.', '?': '/', '|': '\\',
+	}
+	for from, to := range shifted {
+		if p, ok := pos[to]; ok {
+			pos[from] = p
+		}
+	}
+	for c := byte('A'); c <= 'Z'; c++ {
+		pos[c] = pos[c+'a'-'A']
+	}
+	return pos
+}()
+
+// keyboardWalkRuns returns the longest run of adjacent-key
+// steps (rows and columns alike: "qwerty…", "1qaz2wsx…" — the
+// column jump z→2 is adjacent in this grid) and the total
+// covered by runs of 4+ (a keyboard column is exactly 4 keys:
+// "1qaz2wsx…" is eight 4-runs, judged in aggregate). Unmapped characters (separators,
+// non-ASCII) break a run; the same key twice is not a step.
+func keyboardWalkRuns(key string) (longest, covered int) {
+	run := 0
+	var prev [2]int
+	havePrev := false
+	finish := func() {
+		if run > longest {
+			longest = run
+		}
+		if run >= 4 {
+			covered += run
+		}
+	}
+	for i := 0; i < len(key); i++ {
+		pos, ok := keyboardPos[key[i]]
+		if !ok {
+			finish()
+			run, havePrev = 0, false
+			continue
+		}
+		if havePrev {
+			dr, dc := pos[0]-prev[0], pos[1]-prev[1]
+			if dr >= -1 && dr <= 1 && dc >= -1 && dc <= 1 && (dr != 0 || dc != 0) {
+				run++
+				prev = pos
+				continue
+			}
+			finish()
+		}
+		run, prev, havePrev = 1, pos, true
+	}
+	finish()
+	return longest, covered
+}
+
+// commonKeyWords is the dictionary the coverage check matches:
+// password staples, months/weekdays, and common passphrase
+// words. Coverage (below), not presence, condemns a key.
+var commonKeyWords = []string{
+	"password", "passwd", "letmein", "welcome", "admin",
+	"changeme", "secret", "master", "dragon", "monkey",
+	"football", "baseball", "sunshine", "princess", "superman",
+	"batman", "shadow", "michael", "jordan", "computer",
+	"internet", "freedom", "forever", "family", "friend",
+	"love", "happy", "summer", "winter", "spring", "autumn",
+	"january", "february", "march", "april", "august",
+	"september", "october", "november", "december", "monday",
+	"tuesday", "wednesday", "thursday", "friday", "saturday",
+	"sunday", "correct", "horse", "battery", "staple",
+	"elephant", "giraffe", "penguin", "dolphin", "tiger",
+	"lion", "eagle", "falcon", "wolf", "bear", "snake",
+	"apple", "banana", "orange", "purple", "silver", "golden",
+	"diamond", "crystal", "thunder", "lightning", "rainbow",
+	"mountain", "river", "ocean", "forest", "garden", "flower",
+	"sunset", "sunrise", "star", "moon", "earth", "mars",
+	"venus", "jupiter", "galaxy", "planet", "rocket", "coffee",
+	"chocolate", "cheese", "pizza", "burger", "chicken",
+	"king", "queen", "prince", "warrior", "hunter", "killer",
+	"angel", "demon", "ghost", "vampire", "wizard", "witch",
+	"magic", "power", "strong", "brave", "smile",
+	"music", "guitar", "piano", "dance", "song", "rock",
+	"metal", "fire", "water", "wind", "storm", "cloud",
+	"snow", "rain", "beach", "island", "city", "town",
+	"village", "house", "home", "door", "window", "key",
+	"lock", "vault", "archive", "backup", "server", "network",
+	"security", "private", "public", "access", "system",
+	"user", "login", "account", "google", "facebook", "youtube",
+	"jakarta", "indonesia", "garuda", "merdeka", "sayang",
+	"cinta", "selamat", "bismillah", "deadbeef", "cafebabe",
+	"feedface", "qwerty", "asdfgh", "zxcvbn",
+}
+
+// dictionaryCovered reports whether common words cover most of
+// the key's letter form (leet-folded, separators dropped):
+// at least half covered by 2+ distinct words (or one very long
+// coverage), or 60% covered at all. A single common word inside
+// an otherwise random key stays under every threshold.
+func dictionaryCovered(key string) bool {
+	letters := make([]byte, 0, len(key))
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		switch {
+		case 'a' <= c && c <= 'z':
+			letters = append(letters, c)
+		case 'A' <= c && c <= 'Z':
+			letters = append(letters, c+'a'-'A')
+		default:
+			// Leet fold, so "p@ssw0rd" reads as the word it is.
+			switch c {
+			case '0':
+				letters = append(letters, 'o')
+			case '1', '!':
+				letters = append(letters, 'i')
+			case '3':
+				letters = append(letters, 'e')
+			case '4', '@':
+				letters = append(letters, 'a')
+			case '5', '$':
+				letters = append(letters, 's')
+			case '7':
+				letters = append(letters, 't')
+			case '8':
+				letters = append(letters, 'b')
+			}
+		}
+	}
+	if len(letters) < 12 {
+		return false
+	}
+	normalized := string(letters)
+	type interval struct {
+		word       string
+		start, end int
+	}
+	var intervals []interval
+	for _, word := range commonKeyWords {
+		if len(word) < 4 {
+			continue
+		}
+		for at := 0; ; {
+			idx := strings.Index(normalized[at:], word)
+			if idx < 0 {
+				break
+			}
+			start := at + idx
+			intervals = append(intervals, interval{word, start, start + len(word)})
+			at = start + 1
+		}
+	}
+	if len(intervals) == 0 {
+		return false
+	}
+	// Greedy longest-first non-overlapping coverage, so nested
+	// words ("pass" inside "password" — not listed, but e.g.
+	// "star" inside "staple" is not a match anyway) never
+	// double-count the same letters.
+	sort.Slice(intervals, func(i, j int) bool {
+		li, lj := intervals[i].end-intervals[i].start, intervals[j].end-intervals[j].start
+		if li != lj {
+			return li > lj
+		}
+		return intervals[i].start < intervals[j].start
+	})
+	used := make([]bool, len(normalized))
+	covered, distinct := 0, 0
+	seenWords := map[string]bool{}
+	for _, iv := range intervals {
+		overlap := false
+		for i := iv.start; i < iv.end; i++ {
+			if used[i] {
+				overlap = true
+				break
+			}
+		}
+		if overlap {
+			continue
+		}
+		for i := iv.start; i < iv.end; i++ {
+			used[i] = true
+		}
+		covered += iv.end - iv.start
+		if !seenWords[iv.word] {
+			seenWords[iv.word] = true
+			distinct++
+		}
+	}
+	return (covered >= 16 && covered*2 >= len(normalized) &&
+		(distinct >= 2 || covered >= 20)) ||
+		(covered >= 12 && covered*5 >= len(normalized)*3)
 }
 
 // estimatedEntropyBits is per-character Shannon entropy times length.
@@ -154,26 +489,30 @@ func estimatedEntropyBits(s string) float64 {
 	return entropyPerChar * float64(len(s))
 }
 
-// smallestPeriod returns the smallest p <= len(key)/2 such that key
-// is repetitions of key[:p] (the last repetition may be partial),
-// or 0. Bounded to keys up to 256 chars — generated keys are 64 —
-// so the O(n^2) scan stays trivial on the per-verify path; a
-// longer key's entropy estimate already had to pass.
+// smallestPeriod returns the smallest p <= len(key)/2 such that
+// key is repetitions of key[:p] (the last repetition may be
+// partial), or 0. KMP prefix function: O(n) for any length —
+// the old O(n²) scan stopped at 256 chars, so a long periodic
+// key ("password…" × 40) escaped the period judgement entirely
+// and its entropy estimate credited every repetition.
 func smallestPeriod(key string) int {
-	if len(key) > 256 {
+	n := len(key)
+	if n < 2 {
 		return 0
 	}
-	for p := 1; p*2 <= len(key); p++ {
-		periodic := true
-		for i := p; i < len(key); i++ {
-			if key[i] != key[i-p] {
-				periodic = false
-				break
-			}
+	pi := make([]int, n)
+	for i := 1; i < n; i++ {
+		j := pi[i-1]
+		for j > 0 && key[i] != key[j] {
+			j = pi[j-1]
 		}
-		if periodic {
-			return p
+		if key[i] == key[j] {
+			j++
 		}
+		pi[i] = j
+	}
+	if p := n - pi[n-1]; p*2 <= n {
+		return p
 	}
 	return 0
 }
@@ -196,10 +535,13 @@ var weakSigningKeyWarned sync.Map // [32]byte -> struct{}
 // startup refusal belongs in config, alongside the existing
 // short-key refusal.
 func WarnIfWeakSigningKey(secret string) {
+	sum := sha256.Sum256([]byte(secret))
+	if _, loaded := weakSigningKeyWarned.Load(sum); loaded {
+		return
+	}
 	if !WeakSecretKey(secret) {
 		return
 	}
-	sum := sha256.Sum256([]byte(secret))
 	if _, loaded := weakSigningKeyWarned.LoadOrStore(sum, struct{}{}); loaded {
 		return
 	}

@@ -3,7 +3,6 @@ package drive
 import (
 	"context"
 	"errors"
-	"sort"
 	"sync"
 	"time"
 
@@ -148,21 +147,6 @@ func (p *Pool) PrimaryClientStamped() (*gdrive.Service, HealthStamp, error) {
 	return svc, stamp, err
 }
 
-// orderedEmails returns pool emails, primary account first (the ordering used
-// by findFileInPool in the original Node version).
-func (p *Pool) orderedEmails() []string {
-	emails := p.Emails()
-	primary := p.cfg.PrimaryDownloadAccount()
-	sort.SliceStable(emails, func(i, j int) bool {
-		pi, pj := emails[i] == primary, emails[j] == primary
-		if pi != pj {
-			return pi // primary first
-		}
-		return false
-	})
-	return emails
-}
-
 // reloadFailCooldown throttles ReloadThrottled after a failed
 // load: long enough to stop a lookup-miss stampede re-running a
 // failing load back-to-back, far shorter than the success
@@ -189,6 +173,13 @@ const reloadDegradedCooldown = refreshCooldown
 // detached (holding the slot, so throttling/cooldown state
 // still lands exactly once) for the next caller.
 func (p *Pool) ReloadThrottled(ctx context.Context) bool {
+	// Caller already gone: do not queue for the slot, consult
+	// the cooldown gates, or spawn a detached load nobody is
+	// waiting for (it would also burn the success/fail
+	// cooldown for the next caller).
+	if ctx.Err() != nil {
+		return false
+	}
 	// Cancellable wait for the reload slot: refreshMu held across
 	// Load blocked queued callers past their own cancellation
 	// (and each then ran its own Load). One slot, ctx-aware.
@@ -241,6 +232,15 @@ func (p *Pool) ReloadThrottled(ctx context.Context) bool {
 		return false
 	}
 	if time.Since(lastFail) < reloadFailCooldown {
+		release()
+		return false
+	}
+	// The caller's deadline may have passed while queueing
+	// for the slot or consulting the gates above: spawning
+	// the detached load now would burn the cooldown for a
+	// caller that can no longer use the result. The next
+	// live caller re-runs the gates and loads then.
+	if ctx.Err() != nil {
 		release()
 		return false
 	}
@@ -309,10 +309,48 @@ func (p *Pool) ReloadThrottled(ctx context.Context) bool {
 // can shrink it.
 var uploadReservationIdleTTL = 5 * time.Minute
 
+// reservationRegistry tracks live reservations PER POOL:
+// sweeping used to scan every pool's reservations (locking
+// each one) on every Grow, so one pool's chunked upload paid
+// O(all reservations) per staging chunk. lastSweep throttles
+// opportunistic sweeps per pool (see
+// sweepExpiredReservationsOpportunistic); both maps drop a
+// pool's entry when its last reservation is released, so
+// discarded pools are not retained.
 var reservationRegistry = struct {
 	sync.Mutex
-	live map[*UploadReservation]struct{}
-}{live: map[*UploadReservation]struct{}{}}
+	live      map[*Pool]map[*UploadReservation]struct{}
+	lastSweep map[*Pool]time.Time
+}{
+	live:      map[*Pool]map[*UploadReservation]struct{}{},
+	lastSweep: map[*Pool]time.Time{},
+}
+
+// registerReservation adds r to its pool's live set.
+func registerReservation(r *UploadReservation) {
+	reservationRegistry.Lock()
+	set := reservationRegistry.live[r.pool]
+	if set == nil {
+		set = map[*UploadReservation]struct{}{}
+		reservationRegistry.live[r.pool] = set
+	}
+	set[r] = struct{}{}
+	reservationRegistry.Unlock()
+}
+
+// unregisterReservation removes r from its pool's live set,
+// dropping the pool's registry entries when it empties.
+func unregisterReservation(r *UploadReservation) {
+	reservationRegistry.Lock()
+	if set := reservationRegistry.live[r.pool]; set != nil {
+		delete(set, r)
+		if len(set) == 0 {
+			delete(reservationRegistry.live, r.pool)
+			delete(reservationRegistry.lastSweep, r.pool)
+		}
+	}
+	reservationRegistry.Unlock()
+}
 
 // UploadReservation is one in-flight upload's claim on an account's free
 // bytes. Always Release it (idempotent).
@@ -331,11 +369,9 @@ type UploadReservation struct {
 // NewUploadReservation registers a zero-byte reservation for email and
 // sweeps idle-expired reservations first.
 func (p *Pool) NewUploadReservation(email string) *UploadReservation {
-	p.SweepExpiredReservations()
+	p.sweepExpiredReservationsOpportunistic()
 	r := &UploadReservation{pool: p, email: email, last: time.Now()}
-	reservationRegistry.Lock()
-	reservationRegistry.live[r] = struct{}{}
-	reservationRegistry.Unlock()
+	registerReservation(r)
 	return r
 }
 
@@ -396,7 +432,7 @@ func (r *UploadReservation) Grow(ctx context.Context, delta int64) bool {
 	if delta < 0 {
 		return false
 	}
-	r.pool.SweepExpiredReservations()
+	r.pool.sweepExpiredReservationsOpportunistic()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.done {
@@ -432,9 +468,9 @@ func (r *UploadReservation) Grow(ctx context.Context, delta int64) bool {
 	// Recompute against the CURRENT cap: a cap lowered after
 	// the probe must not let reservations claim bytes the new
 	// cap forbids (the cached Free embeds the old cap).
-	hitVal := r.pool.applyQuotaCap(hit.val)
-	if !ok || !time.Now().Before(hit.expires) || hitVal.Free < 0 ||
-		hitVal.Free-r.pool.reserved[r.email] < need {
+	free := r.pool.quotaFreeCurrentCap(hit.val)
+	if !ok || !time.Now().Before(hit.expires) || free < 0 ||
+		free-r.pool.reserved[r.email] < need {
 		r.pool.quotaMu.Unlock()
 		return false
 	}
@@ -454,9 +490,7 @@ func (r *UploadReservation) Release() {
 	r.released = true
 	r.done = true
 	r.mu.Unlock()
-	reservationRegistry.Lock()
-	delete(reservationRegistry.live, r)
-	reservationRegistry.Unlock()
+	unregisterReservation(r)
 	if released || bytes <= 0 {
 		return
 	}
@@ -488,9 +522,7 @@ func (r *UploadReservation) ReleaseAndAdjustQuota(uploadedBytes int64) {
 	r.released = true
 	r.done = true
 	r.mu.Unlock()
-	reservationRegistry.Lock()
-	delete(reservationRegistry.live, r)
-	reservationRegistry.Unlock()
+	unregisterReservation(r)
 	r.pool.quotaMu.Lock()
 	defer r.pool.quotaMu.Unlock()
 	if !released && reservedBytes > 0 {
@@ -509,17 +541,48 @@ func (r *UploadReservation) ReleaseAndAdjustQuota(uploadedBytes int64) {
 // for the Touch-races-sweep interleaving; nil in production.
 var sweepBeforeRecheckHook func()
 
+// reservationSweepInterval throttles opportunistic sweeps
+// when many reservations are live: Grow calls the sweep on
+// every staging chunk, and scanning (and locking) every live
+// reservation each time made a burst of uploads O(n^2) in
+// lock traffic. The idle TTL is minutes, so reclaiming up
+// to one interval late is immaterial; at or below
+// reservationSweepSmall live reservations the scan is cheap
+// and always runs, keeping reclaim prompt in the common
+// case (and exact for explicit SweepExpiredReservations).
+const (
+	reservationSweepInterval = time.Second
+	reservationSweepSmall    = 32
+)
+
+// sweepExpiredReservationsOpportunistic is the throttled
+// sweep the upload hot paths (Grow, NewUploadReservation,
+// account selection) call.
+func (p *Pool) sweepExpiredReservationsOpportunistic() {
+	p.sweepExpiredReservations(false)
+}
+
 // SweepExpiredReservations reclaims reservations with no progress for
 // uploadReservationIdleTTL. Called opportunistically by the upload path;
-// there is no background goroutine to leak.
+// there is no background goroutine to leak. The exported form
+// always sweeps (explicit callers/tests get exact reclaim);
+// hot paths use the throttled opportunistic form.
 func (p *Pool) SweepExpiredReservations() {
+	p.sweepExpiredReservations(true)
+}
+
+func (p *Pool) sweepExpiredReservations(force bool) {
 	now := time.Now()
 	var expired []*UploadReservation
 	reservationRegistry.Lock()
-	for r := range reservationRegistry.live {
-		if r.pool != p {
-			continue
-		}
+	set := reservationRegistry.live[p]
+	if !force && len(set) > reservationSweepSmall &&
+		now.Sub(reservationRegistry.lastSweep[p]) < reservationSweepInterval {
+		reservationRegistry.Unlock()
+		return
+	}
+	reservationRegistry.lastSweep[p] = now
+	for r := range set {
 		r.mu.Lock()
 		if !r.released && r.pins == 0 && now.Sub(r.last) > uploadReservationIdleTTL {
 			expired = append(expired, r)
@@ -569,7 +632,10 @@ func (p *Pool) ensureFreshQuota(ctx context.Context, email string) error {
 	hit, ok := p.quota[email]
 	p.quotaMu.Unlock()
 	if ok && time.Now().Before(hit.expires) {
-		val := p.overlayQuotaHealth(p.applyQuotaCap(hit.val))
+		// Only Free/Health are read: skip applyQuotaCap's
+		// Cap pointer copies.
+		val := p.overlayQuotaHealth(hit.val)
+		val.Free = p.quotaFreeCurrentCap(hit.val)
 		if val.Free >= 0 && val.Health != HealthReconnectRequired {
 			return nil
 		}
@@ -594,47 +660,5 @@ func (p *Pool) ensureFreshQuota(ctx context.Context, email string) error {
 // so the upload handler can retry the next account when reserving on the
 // best one fails (race with a parallel upload).
 func (p *Pool) BestUploadAccountExcluding(ctx context.Context, exclude map[string]bool) (string, int64, error) {
-	if p.Size() == 0 {
-		return "", 0, ErrPoolEmpty
-	}
-	p.SweepExpiredReservations()
-	ctx, cancel := context.WithTimeout(ctx, scanTimeout)
-	defer cancel()
-	emails := p.Emails()
-	results := make([]AccountQuota, len(emails))
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, parallelScanLimit)
-	for i, email := range emails {
-		if exclude[email] {
-			continue
-		}
-		wg.Add(1)
-		go func(i int, email string) {
-			defer wg.Done()
-			if !acquireScanSlot(ctx, sem) {
-				return
-			}
-			defer func() { <-sem }()
-			svc, stamp := p.ClientByEmailStamped(email)
-			if svc == nil {
-				return
-			}
-			cctx, cancel := context.WithTimeout(ctx, lookupTimeout)
-			defer cancel()
-			results[i] = p.quotaFor(cctx, stamp, svc)
-		}(i, email)
-	}
-	wg.Wait()
-
-	p.quotaMu.Lock()
-	reserved := make(map[string]int64, len(p.reserved))
-	for k, v := range p.reserved {
-		reserved[k] = v
-	}
-	p.quotaMu.Unlock()
-	bestEmail, maxFree := chooseBestAccount(results, reserved, 0)
-	if bestEmail == "" || maxFree <= 0 {
-		return "", 0, ErrStorageFull
-	}
-	return bestEmail, maxFree, nil
+	return p.bestUploadAccountExcluding(ctx, exclude)
 }

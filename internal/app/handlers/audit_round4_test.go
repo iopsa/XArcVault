@@ -108,7 +108,13 @@ func TestOAuthProbeClassification(t *testing.T) {
 		{200, "", true},
 		{204, "", true},
 		{400, "invalid_grant", true},
-		{200, "invalid_grant", true},
+		// Round 13: the verdict respects HTTP status — an
+		// invalid_grant body on 2xx/3xx/5xx is not Google
+		// authenticating the client.
+		{200, "invalid_grant", false},
+		{302, "invalid_grant", false},
+		{500, "invalid_grant", false},
+		{503, "redirect_uri_mismatch", false},
 		{500, "", false},
 		{502, "", false},
 		{404, "", false},

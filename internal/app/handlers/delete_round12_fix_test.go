@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"xarcvault/internal/app/drive"
 
@@ -38,7 +39,7 @@ func TestFolderDeleteBlocksAncestorChain(t *testing.T) {
 		t.Fatalf("no delete running: blocked=%v err=%v, want false/nil", blocked, err)
 	}
 	token := nextDeleteToken()
-	if !claimFolderDelete("fold1", token) {
+	if claimFolderDelete("fold1", token, nil) != claimOK {
 		t.Fatal("claim fold1 failed")
 	}
 	defer releaseFolderDeleteToken(token, []string{"fold1"})
@@ -66,7 +67,7 @@ func TestDeleteFolderTreeOverlapConflict(t *testing.T) {
 	svc := fake.service(t)
 	pool.SetClient("a@example.com", svc)
 	other := nextDeleteToken()
-	if !claimFolderDelete("sub1", other) {
+	if claimFolderDelete("sub1", other, nil) != claimOK {
 		t.Fatal("claim sub1 failed")
 	}
 	defer releaseFolderDeleteToken(other, []string{"sub1"})
@@ -84,21 +85,25 @@ func TestDeleteFolderTreeOverlapConflict(t *testing.T) {
 	}
 }
 
-// M2: listChildren stops past the budget instead of paging a
-// giant folder fully into memory.
-func TestListChildrenBudget(t *testing.T) {
+// M2 (round 13): the shared enumeration budget stops paging a
+// giant folder instead of retaining it fully, and pages are
+// emitted incrementally.
+func TestListChildrenPagesBudget(t *testing.T) {
 	tree := map[string][]map[string]interface{}{"fold1": {}}
 	for _, id := range []string{"f1", "f2", "f3", "f4", "f5"} {
 		tree["fold1"] = append(tree["fold1"], child(id, "text/plain", "a@example.com"))
 	}
 	fake := &fakeDeleteDrive{children: tree, gone: map[string]bool{}}
 	svc := fake.service(t)
-	out, err := listChildren(context.Background(), svc, "fold1", 2)
+	budget := &enumerationBudget{limit: 2}
+	emitted := 0
+	err := listChildrenPages(context.Background(), svc, "fold1", budget,
+		func(children []*gdrive.File) error { emitted += len(children); return nil })
 	if !errors.Is(err, errTooManyDescendants) {
 		t.Fatalf("err=%v, want errTooManyDescendants", err)
 	}
-	if len(out) > 5 {
-		t.Fatalf("out=%d children, budget not enforced", len(out))
+	if emitted > 2 {
+		t.Fatalf("emitted=%d children past budget 2", emitted)
 	}
 }
 
@@ -153,26 +158,44 @@ func TestDeleteFolderTreeMovedOutDescendantSkipped(t *testing.T) {
 	}
 }
 
-// M3: concurrent same parent+name legs poison both landed claims.
+// M3: concurrent same parent+name legs poison both landed
+// claims. Round 13 M6: release leaves a tombstone — an
+// immediate successor is poisoned too (predecessor may not be
+// list-visible yet); after the tombstone TTL a fresh leg is
+// clean.
 func TestUploadTwinRegistryOverlap(t *testing.T) {
-	release1, overlapped1 := acquireUploadTwin("fold1", "a.txt")
-	if overlapped1() {
+	oldTTL := uploadTwinTombstoneTTL
+	uploadTwinTombstoneTTL = time.Minute
+	defer func() { uploadTwinTombstoneTTL = oldTTL }()
+	twin1 := acquireUploadTwin("fold1", "a.txt")
+	if twin1.Overlapped() {
 		t.Fatal("single leg reported overlapped")
 	}
-	release2, overlapped2 := acquireUploadTwin("fold1", "a.txt")
-	if !overlapped1() || !overlapped2() {
+	twin2 := acquireUploadTwin("fold1", "a.txt")
+	if !twin1.Overlapped() || !twin2.Overlapped() {
 		t.Fatal("concurrent twin legs not marked overlapped")
 	}
-	releaseOther, overlappedOther := acquireUploadTwin("fold1", "b.txt")
-	if overlappedOther() {
+	other := acquireUploadTwin("fold1", "b.txt")
+	if other.Overlapped() {
 		t.Fatal("different name reported overlapped")
 	}
-	releaseOther()
-	release2()
-	release1()
-	release3, overlapped3 := acquireUploadTwin("fold1", "a.txt")
-	defer release3()
-	if overlapped3() {
-		t.Fatal("fresh leg after release reported overlapped")
+	other.Release()
+	twin2.Release()
+	twin1.Release()
+	// Immediate successor: tombstone-poisoned.
+	successor := acquireUploadTwin("fold1", "a.txt")
+	if !successor.Overlapped() {
+		t.Fatal("successor inside tombstone window not poisoned")
+	}
+	successor.Release()
+	// After the tombstone expires, a fresh leg is clean.
+	uploadTwinRegistry.Lock()
+	uploadTwinRegistry.byKey[uploadTwinKey{"fold1", "a.txt"}].releasedAt =
+		time.Now().Add(-2 * time.Minute)
+	uploadTwinRegistry.Unlock()
+	fresh := acquireUploadTwin("fold1", "a.txt")
+	defer fresh.Release()
+	if fresh.Overlapped() {
+		t.Fatal("fresh leg after tombstone expiry reported overlapped")
 	}
 }

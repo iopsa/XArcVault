@@ -147,25 +147,25 @@ func TestAcceptsGzipEarlyReturnAndHugeHeader(t *testing.T) {
 // bytes, FIFO) and compresses singleflight per key; a matching
 // If-None-Match answers 304 without compressing at all.
 func TestGzipCacheBoundedSingleflightAndINM(t *testing.T) {
-	c := &gzipCacheT{entries: map[string][]byte{}, inflight: map[string]*gzipCall{}}
+	c := &gzipCacheT{entries: map[gzipCacheKey][]byte{}, inflight: map[gzipCacheKey]*gzipCall{}}
 	for i := 0; i < gzipCacheMaxEntries+10; i++ {
-		c.storeLocked(fmt.Sprintf("k%d", i), make([]byte, 1024))
+		c.storeLocked(gzipCacheKey{path: fmt.Sprintf("k%d", i)}, make([]byte, 1024))
 	}
 	if len(c.entries) > gzipCacheMaxEntries {
 		t.Fatalf("entries = %d, want <= %d", len(c.entries), gzipCacheMaxEntries)
 	}
-	if _, ok := c.entries["k0"]; ok {
+	if _, ok := c.entries[gzipCacheKey{path: "k0"}]; ok {
 		t.Fatal("oldest entry not evicted")
 	}
-	big := &gzipCacheT{entries: map[string][]byte{}, inflight: map[string]*gzipCall{}}
+	big := &gzipCacheT{entries: map[gzipCacheKey][]byte{}, inflight: map[gzipCacheKey]*gzipCall{}}
 	for i := 0; i < 8; i++ {
-		big.storeLocked(fmt.Sprintf("b%d", i), make([]byte, 512<<10))
+		big.storeLocked(gzipCacheKey{path: fmt.Sprintf("b%d", i)}, make([]byte, 512<<10))
 	}
 	if big.bytes > gzipCacheMaxBytes {
 		t.Fatalf("cached bytes = %d, want <= %d", big.bytes, gzipCacheMaxBytes)
 	}
-	big.storeLocked("huge", make([]byte, gzipCacheMaxBytes+1))
-	if _, ok := big.entries["huge"]; ok {
+	big.storeLocked(gzipCacheKey{path: "huge"}, make([]byte, gzipCacheMaxBytes+1))
+	if _, ok := big.entries[gzipCacheKey{path: "huge"}]; ok {
 		t.Fatal("oversize entry retained")
 	}
 
@@ -191,7 +191,7 @@ func TestGzipCacheBoundedSingleflightAndINM(t *testing.T) {
 	if rec.Code != http.StatusNotModified {
 		t.Fatalf("INM status %d, want 304", rec.Code)
 	}
-	key := fmt.Sprintf("%s|%d|%d", path, info.Size(), info.ModTime().UnixNano())
+	key := gzipCacheKeyFor(path, info)
 	gzipCache.mu.Lock()
 	_, cached := gzipCache.entries[key]
 	gzipCache.mu.Unlock()

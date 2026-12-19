@@ -7,7 +7,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"xarcvault/internal/app/drive"
 
@@ -30,6 +32,13 @@ type fakeDeleteDrive struct {
 	// movedOut overrides GET parents (item left the tree).
 	denyCanDelete bool
 	movedOut      map[string][]string
+	// canDeleteStatus, when non-zero, fails capabilities GETs
+	// with that status (round 13 M3 transient proof).
+	canDeleteStatus int
+	// deleteDelay + concurrency counters (round 13 M5).
+	deleteDelay time.Duration
+	curDeletes  atomic.Int32
+	maxDeletes  atomic.Int32
 }
 
 func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
@@ -64,6 +73,17 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 	mux.HandleFunc("/drive/v3/files/", func(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimPrefix(r.URL.Path, "/drive/v3/files/")
 		if r.Method == http.MethodDelete {
+			cur := f.curDeletes.Add(1)
+			for {
+				max := f.maxDeletes.Load()
+				if cur <= max || f.maxDeletes.CompareAndSwap(max, cur) {
+					break
+				}
+			}
+			if f.deleteDelay > 0 {
+				time.Sleep(f.deleteDelay)
+			}
+			f.curDeletes.Add(-1)
 			if f.failIDs[id] {
 				w.WriteHeader(http.StatusInternalServerError)
 				_ = json.NewEncoder(w).Encode(map[string]interface{}{
@@ -80,6 +100,14 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		if f.canDeleteStatus != 0 &&
+			strings.Contains(r.URL.Query().Get("fields"), "capabilities") {
+			w.WriteHeader(f.canDeleteStatus)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"error": map[string]interface{}{"code": f.canDeleteStatus, "message": "boom"},
+			})
+			return
+		}
 		// GET: parentage + capabilities probes (round 12).
 		f.mu.Lock()
 		parents := []string{}
@@ -90,8 +118,9 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 				}
 			}
 		}
+		gone := f.gone[id]
 		f.mu.Unlock()
-		if f.gone[id] {
+		if gone {
 			http.NotFound(w, r)
 			return
 		}

@@ -2,7 +2,6 @@ package middleware
 
 import (
 	"context"
-	"net"
 	"net/http"
 	"strings"
 
@@ -117,22 +116,16 @@ func sessionCandidates(r *http.Request) []string {
 }
 
 // domainOnlyBlocked reports whether admin_domain_only cuts this
-// request off: the setting is on and the Host is a loopback host.
-// The loopback test mirrors handlers.isLocalHost (login/panel gate)
-// exactly — IsLoopbackHost, any loopback IP literal (127.0.0.2,
-// [::1]), or a *.localhost name — so an existing loopback session
-// cannot keep using the API after the gate is switched on, by any
-// spelling the login gate would have blocked.
+// request off: the setting is on and the Host is a local host
+// (IsLocalHost — the same definition the login gate and the panel
+// shell gate use), so an existing loopback session cannot keep
+// using the API after the gate is switched on, by any spelling the
+// login gate would have blocked.
 func domainOnlyBlocked(cfg *config.Config, r *http.Request) bool {
 	if cfg == nil || !cfg.AdminDomainOnly() {
 		return false
 	}
-	host := HostOnly(r.Host)
-	if IsLoopbackHost(host) || strings.HasSuffix(host, ".localhost") {
-		return true
-	}
-	ip := net.ParseIP(strings.Trim(host, "[]"))
-	return ip != nil && ip.IsLoopback()
+	return IsLocalHost(hostOnlyFor(r))
 }
 
 // UserFrom returns the authenticated subject ("admin"), if any.
@@ -177,10 +170,16 @@ func (m *M) hasValidBearerAdmin(r *http.Request) bool {
 // gate RequireAuth applies), so health detail is not disclosed to a
 // session the API would refuse.
 func IsAdminRequest(cfg *config.Config, r *http.Request) bool {
+	candidates := sessionCandidates(r)
+	if len(candidates) == 0 {
+		// The common health-probe case: no credential presented,
+		// no config locks or host checks needed to say no.
+		return false
+	}
 	if domainOnlyBlocked(cfg, r) {
 		return false
 	}
-	for _, token := range sessionCandidates(r) {
+	for _, token := range candidates {
 		claims, err := crypto.Verify(cfg.SecretKey(), token)
 		if err == nil && isAdminClaims(cfg, claims) {
 			return true
@@ -266,11 +265,31 @@ func RequireAuth(cfg *config.Config) func(http.Handler) http.Handler {
 // credential is refused (RequireAuth's gate, applied here because
 // this route is not wrapped in it), a ticket still passes.
 func RequireDownloadAuth(cfg *config.Config) func(http.Handler) http.Handler {
+	return RequireDownloadAuthWithMustChange(cfg, nil)
+}
+
+// RequireDownloadAuthWithMustChange is RequireDownloadAuth with the
+// forced-change verdict supplied by mustChange instead of read
+// from cfg alone. The effective verdict is cfg's persisted/override
+// flag OR the handlers-level in-memory override (set when a legacy
+// ChangeMe login could not persist the flag), and that override
+// lives in the handlers package, which imports this one — so the
+// router (server.go) wires the effective check in through here.
+// A nil mustChange falls back to cfg.MustChangePassword.
+func RequireDownloadAuthWithMustChange(cfg *config.Config, mustChange func() bool) func(http.Handler) http.Handler {
+	if mustChange == nil {
+		mustChange = cfg.MustChangePassword
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			fileID := r.PathValue("file_id")
-			mustChange := cfg.MustChangePassword()
-			domainBlocked := domainOnlyBlocked(cfg, r)
+			// Gate verdicts are computed lazily, only when an
+			// admin-session candidate actually presents: a
+			// ticket-only download (the preview/range hot path)
+			// pays neither config lock nor the wired-in
+			// effective check, and an unauthenticated probe
+			// learns nothing from gate timing. -1 = unknown.
+			mustChangeState, domainBlockedState := -1, -1
 			sawGatedAdmin := false
 			sawDomainBlockedAdmin := false
 			cookieTok, _ := SessionCookieValue(r)
@@ -286,11 +305,17 @@ func RequireDownloadAuth(cfg *config.Config) func(http.Handler) http.Handler {
 					continue
 				}
 				if isAdminClaims(cfg, claims) {
-					if domainBlocked {
+					if domainBlockedState < 0 {
+						domainBlockedState = boolToInt(domainOnlyBlocked(cfg, r))
+					}
+					if domainBlockedState == 1 {
 						sawDomainBlockedAdmin = true
 						continue
 					}
-					if mustChange {
+					if mustChangeState < 0 {
+						mustChangeState = boolToInt(mustChange())
+					}
+					if mustChangeState == 1 {
 						sawGatedAdmin = true
 						continue
 					}
@@ -326,4 +351,11 @@ func RequireDownloadAuth(cfg *config.Config) func(http.Handler) http.Handler {
 			jsonError(w, http.StatusUnauthorized, "Invalid token credentials")
 		})
 	}
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

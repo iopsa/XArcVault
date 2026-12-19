@@ -176,7 +176,10 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// reject a save over a value that will never apply. The
 		// authoritative prev/version snapshot is still taken after
 		// validation, as before.
-		_, _, _, envLockedKeys := cfg.SettingsSnapshotWithVersion()
+		// EnvLockedKeys only: a full snapshot here would also
+		// hash the settings version, which the authoritative
+		// snapshot below recomputes after validation anyway.
+		envLockedKeys := cfg.EnvLockedKeys()
 		locked := make(map[string]bool, len(envLockedKeys))
 		for _, k := range envLockedKeys {
 			locked[k] = true
@@ -449,6 +452,18 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 				changed = append(changed, f.name)
 			}
 		}
+		// Enabling admin_domain_only without APP_DOMAIN set
+		// would block loopback while no trusted domain host
+		// exists to sign in from — a self-lockout. Reject the
+		// false->true flip here, before step-up verification
+		// (no bcrypt compare, no TOTP consumption). An
+		// already-on value (env/hand-edited) resubmitted
+		// unchanged is not a flip and stays saveable, and
+		// turning it off is always allowed.
+		if !prev.AdminDomainOnly && next.AdminDomainOnly && !cfg.AppDomainSet() {
+			writeErr(w, http.StatusBadRequest, "Set APP_DOMAIN to your panel domain before enabling admin_domain_only; without it, enabling domain-only access would lock you out.")
+			return
+		}
 		// Forced default-password change: the save must set a new
 		// password (not the public default) and change nothing else.
 		if mustChange {
@@ -527,6 +542,17 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		if sessionPresented(r) && !sessionStillValid(cfg, r) {
 			unlockWrites()
 			writeErr(w, http.StatusUnauthorized, "Session revoked. Sign in again.")
+			return
+		}
+		// Domain-only was already on in the CAS base snapshot:
+		// a loopback session must not save (route auth judged
+		// the host before queueing). The flip-ON save itself
+		// (prev off) is exempt, and a concurrent flip-on
+		// changes the settings version, so the CAS below
+		// refuses a save whose base predates it.
+		if prev.AdminDomainOnly && isLocalHost(hostHeader(r)) {
+			unlockWrites()
+			writeErr(w, http.StatusForbidden, "Access denied.")
 			return
 		}
 		if haveProof && !proof.checkGenerationLocked(cfg, w, r) {

@@ -29,20 +29,60 @@ func isTokenRevoked(err error) bool {
 		if rerr.ErrorCode == "invalid_grant" {
 			return true
 		}
-		desc := strings.ToLower(rerr.ErrorDescription)
-		if strings.Contains(desc, "invalid_grant") || strings.Contains(desc, "revoked") {
+		if containsFoldASCII(rerr.ErrorDescription, "invalid_grant") ||
+			containsFoldASCII(rerr.ErrorDescription, "revoked") {
 			return true
 		}
 	}
 	var gerr *googleapi.Error
 	if errors.As(err, &gerr) && gerr.Code == http.StatusUnauthorized {
-		msg := strings.ToLower(gerr.Message)
-		if strings.Contains(msg, "token has been revoked") || strings.Contains(msg, "invalid_grant") {
+		if containsFoldASCII(gerr.Message, "token has been revoked") ||
+			containsFoldASCII(gerr.Message, "invalid_grant") {
 			return true
 		}
 	}
-	s := strings.ToLower(err.Error())
-	return strings.Contains(s, "invalid_grant") || strings.Contains(s, "token has been revoked")
+	// Case-insensitive substring without lowercasing (and
+	// allocating) the whole error string: this runs on every
+	// Drive error, most of which are not revocations.
+	msg := err.Error()
+	return containsFoldASCII(msg, "invalid_grant") ||
+		containsFoldASCII(msg, "token has been revoked")
+}
+
+// containsFoldASCII reports whether s contains substr
+// (already lowercase ASCII) under ASCII case folding,
+// without allocating. Non-ASCII bytes compare exactly,
+// matching strings.ToLower+Contains for the ASCII needles
+// used here.
+func containsFoldASCII(s, substr string) bool {
+	if len(substr) == 0 {
+		return true
+	}
+	if len(substr) > len(s) {
+		return false
+	}
+	// Fast path: exact (already-lowercase) match, the norm
+	// for Google error strings.
+	if strings.Contains(s, substr) {
+		return true
+	}
+	for i := 0; i+len(substr) <= len(s); i++ {
+		j := 0
+		for j < len(substr) {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != substr[j] {
+				break
+			}
+			j++
+		}
+		if j == len(substr) {
+			return true
+		}
+	}
+	return false
 }
 
 // CaptureHealthStamp snapshots the current health identity of email.
@@ -307,6 +347,26 @@ func (p *Pool) RemoveAccount(ctx context.Context, email string) error {
 	return nil
 }
 
+// pruneHealthGenLocked bounds healthGen growth from
+// accounts that are no longer pooled. Deleting a removed
+// account's generation alone is unsafe (a pre-removal stamp
+// with generation 0 would match the absent entry if the
+// account reappeared), so past account scale the prune is
+// paired with an epoch bump invalidating every outstanding
+// stamp (fail closed, retry) — ClearAllHealth's trade.
+// Caller holds healthMu (write).
+func (p *Pool) pruneHealthGenLocked(pooled func(string) bool) {
+	if len(p.healthGen) <= quotaProbeSeqMax {
+		return
+	}
+	p.healthEpoch++
+	for email := range p.healthGen {
+		if !pooled(email) {
+			delete(p.healthGen, email)
+		}
+	}
+}
+
 // ClearHealth drops the recorded health of one account (fresh reconnect:
 // the new grant gets a clean slate instead of the old dead-grant mark)
 // and bumps its health generation, invalidating stamps captured
@@ -328,6 +388,13 @@ func (p *Pool) ClearHealth(email string) {
 	delete(p.health, email)
 	delete(p.revokedBackoff, email)
 	p.healthGen[email]++
+	if len(p.healthGen) > quotaProbeSeqMax {
+		pooled := make(map[string]bool, len(p.emails))
+		for _, e := range p.emails {
+			pooled[e] = true
+		}
+		p.pruneHealthGenLocked(func(e string) bool { return pooled[e] })
+	}
 	p.healthMu.Unlock()
 	p.mu.Unlock()
 	// The account's grant just changed (connect/reconnect): a

@@ -59,7 +59,7 @@ func TestLimiterBucketCapReclaimsExpired(t *testing.T) {
 	// at-cap reclaim scan can free them.
 	old := time.Now().Add(-2 * time.Minute)
 	for k := range l.hits {
-		l.hits[k] = []limiterHit{{at: old, weight: 1}}
+		l.hits[k] = &limiterBucket{hits: []limiterHit{{at: old, weight: 1}}, weight: 1}
 	}
 	l.gcQueue, l.gcHead = nil, 0
 	if _, ok := l.reserve("192.0.2.3"); !ok {
@@ -77,7 +77,7 @@ func TestLimiterBucketCapReclaimsExpired(t *testing.T) {
 	// passes. A scan that freed buckets never throttles the next.
 	l.reserve("192.0.2.4")
 	for k := range l.hits {
-		l.hits[k] = []limiterHit{{at: old, weight: 1}}
+		l.hits[k] = &limiterBucket{hits: []limiterHit{{at: old, weight: 1}}, weight: 1}
 	}
 	l.gcQueue, l.gcHead = nil, 0
 	l.lastFullScan = time.Now()

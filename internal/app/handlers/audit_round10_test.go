@@ -44,14 +44,12 @@ func round10ServiceAccountJSON(t *testing.T, email string) string {
 	return string(raw)
 }
 
-// Round 10 #1: a DeleteAccount that stages a service account aside
-// and then fails (here: an unreadable .json candidate aborts the
-// scan after staging) restores the file AND reloads the pool. A
-// pool Load that ran during the staged window swapped in a
-// snapshot without the account; without the reload the restored
-// account stays lost from the pool until an unrelated reload.
-// The pool starts empty here, standing in for that staged-window
-// snapshot: after the failed delete the account must be pooled.
+// Round 10 #1, updated round 13: a DeleteAccount whose
+// credential scan fails (here: an unreadable .json candidate)
+// fails closed with the service account untouched. The scan
+// now runs read-only before staging, so there is no staged
+// window for a concurrent pool Load to snapshot without the
+// account, and no restore/reload is needed on this path.
 func TestDeleteAccountFailedRestoreReloadsPool(t *testing.T) {
 	resetAuthLimitersForTest()
 	cfg := strongTestConfig(t)
@@ -65,8 +63,12 @@ func TestDeleteAccountFailedRestoreReloadsPool(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Unreadable candidate sorting after the SA (symlink to a
-	// directory, as in round 5): staging succeeds, then the scan
-	// fails closed and the SA is restored.
+	// directory, as in round 5): the scan fails closed.
+	// Round 13: the scan runs read-only BEFORE staging (lock
+	// scope), so the SA is never staged aside at all — no
+	// staged window, no restore, and no pool reload needed to
+	// undo one. (The restored-then-reload path still covers
+	// failures after staging actually happened.)
 	targetDir := filepath.Join(cfg.CredentialsDir(), "target-dir")
 	if err := os.Mkdir(targetDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -89,15 +91,18 @@ func TestDeleteAccountFailedRestoreReloadsPool(t *testing.T) {
 	if data, err := os.ReadFile(saPath); err != nil || string(data) != sa {
 		t.Fatalf("staged service account not restored: %v", err)
 	}
-	found := false
-	for _, email := range pool.Emails() {
-		if email == "a@example.com" {
-			found = true
+	// Nothing was staged, so no .sa-delete-* leftovers and the
+	// pool snapshot is untouched by the failed delete.
+	entries, err := os.ReadDir(cfg.CredentialsDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".sa-delete-") {
+			t.Fatalf("staged leftover %s after scan-failed delete", entry.Name())
 		}
 	}
-	if !found {
-		t.Fatalf("restored service account not back in pool after failed delete; pool=%v", pool.Emails())
-	}
+	_ = pool
 }
 
 // Round 10 #2 (upload half): with MAX_UPLOAD_BYTES at math.MaxInt64

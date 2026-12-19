@@ -24,12 +24,10 @@ import (
 
 const driveScope = "https://www.googleapis.com/auth/drive"
 
-// adminSessionToken extracts and verifies a full admin session (cookie
-// or Bearer) for handlers whose route is not wrapped in RequireAuth —
-// notably the OAuth callback, which Google redirects to. A download
-// ticket (scope=download) or a revoked session never qualifies.
 // bearerTokenValue extracts a Bearer token case-insensitively
-// (RFC 6750 auth-scheme), mirroring middleware extraction.
+// (RFC 6750 auth-scheme), mirroring middleware extraction. An
+// empty Bearer value ("Bearer " with nothing after it) yields
+// "", exactly like a missing header.
 func bearerTokenValue(r *http.Request) string {
 	h := r.Header.Get("Authorization")
 	i := strings.IndexAny(h, " \t")
@@ -39,9 +37,16 @@ func bearerTokenValue(r *http.Request) string {
 	return strings.TrimSpace(h[i+1:])
 }
 
+// adminSessionToken extracts and verifies a full admin session
+// (cookie or Bearer) for handlers whose route is not wrapped in
+// RequireAuth — notably the OAuth callback, which Google
+// redirects to. A download ticket (scope=download) or a revoked
+// session never qualifies.
 func adminSessionToken(cfg *config.Config, r *http.Request) (string, bool) {
-	// Mirror middleware candidates: Bearer first, then cookie;
-	// an empty/invalid Bearer never shadows a valid cookie.
+	// Mirror middleware candidates: Bearer first, then cookie.
+	// An empty Bearer is no candidate at all, and an
+	// invalid/revoked Bearer falls back to a valid cookie
+	// instead of shadowing it.
 	var candidates []string
 	if tok := bearerTokenValue(r); tok != "" {
 		candidates = append(candidates, tok)
@@ -51,10 +56,14 @@ func adminSessionToken(cfg *config.Config, r *http.Request) (string, bool) {
 			candidates = append(candidates, v)
 		}
 	}
+	// Hoisted out of the candidate loop: one secret/version
+	// read pair judges every candidate (and a rotation
+	// mid-loop cannot split the verdicts).
+	secretKey, sessionVersion := cfg.SecretKey(), cfg.SessionVersion()
 	for _, token := range candidates {
-		claims, err := crypto.Verify(cfg.SecretKey(), token)
+		claims, err := crypto.Verify(secretKey, token)
 		if err == nil && claims.Scope == "" && claims.Sub == "admin" &&
-			claims.SessionVersion == cfg.SessionVersion() && !cfg.IsTokenRevoked(claims.JTI) {
+			claims.SessionVersion == sessionVersion && !cfg.IsTokenRevoked(claims.JTI) {
 			return token, true
 		}
 	}
@@ -80,9 +89,19 @@ const oauthCookieTTL = 600 * time.Second
 func oauthCookieMAC(cfg *config.Config, sessionToken, kind, value, other string, expiry int64) string {
 	sessHash := sha256.Sum256([]byte(sessionToken))
 	mac := hmac.New(sha256.New, []byte(cfg.SecretKey()))
-	mac.Write([]byte("xarcvault-oauth-v2\x00" + kind + "\x00"))
-	mac.Write(sessHash[:])
-	mac.Write([]byte("\x00" + value + "\x00" + other + "\x00" + strconv.FormatInt(expiry, 10)))
+	// Piecewise writes: identical MAC input, no concatenated
+	// intermediate strings.
+	_, _ = mac.Write([]byte("xarcvault-oauth-v2\x00"))
+	_, _ = mac.Write([]byte(kind))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write(sessHash[:])
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(value))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(other))
+	_, _ = mac.Write([]byte{0})
+	var expBuf [20]byte
+	_, _ = mac.Write(strconv.AppendInt(expBuf[:0], expiry, 10))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
@@ -151,6 +170,16 @@ func OAuthLogin(cfg *config.Config, pool *drive.Pool) http.Handler {
 		sessionToken, ok := adminSessionToken(cfg, r)
 		if !ok {
 			writeErr(w, http.StatusUnauthorized, "Invalid token credentials")
+			return
+		}
+		// Domain-only gate before step-up: a loopback session
+		// must not start a connect flow it could never
+		// complete (the callback enforces the same gate), and
+		// must not burn a TOTP code finding out. The deferred
+		// proof's confirmLocked rechecks it under LockWrites,
+		// covering a flip during the bcrypt compare.
+		if cfg.AdminDomainOnly() && isLocalHost(hostHeader(r)) {
+			writeErr(w, http.StatusForbidden, "Access denied.")
 			return
 		}
 		// Deferred proof: verified against a snapshot now,

@@ -308,7 +308,15 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// the Drive mutation (round 12 H1): a delete of an
 		// ancestor tree may have started during the owner
 		// lookup / lock wait above; the exact-id check at
-		// handler entry cannot see descendants.
+		// handler entry cannot see descendants. Round 13 M1:
+		// check+mutation atomic against a delete claim
+		// registering — the check runs outside mutationGate,
+		// is re-run under its read side only if the registry
+		// changed since (generation), and the read side is
+		// held across the Drive update, so a claim either
+		// registered first (409 here) or waits and then
+		// enumerates the renamed/moved item in its new place.
+		gen := deleteRegistryGeneration()
 		if blocked, berr := folderDeleteBlocks(ctx, pool, found.Service, found.Stamp, fileID, parentID); berr != nil {
 			writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
 			return
@@ -317,6 +325,18 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
+		mutationGate.RLock()
+		if deleteRegistryGeneration() != gen {
+			if blocked, berr := folderDeleteBlocks(ctx, pool, found.Service, found.Stamp, fileID, parentID); berr != nil {
+				mutationGate.RUnlock()
+				writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
+				return
+			} else if blocked {
+				mutationGate.RUnlock()
+				writeErr(w, http.StatusConflict, "That folder is being deleted. Try again shortly.")
+				return
+			}
+		}
 		patch := &gdrive.File{}
 		if nameChange {
 			patch.Name = name
@@ -340,6 +360,7 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		updateCtx, updateCancel := context.WithTimeout(ctx, driveCallTimeout)
 		updated, err := call.Context(updateCtx).Do()
 		updateCancel()
+		mutationGate.RUnlock()
 		if err != nil {
 			pool.HandleAuthError(found.Stamp, err)
 			if !isOwnerResult(found, fileID, pool) {

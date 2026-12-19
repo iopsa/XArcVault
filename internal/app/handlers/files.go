@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"xarcvault/internal/app/config"
 	"xarcvault/internal/app/drive"
@@ -270,6 +271,11 @@ type listBuffers struct {
 	items []fileItem
 	sizes []int64
 	strs  []string
+	// Single-entry owner cache (performance pass): a listing's
+	// rows overwhelmingly share one or two owners, and
+	// normalizing the same address per row allocated per file.
+	lastOwnerRaw  string
+	lastOwnerNorm string
 }
 
 var listBuffersPool = sync.Pool{
@@ -292,6 +298,8 @@ func putListBuffers(bufs *listBuffers) {
 	clear(bufs.strs)
 	bufs.strs = bufs.strs[:0]
 	bufs.sizes = bufs.sizes[:0]
+	bufs.lastOwnerRaw = ""
+	bufs.lastOwnerNorm = ""
 	listBuffersPool.Put(bufs)
 }
 
@@ -341,6 +349,182 @@ func putFilesBuf(buf *bytes.Buffer) {
 	filesBufPool.Put(buf)
 }
 
+// appendJSONString appends s as a JSON string with the same
+// escaping encoding/json's Encoder uses by default (HTML
+// escaping of <, >, &, U+2028/U+2029, invalid UTF-8 replaced
+// with U+FFFD), without reflection or allocation.
+func appendJSONString(buf *bytes.Buffer, s string) {
+	const hex = "0123456789abcdef"
+	buf.WriteByte('"')
+	start := 0
+	for i := 0; i < len(s); {
+		if b := s[i]; b < 0x80 {
+			if b >= 0x20 && b != '"' && b != '\\' && b != '<' && b != '>' && b != '&' {
+				i++
+				continue
+			}
+			buf.WriteString(s[start:i])
+			switch b {
+			case '\\', '"':
+				buf.WriteByte('\\')
+				buf.WriteByte(b)
+			case '\n':
+				buf.WriteString(`\n`)
+			case '\r':
+				buf.WriteString(`\r`)
+			case '\t':
+				buf.WriteString(`\t`)
+			default:
+				buf.WriteString(`\u00`)
+				buf.WriteByte(hex[b>>4])
+				buf.WriteByte(hex[b&0xF])
+			}
+			i++
+			start = i
+			continue
+		}
+		c, size := utf8.DecodeRuneInString(s[i:])
+		if c == 0xFFFD && size == 1 {
+			buf.WriteString(s[start:i])
+			buf.WriteString(`\ufffd`)
+			i++
+			start = i
+			continue
+		}
+		if c == '\u2028' || c == '\u2029' {
+			buf.WriteString(s[start:i])
+			buf.WriteString(`\u202`)
+			buf.WriteByte(hex[c&0xF])
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	buf.WriteString(s[start:])
+	buf.WriteByte('"')
+}
+
+func appendJSONBool(buf *bytes.Buffer, v bool) {
+	if v {
+		buf.WriteString("true")
+	} else {
+		buf.WriteString("false")
+	}
+}
+
+func appendFileItemJSON(buf *bytes.Buffer, item fileItem) {
+	buf.WriteString(`{"id":`)
+	appendJSONString(buf, item.ID)
+	buf.WriteString(`,"name":`)
+	appendJSONString(buf, item.Name)
+	buf.WriteString(`,"is_folder":`)
+	appendJSONBool(buf, item.IsFolder)
+	buf.WriteString(`,"mime_type":`)
+	appendJSONString(buf, item.MimeType)
+	buf.WriteString(`,"size":`)
+	if item.Size == nil {
+		buf.WriteString("null")
+	} else {
+		var num [20]byte
+		buf.Write(strconv.AppendInt(num[:0], *item.Size, 10))
+	}
+	buf.WriteString(`,"modified_time":`)
+	if item.ModifiedTime == nil {
+		buf.WriteString("null")
+	} else {
+		appendJSONString(buf, *item.ModifiedTime)
+	}
+	buf.WriteString(`,"download_url":`)
+	if item.DownloadURL == nil {
+		buf.WriteString("null")
+	} else {
+		appendJSONString(buf, *item.DownloadURL)
+	}
+	buf.WriteString(`,"owner":`)
+	if item.Owner == nil {
+		buf.WriteString("null")
+	} else {
+		appendJSONString(buf, *item.Owner)
+	}
+	buf.WriteByte('}')
+}
+
+func appendFileItemsJSON(buf *bytes.Buffer, items []fileItem) {
+	buf.WriteByte('[')
+	for i, item := range items {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		appendFileItemJSON(buf, item)
+	}
+	buf.WriteByte(']')
+}
+
+// encodeFilesPayload writes the two listing envelopes without
+// reflection (performance pass: encoding/json over 1000-10000
+// fileItems was a top listing cost). Field order and omitempty
+// semantics match the struct tags exactly; anything else falls
+// back to the Encoder. Returns false when payload is neither
+// envelope (nothing written).
+func encodeFilesPayload(buf *bytes.Buffer, payload interface{}) bool {
+	switch resp := payload.(type) {
+	case filesListResponse:
+		buf.Grow(128 + len(resp.Files)*160)
+		buf.WriteString(`{"current_folder":`)
+		appendJSONString(buf, resp.CurrentFolder)
+		buf.WriteString(`,"is_root":`)
+		appendJSONBool(buf, resp.IsRoot)
+		buf.WriteString(`,"files":`)
+		if resp.Files == nil {
+			buf.WriteString("null")
+		} else {
+			appendFileItemsJSON(buf, resp.Files)
+		}
+		if resp.Truncated {
+			buf.WriteString(`,"truncated":true`)
+		}
+		if resp.TruncatedReason != "" {
+			buf.WriteString(`,"truncated_reason":`)
+			appendJSONString(buf, resp.TruncatedReason)
+		}
+		if resp.TruncatedDetail != "" {
+			buf.WriteString(`,"truncated_detail":`)
+			appendJSONString(buf, resp.TruncatedDetail)
+		}
+		if resp.PoolReloadDegraded {
+			buf.WriteString(`,"pool_reload_degraded":true`)
+		}
+		if resp.ReloadDirty {
+			buf.WriteString(`,"reload_dirty":true`)
+		}
+		buf.WriteString("}\n")
+		return true
+	case rootUnconfiguredResponse:
+		buf.WriteString(`{"current_folder":`)
+		appendJSONString(buf, resp.CurrentFolder)
+		buf.WriteString(`,"is_root":`)
+		appendJSONBool(buf, resp.IsRoot)
+		buf.WriteString(`,"files":`)
+		if resp.Files == nil {
+			buf.WriteString("null")
+		} else {
+			appendFileItemsJSON(buf, resp.Files)
+		}
+		buf.WriteString(`,"message":`)
+		appendJSONString(buf, resp.Message)
+		if resp.PoolReloadDegraded {
+			buf.WriteString(`,"pool_reload_degraded":true`)
+		}
+		if resp.ReloadDirty {
+			buf.WriteString(`,"reload_dirty":true`)
+		}
+		buf.WriteString("}\n")
+		return true
+	}
+	return false
+}
+
 // writeFilesJSON writes a ListFiles success envelope, gzip-encoded
 // when the client accepts it and the payload is large enough (a
 // 10k-entry listing is ~1-2MB of highly repetitive JSON; the panel
@@ -384,16 +568,13 @@ func writeFilesJSONDeadline(w http.ResponseWriter, r *http.Request, payload inte
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout))
 	buf := getFilesBuf()
 	defer putFilesBuf(buf)
-	if resp, ok := payload.(filesListResponse); ok {
-		// ~160 bytes of JSON per entry; pre-growing avoids
-		// repeated doubling copies while encoding.
-		buf.Grow(128 + len(resp.Files)*160)
-	}
-	// Encoder.Encode appends the newline Marshal+append used
-	// to add, with the same HTML escaping.
-	if err := json.NewEncoder(buf).Encode(payload); err != nil {
-		writeJSON(w, http.StatusOK, payload)
-		return
+	if !encodeFilesPayload(buf, payload) {
+		// Encoder.Encode appends the newline Marshal+append
+		// used to add, with the same HTML escaping.
+		if err := json.NewEncoder(buf).Encode(payload); err != nil {
+			writeJSON(w, http.StatusOK, payload)
+			return
+		}
 	}
 	data := buf.Bytes()
 	h := w.Header()
@@ -457,8 +638,15 @@ func (b *listBuffers) toFileItem(f *gdrive.File) fileItem {
 	if len(f.Owners) > 0 && f.Owners[0] != nil && f.Owners[0].EmailAddress != "" {
 		// Canonical (lowercased) so the panel can match the owner
 		// against pooled account emails regardless of the casing
-		// Drive reports.
-		item.Owner = b.ptrString(drive.NormalizeAccountEmail(f.Owners[0].EmailAddress))
+		// Drive reports. Cached per listing (see listBuffers);
+		// normalizeEmailFast avoids the allocation entirely for
+		// an already-canonical address.
+		raw := f.Owners[0].EmailAddress
+		if raw != b.lastOwnerRaw {
+			b.lastOwnerRaw = raw
+			b.lastOwnerNorm = normalizeEmailFast(raw)
+		}
+		item.Owner = b.ptrString(b.lastOwnerNorm)
 	}
 	return item
 }

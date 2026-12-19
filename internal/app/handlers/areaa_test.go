@@ -64,7 +64,8 @@ func TestSettingsSensitiveFieldsRequireStepUp(t *testing.T) {
 		{"root_folder_id": "otherroot"},
 		{"primary_download_account": "a@example.com"},
 		{"account_storage_cap_gib": "14"},
-		{"admin_domain_only": "true"},
+		// admin_domain_only flip is covered separately: without
+		// APP_DOMAIN it is now a 400 before step-up (round 13 M3).
 		{"backend_url": "https://api.example.com"},
 		{"auth_url": "https://auth.example.com"},
 		{"client_id": "x.apps.googleusercontent.com"},

@@ -3,6 +3,25 @@
 ## Unreleased
 
 ### Fixed
+- Audit round 13: delete/mutation atomicity (mutation gate,
+  upload destination registry, post-leg cleanup with honest 409);
+  shared enumeration budget; parallel canDelete proof with
+  transient-error 502; ancestor walk root-stop/branch tolerance;
+  max-size folder delete within deadline; twin recheck+tombstone;
+  cache trim/tombstone pruning amortized; slow-body guard on all
+  routes; download must-change effective gate; domain-only
+  lockout prevention; journal validation before TOTP consumption;
+  stat caps before loading; weak-secret sequence/keyboard checks;
+  aggregate deleting indicator and focus/aria fixes.
+
+### Performance
+- Middleware per-request allocations down (GET 59->43), audit
+  write 8->2 allocs, cache trim ~251us->2.2us, listing JSON+gzip
+  ~1.54ms/245KB -> ~0.9ms/~20KB per 1000 items, upload account
+  selection 84->9 allocs, ancestry proof 86->26 allocs, frontend
+  date-format cache and toast template clones.
+
+### Fixed
 - Audit round 12: delete registry checks ancestor chains and
   claims descendants as discovered (moved-out items are skipped,
   never deleted from a new home; overlapping tree deletes
