@@ -606,7 +606,16 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 	// 304 shortcuts included (round 11): a failed
 	// precondition is 412 even when If-Modified-Since or
 	// If-None-Match would otherwise answer 304.
-	if staticPreconditionFailed(r, plainETag, gzipETag, info.ModTime()) {
+	// Range requests serve the PLAIN variant (ServeContent
+	// re-checks If-Match against the plain ETag in the header):
+	// a gzip-ETag If-Match must fail here consistently instead
+	// of passing this gate and 412ing inside ServeContent
+	// (round 12 low).
+	precondGzipETag := gzipETag
+	if r.Header.Get("Range") != "" {
+		precondGzipETag = ""
+	}
+	if staticPreconditionFailed(r, plainETag, precondGzipETag, info.ModTime()) {
 		w.WriteHeader(http.StatusPreconditionFailed)
 		return
 	}

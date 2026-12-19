@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -2405,6 +2406,32 @@ func encryptBackupEnvelopeContext(ctx context.Context, plaintext []byte, passphr
 	return append(out, '\n'), nil
 }
 
+// encryptedBackupEnvelopeSize is the exact byte size of the
+// envelope encryptBackupEnvelopeContext produces for a plaintext
+// of plaintextLen bytes (indented JSON + trailing newline):
+// every header field has a fixed length at export parameters
+// (16-byte salt -> 24 base64 chars, 12-byte nonce -> 16), and
+// the ciphertext is the plaintext plus the 16-byte GCM tag,
+// base64-encoded. Export checks it BEFORE claiming an argon2
+// slot or consuming the deferred step-up TOTP code, so a backup
+// whose envelope would exceed the import limit is refused
+// without burning either; the post-encryption size check stays
+// as the backstop.
+func encryptedBackupEnvelopeSize(plaintextLen int) int {
+	var env backupEnvelope
+	env.Format = backupEnvelopeFormat
+	env.Version = backupEnvelopeVersion
+	env.KDF.Name = "argon2id"
+	env.KDF.Time = backupKDFTime
+	env.KDF.MemoryKiB = backupKDFMemoryKiB
+	env.KDF.Parallelism = backupKDFParallelism
+	env.KDF.Salt = strings.Repeat("A", base64.StdEncoding.EncodedLen(16))
+	env.Cipher.Name = "aes-256-gcm"
+	env.Cipher.Nonce = strings.Repeat("A", base64.StdEncoding.EncodedLen(12))
+	header, _ := json.MarshalIndent(env, "", "  ")
+	return len(header) + base64.StdEncoding.EncodedLen(plaintextLen+16) + 1
+}
+
 var errBackupDecryption = errors.New("backup decryption failed")
 
 // decryptBackupEnvelope opens an envelope. Every failure —
@@ -3393,8 +3420,13 @@ func writeFileAtomic(path string, data []byte) error {
 }
 
 // syncBackupDir fsyncs a directory so a rename/removal inside
-// it is crash-durable.
+// it is crash-durable. Windows has no directory fsync; the
+// rename/removal itself is the best available there (same rule
+// as config's syncDir).
 func syncBackupDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
 	d, err := os.Open(dir)
 	if err != nil {
 		return err
@@ -3404,6 +3436,14 @@ func syncBackupDir(dir string) error {
 		return err
 	}
 	return d.Close()
+}
+
+// removeAndSyncDir removes path and fsyncs its parent directory
+// so the removal is crash-durable (config.RemoveAndSyncDir):
+// import/rollback deletions of secret-bearing files must not be
+// resurrected by a crash.
+func removeAndSyncDir(path string) error {
+	return config.RemoveAndSyncDir(path)
 }
 
 // writeBackup500 logs the detailed error server-side and answers
@@ -3818,7 +3858,7 @@ func installServiceAccounts(dir string, files map[string][]byte) error {
 	// normalization-variant spelling that is about to be written).
 	for name := range existing {
 		if keepFolded[foldServiceAccountFilename(name)] != name {
-			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+			if err := removeAndSyncDir(filepath.Join(dir, name)); err != nil {
 				return fmt.Errorf("removing service account %s: %w", name, err)
 			}
 		}
@@ -4086,6 +4126,22 @@ func ExportBackup(cfg *config.Config) http.Handler {
 				"code":   "backup_too_large",
 			})
 			return
+		}
+		// Encrypted-size precheck, still before the argon2 slot
+		// is claimed and before the deferred TOTP code is
+		// consumed (step-up proof itself was already verified
+		// above — this only avoids burning the one-time code
+		// and a derivation on an envelope that cannot fit the
+		// import limit; base64 inflates it ~4/3, so a plaintext
+		// under the limit can still envelope over it).
+		if passphrase != "" {
+			if size := encryptedBackupEnvelopeSize(len(data)); size > maxBackupBytes {
+				writeJSON(w, http.StatusConflict, map[string]interface{}{
+					"detail": fmt.Sprintf("Encrypted backup would be %d bytes, over the %d-byte import limit, so it was not exported: it could not be restored. Remove service accounts or oversized stored values and export again.", size, maxBackupBytes),
+					"code":   "backup_too_large",
+				})
+				return
+			}
 		}
 		// Validate the exact marshaled bytes (unmarshal ->
 		// import validator -> key/warning identity), not only
@@ -5307,7 +5363,9 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 		tmpConfig := tmpFile.Name()
-		defer os.Remove(tmpConfig)
+		// Durable removal: the trial file holds the restored
+		// config's secrets and must not be resurrected by a crash.
+		defer func() { _ = removeAndSyncDir(tmpConfig) }()
 		if _, err := tmpFile.Write(configJSON); err != nil {
 			tmpFile.Close()
 			writeBackup500(w, "staging restored config", err)
@@ -5371,31 +5429,11 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 
-		// Every predictable refusal has passed; consume the
-		// deferred TOTP code now, immediately before the first
-		// mutation (the journal write).
-		if !consumeDeferredStepUp(cfg, w, r, totpCounter, consumeTOTP, totpSecretHash) {
-			return
-		}
-		if consumeTOTP {
-			// The consume just persisted the replay counter;
-			// the journal/rollback snapshot must contain that
-			// post-consume config, or a rollback (in-process
-			// or startup recovery) would restore the
-			// pre-consume counter and the step-up code could
-			// replay within its validity window.
-			if fresh, ferr := os.ReadFile(cfg.ConfigPath()); ferr == nil {
-				prevConfig, prevConfigErr = fresh, nil
-			} else if !os.IsNotExist(ferr) {
-				writeBackup500(w, "re-reading current config before import", ferr)
-				return
-			}
-		}
-		// Crash journal FIRST, before any mutation (and before
-		// the .bak copies, so a crash while writing those is
-		// also recovered): it snapshots the exact pre-import
-		// config, token store and service-account set. If it
-		// cannot be written, abort with nothing touched.
+		// Crash journal snapshot, built before the TOTP consume
+		// so its size can be prechecked: a snapshot over the
+		// recovery cap is a predictable refusal and must not
+		// burn the one-time code (WriteImportJournal re-checks
+		// as the backstop after the post-consume refresh).
 		journal := &config.ImportJournal{
 			ConfigPath:             cfg.ConfigPath(),
 			ConfigExists:           prevConfigErr == nil,
@@ -5412,7 +5450,50 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// not carry a snapshot recovery would restore.
 			journal.ServiceAccounts = prevSAs
 		}
+		if err := config.ValidateImportJournalSize(journal); err != nil {
+			writeJSON(w, http.StatusConflict, map[string]interface{}{
+				"detail": "Backup import refused: " + err.Error() + ". Nothing was changed.",
+				"code":   "import_journal_too_large",
+			})
+			return
+		}
+		// Every predictable refusal has passed; consume the
+		// deferred TOTP code now, immediately before the first
+		// mutation (the journal write).
+		if !consumeDeferredStepUp(cfg, w, r, totpCounter, consumeTOTP, totpSecretHash) {
+			return
+		}
+		if consumeTOTP {
+			// The consume just persisted the replay counter;
+			// the journal/rollback snapshot must contain that
+			// post-consume config, or a rollback (in-process
+			// or startup recovery) would restore the
+			// pre-consume counter and the step-up code could
+			// replay within its validity window.
+			if fresh, ferr := os.ReadFile(cfg.ConfigPath()); ferr == nil {
+				prevConfig, prevConfigErr = fresh, nil
+				journal.Config, journal.ConfigExists = prevConfig, true
+			} else if !os.IsNotExist(ferr) {
+				writeBackup500(w, "re-reading current config before import", ferr)
+				return
+			}
+		}
+		// Crash journal FIRST, before any mutation (and before
+		// the .bak copies, so a crash while writing those is
+		// also recovered): it snapshots the exact pre-import
+		// config, token store and service-account set. If it
+		// cannot be written, abort with nothing touched.
 		if err := config.WriteImportJournal(journal); err != nil {
+			if errors.Is(err, config.ErrImportJournalTooLarge) {
+				// Backstop for the pre-consume size precheck
+				// (the post-consume config refresh crossed the
+				// cap): nothing was written or changed.
+				writeJSON(w, http.StatusConflict, map[string]interface{}{
+					"detail": "Backup import refused: " + err.Error() + ". Nothing was changed.",
+					"code":   "import_journal_too_large",
+				})
+				return
+			}
 			if errors.Is(err, config.ErrImportJournalExists) {
 				// A committed journal+marker left by an earlier
 				// import only needs cleanup (startup recovery
@@ -5453,7 +5534,7 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		var bakPaths []string
 		removeBakCopies := func() {
 			for _, bak := range bakPaths {
-				if err := os.Remove(bak); err != nil && !os.IsNotExist(err) {
+				if err := removeAndSyncDir(bak); err != nil {
 					log.Printf("backup: removing %s: %v (it contains secrets; remove it manually)", bak, err)
 				}
 			}
@@ -5513,21 +5594,32 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 				if err := writeFileAtomic(cfg.ConfigPath(), prevConfig); err != nil {
 					errs = append(errs, fmt.Errorf("restoring config file: %w", err))
 				}
-			} else if err := os.Remove(cfg.ConfigPath()); err != nil && !os.IsNotExist(err) {
+			} else if err := removeAndSyncDir(cfg.ConfigPath()); err != nil {
 				errs = append(errs, fmt.Errorf("removing imported config file: %w", err))
 			}
 			if err := cfg.ReloadFromDiskLocked(); err != nil {
 				errs = append(errs, fmt.Errorf("reloading previous config: %w", err))
 			}
-			if prevTokensErr == nil {
-				if err := writeFileAtomic(tokensPath, prevTokens); err != nil {
-					errs = append(errs, fmt.Errorf("restoring token store: %w", err))
+			// Token store and service accounts are rolled back
+			// only when the import actually manages them
+			// (writeTokens / backup.ServiceAccounts non-nil,
+			// mirroring the journal's ServiceAccountsManaged):
+			// an old-format backup never touches them, so
+			// restoring the snapshot would delete accounts
+			// added after it was taken for no reason.
+			if writeTokens {
+				if prevTokensErr == nil {
+					if err := writeFileAtomic(tokensPath, prevTokens); err != nil {
+						errs = append(errs, fmt.Errorf("restoring token store: %w", err))
+					}
+				} else if err := removeAndSyncDir(tokensPath); err != nil {
+					errs = append(errs, fmt.Errorf("removing imported token store: %w", err))
 				}
-			} else if err := os.Remove(tokensPath); err != nil && !os.IsNotExist(err) {
-				errs = append(errs, fmt.Errorf("removing imported token store: %w", err))
 			}
-			if err := installServiceAccounts(cfg.CredentialsDir(), prevSAs); err != nil {
-				errs = append(errs, fmt.Errorf("restoring service accounts: %w", err))
+			if backup.ServiceAccounts != nil {
+				if err := installServiceAccounts(cfg.CredentialsDir(), prevSAs); err != nil {
+					errs = append(errs, fmt.Errorf("restoring service accounts: %w", err))
+				}
 			}
 			if pool != nil {
 				if err := reloadPoolAfterMutation(loadCtx, pool); err != nil {

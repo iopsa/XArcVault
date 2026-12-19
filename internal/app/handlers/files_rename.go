@@ -304,6 +304,19 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
+		// Ancestor-chain registry recheck immediately before
+		// the Drive mutation (round 12 H1): a delete of an
+		// ancestor tree may have started during the owner
+		// lookup / lock wait above; the exact-id check at
+		// handler entry cannot see descendants.
+		if blocked, berr := folderDeleteBlocks(ctx, pool, found.Service, found.Stamp, fileID, parentID); berr != nil {
+			writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
+			return
+		} else if blocked {
+			writeErr(w, http.StatusConflict, "That folder is being deleted. Try again shortly.")
+			return
+		}
+
 		patch := &gdrive.File{}
 		if nameChange {
 			patch.Name = name

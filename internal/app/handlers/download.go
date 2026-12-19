@@ -556,7 +556,12 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// it with an unrelated single 0..cap-1 range instead
 		// would hand a range client bytes it never asked for.
 		inline := r.URL.Query().Get("inline") == "1"
-		if inline && !present && r.Header.Get("Range") == "" &&
+		// Round 12 low: a multi-range header on an inline text
+		// preview previously suppressed the cap and streamed
+		// the whole file; the preview client only renders the
+		// first chunk, so cap it like a no-range preview. A
+		// single explicit range is still honoured (seeking).
+		if inline && !present &&
 			totalSize > textPreviewCapBytes && isTextPreviewMime(mimeType) {
 			rng = byteRange{start: 0, end: textPreviewCapBytes - 1}
 			present = true

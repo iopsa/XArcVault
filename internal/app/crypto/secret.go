@@ -108,27 +108,102 @@ func NewSecretAEAD(key string) (cipher.AEAD, error) {
 var weakKeyWarnOnce sync.Once
 
 // WeakSecretKey reports whether key looks human-chosen or short:
-// under 32 characters, or under ~128 bits of estimated entropy
-// (per-character Shannon entropy of the key itself times its
-// length). Generated hex/base64 keys of 32+ characters pass easily;
-// passphrases and repeated-character strings do not.
+// under 32 characters, a known placeholder, or under ~128 bits of
+// estimated entropy (per-character Shannon entropy of the key
+// itself times its length). Generated keys pass easily — the
+// minted secret_key/token_encryption_key are 64 hex characters
+// (32 random bytes, ~256 estimated bits) — while passphrases and
+// repeated-character strings do not. An exactly periodic key
+// ("passwordpassword…") is judged by one period: the per-character
+// estimator would otherwise credit every repetition with fresh
+// entropy it does not have.
 func WeakSecretKey(key string) bool {
 	if len(key) < 32 {
 		return true
 	}
+	// Known placeholders / change-me spellings are public values
+	// however long they are; a generated key never contains them.
+	if lower := strings.ToLower(key); strings.Contains(lower, "change_me") ||
+		strings.Contains(lower, "change-me") ||
+		strings.Contains(lower, "changeme") {
+		return true
+	}
+	if estimatedEntropyBits(key) < 128 {
+		return true
+	}
+	if period := smallestPeriod(key); period > 0 {
+		return estimatedEntropyBits(key[:period]) < 128
+	}
+	return false
+}
+
+// estimatedEntropyBits is per-character Shannon entropy times length.
+func estimatedEntropyBits(s string) float64 {
 	var counts [256]int
-	for i := 0; i < len(key); i++ {
-		counts[key[i]]++
+	for i := 0; i < len(s); i++ {
+		counts[s[i]]++
 	}
 	entropyPerChar := 0.0
 	for _, c := range counts {
 		if c == 0 {
 			continue
 		}
-		p := float64(c) / float64(len(key))
+		p := float64(c) / float64(len(s))
 		entropyPerChar -= p * math.Log2(p)
 	}
-	return entropyPerChar*float64(len(key)) < 128
+	return entropyPerChar * float64(len(s))
+}
+
+// smallestPeriod returns the smallest p <= len(key)/2 such that key
+// is repetitions of key[:p] (the last repetition may be partial),
+// or 0. Bounded to keys up to 256 chars — generated keys are 64 —
+// so the O(n^2) scan stays trivial on the per-verify path; a
+// longer key's entropy estimate already had to pass.
+func smallestPeriod(key string) int {
+	if len(key) > 256 {
+		return 0
+	}
+	for p := 1; p*2 <= len(key); p++ {
+		periodic := true
+		for i := p; i < len(key); i++ {
+			if key[i] != key[i-p] {
+				periodic = false
+				break
+			}
+		}
+		if periodic {
+			return p
+		}
+	}
+	return 0
+}
+
+// weakSigningKeyWarned holds hashes of weak signing keys already
+// warned about, so the warning fires once per distinct weak key per
+// process instead of on every sign/verify (or never again after a
+// rotation to a different weak key).
+var weakSigningKeyWarned sync.Map // [32]byte -> struct{}
+
+// WarnIfWeakSigningKey logs a once-per-key warning when the session
+// signing key (secret_key) looks weak by WeakSecretKey. Config
+// already refuses a secret_key under 32 characters at startup, but
+// a long human-chosen one ("passwordpassword…", a placeholder
+// variant) passed silently and is brute-forceable offline against
+// any captured session JWT. Like NewSecretAEAD's weak-key warning
+// this does not reject the key — refusing to verify would lock an
+// existing install out of its own panel with no in-band recovery —
+// it makes the weakness visible in the log with the remedy. A hard
+// startup refusal belongs in config, alongside the existing
+// short-key refusal.
+func WarnIfWeakSigningKey(secret string) {
+	if !WeakSecretKey(secret) {
+		return
+	}
+	sum := sha256.Sum256([]byte(secret))
+	if _, loaded := weakSigningKeyWarned.LoadOrStore(sum, struct{}{}); loaded {
+		return
+	}
+	log.Printf("WARNING: secret_key looks short or low-entropy (a human-chosen session signing key is brute-forceable against a captured session token); replace secret_key in the config with a generated value of at least 32 random characters (64 hex characters, as minted on fresh installs) and restart. Rotating secret_key revokes all existing sessions. Existing sessions remain valid until then.")
 }
 
 // EncryptSecret seals one secret in the v2 format with the default

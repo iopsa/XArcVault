@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -133,7 +134,7 @@ func TestOAuthProbeClassification(t *testing.T) {
 	old := googleTokenURL
 	googleTokenURL = srv.URL
 	defer func() { googleTokenURL = old }()
-	if ok, msg := probeGoogleCredentials("id.apps.googleusercontent.com", "secret", "https://example.com/cb"); ok {
+	if ok, msg := probeGoogleCredentials(context.Background(), "id.apps.googleusercontent.com", "secret", "https://example.com/cb"); ok {
 		t.Fatalf("500 probe reported success: %s", msg)
 	}
 }

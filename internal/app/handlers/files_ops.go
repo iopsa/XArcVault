@@ -206,7 +206,10 @@ func CreateFolder(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		if folderDeleteInProgress(target) {
+		if blocked, berr := folderDeleteBlocks(r.Context(), pool, client, stamp, target); berr != nil {
+			writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
+			return
+		} else if blocked {
 			writeErr(w, http.StatusConflict, "That folder is being deleted. Try again shortly.")
 			return
 		}
@@ -253,7 +256,14 @@ func CreateFolder(cfg *config.Config, pool *drive.Pool) http.Handler {
 			writeErr(w, http.StatusServiceUnavailable, "No Google Drive account is connected yet.")
 			return
 		}
-		if folderDeleteInProgress(target) {
+		// Ancestor-chain recheck immediately before the
+		// find/create mutation (round 12 H1): the parent may
+		// sit below a tree whose delete started while this
+		// request queued for the slot.
+		if blocked, berr := folderDeleteBlocks(callCtx, pool, client, stamp, target); berr != nil {
+			writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
+			return
+		} else if blocked {
 			writeErr(w, http.StatusConflict, "That folder is being deleted. Try again shortly.")
 			return
 		}
@@ -381,7 +391,13 @@ func DeleteFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
-		if folderDeleteInProgress(fileID) {
+		// Ancestor-chain registry check (round 12 H1/M1): an
+		// item inside a deleting tree — file or subfolder —
+		// must not be deleted separately mid-tree-delete.
+		if blocked, berr := folderDeleteBlocks(r.Context(), pool, found.Service, found.Stamp, fileID); berr != nil {
+			writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
+			return
+		} else if blocked {
 			writeErr(w, http.StatusConflict, "That folder is already being deleted.")
 			return
 		}
@@ -436,18 +452,26 @@ var (
 	deleteParallelism    = 8
 )
 
-// deleteInProgress registry (round 11 M1): folder ids whose tree is
-// being permanently deleted. Move/CreateFolder/upload/delete check
-// it so panel operations cannot race the 5-minute delete window
-// (upload into a dying folder, move a file out mid-delete and have
-// it deleted from its new home, double delete). The top folder is
-// registered before enumeration; descendant folders are added once
-// enumerated. External Drive-UI changes cannot be locked out — the
-// empty-check before each folder delete (H1) is the backstop.
+// deleteInProgress registry (round 11 M1, hardened round 12
+// H1/M1): folder ids whose tree is being permanently deleted,
+// each claimed by exactly one delete operation (owner token).
+// Mutations check it against the item/destination ANCESTOR CHAIN
+// (folderDeleteBlocks), not just exact ids: a file descendant of
+// a deleting tree must not be moved out and then deleted from
+// its new home, and an upload/create/move into a subfolder must
+// not slip in while enumeration is still running. The top folder
+// is claimed before enumeration; descendant folders are claimed
+// as enumeration discovers them, with acquire semantics — an
+// overlapping delete of a subtree fails the claim and the whole
+// operation aborts before deleting anything (M1: no double
+// delete / double counting). External Drive-UI changes cannot
+// be locked out — the per-node parentage re-verification and
+// empty-check before each delete are the backstop.
 var deleteInProgress = struct {
 	sync.Mutex
-	ids map[string]int
-}{ids: map[string]int{}}
+	ids   map[string]uint64
+	token uint64
+}{ids: map[string]uint64{}}
 
 func folderDeleteInProgress(id string) bool {
 	if id == "" {
@@ -455,33 +479,98 @@ func folderDeleteInProgress(id string) bool {
 	}
 	deleteInProgress.Lock()
 	defer deleteInProgress.Unlock()
-	return deleteInProgress.ids[id] > 0
+	_, ok := deleteInProgress.ids[id]
+	return ok
 }
 
-// acquireFolderDelete registers id; false if already registered.
-func acquireFolderDelete(id string) bool {
+// registeredDeleteFolders snapshots the claimed folder ids.
+func registeredDeleteFolders() []string {
 	deleteInProgress.Lock()
 	defer deleteInProgress.Unlock()
-	if deleteInProgress.ids[id] > 0 {
-		return false
+	if len(deleteInProgress.ids) == 0 {
+		return nil
 	}
-	deleteInProgress.ids[id] = 1
+	out := make([]string, 0, len(deleteInProgress.ids))
+	for id := range deleteInProgress.ids {
+		out = append(out, id)
+	}
+	return out
+}
+
+// folderDeleteBlocks reports whether any of ids is, or sits
+// below, a folder tree being permanently deleted (ancestor-chain
+// check, round 12 H1). Fast path: no delete running, no Drive
+// calls. An error means the chain could not be proven — callers
+// fail closed (503) rather than mutate into a dying tree.
+func folderDeleteBlocks(ctx context.Context, pool *drive.Pool, svc *gdrive.Service, stamp drive.HealthStamp, ids ...string) (bool, error) {
+	registered := registeredDeleteFolders()
+	if len(registered) == 0 {
+		return false, nil
+	}
+	regSet := make(map[string]bool, len(registered))
+	for _, id := range registered {
+		regSet[id] = true
+	}
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if regSet[id] {
+			return true, nil
+		}
+		blocked, err := pool.IsDescendantOfAnyFresh(ctx, svc, registered, id, stamp)
+		if err != nil {
+			return false, err
+		}
+		if blocked {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// nextDeleteToken mints a claim owner token for one folder-tree
+// delete operation.
+func nextDeleteToken() uint64 {
+	deleteInProgress.Lock()
+	defer deleteInProgress.Unlock()
+	deleteInProgress.token++
+	return deleteInProgress.token
+}
+
+// claimFolderDelete claims id for token; false if another
+// operation already holds it. Re-claiming by the same token is
+// a no-op success.
+func claimFolderDelete(id string, token uint64) bool {
+	deleteInProgress.Lock()
+	defer deleteInProgress.Unlock()
+	if owner, ok := deleteInProgress.ids[id]; ok {
+		return owner == token
+	}
+	deleteInProgress.ids[id] = token
 	return true
 }
 
-func registerFolderDelete(id string) {
-	deleteInProgress.Lock()
-	deleteInProgress.ids[id]++
-	deleteInProgress.Unlock()
+// acquireFolderDelete registers id (legacy unowned claim, kept
+// for tests); false if already registered.
+func acquireFolderDelete(id string) bool {
+	return claimFolderDelete(id, 0)
 }
 
 func releaseFolderDelete(ids ...string) {
 	deleteInProgress.Lock()
 	for _, id := range ids {
-		if deleteInProgress.ids[id] <= 1 {
+		delete(deleteInProgress.ids, id)
+	}
+	deleteInProgress.Unlock()
+}
+
+// releaseFolderDeleteToken releases only claims held by token.
+func releaseFolderDeleteToken(token uint64, ids []string) {
+	deleteInProgress.Lock()
+	for _, id := range ids {
+		if deleteInProgress.ids[id] == token {
 			delete(deleteInProgress.ids, id)
-		} else {
-			deleteInProgress.ids[id]--
 		}
 	}
 	deleteInProgress.Unlock()
@@ -489,19 +578,31 @@ func releaseFolderDelete(ids ...string) {
 
 type deleteNode struct {
 	id       string
-	owner    string // normalized; "" = unknown (shared drive) -> folder owner's service
+	parent   string // enumerating parent folder id
+	owner    string // normalized; "" = unknown (shared drive), proven via capabilities/canDelete before delete
 	depth    int
 	isFolder bool
 }
 
-// listChildren pages one folder's children (incl. trashed).
-func listChildren(ctx context.Context, svc *gdrive.Service, folderID string) ([]*gdrive.File, error) {
+// listChildren pages one folder's children (incl. trashed),
+// stopping as soon as more than budget children are seen
+// (round 12 M2: the descendant cap must be enforced DURING
+// pagination — one folder with 500k children previously paged
+// fully into memory before the cap was checked).
+func listChildren(ctx context.Context, svc *gdrive.Service, folderID string, budget int) ([]*gdrive.File, error) {
 	var out []*gdrive.File
 	pageToken := ""
 	for {
+		pageSize := int64(1000)
+		if rem := int64(budget+1) - int64(len(out)); rem < pageSize {
+			pageSize = rem
+		}
+		if pageSize <= 0 {
+			return out, errTooManyDescendants
+		}
 		call := svc.Files.List().
 			Q("'" + escapeDriveQueryValue(folderID) + "' in parents").
-			PageSize(1000).
+			PageSize(pageSize).
 			Fields("nextPageToken, files(id, mimeType, owners(emailAddress))").
 			SupportsAllDrives(true).
 			IncludeItemsFromAllDrives(true)
@@ -515,6 +616,9 @@ func listChildren(ctx context.Context, svc *gdrive.Service, folderID string) ([]
 			return nil, err
 		}
 		out = append(out, res.Files...)
+		if len(out) > budget {
+			return out, errTooManyDescendants
+		}
 		if res.NextPageToken == "" {
 			return out, nil
 		}
@@ -528,7 +632,7 @@ func listChildren(ctx context.Context, svc *gdrive.Service, folderID string) ([]
 // M2: sequential listing of thousands of subfolders burned the
 // whole deadline before deleting anything). Shortcuts are leaves.
 // Cycles/multi-parent duplicates are visited once.
-func enumerateDescendants(ctx context.Context, svc *gdrive.Service, folderID string) ([]deleteNode, error) {
+func enumerateDescendants(ctx context.Context, svc *gdrive.Service, folderID string, claim func(id string) bool) ([]deleteNode, error) {
 	var nodes []deleteNode
 	visited := map[string]bool{folderID: true}
 	type queueItem struct {
@@ -551,7 +655,7 @@ func enumerateDescendants(ctx context.Context, svc *gdrive.Service, folderID str
 			go func(i int, cur queueItem) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				children, err := listChildren(ctx, svc, cur.id)
+				children, err := listChildren(ctx, svc, cur.id, maxDeleteDescendants)
 				results[i] = result{cur, children, err}
 			}(i, cur)
 		}
@@ -566,6 +670,15 @@ func enumerateDescendants(ctx context.Context, svc *gdrive.Service, folderID str
 					continue
 				}
 				visited[f.Id] = true
+				// Claim descendant folders AS DISCOVERED
+				// (round 12 H1/M1): mutations into them
+				// block from this moment, and an
+				// overlapping delete already holding one
+				// aborts this operation before anything
+				// is deleted.
+				if f.MimeType == drive.FolderMimeType && claim != nil && !claim(f.Id) {
+					return nil, errDeleteConflict
+				}
 				owner := ""
 				for _, o := range f.Owners {
 					if o != nil && drive.NormalizeAccountEmail(o.EmailAddress) != "" {
@@ -574,7 +687,7 @@ func enumerateDescendants(ctx context.Context, svc *gdrive.Service, folderID str
 					}
 				}
 				isFolder := f.MimeType == drive.FolderMimeType
-				nodes = append(nodes, deleteNode{id: f.Id, owner: owner, depth: res.parent.depth + 1, isFolder: isFolder})
+				nodes = append(nodes, deleteNode{id: f.Id, parent: res.parent.id, owner: owner, depth: res.parent.depth + 1, isFolder: isFolder})
 				if len(nodes) > maxDeleteDescendants {
 					return nil, errTooManyDescendants
 				}
@@ -590,6 +703,10 @@ func enumerateDescendants(ctx context.Context, svc *gdrive.Service, folderID str
 
 var errTooManyDescendants = errors.New("too many descendants")
 
+// errDeleteConflict: a descendant folder is already claimed by
+// an overlapping folder delete (round 12 M1).
+var errDeleteConflict = errors.New("folder delete conflict")
+
 // folderStillHasChildren re-lists a folder via its owner's service
 // right before deleting it (round 11 H1): any remaining child —
 // failed delete, concurrently added, invisible at enumeration —
@@ -597,19 +714,73 @@ var errTooManyDescendants = errors.New("too many descendants")
 // My Drive root. Remaining children count as failure; the folder
 // is kept so a retry can reach them.
 func folderStillHasChildren(ctx context.Context, svc *gdrive.Service, folderID string) (bool, error) {
+	remaining, err := folderRemainingChildren(ctx, svc, folderID)
+	return len(remaining) > 0, err
+}
+
+// folderRemainingChildren lists ids still parented under
+// folderID (bounded page; more than a page is simply "many").
+func folderRemainingChildren(ctx context.Context, svc *gdrive.Service, folderID string) ([]string, error) {
 	callCtx, cancel := context.WithTimeout(ctx, driveCallTimeout)
 	defer cancel()
 	res, err := svc.Files.List().
 		Q("'" + escapeDriveQueryValue(folderID) + "' in parents").
-		PageSize(1).
+		PageSize(100).
 		Fields("files(id)").
 		SupportsAllDrives(true).
 		IncludeItemsFromAllDrives(true).
 		Context(callCtx).Do()
 	if err != nil {
-		return true, err
+		return nil, err
 	}
-	return len(res.Files) > 0, nil
+	ids := make([]string, 0, len(res.Files))
+	for _, f := range res.Files {
+		if f != nil && f.Id != "" {
+			ids = append(ids, f.Id)
+		}
+	}
+	return ids, nil
+}
+
+// verifyCanDelete proves via capabilities/canDelete that svc may
+// permanently delete id (round 12 M4: unknown-owner items —
+// shared-drive entries with no owner email — must not be deleted
+// on assumption; the acting service either demonstrably can, or
+// the delete is refused before contents are touched).
+func verifyCanDelete(ctx context.Context, svc *gdrive.Service, id string) bool {
+	callCtx, cancel := context.WithTimeout(ctx, driveCallTimeout)
+	defer cancel()
+	f, err := svc.Files.Get(id).
+		Fields("capabilities(canDelete)").
+		SupportsAllDrives(true).
+		Context(callCtx).Do()
+	return err == nil && f.Capabilities != nil && f.Capabilities.CanDelete
+}
+
+// nodeStillInTree re-reads a descendant's parents right before
+// deleting it (round 12 H1 backstop): an item moved OUT of the
+// deleting tree (external Drive UI, or a panel move that raced
+// the registry check) must not be deleted from its new home.
+// gone=true means Drive already 404s it (count as deleted).
+func nodeStillInTree(ctx context.Context, svc *gdrive.Service, id string, treeFolders map[string]bool) (inTree, gone bool, err error) {
+	callCtx, cancel := context.WithTimeout(ctx, driveCallTimeout)
+	defer cancel()
+	f, err := svc.Files.Get(id).
+		Fields("parents").
+		SupportsAllDrives(true).
+		Context(callCtx).Do()
+	if err != nil {
+		if driveErrorStatus(err) == http.StatusNotFound {
+			return false, true, nil
+		}
+		return false, false, err
+	}
+	for _, parent := range f.Parents {
+		if treeFolders[parent] {
+			return true, false, nil
+		}
+	}
+	return false, false, nil
 }
 
 // deleteFolderTree permanently deletes a folder and all descendants,
@@ -623,6 +794,7 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 	// outside the pool must be refused before its pooled contents
 	// are deleted around it.
 	topSvc, topStamp, topEmail := found.Service, found.Stamp, found.Email
+	topOwnerKnown := false
 	if found.File != nil {
 		for _, o := range found.File.Owners {
 			if o == nil {
@@ -638,21 +810,42 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 				return
 			}
 			topSvc, topStamp, topEmail = svc, stamp, owner
+			topOwnerKnown = true
 			break
 		}
 	}
-	if !acquireFolderDelete(folderID) {
+	if !topOwnerKnown && !verifyCanDelete(r.Context(), topSvc, folderID) {
+		// Round 12 M4: owner unknown (shared-drive entry, no
+		// owner email) and the acting service cannot prove
+		// it may delete the folder — refuse BEFORE contents
+		// are touched, instead of emptying it and failing
+		// on the folder itself.
+		writeErr(w, http.StatusForbidden, "This folder is owned by an account outside the storage pool, so it cannot be deleted here.")
+		return
+	}
+	token := nextDeleteToken()
+	if !claimFolderDelete(folderID, token) {
 		writeErr(w, http.StatusConflict, "That folder is already being deleted.")
 		return
 	}
 	registered := []string{folderID}
-	defer func() { releaseFolderDelete(registered...) }()
+	defer func() { releaseFolderDeleteToken(token, registered) }()
 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), folderDeleteTimeout)
 	defer cancel()
-	nodes, err := enumerateDescendants(ctx, topSvc, folderID)
+	nodes, err := enumerateDescendants(ctx, topSvc, folderID, func(id string) bool {
+		if !claimFolderDelete(id, token) {
+			return false
+		}
+		registered = append(registered, id)
+		return true
+	})
 	if err != nil {
 		pool.HandleAuthError(topStamp, err)
+		if errors.Is(err, errDeleteConflict) {
+			writeErr(w, http.StatusConflict, "Part of this folder is already being deleted. Try again shortly.")
+			return
+		}
 		if errors.Is(err, errTooManyDescendants) {
 			writeErr(w, http.StatusBadRequest, "Folder contains too many items to delete at once. Delete some contents first.")
 			return
@@ -660,12 +853,6 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 		log.Printf("Failed to enumerate folder %s for delete: %v", folderID, err)
 		writeErr(w, http.StatusBadGateway, "Failed to list the folder contents. Nothing was deleted.")
 		return
-	}
-	for _, n := range nodes {
-		if n.isFolder {
-			registerFolderDelete(n.id)
-			registered = append(registered, n.id)
-		}
 	}
 	// Resolve owner services up front: a descendant owned outside
 	// the pool cannot be permanently deleted here, and deleting
@@ -676,6 +863,14 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 	affected := map[string]bool{topEmail: true}
 	for _, n := range nodes {
 		if n.owner == "" {
+			// Round 12 M4: no owner proof — only delete via
+			// the top service when it demonstrably may
+			// (capabilities/canDelete); otherwise refuse
+			// before deleting anything.
+			if !verifyCanDelete(ctx, topSvc, n.id) {
+				writeErr(w, http.StatusForbidden, "This folder contains files owned by an account outside the storage pool, so it cannot be deleted here.")
+				return
+			}
 			continue
 		}
 		affected[n.owner] = true
@@ -698,6 +893,14 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 	}
 	// Deepest first, parallel within one depth level; STOP at the
 	// first level with failures (H1).
+	treeFolders := map[string]bool{folderID: true}
+	nodeIDs := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		nodeIDs[n.id] = true
+		if n.isFolder {
+			treeFolders[n.id] = true
+		}
+	}
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].depth > nodes[j].depth })
 	deleted := 0
 	var failures int
@@ -726,19 +929,51 @@ func deleteFolderTree(cfg *config.Config, pool *drive.Pool, w http.ResponseWrite
 				defer wg.Done()
 				defer func() { <-sem }()
 				svc, stamp := svcFor(n)
+				// Parentage re-verification (round 12 H1
+				// backstop): an item moved out of the tree
+				// since enumeration is skipped, never
+				// deleted from its new home; already-gone
+				// counts as deleted.
+				inTree, gone, perr := nodeStillInTree(ctx, svc, n.id, treeFolders)
+				if perr != nil {
+					pool.HandleAuthError(stamp, perr)
+					recordFail(perr)
+					return
+				}
+				if gone {
+					pool.AncestryDelete(n.id)
+					pool.MetaDelete(n.id)
+					drive.FindCacheDelete(n.id)
+					mu.Lock()
+					deleted++
+					mu.Unlock()
+					return
+				}
+				if !inTree {
+					log.Printf("Folder delete: %s moved out of %s meanwhile; skipped", n.id, folderID)
+					return
+				}
 				if n.isFolder {
 					// Empty-check via owner service: never
 					// delete a folder that still has
-					// children (orphan prevention).
-					has, herr := folderStillHasChildren(ctx, svc, n.id)
+					// children outside this delete set
+					// (orphan prevention). Remaining
+					// children that are themselves in the
+					// set are multi-parent/cycle members
+					// scheduled for deletion too — they
+					// must not deadlock the delete forever
+					// (round 12 low).
+					remaining, herr := folderRemainingChildren(ctx, svc, n.id)
 					if herr != nil {
 						pool.HandleAuthError(stamp, herr)
 						recordFail(herr)
 						return
 					}
-					if has {
-						recordFail(errors.New("folder " + n.id + " still has children"))
-						return
+					for _, childID := range remaining {
+						if !nodeIDs[childID] {
+							recordFail(errors.New("folder " + n.id + " still has children"))
+							return
+						}
 					}
 				}
 				callCtx, callCancel := context.WithTimeout(ctx, driveCallTimeout)
@@ -877,6 +1112,13 @@ func RestoreFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		if !verdict.Allowed {
 			writeErr(w, http.StatusForbidden, "File is outside the archive.")
+			return
+		}
+		if blocked, berr := folderDeleteBlocks(r.Context(), pool, found.Service, found.Stamp, fileID); berr != nil {
+			writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
+			return
+		} else if blocked {
+			writeErr(w, http.StatusConflict, "That folder is being deleted. Try again shortly.")
 			return
 		}
 		untrash := &gdrive.File{Trashed: false}

@@ -3,6 +3,8 @@ package handlers
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -74,23 +76,46 @@ var (
 	auditSizeKnown   bool
 	auditSize        int64
 	auditModeChecked bool
+	// auditNeedsNewline is set when a write landed partially and
+	// the repair newline could not be appended either: the file
+	// ends mid-entry, so the next entry must be prefixed with a
+	// newline or it would fuse onto the corrupt partial line
+	// and be lost to the tail parser as well.
+	auditNeedsNewline bool
 )
 
 // resetAuditCacheLocked forgets the cached size/mode state.
-// Caller holds auditMu.
+// Caller holds auditMu. Every caller is starting a fresh file
+// generation (rotation, clear, dir recreated), so a pending
+// repair newline for the old generation is dropped with it.
 func resetAuditCacheLocked() {
 	auditSizeKnown = false
 	auditSize = 0
 	auditModeChecked = false
+	auditNeedsNewline = false
 }
 
-func auditLogEntry(cfg *config.Config, event, detail, ip string) {
+// auditLogEntry appends one entry and reports whether it landed.
+// Most callers ignore the error (best-effort, see auditLog); the
+// audit-clear handler surfaces it, because a clear whose
+// audit_cleared record failed must not report plain success.
+func auditLogEntry(cfg *config.Config, event, detail, ip string) error {
 	auditMu.Lock()
 	defer auditMu.Unlock()
+	return auditLogEntryLocked(cfg, event, detail, ip)
+}
+
+// auditLogEntryLocked is auditLogEntry for a caller already
+// holding auditMu (ClearAuditTrail holds it across the remove
+// and the audit_cleared write, so no concurrent writer can land
+// the fresh log's first entry — or rotate it — ahead of the
+// clear record).
+func auditLogEntryLocked(cfg *config.Config, event, detail, ip string) error {
 	dir := cfg.CredentialsDir()
 	if dir != auditDirEnsured {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return
+			log.Printf("audit log mkdir failed: %v", err)
+			return err
 		}
 		auditDirEnsured = dir
 		resetAuditCacheLocked()
@@ -102,10 +127,21 @@ func auditLogEntry(cfg *config.Config, event, detail, ip string) {
 		IP:     ip,
 	})
 	if err != nil {
-		return
+		return err
 	}
 	line = append(line, '\n')
+	prefixed := auditNeedsNewline
+	if prefixed {
+		// Terminate the previous partial entry first (see
+		// auditNeedsNewline). Counted in the rotation size
+		// below; stripped again if rotation starts a fresh
+		// file, where the prefix would only be a blank line.
+		line = append([]byte{'\n'}, line...)
+	}
 	rotateAuditIfNeeded(cfg, int64(len(line)))
+	if prefixed && auditSizeKnown && auditSize == 0 && len(line) > 1 {
+		line = line[1:]
+	}
 	f, err := os.OpenFile(auditPath(cfg), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil && errors.Is(err, os.ErrNotExist) {
 		// The ensured dir vanished externally: recreate it
@@ -113,6 +149,11 @@ func auditLogEntry(cfg *config.Config, event, detail, ip string) {
 		// until restart.
 		auditDirEnsured = ""
 		resetAuditCacheLocked()
+		if len(line) > 1 && line[0] == '\n' {
+			// Fresh dir, fresh file: the repair prefix for
+			// the vanished generation is not needed.
+			line = line[1:]
+		}
 		if merr := os.MkdirAll(dir, 0o700); merr == nil {
 			auditDirEnsured = dir
 			f, err = os.OpenFile(auditPath(cfg), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
@@ -120,9 +161,8 @@ func auditLogEntry(cfg *config.Config, event, detail, ip string) {
 	}
 	if err != nil {
 		log.Printf("audit log open failed: %v", err)
-		return
+		return err
 	}
-	defer f.Close()
 	if !auditModeChecked {
 		// Tighten a pre-existing audit.log that predates 0600
 		// handling. Once per file generation: rotation/clear
@@ -134,27 +174,54 @@ func auditLogEntry(cfg *config.Config, event, detail, ip string) {
 		}
 	}
 	n, werr := f.Write(line)
+	if werr == nil && n < len(line) {
+		werr = io.ErrShortWrite
+	}
 	if werr != nil {
 		log.Printf("audit log write failed: %v", werr)
 		// Partial write: the true size is unknown, re-stat
-		// on the next rotation check.
+		// on the next rotation check. The entry is lost
+		// either way; what must not happen is the NEXT entry
+		// fusing onto this unterminated partial line (the
+		// tail parser would drop both). Append the missing
+		// newline now if the disk allows it; if even that
+		// fails, flag the next entry to prefix its own.
 		auditSizeKnown = false
-		return
+		if n > 0 {
+			if _, rerr := f.Write([]byte{'\n'}); rerr == nil {
+				auditNeedsNewline = false
+			} else {
+				auditNeedsNewline = true
+			}
+		}
+		// n == 0: nothing landed, so a previously pending
+		// repair newline is still owed (flag untouched).
+		_ = f.Close()
+		return fmt.Errorf("writing audit entry: %w", werr)
 	}
+	auditNeedsNewline = false
 	if auditSizeKnown {
 		auditSize += int64(n)
 	}
+	if cerr := f.Close(); cerr != nil {
+		// The bytes were accepted by Write but the close
+		// failed (e.g. NFS flush): do not claim the entry
+		// landed, and re-stat the size next time.
+		log.Printf("audit log close failed: %v", cerr)
+		auditSizeKnown = false
+		return cerr
+	}
+	return nil
 }
+
+// auditJournalHardCapFactor bounds audit.log growth while an
+// import journal is pending recovery: rotation is deferred past
+// the normal cap (below), but only up to this multiple of it.
+const auditJournalHardCapFactor = 2
 
 // rotateAuditIfNeeded moves audit.log to audit.log.1 when appending nextBytes
 // would exceed the cap. Caller holds auditMu. Best-effort like the log itself.
 func rotateAuditIfNeeded(cfg *config.Config, nextBytes int64) {
-	if cfg.JournalPending() {
-		// No rotation while an import journal is pending
-		// recovery: keep the full trail of the interrupted
-		// state in one file until restart resolves it.
-		return
-	}
 	if !auditSizeKnown {
 		// First write of this generation (or after a write
 		// error): one Stat seeds the cached size that
@@ -165,7 +232,20 @@ func rotateAuditIfNeeded(cfg *config.Config, nextBytes int64) {
 		}
 		auditSizeKnown = true
 	}
-	if auditSize+nextBytes <= auditMaxBytes {
+	capBytes := auditMaxBytes
+	if cfg.JournalPending() {
+		// Defer rotation while an import journal is pending
+		// recovery: keep the trail of the interrupted state
+		// in one file until restart resolves it. Deferral is
+		// bounded, though — a journal left pending for weeks
+		// (restart never happens) must not let audit.log grow
+		// without limit and fill the disk. Past the hard cap
+		// rotation proceeds as usual: the current generation
+		// is preserved as audit.log.1 (only the older .1 is
+		// dropped), so the most recent trail survives.
+		capBytes = auditMaxBytes * auditJournalHardCapFactor
+	}
+	if auditSize+nextBytes <= capBytes {
 		return
 	}
 	rotated := auditPath(cfg) + ".1"
@@ -181,11 +261,13 @@ func rotateAuditIfNeeded(cfg *config.Config, nextBytes int64) {
 		}
 		auditSize = 0
 		auditModeChecked = false
+		auditNeedsNewline = false
 		return
 	}
 	_ = os.Chmod(rotated, 0o600)
 	auditSize = 0
 	auditModeChecked = false
+	auditNeedsNewline = false
 }
 
 // auditTailEntries returns the last `want` valid entries of one
@@ -297,6 +379,27 @@ func ClearAuditTrail(cfg *config.Config) http.Handler {
 		if journalPendingBlock(cfg, w) {
 			return
 		}
+		// Session recheck under the same lock (M3): confirm-only
+		// clearing means the session is the whole authorization,
+		// so a session revoked/expired (or a must-change gate
+		// flipped on) while this queued for LockWrites must
+		// refuse here — route auth checked it before the queue,
+		// which is exactly the window a revocation lands in.
+		if !requireSessionStillValid(cfg, w, r) {
+			return
+		}
+		// auditMu is held across BOTH the remove and the
+		// audit_cleared write: releasing it in between let a
+		// concurrent writer land the fresh log's first entry
+		// ahead of the clear record — or, with a tiny cap,
+		// rotate the fresh file before the record was written,
+		// burying who cleared the trail in the older
+		// generation. The write lock is likewise still held, so
+		// a backup import queuing behind us cannot mark
+		// journal-pending ahead of this entry, and a partial
+		// clear never erases the trail without a record of who
+		// did it (round 11 L1/L2). auditMu is separate from
+		// LockWrites, so this cannot deadlock.
 		auditMu.Lock()
 		var clearErr error
 		// Rotated generation first: if it cannot be removed the
@@ -308,22 +411,27 @@ func ClearAuditTrail(cfg *config.Config) http.Handler {
 		}
 		// The cached size/mode describe the removed files.
 		resetAuditCacheLocked()
-		auditMu.Unlock()
-		// Record the clear (full or partial) BEFORE releasing the
-		// write lock: a backup import queuing behind us must not
-		// mark journal-pending ahead of this entry, and a partial
-		// clear must never erase the trail without a record of
-		// who did it (round 11 L1/L2). auditMu is separate from
-		// LockWrites, so this cannot deadlock.
 		detail := cfg.AdminUsername()
 		if clearErr != nil {
 			detail += " (partial: " + clearErr.Error() + ")"
 		}
-		auditLogReq(cfg, r, "audit_cleared", detail)
+		recordErr := auditLogEntryLocked(cfg, "audit_cleared", detail, clientIPForAudit(r))
+		auditMu.Unlock()
 		releaseWrites()
 		if clearErr != nil {
-			log.Printf("clearing audit log: %v", clearErr)
+			log.Printf("clearing audit log: %v (record err: %v)", clearErr, recordErr)
 			writeErr(w, http.StatusInternalServerError, "Failed to clear the audit log.")
+			return
+		}
+		if recordErr != nil {
+			// The trail is gone but its replacement record
+			// did not land: reporting success would claim a
+			// recorded clear that never happened. The clear
+			// itself is idempotent, so a retry after fixing
+			// the disk re-clears and records then.
+			log.Printf("recording audit clear: %v", recordErr)
+			writeErr(w, http.StatusInternalServerError,
+				"The audit log was cleared, but recording the clear in the fresh log failed. Check the server log and disk, then clear again.")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

@@ -26,6 +26,10 @@ type fakeDeleteDrive struct {
 	// services): a deleted id disappears from every listing,
 	// like real Drive (round 11 empty-check re-lists).
 	gone map[string]bool
+	// denyCanDelete makes capabilities/canDelete false;
+	// movedOut overrides GET parents (item left the tree).
+	denyCanDelete bool
+	movedOut      map[string][]string
 }
 
 func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
@@ -37,9 +41,22 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 		f.mu.Lock()
 		files := []map[string]interface{}{}
 		for _, c := range f.children[parent] {
-			if id, _ := c["id"].(string); !f.gone[id] {
-				files = append(files, c)
+			id, _ := c["id"].(string)
+			if f.gone[id] {
+				continue
 			}
+			if override, ok := f.movedOut[id]; ok {
+				stillHere := false
+				for _, p := range override {
+					if p == parent {
+						stillHere = true
+					}
+				}
+				if !stillHere {
+					continue
+				}
+			}
+			files = append(files, c)
 		}
 		f.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"files": files})
@@ -63,7 +80,28 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		http.NotFound(w, r)
+		// GET: parentage + capabilities probes (round 12).
+		f.mu.Lock()
+		parents := []string{}
+		for parent, children := range f.children {
+			for _, c := range children {
+				if id2, _ := c["id"].(string); id2 == id && !f.gone[id] {
+					parents = append(parents, parent)
+				}
+			}
+		}
+		f.mu.Unlock()
+		if f.gone[id] {
+			http.NotFound(w, r)
+			return
+		}
+		if override, ok := f.movedOut[id]; ok {
+			parents = override
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"id": id, "parents": parents,
+			"capabilities": map[string]interface{}{"canDelete": !f.denyCanDelete},
+		})
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -104,6 +142,7 @@ func TestDeleteFolderTreeCrossOwner(t *testing.T) {
 	req := httptest.NewRequest("DELETE", "/api/files/fold1", nil)
 	rec := httptest.NewRecorder()
 	found := &drive.Found{Service: svcA, Email: "a@example.com",
+		File:  &gdrive.File{Id: "fold1", MimeType: drive.FolderMimeType, Owners: []*gdrive.User{{EmailAddress: "a@example.com"}}},
 		Stamp: pool.CaptureHealthStamp("a@example.com")}
 	deleteFolderTree(cfg, pool, rec, req, "fold1", found)
 	if rec.Code != http.StatusOK {
@@ -133,6 +172,7 @@ func TestDeleteFolderTreeForeignOwnerRefused(t *testing.T) {
 	req := httptest.NewRequest("DELETE", "/api/files/fold1", nil)
 	rec := httptest.NewRecorder()
 	found := &drive.Found{Service: svcA, Email: "a@example.com",
+		File:  &gdrive.File{Id: "fold1", MimeType: drive.FolderMimeType, Owners: []*gdrive.User{{EmailAddress: "a@example.com"}}},
 		Stamp: pool.CaptureHealthStamp("a@example.com")}
 	deleteFolderTree(cfg, pool, rec, req, "fold1", found)
 	if rec.Code != http.StatusForbidden {
@@ -159,6 +199,7 @@ func TestDeleteFolderTreePartialFailureKeepsFolder(t *testing.T) {
 	req := httptest.NewRequest("DELETE", "/api/files/fold1", nil)
 	rec := httptest.NewRecorder()
 	found := &drive.Found{Service: svcA, Email: "a@example.com",
+		File:  &gdrive.File{Id: "fold1", MimeType: drive.FolderMimeType, Owners: []*gdrive.User{{EmailAddress: "a@example.com"}}},
 		Stamp: pool.CaptureHealthStamp("a@example.com")}
 	deleteFolderTree(cfg, pool, rec, req, "fold1", found)
 	if rec.Code != http.StatusBadGateway {
@@ -188,6 +229,7 @@ func TestDeleteFolderTreeNestedPartialFailureKeepsParents(t *testing.T) {
 	req := httptest.NewRequest("DELETE", "/api/files/fold1", nil)
 	rec := httptest.NewRecorder()
 	found := &drive.Found{Service: svcA, Email: "a@example.com",
+		File:  &gdrive.File{Id: "fold1", MimeType: drive.FolderMimeType, Owners: []*gdrive.User{{EmailAddress: "a@example.com"}}},
 		Stamp: pool.CaptureHealthStamp("a@example.com")}
 	deleteFolderTree(cfg, pool, rec, req, "fold1", found)
 	if rec.Code != http.StatusBadGateway {

@@ -18,6 +18,14 @@ import (
 const (
 	totpPeriod = 30
 	totpDigits = 6
+	// minTOTPSecretBytes is the weakest stored secret VerifyTOTPCounter
+	// accepts: 128 bits, the enrollment floor (handlers reject
+	// client-supplied secrets below it; generated secrets are 160
+	// bits). A stored secret below it — empty, hand-edited, or
+	// imported from a weaker system — must fail closed at verify
+	// time too, or a known/guessable HMAC key (empty included)
+	// would satisfy the second factor for anyone who computes it.
+	minTOTPSecretBytes = 16
 )
 
 // GenerateTOTPSecret returns a fresh 160-bit secret, base32-encoded without
@@ -38,12 +46,19 @@ func decodeTOTPSecret(secret string) ([]byte, error) {
 	return base32.StdEncoding.DecodeString(s)
 }
 
-// TOTPCode computes the code for the time step containing t.
+// TOTPCode computes the code for the time step containing t. It is
+// a pure computation and imposes no secret-strength floor (callers
+// use it to show/test codes); the floor lives in VerifyTOTPCounter,
+// the authentication decision.
 func TOTPCode(secret string, t time.Time) (string, error) {
 	key, err := decodeTOTPSecret(secret)
 	if err != nil {
 		return "", fmt.Errorf("invalid TOTP secret: %w", err)
 	}
+	return totpCode(key, t), nil
+}
+
+func totpCode(key []byte, t time.Time) string {
 	counter := uint64(t.Unix() / totpPeriod)
 	var msg [8]byte
 	binary.BigEndian.PutUint64(msg[:], counter)
@@ -55,7 +70,7 @@ func TOTPCode(secret string, t time.Time) (string, error) {
 		uint32(sum[offset+1])<<16 |
 		uint32(sum[offset+2])<<8 |
 		uint32(sum[offset+3])
-	return fmt.Sprintf("%0*d", totpDigits, value%1000000), nil
+	return fmt.Sprintf("%0*d", totpDigits, value%1000000)
 }
 
 // VerifyTOTP accepts the current step's code plus one step either side, to
@@ -67,17 +82,23 @@ func VerifyTOTP(secret, code string, t time.Time) bool {
 
 // VerifyTOTPCounter is VerifyTOTP plus the matched time-step counter, so
 // callers can persist it and reject replays of the same (or an older) code.
+// A stored secret decoding to fewer than minTOTPSecretBytes never
+// verifies, even for its mathematically correct code (see the
+// constant): enrollment enforces the same floor, so only a
+// hand-edited/imported weak secret is affected, and it fails closed
+// until re-enrolled (set-password --clear-totp is the recovery).
 func VerifyTOTPCounter(secret, code string, t time.Time) (int64, bool) {
 	code = strings.TrimSpace(code)
 	if len(code) != totpDigits {
 		return 0, false
 	}
+	key, err := decodeTOTPSecret(secret)
+	if err != nil || len(key) < minTOTPSecretBytes {
+		return 0, false
+	}
 	for _, drift := range []int64{-1, 0, 1} {
 		at := t.Add(time.Duration(drift*totpPeriod) * time.Second)
-		want, err := TOTPCode(secret, at)
-		if err != nil {
-			return 0, false
-		}
+		want := totpCode(key, at)
 		if subtle.ConstantTimeCompare([]byte(want), []byte(code)) == 1 {
 			return at.Unix() / totpPeriod, true
 		}

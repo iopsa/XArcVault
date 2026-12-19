@@ -1730,7 +1730,29 @@ func (p *Pool) IsDescendantOrSelfFresh(ctx context.Context, svc *gdrive.Service,
 	return p.isDescendantOrSelf(ctx, svc, ancestorID, id, stamp, true)
 }
 
-func (p *Pool) isDescendantOrSelf(ctx context.Context, svc *gdrive.Service, ancestorID, id string, stamp HealthStamp, fresh bool) (result bool, err error) {
+// IsDescendantOfAnyFresh reports whether id is, or sits below, ANY
+// of ancestorIDs (round 12 H1: the folder-delete registry check
+// must walk the item's whole ancestor chain against every
+// registered tree root, not just exact-match the item/destination
+// id). One fresh parents walk serves the whole set.
+func (p *Pool) IsDescendantOfAnyFresh(ctx context.Context, svc *gdrive.Service, ancestorIDs []string, id string, stamp HealthStamp) (bool, error) {
+	set := make(map[string]bool, len(ancestorIDs))
+	for _, a := range ancestorIDs {
+		if a != "" {
+			set[a] = true
+		}
+	}
+	if len(set) == 0 {
+		return false, nil
+	}
+	return p.isDescendantOfSet(ctx, svc, set, id, stamp, true)
+}
+
+func (p *Pool) isDescendantOrSelf(ctx context.Context, svc *gdrive.Service, ancestorID, id string, stamp HealthStamp, fresh bool) (bool, error) {
+	return p.isDescendantOfSet(ctx, svc, map[string]bool{ancestorID: true}, id, stamp, fresh)
+}
+
+func (p *Pool) isDescendantOfSet(ctx context.Context, svc *gdrive.Service, ancestorIDs map[string]bool, id string, stamp HealthStamp, fresh bool) (result bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, ancestryWalkTimeout)
 	defer cancel()
 	// Grant change during the walk voids the answer (old
@@ -1756,7 +1778,7 @@ func (p *Pool) isDescendantOrSelf(ctx context.Context, svc *gdrive.Service, ance
 		}
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		if cur.id == ancestorID {
+		if ancestorIDs[cur.id] {
 			return true, nil
 		}
 		if visited[cur.id] {

@@ -251,6 +251,23 @@ func newAuditFakeDrive(t *testing.T, f *auditFakeDrive) *gdrive.Service {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
+			// Honour a single Range like real Drive (206 +
+			// Content-Range) so capped/range downloads can
+			// be tested end to end.
+			if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+				var start, end int64
+				if _, err := fmt.Sscanf(strings.TrimPrefix(rng, "bytes="), "%d-%d", &start, &end); err == nil &&
+					start >= 0 && end >= start && start < int64(len(body)) {
+					if end >= int64(len(body)) {
+						end = int64(len(body)) - 1
+					}
+					w.Header().Set("Content-Range",
+						fmt.Sprintf("bytes %d-%d/%d", start, end, len(body)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = io.WriteString(w, body[start:end+1])
+					return
+				}
+			}
 			_, _ = io.WriteString(w, body)
 			return
 		}

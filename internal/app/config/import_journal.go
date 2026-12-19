@@ -81,6 +81,15 @@ const (
 // may start. WriteImportJournal never overwrites it.
 var ErrImportJournalExists = errors.New("a backup import journal already exists; restart the server to run journal recovery (or inspect and remove the journal manually) before importing again")
 
+// ErrImportJournalTooLarge reports that the marshaled journal
+// would exceed maxImportJournalBytes, the cap startup recovery
+// enforces when reading it back. Writing such a journal would
+// brick the next startup (recovery refuses to read it), so the
+// write is refused before anything is touched instead; the
+// importer must shrink the snapshot (fewer/smaller service
+// accounts, token store or config) and retry.
+var ErrImportJournalTooLarge = errors.New("backup import journal snapshot is too large")
+
 // ErrImportJournalCommitAmbiguous reports that MarkCommitted
 // failed AND the committed marker could not be durably removed
 // again (removal or its directory fsync failed, or an existing
@@ -295,6 +304,15 @@ func WriteImportJournal(j *ImportJournal) error {
 	if err := j.validate(); err != nil {
 		return err
 	}
+	j.Version = 1
+	j.Phase = ImportJournalPrepared
+	// Size guard before any mutation (even stale-marker
+	// cleanup): a journal over the recovery read cap must
+	// never be written (see ErrImportJournalTooLarge).
+	data, err := j.marshalCapped()
+	if err != nil {
+		return err
+	}
 	journalPath := ImportJournalPath(j.ConfigPath)
 	markerPath := ImportJournalCommittedMarkerPath(j.ConfigPath)
 	if _, err := os.Lstat(markerPath); err == nil {
@@ -306,22 +324,13 @@ func WriteImportJournal(j *ImportJournal) error {
 		// Stale marker, no journal: the previous import committed
 		// and its journal is already gone; removing the marker is
 		// the cleanup its Clear did not finish.
-		if err := os.Remove(markerPath); err != nil && !os.IsNotExist(err) {
+		if err := RemoveAndSyncDir(markerPath); err != nil {
 			return fmt.Errorf("removing stale committed import marker %s: %w", markerPath, err)
-		}
-		if err := syncDir(filepath.Dir(j.ConfigPath)); err != nil {
-			return err
 		}
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	j.Version = 1
-	j.Phase = ImportJournalPrepared
-	data, err := json.Marshal(j)
-	if err != nil {
-		return err
-	}
-	return writeFileAtomicSyncNoReplace(journalPath, append(data, '\n'))
+	return writeFileAtomicSyncNoReplace(journalPath, data)
 }
 
 // writeFileAtomicSyncNoReplace is writeFileAtomicSync with a
@@ -380,12 +389,45 @@ func writeFileAtomicSyncNoReplace(path string, data []byte) error {
 	return nil
 }
 
-func (j *ImportJournal) write() error {
+// marshalCapped marshals the journal exactly as written to disk
+// (trailing newline included) and refuses a result over
+// maxImportJournalBytes: recovery caps its read at that size, so
+// an oversized journal on disk could never be recovered from.
+func (j *ImportJournal) marshalCapped() ([]byte, error) {
 	data, err := json.Marshal(j)
+	if err != nil {
+		return nil, err
+	}
+	if len(data)+1 > maxImportJournalBytes {
+		return nil, fmt.Errorf("%w: %d bytes, over the %d-byte recovery cap; remove service accounts or shrink the token store/config and import again", ErrImportJournalTooLarge, len(data)+1, maxImportJournalBytes)
+	}
+	return append(data, '\n'), nil
+}
+
+// ValidateImportJournalSize reports whether WriteImportJournal
+// would refuse j for size, without writing anything or mutating
+// j. The importer checks it before consuming its step-up TOTP
+// code, so a predictably oversized snapshot does not burn the
+// code; WriteImportJournal re-checks as the backstop.
+func ValidateImportJournalSize(j *ImportJournal) error {
+	probe := *j
+	probe.Version = 1
+	probe.Phase = ImportJournalPrepared
+	_, err := probe.marshalCapped()
+	return err
+}
+
+func (j *ImportJournal) write() error {
+	// Capped like the initial write: the committed-phase rewrite
+	// must not push a journal that fit at write time over the
+	// recovery read cap ("committed" is one byte longer than
+	// "prepared"). MarkCommitted treats this as best-effort —
+	// the marker is authoritative.
+	data, err := j.marshalCapped()
 	if err != nil {
 		return err
 	}
-	return writeFileAtomicSync(ImportJournalPath(j.ConfigPath), append(data, '\n'))
+	return writeFileAtomicSync(ImportJournalPath(j.ConfigPath), data)
 }
 
 // committedMarkerSyncDir fsyncs the marker's directory. A var
@@ -623,16 +665,10 @@ func (j *ImportJournal) clear() (markerPresent bool, err error) {
 		return j.markerDurable(), err
 	}
 	j.Phase = ImportJournalCommitted
-	if err := os.Remove(ImportJournalPath(j.ConfigPath)); err != nil && !os.IsNotExist(err) {
+	if err := RemoveAndSyncDir(ImportJournalPath(j.ConfigPath)); err != nil {
 		return j.markerDurable(), err
 	}
-	if err := syncDir(filepath.Dir(j.ConfigPath)); err != nil {
-		return j.markerDurable(), err
-	}
-	if err := os.Remove(ImportJournalCommittedMarkerPath(j.ConfigPath)); err != nil && !os.IsNotExist(err) {
-		return j.markerDurable(), err
-	}
-	if err := syncDir(filepath.Dir(j.ConfigPath)); err != nil {
+	if err := RemoveAndSyncDir(ImportJournalCommittedMarkerPath(j.ConfigPath)); err != nil {
 		// Journal removal was already fsynced above, so a
 		// resurrected marker is a stale-marker cleanup, never
 		// a rollback. Report durable only if the marker is
@@ -647,11 +683,12 @@ func (j *ImportJournal) clear() (markerPresent bool, err error) {
 	return false, nil
 }
 
-// maxImportJournalBytes caps the journal read at startup: the
-// journal holds the config + token store + service-account
-// snapshot, all of which the import body cap (6 MiB) and the
-// on-disk files bound well below this; anything larger is not a
-// journal this server wrote and must not be read unbounded.
+// maxImportJournalBytes caps the journal at startup recovery
+// AND at write time (marshalCapped): the journal holds the
+// pre-import config + token store + service-account snapshot
+// (base64), whose on-disk sizes nothing else bounds, so an
+// oversized snapshot must be refused before writing a journal
+// recovery would then refuse to read.
 const maxImportJournalBytes = 64 << 20
 
 // readJournalFile reads the journal with a size cap and a
@@ -795,12 +832,8 @@ func recoverPendingImport(configPath, expectedCredDir string) (journalRecoverySt
 		if os.IsNotExist(err) {
 			if _, merr := os.Lstat(markerPath); merr == nil {
 				log.Printf("WARNING: removing stale committed backup import marker %s (its journal is already gone)", markerPath)
-				if rerr := os.Remove(markerPath); rerr != nil && !os.IsNotExist(rerr) {
-					log.Printf("WARNING: could not remove stale committed import marker %s (%v); it will be cleaned before the next import", markerPath, rerr)
-					return journalRecoveryState{cleanupPending: true}, nil
-				}
-				if serr := syncDir(filepath.Dir(configPath)); serr != nil {
-					log.Printf("WARNING: fsyncing config directory after stale marker removal: %v", serr)
+				if rerr := RemoveAndSyncDir(markerPath); rerr != nil {
+					log.Printf("WARNING: could not durably remove stale committed import marker %s (%v); it will be cleaned before the next import", markerPath, rerr)
 					return journalRecoveryState{cleanupPending: true}, nil
 				}
 			}
@@ -937,10 +970,8 @@ func (j *ImportJournal) restore() error {
 		if err := writeFileAtomicSync(j.ConfigPath, j.Config); err != nil {
 			errs = append(errs, fmt.Errorf("restoring config: %w", err))
 		}
-	} else if err := os.Remove(j.ConfigPath); err != nil && !os.IsNotExist(err) {
+	} else if err := RemoveAndSyncDir(j.ConfigPath); err != nil {
 		errs = append(errs, fmt.Errorf("removing imported config: %w", err))
-	} else if err := syncDir(filepath.Dir(j.ConfigPath)); err != nil {
-		errs = append(errs, err)
 	}
 	if err := os.MkdirAll(filepath.Dir(j.TokensPath), 0o700); err != nil {
 		errs = append(errs, err)
@@ -948,10 +979,8 @@ func (j *ImportJournal) restore() error {
 		if err := writeFileAtomicSync(j.TokensPath, j.Tokens); err != nil {
 			errs = append(errs, fmt.Errorf("restoring token store: %w", err))
 		}
-	} else if err := os.Remove(j.TokensPath); err != nil && !os.IsNotExist(err) {
+	} else if err := RemoveAndSyncDir(j.TokensPath); err != nil {
 		errs = append(errs, fmt.Errorf("removing imported token store: %w", err))
-	} else if err := syncDir(filepath.Dir(j.TokensPath)); err != nil {
-		errs = append(errs, err)
 	}
 	if j.ServiceAccountsManaged {
 		if err := restoreServiceAccounts(j.CredentialsDir, j.ServiceAccounts, j.ConfigPath); err != nil {
@@ -1005,34 +1034,40 @@ func checkServiceAccountRestore(dir string, files map[string][]byte) error {
 		}
 		return err
 	}
-	byFolded := map[string]os.DirEntry{}
+	// Every entry per folded name, not just one: "SA.json" and
+	// "sa.json" (or NFC/NFD spellings) can coexist on a
+	// case-sensitive filesystem, and keeping only the last in
+	// the map would probe one and miss a non-service-account
+	// folded duplicate that restore would leave shadowing the
+	// restored account. All folded matches of a snapshot name
+	// must be replaceable service accounts.
+	byFolded := map[string][]os.DirEntry{}
 	for _, entry := range entries {
-		byFolded[foldJournalFilename(entry.Name())] = entry
+		folded := foldJournalFilename(entry.Name())
+		byFolded[folded] = append(byFolded[folded], entry)
 	}
 	for name := range files {
-		entry, ok := byFolded[foldJournalFilename(name)]
-		if !ok {
-			continue
-		}
-		if entry.IsDir() {
-			return fmt.Errorf("service account %q collides with an existing directory", entry.Name())
-		}
-		// Stat (follow): a symlinked service-account file is a
-		// legitimate pre-existing shape; restore replaces the
-		// link itself via rename, never its target.
-		info, err := os.Stat(filepath.Join(dir, entry.Name()))
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("service account %q collides with an existing non-regular file (%s)", entry.Name(), info.Mode().Type())
-		}
-		isSA, err := probeServiceAccountFile(filepath.Join(dir, entry.Name()))
-		if err != nil {
-			return err
-		}
-		if !isSA {
-			return fmt.Errorf("service account %q collides with an existing file that is not a service account; refusing to overwrite it", entry.Name())
+		for _, entry := range byFolded[foldJournalFilename(name)] {
+			if entry.IsDir() {
+				return fmt.Errorf("service account %q collides with an existing directory", entry.Name())
+			}
+			// Stat (follow): a symlinked service-account file is a
+			// legitimate pre-existing shape; restore replaces the
+			// link itself via rename, never its target.
+			info, err := os.Stat(filepath.Join(dir, entry.Name()))
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("service account %q collides with an existing non-regular file (%s)", entry.Name(), info.Mode().Type())
+			}
+			isSA, err := probeServiceAccountFile(filepath.Join(dir, entry.Name()))
+			if err != nil {
+				return err
+			}
+			if !isSA {
+				return fmt.Errorf("service account %q collides with an existing file that is not a service account; refusing to overwrite it", entry.Name())
+			}
 		}
 	}
 	return nil
@@ -1087,7 +1122,7 @@ func restoreServiceAccounts(dir string, files map[string][]byte, configPath stri
 			return perr
 		}
 		if isSA {
-			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+			if err := RemoveAndSyncDir(filepath.Join(dir, name)); err != nil {
 				return fmt.Errorf("removing service account %s: %w", name, err)
 			}
 		}

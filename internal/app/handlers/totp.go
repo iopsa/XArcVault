@@ -234,6 +234,9 @@ func TOTPDisable(cfg *config.Config) http.Handler {
 			log.Printf("session version moved during TOTP change; caller must sign in again")
 		}
 		releaseWrites()
+		// Combined apply landed (counter consumed in its
+		// persist): the deferred proof earns its exemption.
+		proof.recordSuccessIP()
 		auditLog(cfg, "totp_disabled", username)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"ok": true, "totp_enabled": false, "sessions_revoked": true,

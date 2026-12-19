@@ -91,7 +91,7 @@ func TestWeakSecretKey(t *testing.T) {
 		}
 	}
 	strong := []string{
-		"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		"3f9a1c7e52b84d06a1f3c95e207b4d689a2f51c3e8076b49d1a5f3c6e9027b48",
 		"kX9$mQ2!vR8#nL5&pW3*zT7@hJ4^sD6(fG1)bN0-qA9_wE8+rY5=uI2[oP7]lK3",
 	}
 	for _, key := range strong {

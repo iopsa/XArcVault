@@ -148,6 +148,19 @@ func GetSettings(cfg *config.Config) http.Handler {
 // settings_updated audit entry, and even an invalid discarded value
 // does not fail the save. The panel disables those fields; this is
 // the API-side guarantee behind it.
+//
+// Absent optional fields preserve the stored value instead of
+// wiping it: an API client sending only the fields it means to
+// change (plus settings_version and step-up proof) must not reset
+// routing/OAuth/pool settings it never mentioned. Presence is
+// judged on the parsed text body, so a JSON null (dropped by
+// parseTextBody, like any non-string) also preserves. Explicit
+// values keep their existing semantics: an explicitly empty
+// primary_download_account / client_id / redirect_uri /
+// backend_url / auth_url clears that field, an explicitly empty
+// admin_password / client_secret keeps the stored secret, and an
+// explicitly empty/invalid root_folder_id or cap is still a 400
+// (those two have no cleared state).
 func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if journalPendingBlock(cfg, w) {
@@ -175,14 +188,16 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// valid values stored yet either.
 		mustChange := mustChangeEffective(cfg)
 
+		_, rootPresent := body["root_folder_id"]
 		root := config.TrimIdentifier(body["root_folder_id"])
-		if !mustChange && (root == "" || root == rootPlaceholder || !isValidDriveID(root)) {
+		if rootPresent && !mustChange && (root == "" || root == rootPlaceholder || !isValidDriveID(root)) {
 			writeErr(w, http.StatusBadRequest, "A valid root folder ID is required.")
 			return
 		}
 
+		_, primaryPresent := body["primary_download_account"]
 		primary := strings.ToLower(config.TrimIdentifier(body["primary_download_account"]))
-		if !mustChange && primary != "" && !drive.ValidAccountEmail(primary) {
+		if primaryPresent && !mustChange && primary != "" && !drive.ValidAccountEmail(primary) {
 			writeErr(w, http.StatusBadRequest, "Primary download account must be a valid email address.")
 			return
 		}
@@ -192,7 +207,9 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		gib, capErr := strconv.ParseFloat(capRaw, 64)
 		capValid := capPresent && capRaw != "" && capErr == nil &&
 			!math.IsNaN(gib) && gib >= 0 && gib <= 1024*1024
-		if !capValid && !locked["account_storage_cap_bytes"] && !mustChange {
+		// Absent preserves the stored cap; present-but-invalid
+		// (including explicitly empty) is still a 400.
+		if capPresent && !capValid && !locked["account_storage_cap_bytes"] && !mustChange {
 			if capRaw == "" {
 				writeErr(w, http.StatusBadRequest, "Account storage cap (GiB) is required.")
 			} else {
@@ -234,8 +251,9 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// backup export and sent to Google verbatim. Empty
 		// still clears the stored ID; change detection and
 		// step-up below compare the normalized value as before.
+		_, clientIDPresent := body["client_id"]
 		clientID := config.TrimIdentifier(body["client_id"])
-		if !mustChange && clientID != "" && !config.ValidGoogleClientID(clientID) {
+		if clientIDPresent && !mustChange && clientID != "" && !config.ValidGoogleClientID(clientID) {
 			writeErr(w, http.StatusBadRequest, "Google OAuth client ID must end with .apps.googleusercontent.com (max 512 characters).")
 			return
 		}
@@ -251,24 +269,25 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// port; reject userinfo/bad port/whitespace), and the
 		// canonical form is what gets stored and compared — the
 		// same rules env and config-file values go through.
+		_, redirectPresent := body["redirect_uri"]
 		redirectURI, err := config.CanonicalRedirectURL(body["redirect_uri"])
-		if err != nil && !mustChange {
+		if redirectPresent && err != nil && !mustChange {
 			writeErr(w, http.StatusBadRequest, "Redirect URI must be a valid HTTPS URL.")
 			return
 		}
-		if !mustChange && cfg.AppDomainSet() && !config.RedirectURIHostMatchesAppDomain(redirectURI, cfg.AppDomain()) {
+		if redirectPresent && !mustChange && cfg.AppDomainSet() && !config.RedirectURIHostMatchesAppDomain(redirectURI, cfg.AppDomain()) {
 			writeErr(w, http.StatusBadRequest, "Redirect URI host must match APP_DOMAIN or a subdomain of it.")
 			return
 		}
 		_, backendPresent := body["backend_url"]
 		backendURL, backendErr := config.CanonicalOriginURL(body["backend_url"])
-		if backendErr != nil && !locked["backend_url"] && !mustChange {
+		if backendPresent && backendErr != nil && !locked["backend_url"] && !mustChange {
 			writeErr(w, http.StatusBadRequest, "Backend URL must be a valid http(s) URL.")
 			return
 		}
 		_, authPresent := body["auth_url"]
 		authURL, authErr := config.CanonicalOriginURL(body["auth_url"])
-		if authErr != nil && !locked["auth_url"] && !mustChange {
+		if authPresent && authErr != nil && !locked["auth_url"] && !mustChange {
 			writeErr(w, http.StatusBadRequest, "Auth URL must be a valid http(s) URL.")
 			return
 		}
@@ -291,15 +310,22 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
+		// next starts as prev and only present fields overwrite
+		// it, so absent fields preserve their stored values and
+		// never count as changes (no step-up demanded for them).
 		next := prev
-		next.RootFolderID = root
-		next.PrimaryDownloadAccount = primary
+		if rootPresent {
+			next.RootFolderID = root
+		}
+		if primaryPresent {
+			next.PrimaryDownloadAccount = primary
+		}
 		// Env-locked fields keep the env-forced (prev) value; the
 		// submitted edit is discarded and reported below instead of
 		// counting as a change. setSettingsLocked would re-apply
 		// the env value anyway — pinning it here is what keeps the
 		// change/step-up/audit accounting honest.
-		if !locked["account_storage_cap_bytes"] {
+		if capPresent && !locked["account_storage_cap_bytes"] {
 			next.AccountStorageCapBytes = capBytes
 		}
 		// Absent keeps the stored value, so API clients that do not send the
@@ -326,12 +352,16 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 				next.AdminDomainOnly = parsed
 			}
 		}
-		next.ClientID = clientID
-		next.RedirectURI = redirectURI
-		if !locked["backend_url"] {
+		if clientIDPresent {
+			next.ClientID = clientID
+		}
+		if redirectPresent {
+			next.RedirectURI = redirectURI
+		}
+		if backendPresent && !locked["backend_url"] {
 			next.BackendURL = backendURL
 		}
-		if !locked["auth_url"] {
+		if authPresent && !locked["auth_url"] {
 			next.AuthURL = authURL
 		}
 
@@ -595,6 +625,15 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 		unlockWrites()
+		if haveProof {
+			// CAS landed, consuming any deferred TOTP counter
+			// in its persist: the proof earns its success-IP
+			// exemption now, not at verify time (a conflicted
+			// or replayed save must not grant it). Eligibility
+			// was judged at verify time, so a forced-change
+			// save under the default password still earns none.
+			proof.recordSuccessIP()
+		}
 		if credentialChange {
 			// The new password is persisted (and is never the
 			// public default — rejected above), so any

@@ -251,6 +251,8 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
 .glass-toast-title{overflow-wrap: anywhere}
 .glass-toast-list {display: grid;gap:4px;margin:6px 0 0;padding-left:1.2em}
 .glass-toast-close{background:none;border:0;color:inherit;cursor:pointer;font-size:16px;padding:2px 6px;flex:none}
+/* Deleting indicator (round 12): dismissed by the delete settling, not by hand. */
+.glass-toast.deleting-toast .glass-toast-close{display:none}
 .glass-toast-action{font:11px ui-monospace,Menlo,monospace;letter-spacing:.08em;text-transform:uppercase;color:var(--bg);background:none;border:1px solid var(--muted);border-radius:999px;padding:5px 12px;cursor:pointer;flex:none}
 
 .ram-pill{position:fixed;left:14px;bottom:12px;font:11px ui-monospace,Menlo,monospace;letter-spacing:.22em;text-transform:uppercase;color:var(--muted);background:var(--card);border:1px solid var(--line);border-radius:999px;padding:5px 12px;opacity:.85;z-index:40}
@@ -266,7 +268,7 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
   .directory-row{padding:15px 10px;contain-intrinsic-size:auto 65px}
   .directory-row.has-preview{contain-intrinsic-size:auto 102px}
   .directory-head{padding-left:10px;padding-right:10px}
-  .directory-head span:last-child{padding-left:15px}
+  .directory-head span:last-child{padding-left:14px}
   .directory-head,.directory-row{grid-template-columns:40px minmax(0,1fr) 112px 84px 150px 210px}
   .row-action-btn,.btn-delete{font-size:11.5px;padding:6px 10px;height:32px}
 }

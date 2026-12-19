@@ -614,8 +614,11 @@ func runSetPassword(cfgPath string, args []string) {
 // OAuth callback, and strict buckets for TOTP proof attempts, backup
 // export/import, OAuth credential validation/storage, and settings
 // changes / session revocation. Uploads additionally pass a concurrency
-// semaphore. Every write route caps its body with MaxBytesReader
-// (middleware.MaxBody); uploads get MaxUploadBytes plus multipart slack.
+// semaphore. Every write route caps its body (middleware.MaxBody:
+// declared-oversize 413 pre-handler, chunked counted as it arrives);
+// body-ignoring routes drain under a deadline instead
+// (middleware.MaxBodyIgnored); uploads get MaxUploadBytes plus
+// multipart slack and no drain deadline.
 func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	m := middleware.New(cfg)
 	// Authenticated routes also pass the forced default-password
@@ -648,6 +651,12 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	// whole config + token store (handler caps at 5 MiB); uploads stream
 	// to disk under MaxUploadBytes.
 	smallBody := middleware.MaxBody(1 << 20)
+	// Body-ignoring routes (logout, DELETEs, restore, ticket; their
+	// step-up proof rides headers) drain-and-discard any body under
+	// a deadline before the handler, so a slow trickle cannot hold
+	// them. Uploads keep plain MaxBody: no drain, no short deadline
+	// on the streaming route.
+	ignoredBody := middleware.MaxBodyIgnored(1 << 20)
 	backupBody := middleware.MaxBody(6 << 20)
 	uploadCap := cfg.MaxUploadBytes()
 	if uploadCap <= 0 {
@@ -678,7 +687,7 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	// Auth. Login is limited before auth (there is no session yet);
 	// logout only clears a cookie but still gets the write budget.
 	mux.Handle("POST /api/auth/login", loginLimiter.Wrap(smallBody(handlers.Login(cfg))))
-	mux.Handle("POST /api/auth/logout", writeLimiter.Wrap(smallBody(handlers.Logout(cfg))))
+	mux.Handle("POST /api/auth/logout", writeLimiter.Wrap(ignoredBody(handlers.Logout(cfg))))
 	mux.Handle("POST /api/auth/revoke-sessions", auth(settingsLimiter.Wrap(smallBody(handlers.RevokeSessions(cfg)))))
 	mux.Handle("GET /api/auth/me", auth(readLimiter.Wrap(handlers.Me(cfg))))
 	mux.Handle("GET /api/auth/google/login", auth(writeLimiter.Wrap(handlers.OAuthLogin(cfg, pool))))
@@ -686,7 +695,7 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 	// Storage pool (quota status, account removal).
 	mux.Handle("GET /api/storage/status", auth(readLimiter.Wrap(handlers.StorageStatus(cfg, pool))))
-	mux.Handle("DELETE /api/storage/accounts/{email}", auth(writeLimiter.Wrap(smallBody(handlers.DeleteAccount(cfg, pool)))))
+	mux.Handle("DELETE /api/storage/accounts/{email}", auth(writeLimiter.Wrap(ignoredBody(handlers.DeleteAccount(cfg, pool)))))
 
 	// Admin settings panel (runtime configuration).
 	mux.Handle("GET /api/admin/settings", auth(readLimiter.Wrap(handlers.GetSettings(cfg))))
@@ -707,14 +716,14 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 	mux.Handle("GET /api/files", auth(readLimiter.Wrap(handlers.ListFiles(cfg, pool))))
 	mux.Handle("POST /api/folder", auth(writeLimiter.Wrap(smallBody(handlers.CreateFolder(cfg, pool)))))
 	mux.Handle("PATCH /api/files/{file_id}", auth(writeLimiter.Wrap(smallBody(handlers.RenameMoveFile(cfg, pool)))))
-	mux.Handle("DELETE /api/files/{file_id}", auth(writeLimiter.Wrap(smallBody(handlers.DeleteFile(cfg, pool)))))
-	mux.Handle("POST /api/files/{file_id}/restore", auth(writeLimiter.Wrap(smallBody(handlers.RestoreFile(cfg, pool)))))
+	mux.Handle("DELETE /api/files/{file_id}", auth(writeLimiter.Wrap(ignoredBody(handlers.DeleteFile(cfg, pool)))))
+	mux.Handle("POST /api/files/{file_id}/restore", auth(writeLimiter.Wrap(ignoredBody(handlers.RestoreFile(cfg, pool)))))
 	mux.Handle("GET /api/admin/audit", auth(readLimiter.Wrap(handlers.AuditTrail(cfg))))
-	mux.Handle("DELETE /api/admin/audit", auth(writeLimiter.Wrap(smallBody(handlers.ClearAuditTrail(cfg)))))
+	mux.Handle("DELETE /api/admin/audit", auth(writeLimiter.Wrap(ignoredBody(handlers.ClearAuditTrail(cfg)))))
 
 	// Downloads (ticket + streaming proxy with ranges). The download
 	// limiter sits after ticket/session auth.
-	mux.Handle("POST /api/download/{file_id}/ticket", auth(writeLimiter.Wrap(smallBody(handlers.DownloadTicket(cfg)))))
+	mux.Handle("POST /api/download/{file_id}/ticket", auth(writeLimiter.Wrap(ignoredBody(handlers.DownloadTicket(cfg)))))
 	mux.Handle("GET /api/download/{file_id}", downloadAuth(downloadLimiter.WrapWeighted(handlers.Download(cfg, pool), middleware.DownloadCost)))
 
 	// Uploads: auth first, then the concurrency semaphore, then the

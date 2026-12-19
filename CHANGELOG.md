@@ -3,6 +3,19 @@
 ## Unreleased
 
 ### Fixed
+- Audit round 12: delete registry checks ancestor chains and
+  claims descendants as discovered (moved-out items are skipped,
+  never deleted from a new home; overlapping tree deletes
+  conflict cleanly); enumeration budget enforced during listing;
+  landed-upload twin registry; unknown-owner delete proof;
+  body-cap enforcement with slow-body deadline on body-ignoring
+  routes; admin_domain_only cuts existing loopback sessions;
+  clear audit rechecks session under lock; durable fsync on
+  import/rollback removals; audit/settings/login/backup/OAuth
+  lows; delete/clear-log keyboard focus and persistent deleting
+  indicator; ACTION label inset.
+
+### Fixed
 - Audit round 11: folder delete stops at the first failing level
   and re-checks each folder is empty before deleting it (no
   orphaned cross-owner children); delete-in-progress registry

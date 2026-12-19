@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -104,7 +105,13 @@ func ValidateOAuth(cfg *config.Config) http.Handler {
 			if !confirmed {
 				return
 			}
-			probeOK, probeMsg := probeGoogleCredentials(clientID, clientSecret, redirectURI)
+			// Bounded by the request context (client
+			// disconnect cancels the probe) plus a hard
+			// timeout, so a hung Google endpoint cannot pin
+			// the handler past the client's patience.
+			probeCtx, cancelProbe := context.WithTimeout(r.Context(), 10*time.Second)
+			probeOK, probeMsg := probeGoogleCredentials(probeCtx, clientID, clientSecret, redirectURI)
+			cancelProbe()
 			add("google_credentials", probeOK, probeMsg)
 			valid = probeOK
 		} else {
@@ -120,7 +127,15 @@ func ValidateOAuth(cfg *config.Config) http.Handler {
 // Google authenticates the client first, so invalid_client means the
 // credentials are wrong, while invalid_grant means they are valid and only the
 // fake code was rejected. The probe is a single request and stores nothing.
-func probeGoogleCredentials(clientID, clientSecret, redirectURI string) (bool, string) {
+//
+// Redirects are never followed: the form body carries the client
+// secret, and Go's default redirect handling would resend that
+// body to whatever host a 3xx named (a compromised/misconfigured
+// endpoint or a test URL pointing elsewhere). ErrUseLastResponse
+// hands the 3xx itself to classifyProbeResult, which reports it
+// as a failure. ctx bounds the whole exchange (caller sets the
+// timeout; the client timeout is a second belt).
+func probeGoogleCredentials(ctx context.Context, clientID, clientSecret, redirectURI string) (bool, string) {
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
 	form.Set("code", "xarcvault-setup-validation")
@@ -128,8 +143,19 @@ func probeGoogleCredentials(clientID, clientSecret, redirectURI string) (bool, s
 	form.Set("client_id", clientID)
 	form.Set("client_secret", clientSecret)
 
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Post(googleTokenURL, "application/x-www-form-urlencoded", strings.NewReader(form.Encode()))
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, googleTokenURL,
+		strings.NewReader(form.Encode()))
+	if err != nil {
+		return false, "Could not reach Google: " + err.Error()
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := client.Do(req)
 	if err != nil {
 		return false, "Could not reach Google: " + err.Error()
 	}

@@ -38,6 +38,7 @@ type Claims struct {
 // SignAdmin creates an admin session JWT
 // (mirrors jwt.sign({sub:'admin'}, SECRET, {algorithm:'HS256', expiresIn:'120m'})).
 func SignAdmin(secret string, ttl time.Duration, sessionVersion int64) (string, error) {
+	WarnIfWeakSigningKey(secret)
 	now := time.Now()
 	jtiBytes := make([]byte, 16)
 	if _, err := rand.Read(jtiBytes); err != nil {
@@ -59,6 +60,7 @@ func SignAdmin(secret string, ttl time.Duration, sessionVersion int64) (string, 
 // instead of silently reading as the zero value — a type-confused sv must
 // never alias session version 0.
 func Verify(secret, token string) (*Claims, error) {
+	WarnIfWeakSigningKey(secret)
 	parsed, err := jwt.Parse(token, func(t *jwt.Token) (interface{}, error) {
 		return []byte(secret), nil
 	}, jwt.WithValidMethods([]string{algorithm}), jwt.WithExpirationRequired())

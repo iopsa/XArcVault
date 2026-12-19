@@ -2717,10 +2717,14 @@ async function clearAuditLog() {
   if (!isAuthenticated || clearAuditInFlight) return;
   clearAuditInFlight = true;
   const clearBtn = document.getElementById("audit-clear-btn");
-  if (clearBtn) {
-    clearBtn.disabled = true;
-    clearBtn.setAttribute("aria-disabled", "true");
-  }
+  // Keyboard focus (round 12): the button is disabled only after
+  // the confirm, so the dialog can return focus to it; focus is
+  // then parked on the stable Refresh button while the request
+  // runs and restored to Clear log on settle. Disabling before
+  // the confirm dropped focus to <body> for keyboard users.
+  const keyboardFocus = lastInputWasKeyboard &&
+    document.activeElement === clearBtn;
+  let parkedFocus = null;
   try {
     const epoch = authEpoch;
     const ok = await showConfirmDialog({
@@ -2730,6 +2734,14 @@ async function clearAuditLog() {
       danger: true
     });
     if (!ok || !authEpochCurrent(epoch)) return;
+    if (keyboardFocus && document.activeElement === clearBtn) {
+      parkedFocus = document.getElementById("audit-load-btn");
+      parkedFocus?.focus({ preventScroll: true });
+    }
+    if (clearBtn) {
+      clearBtn.disabled = true;
+      clearBtn.setAttribute("aria-disabled", "true");
+    }
     try {
       // Confirm-only (user decision round 10): no step-up proof.
       const res = await apiFetch(AUTH_URL + "/api/admin/audit", { method: "DELETE" });
@@ -2752,6 +2764,13 @@ async function clearAuditLog() {
     if (clearBtn) {
       clearBtn.disabled = false;
       clearBtn.removeAttribute("aria-disabled");
+      // Restore keyboard focus to the invoker unless the user
+      // deliberately moved it elsewhere meanwhile.
+      if (keyboardFocus && parkedFocus &&
+          (document.activeElement === parkedFocus ||
+           document.activeElement === document.body)) {
+        clearBtn.focus({ preventScroll: true });
+      }
     }
   }
 }
@@ -2979,6 +2998,46 @@ function syncDeletingRows(fileId) {
     const row = button.closest(".directory-row");
     if (row) markRowDeleting(row);
   });
+}
+
+// parkDeleteFocus (round 12): disabling the deleting row drops
+// keyboard focus to <body>. Before that, move focus to the next
+// row's Delete button (or the previous row's, the parent row, or
+// the current breadcrumb). On success the reload's focus-preserve
+// then lands on that successor row; on failure deleteItem
+// refocuses the invoker. Returns the element focus was parked
+// on, or null when focus was not in the deleting row.
+function parkDeleteFocus(fileId) {
+  const active = document.activeElement;
+  const row = active?.closest?.(".directory-row");
+  if (!row || !row.querySelector(
+      'button[data-id="' + CSS.escape(String(fileId)) + '"]')) {
+    return null;
+  }
+  const rows = Array.from(
+    document.querySelectorAll("#directory-list .directory-row"));
+  const index = rows.indexOf(row);
+  const candidates = [
+    ...rows.slice(index + 1),
+    ...rows.slice(0, index).reverse()
+  ];
+  for (const candidate of candidates) {
+    const btn = candidate.querySelector(
+      'button[data-action="delete"]:not(:disabled)') ||
+      candidate.querySelector("button:not(:disabled)");
+    if (btn && !deletingFileIds.has(String(btn.dataset.id || ""))) {
+      btn.focus({ preventScroll: true });
+      return btn;
+    }
+  }
+  const crumb = document.querySelector(
+    '#archive-title button[aria-current="page"]') ||
+    document.querySelector("#archive-title button:last-child");
+  if (crumb) {
+    crumb.focus({ preventScroll: true });
+    return crumb;
+  }
+  return null;
 }
 
 function createAdminParentRow() {
@@ -4379,11 +4438,23 @@ async function deleteItem(fileId, filename, isFolder = false) {
   });
   if (!ok || !authEpochCurrent(epoch)) return;
   if (deletingFileIds.has(String(fileId))) return;
+  // Park keyboard focus on a successor row before the deleting
+  // row's buttons are disabled (round 12); mouse users keep
+  // their focus/scroll untouched.
+  const parkedFocus = lastInputWasKeyboard
+    ? parkDeleteFocus(fileId) : null;
   deletingFileIds.add(String(fileId));
   syncDeletingRows(fileId);
-  if (isFolder) {
+  // Persistent progress indicator (round 12): a cross-owner tree
+  // delete can run for minutes, long past a timed toast. It has
+  // no close button (see .deleting-toast) and is dismissed in
+  // the finally below when the delete settles.
+  const deletingToastId = isFolder
+    ? "deleting-toast-" + String(fileId) : null;
+  if (deletingToastId) {
     toast("Deleting folder '" + filename + "' and everything inside it\u2026",
-      "info", 8000);
+      "info", 0, { id: deletingToastId, className: "deleting-toast",
+        persist: true });
   }
   let sessionExpired = false;
   let deleted = false;
@@ -4411,12 +4482,26 @@ async function deleteItem(fileId, filename, isFolder = false) {
     }
   } finally {
     deletingFileIds.delete(String(fileId));
+    if (deletingToastId) dismissToastById(deletingToastId);
     if (deleted && authEpochCurrent(epoch)) {
+      // Focus already sits on the successor row (or breadcrumb);
+      // the reload's preserve mechanism keeps it there.
       loadDirectory(navigationFolderId());
     } else {
       // Failure (or dead session): make the row usable in place
       // without a disruptive reload behind the error modal.
       unmarkDeletingRows(fileId);
+      // Give keyboard focus back to the Delete invoker unless
+      // the user moved it on deliberately meanwhile. The error
+      // modal (when shown) captures this as its return focus.
+      if (parkedFocus && authEpochCurrent(epoch) &&
+          (document.activeElement === parkedFocus ||
+           document.activeElement === document.body)) {
+        document.querySelector(
+          '#directory-list button[data-action="delete"][data-id="' +
+          CSS.escape(String(fileId)) + '"]')
+          ?.focus({ preventScroll: true });
+      }
     }
   }
 }

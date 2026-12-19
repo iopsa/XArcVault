@@ -237,7 +237,7 @@ func TestHealthJournalPendingAndLogoutDuringPending(t *testing.T) {
 func TestLoginTOTPJournalPendingDistinct(t *testing.T) {
 	resetAuthLimitersForTest()
 	cfg := strongTestConfig(t)
-	secret := "JBSWY3DPEHPK3PXP"
+	secret := "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
 	if _, err := cfg.EnableTOTP(secret, 0); err != nil {
 		t.Fatal(err)
 	}

@@ -122,6 +122,24 @@ func Login(cfg *config.Config) http.Handler {
 					"code":   "import_journal_pending",
 				})
 				return
+			case config.TOTPPersistFailed:
+				// Correct code, but the replay counter could
+				// not be persisted (disk/config write
+				// failure): a server fault, not a wrong
+				// code. Answer 503 distinctly, release the
+				// failure-budget slot and stay
+				// limiter-neutral — burning budget here
+				// would lock the admin out for a disk
+				// problem, and "incorrect code" would send
+				// them retrying codes that can never land.
+				globalAuthBudget.release(slot)
+				middleware.MarkLimiterNeutral(r)
+				auditLogReq(cfg, r, "login_totp_persist_failed", auditUser)
+				writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{
+					"detail": "Sign-in is temporarily unavailable: the two-factor replay counter could not be saved. Check the server log and disk, then sign in again.",
+					"code":   "totp_persist_failed",
+				})
+				return
 			default:
 				auditLogReq(cfg, r, "login_failed", auditUser+" (bad TOTP code)")
 				time.Sleep(1500 * time.Millisecond)
@@ -383,8 +401,8 @@ func Logout(cfg *config.Config) http.Handler {
 		// valid for its remaining TTL.
 		seen := map[string]bool{}
 		var tokens []string
-		if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-			if t := strings.TrimSpace(strings.TrimPrefix(h, "Bearer ")); t != "" && !seen[t] {
+		if t := bearerTokenValue(r); t != "" {
+			if !seen[t] {
 				seen[t] = true
 				tokens = append(tokens, t)
 			}
@@ -496,6 +514,9 @@ func RevokeSessions(cfg *config.Config) http.Handler {
 			writeErr(w, http.StatusInternalServerError, "Failed to revoke sessions.")
 			return
 		}
+		// Combined apply landed (counter consumed in its
+		// persist): the deferred proof earns its exemption.
+		proof.recordSuccessIP()
 		auditLogReq(cfg, r, "sessions_revoked", cfg.AdminUsername())
 		setSessionCookie(cfg, w, r, "", -1)
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -893,12 +914,33 @@ func consumeDeferredStepUp(cfg *config.Config, w http.ResponseWriter, r *http.Re
 	}
 	switch cfg.ConsumeTOTPCounterLockedResult(counter, secretHash) {
 	case config.TOTPConsumed:
+		// The deferred proof is only fully proven now (the
+		// counter landed, not a replay): earn the success-IP
+		// exemption here, like an immediate step-up success.
+		// Recording at verify time would hand the exemption
+		// to a replayed code whose consumption then refuses.
+		// Callers reach here only after session/must-change
+		// rechecks, but keep the must-change guard explicit:
+		// a proof under the public default never earns it.
+		if !mustChangeEffective(cfg) {
+			recordAuthSuccessIP(middleware.ClientIP(r))
+		}
 		return true
 	case config.TOTPJournalPending:
 		middleware.MarkLimiterNeutral(r)
 		auditLogReq(cfg, r, "step_up_journal_pending", cfg.AdminUsername())
 		writeStepUpErr(w, r, http.StatusServiceUnavailable, "import_journal_pending",
 			"A backup import journal is pending recovery, so this action is blocked. Restart the server to run journal recovery, then try again.")
+		return false
+	case config.TOTPPersistFailed:
+		// Correct code, unpersistable replay counter: server
+		// fault, not a wrong proof. 503, limiter-neutral;
+		// the failure slots were already released at verify
+		// time, so no budget burns either.
+		middleware.MarkLimiterNeutral(r)
+		auditLogReq(cfg, r, "step_up_totp_persist_failed", cfg.AdminUsername())
+		writeStepUpErr(w, r, http.StatusServiceUnavailable, "totp_persist_failed",
+			"Step-up authentication is temporarily unavailable: the two-factor replay counter could not be saved. Check the server log and disk, then try again.")
 		return false
 	default:
 		auditLogReq(cfg, r, "step_up_failed", cfg.AdminUsername())
@@ -936,6 +978,28 @@ type stepUpProof struct {
 	passwordHash string
 	mode         stepUpMode
 	totpEnabled  bool
+	// successIP / successEligible carry the success-IP
+	// exemption the proof earns once it is fully confirmed
+	// (counter consumed or the combined apply landed).
+	// Deferred proofs must not record it at verify time: a
+	// replayed TOTP code verifies fine and only refuses at
+	// consumption, so recording early would hand the
+	// exemption to a replay. successEligible is false under
+	// the public default password (must-change), mirroring
+	// Login and immediate step-up.
+	successIP       string
+	successEligible bool
+}
+
+// recordSuccessIP grants the success-IP exemption for a fully
+// confirmed proof. Callers whose apply consumes the TOTP
+// counter itself (settings CAS, combined *WithTOTPLocked
+// mutators) call this only after that apply succeeds;
+// confirmLocked/consumeDeferredStepUp cover the rest.
+func (proof stepUpProof) recordSuccessIP() {
+	if proof.successEligible && proof.successIP != "" {
+		recordAuthSuccessIP(proof.successIP)
+	}
 }
 
 // verifyStepUpDeferred verifies the proof now, consuming nothing.
@@ -955,7 +1019,17 @@ func (proof stepUpProof) confirmLocked(cfg *config.Config, w http.ResponseWriter
 	if !proof.confirmLockedNoConsume(cfg, w, r) {
 		return false
 	}
-	return consumeDeferredStepUp(cfg, w, r, proof.counter, proof.consume, proof.secretHash)
+	if !consumeDeferredStepUp(cfg, w, r, proof.counter, proof.consume, proof.secretHash) {
+		return false
+	}
+	if !proof.consume {
+		// Password-only deferred proof: nothing to consume,
+		// so confirmation is the fully-proven point. (The
+		// consume path records inside consumeDeferredStepUp,
+		// once the counter actually lands.)
+		proof.recordSuccessIP()
+	}
+	return true
 }
 
 // confirmLockedNoConsume is confirmLocked without TOTP
@@ -1050,7 +1124,7 @@ func sessionStillValid(cfg *config.Config, r *http.Request) bool {
 // sessionPresented reports whether the request carries a
 // session token at all (Bearer or session cookie).
 func sessionPresented(r *http.Request) bool {
-	if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+	if bearerTokenValue(r) != "" {
 		return true
 	}
 	_, ok := middleware.SessionCookieValue(r)
@@ -1201,11 +1275,27 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 			"Step-up authentication failed: the password or two-factor code is incorrect.")
 		return stepUpProof{}, false
 	}
+	// Correct proof, unpersistable replay counter: server
+	// fault, not a wrong proof — release both failure slots,
+	// stay limiter-neutral, answer 503 distinctly (same
+	// semantics as journalPending above and Login).
+	persistFailed := func() (stepUpProof, bool) {
+		globalStepUpLimiter.release(ip, ipSlot)
+		globalAuthBudget.release(globalSlot)
+		middleware.MarkLimiterNeutral(r)
+		auditLogReq(cfg, r, "step_up_totp_persist_failed", cfg.AdminUsername())
+		writeStepUpErr(w, r, http.StatusServiceUnavailable, "totp_persist_failed",
+			"Step-up authentication is temporarily unavailable: the two-factor replay counter could not be saved. Check the server log and disk, then try again.")
+		return stepUpProof{}, false
+	}
 	// A step-up proof under the public default password (the
 	// forced-change save itself) must not earn the success-IP
-	// exemption either — see Login.
+	// exemption either — see Login. Immediate successes record
+	// it here; deferred proofs carry it in the proof and record
+	// only once confirmed/consumed (see stepUpProof).
+	successEligible := !snap.MustChangePassword && !mustChangeOverride.Load()
 	recordSuccess := func() {
-		if !snap.MustChangePassword && !mustChangeOverride.Load() {
+		if successEligible {
 			recordAuthSuccessIP(ip)
 		}
 	}
@@ -1221,7 +1311,7 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 			globalStepUpLimiter.release(ip, ipSlot)
 			globalAuthBudget.release(globalSlot)
 			recordSuccess()
-			return stepUpProof{passwordHash: snap.AdminPasswordHash, mode: mode, totpEnabled: totpEnabled}, true
+			return stepUpProof{passwordHash: snap.AdminPasswordHash, mode: mode, totpEnabled: totpEnabled, successIP: ip, successEligible: successEligible}, true
 		}
 		// Both factors: password proven, now the TOTP code. A wrong
 		// password above never reaches here, so it cannot burn codes.
@@ -1232,41 +1322,48 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 		if deferTOTP {
 			globalStepUpLimiter.release(ip, ipSlot)
 			globalAuthBudget.release(globalSlot)
-			return stepUpProof{counter: ctr, consume: true, secretHash: snap.TOTPSecretHash, passwordHash: snap.AdminPasswordHash, mode: mode, totpEnabled: totpEnabled}, true
+			return stepUpProof{counter: ctr, consume: true, secretHash: snap.TOTPSecretHash, passwordHash: snap.AdminPasswordHash, mode: mode, totpEnabled: totpEnabled, successIP: ip, successEligible: successEligible}, true
 		}
 		switch consumeCounter(ctr, snap.TOTPSecretHash) {
 		case config.TOTPConsumed:
 		case config.TOTPJournalPending:
 			return journalPending()
+		case config.TOTPPersistFailed:
+			return persistFailed()
 		default:
 			return fail()
 		}
 		globalStepUpLimiter.release(ip, ipSlot)
 		globalAuthBudget.release(globalSlot)
 		recordSuccess()
-		return stepUpProof{passwordHash: snap.AdminPasswordHash, mode: mode, totpEnabled: totpEnabled}, true
+		return stepUpProof{passwordHash: snap.AdminPasswordHash, mode: mode, totpEnabled: totpEnabled, successIP: ip, successEligible: successEligible}, true
 	}
 	// Either factor, TOTP enabled.
 	if passwordOK {
 		globalStepUpLimiter.release(ip, ipSlot)
 		globalAuthBudget.release(globalSlot)
 		recordSuccess()
-		return stepUpProof{passwordHash: snap.AdminPasswordHash, mode: mode, totpEnabled: totpEnabled}, true
+		return stepUpProof{passwordHash: snap.AdminPasswordHash, mode: mode, totpEnabled: totpEnabled, successIP: ip, successEligible: successEligible}, true
 	}
 	if code != "" {
 		if ctr, valid := crypto.VerifyTOTPCounter(snap.TOTPSecret, code, time.Now()); valid {
 			if deferTOTP {
 				globalStepUpLimiter.release(ip, ipSlot)
 				globalAuthBudget.release(globalSlot)
-				return stepUpProof{counter: ctr, consume: true, secretHash: snap.TOTPSecretHash, passwordHash: snap.AdminPasswordHash, mode: mode, totpEnabled: totpEnabled}, true
+				return stepUpProof{counter: ctr, consume: true, secretHash: snap.TOTPSecretHash, passwordHash: snap.AdminPasswordHash, mode: mode, totpEnabled: totpEnabled, successIP: ip, successEligible: successEligible}, true
 			}
 			switch consumeCounter(ctr, snap.TOTPSecretHash) {
 			case config.TOTPConsumed:
 				globalStepUpLimiter.release(ip, ipSlot)
 				globalAuthBudget.release(globalSlot)
-				return stepUpProof{passwordHash: snap.AdminPasswordHash, mode: mode, totpEnabled: totpEnabled}, true
+				// TOTP-only success earns the exemption
+				// exactly like a password success.
+				recordSuccess()
+				return stepUpProof{passwordHash: snap.AdminPasswordHash, mode: mode, totpEnabled: totpEnabled, successIP: ip, successEligible: successEligible}, true
 			case config.TOTPJournalPending:
 				return journalPending()
+			case config.TOTPPersistFailed:
+				return persistFailed()
 			}
 		}
 	}

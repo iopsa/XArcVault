@@ -2458,6 +2458,26 @@ var errRenameLandedSyncFailed = errors.New("atomic write renamed into place but 
 // writeFileAtomicSync (tests inject a post-rename failure).
 var configSyncDirFn = syncDir
 
+// RemoveAndSyncDir removes path and fsyncs its parent directory
+// so the removal itself is crash-durable: without the directory
+// fsync a crash can resurrect the removed file (a secret-bearing
+// .bak copy, an imported config/token store a rollback deleted,
+// a service account an import removed). An already-absent path
+// is success, but the directory is still fsynced — durable
+// ABSENCE is the contract, and an earlier removal whose entry
+// was never fsynced could otherwise be resurrected by a crash.
+// Windows has no directory fsync (see syncDir); the removal
+// itself is the best available there.
+func RemoveAndSyncDir(path string) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := syncDir(filepath.Dir(path)); err != nil {
+		return fmt.Errorf("fsyncing directory %s after removing %s: %w", filepath.Dir(path), filepath.Base(path), err)
+	}
+	return nil
+}
+
 // syncDir fsyncs a directory so a rename/removal inside it is
 // crash-durable. Windows has no directory fsync; the rename
 // itself is the best available there.

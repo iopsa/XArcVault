@@ -125,6 +125,9 @@ func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		unlockWrites()
 		locked = false
+		// Combined apply landed (counter consumed in its
+		// persist): the deferred proof earns its exemption.
+		proof.recordSuccessIP()
 		if changedAudit != "" {
 			auditLog(cfg, "oauth_credentials_updated", changedAudit)
 		}

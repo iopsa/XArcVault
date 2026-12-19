@@ -28,22 +28,37 @@ const driveScope = "https://www.googleapis.com/auth/drive"
 // or Bearer) for handlers whose route is not wrapped in RequireAuth —
 // notably the OAuth callback, which Google redirects to. A download
 // ticket (scope=download) or a revoked session never qualifies.
+// bearerTokenValue extracts a Bearer token case-insensitively
+// (RFC 6750 auth-scheme), mirroring middleware extraction.
+func bearerTokenValue(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	i := strings.IndexAny(h, " \t")
+	if i <= 0 || !strings.EqualFold(h[:i], "Bearer") {
+		return ""
+	}
+	return strings.TrimSpace(h[i+1:])
+}
+
 func adminSessionToken(cfg *config.Config, r *http.Request) (string, bool) {
-	token := ""
-	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-		token = h[len("Bearer "):]
-	} else if v, ok := middleware.SessionCookieValue(r); ok {
-		token = v
+	// Mirror middleware candidates: Bearer first, then cookie;
+	// an empty/invalid Bearer never shadows a valid cookie.
+	var candidates []string
+	if tok := bearerTokenValue(r); tok != "" {
+		candidates = append(candidates, tok)
 	}
-	if token == "" {
-		return "", false
+	if v, ok := middleware.SessionCookieValue(r); ok && v != "" {
+		if len(candidates) == 0 || candidates[0] != v {
+			candidates = append(candidates, v)
+		}
 	}
-	claims, err := crypto.Verify(cfg.SecretKey(), token)
-	if err != nil || claims.Scope != "" || claims.Sub != "admin" ||
-		claims.SessionVersion != cfg.SessionVersion() || cfg.IsTokenRevoked(claims.JTI) {
-		return "", false
+	for _, token := range candidates {
+		claims, err := crypto.Verify(cfg.SecretKey(), token)
+		if err == nil && claims.Scope == "" && claims.Sub == "admin" &&
+			claims.SessionVersion == cfg.SessionVersion() && !cfg.IsTokenRevoked(claims.JTI) {
+			return token, true
+		}
 	}
-	return token, true
+	return "", false
 }
 
 // OAuth state/verifier cookies are HMAC-signed with the server secret

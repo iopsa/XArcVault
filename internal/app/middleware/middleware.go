@@ -25,10 +25,13 @@ package middleware
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"math"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -166,8 +169,12 @@ func guardExempt(r *http.Request) bool {
 // somehow gets the cookie attached must not mutate state.
 //
 // The check applies only when the request actually relies on the cookie:
-// a mutating method, a session cookie present, and no Bearer token (Bearer
-// is not ambient — a cross-site form cannot attach it). Verdicts, in order:
+// a mutating method, a session cookie present, and no VALID admin Bearer
+// token (Bearer is not ambient — a cross-site form cannot attach it).
+// An invalid Bearer token does not skip the check: RequireAuth falls
+// back to the cookie when the Bearer token does not verify, so such a
+// request really is cookie-authenticated and must pass the origin
+// check like any other. Verdicts, in order:
 //   - Origin present: it must be an exact allowlisted/same origin (the
 //     same set CORS trusts with credentials). "null" and unparseable
 //     origins are rejected.
@@ -179,7 +186,7 @@ func guardExempt(r *http.Request) bool {
 //     browsers always send Origin on mutating requests.
 func (m *M) csrf(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !isMutatingMethod(r.Method) || bearerToken(r) != "" || !hasSessionCookie(r) {
+		if !isMutatingMethod(r.Method) || !hasSessionCookie(r) || m.hasValidBearerAdmin(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -990,25 +997,131 @@ func SaturatingAdd(a, b int64) int64 {
 	return a + b
 }
 
-// MaxBody caps the request body at limit bytes via http.MaxBytesReader.
-// Apply it to every non-streaming write endpoint in the router; uploads get
-// MaxUploadBytes plus multipart slack, downloads are GETs. Handlers reading
-// past the cap get an error and the connection is closed by the server.
-// The cap applies to chunked bodies too (MaxBytesReader counts bytes
-// as they arrive, declared Content-Length or not). A negative limit
-// can only be a saturated/overflowed huge value, so it is treated
-// as math.MaxInt64 — effectively unlimited, but still through the
-// counting reader — never as "no cap". Zero keeps the historical
-// no-cap meaning for callers that pass it deliberately.
+// bodyTooLarge answers 413 and closes the connection: the declared
+// (or already-arriving) body is over the cap, so the server must not
+// drain the remainder for keep-alive reuse.
+func bodyTooLarge(w http.ResponseWriter) {
+	w.Header().Set("Connection", "close")
+	jsonError(w, http.StatusRequestEntityTooLarge, "Request body too large.")
+}
+
+// MaxBody caps the request body at limit bytes. A declared
+// Content-Length over the limit is rejected with 413 before the
+// handler runs — previously the cap only bit when a handler actually
+// read, so body-ignoring routes accepted (and the server then
+// drained) arbitrarily large declared bodies. Chunked/undeclared
+// bodies go through http.MaxBytesReader, which counts bytes as they
+// arrive; handlers reading past the cap get an error and the
+// connection is closed by the server. Apply it to every
+// body-reading write endpoint in the router; uploads get
+// MaxUploadBytes plus multipart slack (declared bodies over that
+// are likewise 413 before the streaming handler starts), downloads
+// are GETs. Body-ignoring routes use MaxBodyIgnored instead. A
+// negative limit can only be a saturated/overflowed huge value, so
+// it is treated as math.MaxInt64 — effectively unlimited, but still
+// through the counting reader — never as "no cap". Zero keeps the
+// historical no-cap meaning for callers that pass it deliberately.
 func MaxBody(limit int64) func(http.Handler) http.Handler {
 	if limit < 0 {
 		limit = math.MaxInt64
 	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if limit > 0 && r.ContentLength > limit {
+				bodyTooLarge(w)
+				return
+			}
 			if r.Body != nil && limit > 0 {
 				r.Body = http.MaxBytesReader(w, r.Body, limit)
 			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// ignoredBodyDrainTimeout bounds draining a body on a route that
+// ignores it (MaxBodyIgnored). Legitimate clients send no body (or
+// a tiny one that arrives with the headers) on those routes, so a
+// generous total deadline still cuts a slow trickle that would
+// otherwise hold the handler, its rate-limiter slot and the
+// connection indefinitely — the server has no whole-request
+// ReadTimeout (it would kill uploads/downloads). A var so tests can
+// shrink it; production code never writes it.
+var ignoredBodyDrainTimeout = 15 * time.Second
+
+// MaxBodyIgnored is MaxBody for routes whose handler never reads the
+// body (DELETE file/account/audit, logout, restore, download
+// ticket): step-up proof on those routes rides headers, not the
+// body. The cap is enforced before the handler runs:
+//
+//   - declared Content-Length over limit: 413, handler not called;
+//   - otherwise any body present (declared or chunked) is drained
+//     and discarded under a total read deadline
+//     (ignoredBodyDrainTimeout, via http.ResponseController — a
+//     no-op where the writer cannot carry one, e.g. httptest
+//     recorders, where the byte cap still applies) BEFORE the
+//     handler runs, so a trickling body can neither hold the route
+//     nor trigger its side effect and then stall the connection.
+//     Over-limit chunked bodies get 413, a drain timeout 408, a
+//     truncated body 400 — all with Connection: close, handler not
+//     called.
+//
+// Requests with no body (the normal case on these routes) pass
+// straight through with no deadline armed. After a successful drain
+// the deadline is cleared (it is connection-scoped; leaving it set
+// could cut a later read on the keep-alive connection) and the
+// handler sees an empty body. Limit semantics match MaxBody
+// (negative saturates to math.MaxInt64, zero is no cap/no drain —
+// do not wire zero on a body-ignoring route).
+func MaxBodyIgnored(limit int64) func(http.Handler) http.Handler {
+	if limit < 0 {
+		limit = math.MaxInt64
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if limit == 0 || r.Body == nil || r.ContentLength == 0 {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if r.ContentLength > limit {
+				bodyTooLarge(w)
+				return
+			}
+			// Read one sentinel byte past the cap so an
+			// over-limit chunked body is detected, without
+			// overflowing a saturated limit.
+			readCap := limit
+			if readCap < math.MaxInt64 {
+				readCap++
+			}
+			rc := http.NewResponseController(w)
+			_ = rc.SetReadDeadline(time.Now().Add(ignoredBodyDrainTimeout))
+			n, err := io.CopyBuffer(io.Discard, io.LimitReader(r.Body, readCap), make([]byte, 32<<10))
+			_ = rc.SetReadDeadline(time.Time{})
+			switch {
+			case n > limit:
+				bodyTooLarge(w)
+				return
+			case err == nil && r.ContentLength > 0 && n < r.ContentLength:
+				// Body ended before its declared length
+				// (net/http usually reports this as
+				// ErrUnexpectedEOF, handled below).
+				w.Header().Set("Connection", "close")
+				jsonError(w, http.StatusBadRequest, "Failed to read request body.")
+				return
+			case err != nil:
+				w.Header().Set("Connection", "close")
+				var netErr net.Error
+				if (errors.As(err, &netErr) && netErr.Timeout()) || errors.Is(err, os.ErrDeadlineExceeded) {
+					jsonError(w, http.StatusRequestTimeout, "Request body timed out.")
+				} else {
+					jsonError(w, http.StatusBadRequest, "Failed to read request body.")
+				}
+				return
+			}
+			r.Body = http.NoBody
+			r.ContentLength = 0
+			r.GetBody = nil
 			next.ServeHTTP(w, r)
 		})
 	}

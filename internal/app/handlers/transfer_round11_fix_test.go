@@ -271,7 +271,7 @@ func TestShortcutCacheOrderBoundedAndDeduped(t *testing.T) {
 	}
 }
 
-func TestDownloadMultiRangeInlineNoPreviewCap(t *testing.T) {
+func TestDownloadMultiRangeInlinePreviewCapped(t *testing.T) {
 	cfg := testConfig(t)
 	body := strings.Repeat("x", textPreviewCapBytes+1000)
 	fake := &auditFakeDrive{
@@ -284,16 +284,18 @@ func TestDownloadMultiRangeInlineNoPreviewCap(t *testing.T) {
 	pool.SetClient("a@example.com", newAuditFakeDrive(t, fake))
 	drive.ClearFindCache()
 	defer drive.ClearFindCache()
-	// Multi-range + inline: full body 200 (Range ignored), not
-	// the inline preview cap's unrelated single range.
+	// Multi-range + inline text preview (round 12 low): the
+	// preview cap applies — the panel only renders the first
+	// chunk, so a multi-range header must not stream the
+	// whole giant text file. Single explicit ranges are
+	// still honoured (seeking).
 	req := downloadReq("big1", "?inline=1")
 	req.Header.Set("Range", "bytes=0-1,3-4")
 	rec := httptest.NewRecorder()
 	Download(cfg, pool).ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || rec.Body.Len() != len(body) ||
-		rec.Header().Get("Content-Range") != "" {
-		t.Fatalf("multi-range inline: %d len=%d CR=%q, want 200 full body",
-			rec.Code, rec.Body.Len(), rec.Header().Get("Content-Range"))
+	if rec.Code != http.StatusPartialContent || rec.Body.Len() != textPreviewCapBytes {
+		t.Fatalf("multi-range inline: %d len=%d CR=%q, want 206 capped at %d",
+			rec.Code, rec.Body.Len(), rec.Header().Get("Content-Range"), textPreviewCapBytes)
 	}
 }
 
