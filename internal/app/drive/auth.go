@@ -355,6 +355,20 @@ func (p *Pool) RemoveAccount(ctx context.Context, email string) error {
 // paired with an epoch bump invalidating every outstanding
 // stamp (fail closed, retry) — ClearAllHealth's trade.
 // Caller holds healthMu (write).
+//
+// The bump must not orphan POOLED accounts' marks: health
+// entries and revoked-backoff marks carry the epoch they
+// were recorded under, and both the whitewash guard
+// (markHealthStampLocked) and revokedBackoffActive match a
+// mark against the stamp's epoch. Bumping the epoch without
+// re-stamping pooled marks silently disarmed both — a
+// sticky reconnect_required could be overwritten by the
+// next ok probe and the dead grant rescanned on every
+// lookup — even though those accounts never left the pool.
+// Re-stamp pooled marks to the new epoch (generation
+// untouched, so a mark already stale by generation stays
+// stale); non-pooled marks keep the old epoch and stay
+// inert, like their pruned generations.
 func (p *Pool) pruneHealthGenLocked(pooled func(string) bool) {
 	if len(p.healthGen) <= quotaProbeSeqMax {
 		return
@@ -363,6 +377,18 @@ func (p *Pool) pruneHealthGenLocked(pooled func(string) bool) {
 	for email := range p.healthGen {
 		if !pooled(email) {
 			delete(p.healthGen, email)
+		}
+	}
+	for email, h := range p.health {
+		if pooled(email) && h.epoch != p.healthEpoch {
+			h.epoch = p.healthEpoch
+			p.health[email] = h
+		}
+	}
+	for email, mark := range p.revokedBackoff {
+		if pooled(email) && mark.epoch != p.healthEpoch {
+			mark.epoch = p.healthEpoch
+			p.revokedBackoff[email] = mark
 		}
 	}
 }

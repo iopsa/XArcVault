@@ -30,7 +30,7 @@ func TestBackupExportRejectsOversize(t *testing.T) {
 	path := filepath.Join(dir, "oauth_config.json")
 	// An oversized preserved unknown value pushes the marshaled
 	// backup past the import limit.
-	content := fmt.Sprintf(`{"secret_key":"test-secret-key-0123456789abcdef","token_encryption_key":"test-token-key-0123456789abcdef0","root_folder_id":"abc","admin_username":"admin","admin_password_hash":%q,"oversized_note":%q}`,
+	content := fmt.Sprintf(`{"secret_key":"353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a","token_encryption_key":"368301c2b7276bc34a983b3db7737af6cf03bb8826bd6365ef02143560e51f91","root_folder_id":"abc","admin_username":"admin","admin_password_hash":%q,"oversized_note":%q}`,
 		hash, strings.Repeat("x", maxBackupBytes))
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
@@ -97,35 +97,39 @@ func TestBackupPrimaryNormalizedOnValidateAndInstall(t *testing.T) {
 	}
 }
 
-// Round 4 #8: OAuth validate probe succeeds only on 2xx-without-error
-// or the known invalid_grant; non-2xx with no/unknown error fails.
+// Round 4 #8: OAuth validate probe succeeds only on a 2xx
+// carrying an access_token (round 14: an empty/unparseable 2xx
+// proves nothing) or the known invalid_grant at 400; non-2xx
+// with no/unknown error fails.
 func TestOAuthProbeClassification(t *testing.T) {
 	cases := []struct {
 		status int
 		err    string
+		token  bool
 		want   bool
 	}{
-		{200, "", true},
-		{204, "", true},
-		{400, "invalid_grant", true},
+		{200, "", true, true},
+		{200, "", false, false},
+		{204, "", false, false},
+		{400, "invalid_grant", false, true},
 		// Round 13: the verdict respects HTTP status — an
 		// invalid_grant body on 2xx/3xx/5xx is not Google
 		// authenticating the client.
-		{200, "invalid_grant", false},
-		{302, "invalid_grant", false},
-		{500, "invalid_grant", false},
-		{503, "redirect_uri_mismatch", false},
-		{500, "", false},
-		{502, "", false},
-		{404, "", false},
-		{301, "", false},
-		{500, "some_unknown_error", false},
-		{400, "invalid_client", false},
-		{400, "redirect_uri_mismatch", false},
-		{200, "invalid_client", false},
+		{200, "invalid_grant", false, false},
+		{302, "invalid_grant", false, false},
+		{500, "invalid_grant", false, false},
+		{503, "redirect_uri_mismatch", false, false},
+		{500, "", false, false},
+		{502, "", false, false},
+		{404, "", false, false},
+		{301, "", false, false},
+		{500, "some_unknown_error", false, false},
+		{400, "invalid_client", false, false},
+		{400, "redirect_uri_mismatch", false, false},
+		{200, "invalid_client", false, false},
 	}
 	for _, c := range cases {
-		if ok, _ := classifyProbeResult(c.status, c.err, "desc"); ok != c.want {
+		if ok, _ := classifyProbeResult(c.status, c.err, "desc", c.token); ok != c.want {
 			t.Errorf("classifyProbeResult(%d, %q) = %v, want %v", c.status, c.err, ok, c.want)
 		}
 	}

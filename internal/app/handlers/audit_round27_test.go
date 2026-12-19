@@ -146,7 +146,7 @@ func TestSettingsFEFFIdentifiers(t *testing.T) {
 // backup's token key, as a real export carries them).
 func round27TokenBackup(t *testing.T, clientID string) string {
 	t.Helper()
-	aead, err := crypto.NewSecretAEAD("backup-token-key-0123456789abcdef")
+	aead, err := crypto.NewSecretAEAD("eb0106552b748dd873241cf72f319034e6bece6117616f27dc74a200bdf7fe9b")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +219,7 @@ func TestBackupTokenRecordClientIDNormalized(t *testing.T) {
 			if rec.ClientSecret != recBefore.ClientSecret {
 				t.Error("record client_secret was rewritten")
 			}
-			aead, err := crypto.NewSecretAEAD("backup-token-key-0123456789abcdef")
+			aead, err := crypto.NewSecretAEAD("eb0106552b748dd873241cf72f319034e6bece6117616f27dc74a200bdf7fe9b")
 			if err != nil {
 				t.Fatal(err)
 			}

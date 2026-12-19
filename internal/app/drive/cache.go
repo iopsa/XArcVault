@@ -45,12 +45,18 @@ func trimMapSampleTo[K comparable, V any](m map[K]V, target int) {
 // the cache lock, O(max) per store. Evicting to 3/4 makes
 // the scan amortized O(1) per store (one scan per max/4
 // stores); the extra evicted entries only cost a refetch.
-func trimCacheMap[K comparable, V any](m map[K]V, max int, expired func(V) bool) {
+//
+// expired receives the trim's single now: capturing it once
+// here keeps a time.Now() clock read per entry out of the
+// O(max) scan under the caller's cache lock (and judges every
+// entry against the same instant).
+func trimCacheMap[K comparable, V any](m map[K]V, max int, expired func(V, time.Time) bool) {
 	if len(m) <= max {
 		return
 	}
+	now := time.Now()
 	for k, v := range m {
-		if expired(v) {
+		if expired(v, now) {
 			delete(m, k)
 		}
 	}
@@ -489,8 +495,8 @@ func (p *Pool) ancestrySetSeqVisited(stamp HealthStamp, id string, allowed bool,
 // Caller holds ancestryMu.
 func (p *Pool) trimAncestryLocked(key accountNodeKey) {
 	if _, exists := p.ancestry[key]; !exists {
-		trimCacheMap(p.ancestry, ancestryMaxSize, func(e ancestryEntry) bool {
-			return time.Now().After(e.expires)
+		trimCacheMap(p.ancestry, ancestryMaxSize, func(e ancestryEntry, now time.Time) bool {
+			return now.After(e.expires)
 		})
 	}
 }
@@ -652,8 +658,8 @@ func (p *Pool) metaSetSeqStamp(stamp HealthStamp, id string, parents []string, g
 // Caller holds metaMu.
 func (p *Pool) trimMetaLocked(key accountNodeKey) {
 	if _, exists := p.meta[key]; !exists {
-		trimCacheMap(p.meta, metaMaxSize, func(e metaEntry) bool {
-			return time.Now().After(e.expires)
+		trimCacheMap(p.meta, metaMaxSize, func(e metaEntry, now time.Time) bool {
+			return now.After(e.expires)
 		})
 	}
 }
@@ -733,20 +739,12 @@ func (p *Pool) ClearCaches() {
 	p.quotaProbeSeq = map[string]uint64{}
 	p.quotaInvalidateAt = map[string]quotaInvalidateMark{}
 	// Pending deductions survive (completed-upload bytes), but
-	// expired ones are pruned here too, not only on adjust.
+	// expired ones are pruned here too, not only on adjust:
+	// expired-prefix prune per account (running totals stay
+	// exact), not a scan of every live entry under quotaMu.
 	now := time.Now()
-	for acct, list := range p.pendingDeductions {
-		kept := list[:0]
-		for _, d := range list {
-			if now.Before(d.expires) {
-				kept = append(kept, d)
-			}
-		}
-		if len(kept) == 0 {
-			delete(p.pendingDeductions, acct)
-		} else {
-			p.pendingDeductions[acct] = kept
-		}
+	for acct := range p.pendingDeductions {
+		p.prunePendingAccountLocked(acct, now)
 	}
 	p.quotaMu.Unlock()
 
@@ -913,8 +911,8 @@ func nodeMetaSetSeqStamp(p *Pool, stamp HealthStamp, id string, m nodeMeta, gen 
 // Caller holds nodeMetaMu.
 func trimNodeMetaLocked(p *Pool, email, id string) {
 	if _, exists := nodeMetaCache[nodeMetaKey{p, email, id}]; !exists {
-		trimCacheMap(nodeMetaCache, metaMaxSize, func(m nodeMeta) bool {
-			return time.Now().After(m.expires)
+		trimCacheMap(nodeMetaCache, metaMaxSize, func(m nodeMeta, now time.Time) bool {
+			return now.After(m.expires)
 		})
 	}
 }
@@ -1897,14 +1895,35 @@ func (p *Pool) IsDescendantOfAnyFresh(ctx context.Context, svc *gdrive.Service, 
 	if len(set) == 0 {
 		return false, nil
 	}
-	return p.isDescendantOfSet(ctx, svc, set, id, stamp, true)
+	return p.isDescendantMatch(ctx, svc, func(s string) bool { return set[s] }, id, stamp, true)
+}
+
+// IsDescendantOfFreshFunc is IsDescendantOfAnyFresh with a
+// predicate instead of an ancestor set: match is consulted for
+// id itself and for every node/parent the fresh walk reaches
+// (O(depth) calls on a chain, no set copy — the caller can
+// answer from a live registry index instead of materializing
+// every registered root per check). Semantics are otherwise
+// identical: the walk stops at the archive root, one failed
+// branch does not abort the search for a proof, a parent that
+// matches proves descent even at/past the depth cap, and a
+// stale stamp or a root change during the walk voids a
+// negative answer. A nil match matches nothing. match must be
+// safe to call repeatedly and should be a pure lookup: it may
+// be consulted more than once for the same id (as a parent,
+// then as a node).
+func (p *Pool) IsDescendantOfFreshFunc(ctx context.Context, svc *gdrive.Service, id string, stamp HealthStamp, match func(string) bool) (bool, error) {
+	if match == nil {
+		return false, nil
+	}
+	return p.isDescendantMatch(ctx, svc, match, id, stamp, true)
 }
 
 func (p *Pool) isDescendantOrSelf(ctx context.Context, svc *gdrive.Service, ancestorID, id string, stamp HealthStamp, fresh bool) (bool, error) {
-	return p.isDescendantOfSet(ctx, svc, map[string]bool{ancestorID: true}, id, stamp, fresh)
+	return p.isDescendantMatch(ctx, svc, func(s string) bool { return s == ancestorID }, id, stamp, fresh)
 }
 
-func (p *Pool) isDescendantOfSet(ctx context.Context, svc *gdrive.Service, ancestorIDs map[string]bool, id string, stamp HealthStamp, fresh bool) (result bool, err error) {
+func (p *Pool) isDescendantMatch(ctx context.Context, svc *gdrive.Service, match func(string) bool, id string, stamp HealthStamp, fresh bool) (result bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, ancestryWalkTimeout)
 	defer cancel()
 	// The walk stops at the archive root (below): ancestors
@@ -1929,77 +1948,122 @@ func (p *Pool) isDescendantOfSet(ctx context.Context, svc *gdrive.Service, ances
 			result, err = false, errArchiveRootChanged
 		}
 	}()
-	visited := map[string]bool{}
+	// visited tracks, per node, the shallowest depth at which
+	// it was successfully expanded (parents fetched) and the
+	// shallowest depth at which an expansion attempt failed
+	// (fetch error, deadline, node budget). Depth matters: a
+	// node first reached at/past the depth cap is unresolved
+	// there — its parents were fetched and match-checked but
+	// not explored — so reaching it again via a shallower
+	// path must RE-expand it (queueing its parents at the
+	// shallower depth), not skip it as visited. The old
+	// depth-agnostic visited set skipped that re-expansion
+	// and reported errAncestryTooDeep for a chain the
+	// shallower path fully resolved. Re-expansion is bounded:
+	// depths strictly decrease per node (at most
+	// ancestryMaxDepth+1 expansions of one node) and every
+	// expansion still takes from the shared node budget, so
+	// total expansions never exceed ancestryMaxNodes.
+	type visitState struct {
+		depth     int  // shallowest successful expansion
+		fetched   bool // depth is valid
+		failDepth int  // shallowest failed expansion attempt
+		failed    bool // failDepth is valid
+	}
+	visited := map[string]visitState{}
 	type frame struct {
 		id    string
 		depth int
 	}
 	stack := []frame{{id, 0}}
 	budget := &ancestryBudget{remaining: ancestryMaxNodes}
-	// unresolved records the first branch that could not be
-	// fully explored (Drive error, depth/node cap, deadline).
-	// One bad branch must not abort the walk: another parent
-	// chain may still PROVE descent, and a proof blocks the
-	// caller regardless of the failed branch. The error is
-	// only reported when no proof was found and at least one
-	// branch stayed unresolved (fail closed, never a false
-	// "not a descendant").
-	var unresolved error
+	// unresolved records, per node, a branch that could not
+	// be fully explored (Drive error, depth/node cap,
+	// deadline). One bad branch must not abort the walk:
+	// another parent chain may still PROVE descent, and a
+	// proof blocks the caller regardless of the failed
+	// branch. The error is only reported when no proof was
+	// found and at least one branch stayed unresolved (fail
+	// closed, never a false "not a descendant"). Entries are
+	// per node so a shallower re-expansion that resolves a
+	// previously capped/failed node clears exactly its own
+	// entry instead of leaving a stale walk-wide error.
+	unresolved := map[string]error{}
+	var unresolvedOrder []string // first-record order, for a deterministic final error
+	setUnresolved := func(node string, e error) {
+		if _, ok := unresolved[node]; !ok {
+			unresolvedOrder = append(unresolvedOrder, node)
+		}
+		unresolved[node] = e
+	}
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		if ancestorIDs[cur.id] {
+		if match(cur.id) {
 			return true, nil
 		}
 		if cur.id == root && root != "" {
 			continue // archive root: branch resolved, stop here
 		}
-		if visited[cur.id] {
-			continue
+		st := visited[cur.id]
+		if (st.fetched && st.depth <= cur.depth) ||
+			(st.failed && st.failDepth <= cur.depth) {
+			continue // already expanded (or failed) at this depth or shallower
 		}
 		// Deadline + node budget at every expansion: cached
 		// nodes never touch Drive, so the context would
 		// otherwise go unobserved for a whole cache-hit walk.
 		// On either limit the branch is unresolved, but the
 		// remaining stack is still scanned for a proof node
-		// (membership needs no fetch).
+		// (match needs no fetch). A node already fetched once
+		// keeps its earlier verdict state: if its subtree was
+		// resolved, a redundant shallower re-expansion hitting
+		// the limit must not manufacture an error, and if a
+		// descendant branch is unresolved that entry already
+		// fails the walk closed.
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			if unresolved == nil {
-				unresolved = ctxErr
+			visited[cur.id] = visitState{depth: st.depth, fetched: st.fetched, failDepth: cur.depth, failed: true}
+			if !st.fetched {
+				setUnresolved(cur.id, ctxErr)
 			}
 			continue
 		}
 		if !budget.take() {
-			if unresolved == nil {
-				unresolved = errAncestryTooLarge
+			visited[cur.id] = visitState{depth: st.depth, fetched: st.fetched, failDepth: cur.depth, failed: true}
+			if !st.fetched {
+				setUnresolved(cur.id, errAncestryTooLarge)
 			}
 			continue
 		}
-		visited[cur.id] = true
 		parents, ferr := p.cachedParentsMode(ctx, svc, cur.id, stamp, fresh)
 		if ferr != nil {
-			if unresolved == nil {
-				unresolved = ferr
+			visited[cur.id] = visitState{depth: st.depth, fetched: st.fetched, failDepth: cur.depth, failed: true}
+			if !st.fetched {
+				setUnresolved(cur.id, ferr)
 			}
 			continue
 		}
-		// A parent that IS an ancestor proves descent even
-		// when this node sits at/past the depth cap or claims
-		// more parents than the walk budget: check membership
-		// over the raw list before any cap truncates it. (An
-		// ancestor exactly one level above the depth cap used
-		// to answer errAncestryTooDeep instead of true.)
+		visited[cur.id] = visitState{depth: cur.depth, fetched: true, failDepth: st.failDepth, failed: st.failed}
+		// A parent that matches proves descent even when this
+		// node sits at/past the depth cap or claims more
+		// parents than the walk budget: check match over the
+		// raw list before any cap truncates it. (An ancestor
+		// exactly one level above the depth cap used to answer
+		// errAncestryTooDeep instead of true.)
 		for _, parent := range parents {
-			if ancestorIDs[parent] {
+			if match(parent) {
 				return true, nil
 			}
 		}
 		if cur.depth >= ancestryMaxDepth {
-			if len(parents) > 0 && unresolved == nil {
+			if len(parents) > 0 {
 				// Unexplored parents beyond the cap could
-				// still lead to an ancestor: unresolved,
-				// not a proven negative.
-				unresolved = errAncestryTooDeep
+				// still lead to a match: unresolved, not a
+				// proven negative. A shallower re-expansion
+				// of this node clears the entry below.
+				setUnresolved(cur.id, errAncestryTooDeep)
+			} else {
+				delete(unresolved, cur.id)
 			}
 			continue
 		}
@@ -2010,21 +2074,34 @@ func (p *Pool) isDescendantOfSet(ctx context.Context, svc *gdrive.Service, ances
 			// unresolved instead of growing the stack — and
 			// the dedupe map — without bound.
 			parents = parents[:ancestryMaxNodes]
-			if unresolved == nil {
-				unresolved = errAncestryTooLarge
-			}
+			setUnresolved(cur.id, errAncestryTooLarge)
+		} else {
+			// This node itself is fully explored at this
+			// depth; any earlier capped/failed entry for it
+			// is resolved. (Parent branches record their
+			// own entries when popped.)
+			delete(unresolved, cur.id)
 		}
 		for _, parent := range dedupeStrings(parents) {
 			if parent == root && root != "" {
 				continue // resolved at the root; do not queue it
 			}
-			if !visited[parent] {
-				stack = append(stack, frame{parent, cur.depth + 1})
+			// Queue unless already expanded/failed at this
+			// depth or shallower; a deeper prior expansion
+			// (e.g. capped) must not block the shallower
+			// path from resolving the parent.
+			if pst, ok := visited[parent]; ok &&
+				((pst.fetched && pst.depth <= cur.depth+1) ||
+					(pst.failed && pst.failDepth <= cur.depth+1)) {
+				continue
 			}
+			stack = append(stack, frame{parent, cur.depth + 1})
 		}
 	}
-	if unresolved != nil {
-		return false, unresolved
+	for _, node := range unresolvedOrder {
+		if e, ok := unresolved[node]; ok {
+			return false, e
+		}
 	}
 	return false, nil
 }

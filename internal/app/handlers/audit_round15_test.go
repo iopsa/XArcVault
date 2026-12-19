@@ -49,7 +49,7 @@ func TestImportBackupRawBodyHeaderStepUp(t *testing.T) {
 		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "step_up_required") {
 			t.Fatalf("import without proof: got %d (%s), want 403 step_up_required", rec.Code, rec.Body.String())
 		}
-		if secret != "test-secret-key-0123456789abcdef" {
+		if secret != "353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a" {
 			t.Fatalf("live secret changed without proof: %q", secret)
 		}
 	})
@@ -61,7 +61,7 @@ func TestImportBackupRawBodyHeaderStepUp(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("import with B64 header: got %d (%s), want 200", rec.Code, rec.Body.String())
 		}
-		if secret != "backup-secret-key-0123456789abcde" {
+		if secret != "48eda9d02f517a33dca485c2809bd6bf6d2b72dc612a3e6d68ad9f0c6a092291" {
 			t.Fatalf("restored secret = %q, want the backup's", secret)
 		}
 	})
@@ -73,7 +73,7 @@ func TestImportBackupRawBodyHeaderStepUp(t *testing.T) {
 		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "step_up_failed") {
 			t.Fatalf("import with wrong B64 password: got %d (%s), want 403 step_up_failed", rec.Code, rec.Body.String())
 		}
-		if secret != "test-secret-key-0123456789abcdef" {
+		if secret != "353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a" {
 			t.Fatalf("live secret changed on failed proof: %q", secret)
 		}
 	})
@@ -121,7 +121,7 @@ func TestImportBackupRawBodyHeaderStepUp(t *testing.T) {
 			!strings.Contains(rec.Body.String(), "import again") {
 			t.Fatalf("duplicate-key import: got %d (%s), want 400 duplicated/import again", rec.Code, rec.Body.String())
 		}
-		if secret != "test-secret-key-0123456789abcdef" {
+		if secret != "353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a" {
 			t.Fatalf("live secret changed by refused import: %q", secret)
 		}
 	})
@@ -135,7 +135,7 @@ func TestImportBackupRawBodyHeaderStepUp(t *testing.T) {
 			!strings.Contains(rec.Body.String(), "import again") {
 			t.Fatalf("invalid-UTF-8-key import: got %d (%s), want 400 not valid UTF-8/import again", rec.Code, rec.Body.String())
 		}
-		if secret != "test-secret-key-0123456789abcdef" {
+		if secret != "353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a" {
 			t.Fatalf("live secret changed by refused import: %q", secret)
 		}
 	})

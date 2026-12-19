@@ -3,6 +3,19 @@
 ## Unreleased
 
 ### Fixed
+- Audit round 14: moved-out subtree contents are no longer
+  deleted (folder-chain verification before file phase); batch
+  delete claims, O(depth) registry predicate, delete circuit
+  breaker with jitter/Retry-After, sticky twin poison covering
+  listing skew, upload fresh-check after destination
+  registration, post-leg bounded wait instead of double-abort;
+  backup indent-expansion capped before encoding, non-regular
+  state files rejected, import domain-only lockout and weak-key
+  rejection, ambiguous-commit marker check, RSA size caps,
+  aggregate prev-state stat precheck; toast container no longer
+  captures clicks, date cache evicts oldest.
+
+### Fixed
 - Audit round 13: delete/mutation atomicity (mutation gate,
   upload destination registry, post-leg cleanup with honest 409);
   shared enumeration budget; parallel canDelete proof with

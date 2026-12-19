@@ -109,7 +109,7 @@ func BenchmarkEnumerateDescendants5050(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		nodes, err := enumerateDescendants(context.Background(), svc, "root1", func(string) error { return nil })
+		nodes, err := enumerateDescendants(context.Background(), svc, "root1", func([]string) error { return nil })
 		if err != nil || len(nodes) != 5050 {
 			b.Fatalf("nodes=%d err=%v", len(nodes), err)
 		}

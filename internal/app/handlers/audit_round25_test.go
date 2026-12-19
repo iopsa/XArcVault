@@ -129,7 +129,7 @@ func TestImportBackupRefusesRevokedJTIDefects(t *testing.T) {
 			}
 		})
 	}
-	if cfg.SecretKey() != "test-secret-key-0123456789abcdef" {
+	if cfg.SecretKey() != "353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a" {
 		t.Fatalf("live secret changed by refused imports: %q", cfg.SecretKey())
 	}
 
@@ -332,7 +332,7 @@ func TestExportBackupStoredDuplicateJTIRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "oauth_config.json")
-	content := fmt.Sprintf(`{"secret_key":"test-secret-key-0123456789abcdef","token_encryption_key":"test-token-key-0123456789abcdef0","root_folder_id":"abc","admin_username":"admin","admin_password_hash":%q,"revoked_jtis":{"jti-1":9999999999,"jti-1":0}}`, hash)
+	content := fmt.Sprintf(`{"secret_key":"353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a","token_encryption_key":"368301c2b7276bc34a983b3db7737af6cf03bb8826bd6365ef02143560e51f91","root_folder_id":"abc","admin_username":"admin","admin_password_hash":%q,"revoked_jtis":{"jti-1":9999999999,"jti-1":0}}`, hash)
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}

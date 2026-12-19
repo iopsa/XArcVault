@@ -205,7 +205,7 @@ func TestImportBackupRefusesNonASCIISuffixServiceAccount(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(cfg.CredentialsDir(), "sa.j\u017fon")); !os.IsNotExist(err) {
 		t.Fatalf("variant service account was installed despite refusal: %v", err)
 	}
-	if cfg.SecretKey() != "test-secret-key-0123456789abcdef" {
+	if cfg.SecretKey() != "353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a" {
 		t.Fatalf("live secret changed by refused import: %q", cfg.SecretKey())
 	}
 }
@@ -407,7 +407,7 @@ func TestImportBackupRefusesRawCollapsingKeys(t *testing.T) {
 		})
 	}
 	// Nothing was touched by any refusal.
-	if cfg.SecretKey() != "test-secret-key-0123456789abcdef" {
+	if cfg.SecretKey() != "353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a" {
 		t.Fatalf("live secret changed by refused imports: %q", cfg.SecretKey())
 	}
 	configAfter, err := os.ReadFile(cfg.ConfigPath())

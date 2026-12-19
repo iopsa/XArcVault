@@ -293,13 +293,27 @@ func RequireDownloadAuthWithMustChange(cfg *config.Config, mustChange func() boo
 			sawGatedAdmin := false
 			sawDomainBlockedAdmin := false
 			cookieTok, _ := SessionCookieValue(r)
-			candidates := []string{bearerToken(r), cookieTok, r.URL.Query().Get("ticket")}
-			seen := map[string]bool{}
-			for _, token := range candidates {
-				if token == "" || seen[token] {
+			// Fixed-size array + linear dedup against the
+			// earlier slots: three candidates never needed
+			// the slice and map allocations this paid on
+			// every download request. Order is unchanged
+			// (Bearer, cookie, ?ticket=) and a duplicate
+			// token is still verified only once.
+			candidates := [3]string{bearerToken(r), cookieTok, r.URL.Query().Get("ticket")}
+			for i, token := range candidates {
+				if token == "" {
 					continue
 				}
-				seen[token] = true
+				duplicate := false
+				for _, earlier := range candidates[:i] {
+					if earlier == token {
+						duplicate = true
+						break
+					}
+				}
+				if duplicate {
+					continue
+				}
 				claims, err := crypto.Verify(cfg.SecretKey(), token)
 				if err != nil {
 					continue

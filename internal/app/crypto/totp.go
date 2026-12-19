@@ -26,6 +26,16 @@ const (
 	// time too, or a known/guessable HMAC key (empty included)
 	// would satisfy the second factor for anyone who computes it.
 	minTOTPSecretBytes = 16
+	// maxTOTPSecretBytes is the largest secret enrollment
+	// accepts (handlers reject client-supplied secrets above
+	// it); verification and decoding enforce the same ceiling
+	// so a hand-edited/imported oversized secret cannot make
+	// every verify HMAC an unbounded client-supplied key.
+	maxTOTPSecretBytes = 64
+	// maxTOTPSecretEncodedChars is the base32 length of a
+	// maxTOTPSecretBytes secret with padding (64 bytes = 103
+	// data chars, padded to a multiple of 8).
+	maxTOTPSecretEncodedChars = 104
 )
 
 // GenerateTOTPSecret returns a fresh 160-bit secret, base32-encoded without
@@ -38,12 +48,43 @@ func GenerateTOTPSecret() (string, error) {
 	return strings.TrimRight(base32.StdEncoding.EncodeToString(b), "="), nil
 }
 
+// decodeTOTPSecret decodes a base32 secret, refusing anything
+// over the enrollment ceiling before allocating or hashing it:
+// the scan stops at the (maxTOTPSecretEncodedChars+1)-th
+// non-space character, so a ~100KB supplied secret is rejected
+// after ~100 bytes instead of being normalized, decoded and
+// HMACed whole on every verify. No floor here: TOTPCode is a
+// pure computation and weak-secret tests/diagnostics use it;
+// the 16-byte floor lives in VerifyTOTPCounter.
 func decodeTOTPSecret(secret string) ([]byte, error) {
-	s := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(secret), " ", ""))
+	trimmed := strings.TrimSpace(secret)
+	var b strings.Builder
+	b.Grow(maxTOTPSecretEncodedChars)
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c == ' ' {
+			continue
+		}
+		if b.Len() >= maxTOTPSecretEncodedChars {
+			return nil, fmt.Errorf("TOTP secret is too long (over %d decoded bytes)", maxTOTPSecretBytes)
+		}
+		if 'a' <= c && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		b.WriteByte(c)
+	}
+	s := b.String()
 	if pad := len(s) % 8; pad != 0 {
 		s += strings.Repeat("=", 8-pad)
 	}
-	return base32.StdEncoding.DecodeString(s)
+	key, err := base32.StdEncoding.DecodeString(s)
+	if err != nil {
+		return nil, err
+	}
+	if len(key) > maxTOTPSecretBytes {
+		return nil, fmt.Errorf("TOTP secret is too long (%d decoded bytes, maximum %d)", len(key), maxTOTPSecretBytes)
+	}
+	return key, nil
 }
 
 // TOTPCode computes the code for the time step containing t. It is
@@ -82,18 +123,19 @@ func VerifyTOTP(secret, code string, t time.Time) bool {
 
 // VerifyTOTPCounter is VerifyTOTP plus the matched time-step counter, so
 // callers can persist it and reject replays of the same (or an older) code.
-// A stored secret decoding to fewer than minTOTPSecretBytes never
-// verifies, even for its mathematically correct code (see the
-// constant): enrollment enforces the same floor, so only a
-// hand-edited/imported weak secret is affected, and it fails closed
-// until re-enrolled (set-password --clear-totp is the recovery).
+// A stored secret decoding to fewer than minTOTPSecretBytes (or
+// more than maxTOTPSecretBytes) never verifies, even for its
+// mathematically correct code (see the constants): enrollment
+// enforces the same bounds, so only a hand-edited/imported
+// out-of-range secret is affected, and it fails closed until
+// re-enrolled (set-password --clear-totp is the recovery).
 func VerifyTOTPCounter(secret, code string, t time.Time) (int64, bool) {
 	code = strings.TrimSpace(code)
 	if len(code) != totpDigits {
 		return 0, false
 	}
 	key, err := decodeTOTPSecret(secret)
-	if err != nil || len(key) < minTOTPSecretBytes {
+	if err != nil || len(key) < minTOTPSecretBytes || len(key) > maxTOTPSecretBytes {
 		return 0, false
 	}
 	for _, drift := range []int64{-1, 0, 1} {

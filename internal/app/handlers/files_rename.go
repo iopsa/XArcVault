@@ -269,7 +269,13 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// re-walk from the common file-move and
 			// move-to-root paths; folder-to-folder moves keep
 			// the fresh walk.
-			if (current.MimeType == drive.FolderMimeType || current.MimeType == "") && parentID != cfg.RootFolderID() {
+			alreadyParent := false
+			for _, p := range current.Parents {
+				if p == parentID {
+					alreadyParent = true
+				}
+			}
+			if !alreadyParent && (current.MimeType == drive.FolderMimeType || current.MimeType == "") && parentID != cfg.RootFolderID() {
 				descendant, derr := pool.IsDescendantOrSelfFresh(ctx, found.Service, fileID, parentID, found.Stamp)
 				if derr != nil {
 					log.Printf("Failed to verify move destination %s: %v", parentID, derr)
@@ -292,6 +298,17 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		parentChange := parentID != "" &&
 			!(len(current.Parents) == 1 && current.Parents[0] == parentID)
 		if !nameChange && !parentChange {
+			// Round 14 low: a no-op inside a deleting tree
+			// must not report success — the item is about to
+			// be permanently deleted. Fast path when no
+			// delete is running (one atomic load).
+			if blocked, berr := folderDeleteBlocks(ctx, pool, found.Service, found.Stamp, fileID, parentID); berr != nil {
+				writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
+				return
+			} else if blocked {
+				writeErr(w, http.StatusConflict, "That folder is being deleted. Try again shortly.")
+				return
+			}
 			// No-op still clears stale caches (round 11 low):
 			// the fresh snapshot just proved current state.
 			pool.AncestryDelete(fileID)
@@ -316,27 +333,15 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// held across the Drive update, so a claim either
 		// registered first (409 here) or waits and then
 		// enumerates the renamed/moved item in its new place.
-		gen := deleteRegistryGeneration()
-		if blocked, berr := folderDeleteBlocks(ctx, pool, found.Service, found.Stamp, fileID, parentID); berr != nil {
+		releaseGate, blocked, berr := lockMutationGateChecked(ctx, pool, found.Service, found.Stamp, fileID, parentID)
+		if berr != nil {
 			writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
 			return
 		} else if blocked {
 			writeErr(w, http.StatusConflict, "That folder is being deleted. Try again shortly.")
 			return
 		}
-
-		mutationGate.RLock()
-		if deleteRegistryGeneration() != gen {
-			if blocked, berr := folderDeleteBlocks(ctx, pool, found.Service, found.Stamp, fileID, parentID); berr != nil {
-				mutationGate.RUnlock()
-				writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
-				return
-			} else if blocked {
-				mutationGate.RUnlock()
-				writeErr(w, http.StatusConflict, "That folder is being deleted. Try again shortly.")
-				return
-			}
-		}
+		defer releaseGate()
 		patch := &gdrive.File{}
 		if nameChange {
 			patch.Name = name
@@ -360,7 +365,6 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		updateCtx, updateCancel := context.WithTimeout(ctx, driveCallTimeout)
 		updated, err := call.Context(updateCtx).Do()
 		updateCancel()
-		mutationGate.RUnlock()
 		if err != nil {
 			pool.HandleAuthError(found.Stamp, err)
 			if !isOwnerResult(found, fileID, pool) {

@@ -52,9 +52,17 @@ func TrustCFConnectingIP() bool { return trustCFConnectingIP.Load() }
 // trust-only stamp from WithTrustCFConnectingIP) and resolve live,
 // as before.
 type requestStamp struct {
-	trustCF      bool
-	clientIP     string
-	hasClientIP  bool
+	trustCF     bool
+	clientIP    string
+	hasClientIP bool
+	// bucketKey is clientBucketKey(clientIP), computed once
+	// here: a request crosses up to three limiters
+	// (rejection guard, flood, route), each reserving and
+	// releasing, so deriving it per limiter call re-parsed
+	// the IP ~6x per request (and re-formatted the IPv6
+	// /64 key, allocating, every time).
+	bucketKey    string
+	hasBucketKey bool
 	hostOnly     string
 	hasHost      bool
 	peerLoopback bool
@@ -82,6 +90,8 @@ func stampRequest(r *http.Request, trustCF bool) *http.Request {
 		hasClientIP:  true,
 	}
 	stamp.clientIP = resolveClientIP(r, trustCF, peer, peerStr, peerOK)
+	stamp.bucketKey = clientBucketKey(stamp.clientIP)
+	stamp.hasBucketKey = true
 	return r.WithContext(context.WithValue(r.Context(), requestStampKey{}, stamp))
 }
 
@@ -235,12 +245,30 @@ func peerIsLoopback(r *http.Request) bool {
 	return ok && ip.IsLoopback()
 }
 
+// bucketKeyFor is clientBucketKey(ClientIP(r)), reusing Wrap's
+// stamp when present so the limiters a request crosses share one
+// derivation. Unstamped requests (a Limiter used without Wrap)
+// derive it once per limiter wrap, still shared by that wrap's
+// reserve and release.
+func bucketKeyFor(r *http.Request) string {
+	if stamp, ok := stampFor(r); ok && stamp.hasBucketKey {
+		return stamp.bucketKey
+	}
+	return clientBucketKey(ClientIP(r))
+}
+
 // clientBucketKey normalises a ClientIP identity for rate-limit
 // bucketing: IPv6 clients are bucketed by their /64 prefix, so
 // rotating through addresses inside one delegated prefix (the usual
 // end-site allocation) cannot mint fresh buckets. IPv4 and
 // unparseable identities bucket as themselves.
 func clientBucketKey(ip string) string {
+	if strings.IndexByte(ip, ':') == -1 {
+		// No colon: an IPv4 identity or an unparseable one,
+		// both bucketed as themselves — skip the parse the
+		// common case used to pay per limiter call.
+		return ip
+	}
 	if strings.Contains(ip, "%") {
 		return ip // zoned: never a ClientIP result; bucket as itself
 	}

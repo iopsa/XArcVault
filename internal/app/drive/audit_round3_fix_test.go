@@ -259,15 +259,15 @@ func TestInvalidateQuotaEmptyIsNoOp(t *testing.T) {
 func TestPendingDeductionsPrunedOnAppend(t *testing.T) {
 	p := &Pool{
 		quota: map[string]quotaEntry{},
-		pendingDeductions: map[string][]pendingQuotaDeduction{
-			"gone@example.com": {{bytes: 5, expires: time.Now().Add(-time.Minute)}},
+		pendingDeductions: map[string]pendingDeductionList{
+			"gone@example.com": {entries: []pendingQuotaDeduction{{bytes: 5, expires: time.Now().Add(-time.Minute)}}, total: 5},
 		},
 	}
 	p.AdjustQuotaAfterUpload("a@example.com", 10)
 	if _, ok := p.pendingDeductions["gone@example.com"]; ok {
 		t.Fatal("expired deduction for removed account not pruned")
 	}
-	if len(p.pendingDeductions["a@example.com"]) != 1 {
+	if len(p.pendingDeductions["a@example.com"].entries) != 1 || p.pendingDeductions["a@example.com"].total != 10 {
 		t.Fatal("new deduction missing")
 	}
 }

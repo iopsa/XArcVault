@@ -48,6 +48,288 @@ const MaxSessionVersion = 1<<31 - 1
 // silently drop the body cap.
 const MaxUploadBytesLimit = math.MaxInt64 - (1 << 20)
 
+// Size caps for the state files this package reads and rewrites.
+// maxConfigFileBytes bounds oauth_config.json on load, on every
+// persist-path re-read, and on the indented bytes a persist may
+// produce: a hand-edited or planted config must not be slurped or
+// re-emitted unbounded (a compact deeply-nested unknown value
+// expands quadratically under indentation). 64 MiB matches the
+// import-journal cap and sits above the handlers' state-file
+// reads of the same file (16 MiB export, 48 MiB pre-import
+// snapshot), so no config those paths accept is refused here.
+// maxTokenStoreFileBytes bounds the legacy token-store read in
+// ensureSecrets the same way (48 MiB, the pre-import snapshot cap
+// for that file; the live token store caps itself at 16 MiB).
+const (
+	maxConfigFileBytes     = 64 << 20
+	maxTokenStoreFileBytes = 48 << 20
+)
+
+// errConfigTooLarge marks a state file (or its indented rewrite)
+// over its size cap.
+var errConfigTooLarge = errors.New("state file too large")
+
+// readFileCapped reads a regular file with a hard size cap: the
+// stat size is checked before opening and the read itself is
+// limited to maxBytes+1, so a file that grows (or is swapped)
+// between the two is still refused instead of slurped. A symlink
+// to a regular file is followed (a legitimate operator shape;
+// persist replaces the link itself via rename), but a non-regular
+// target (FIFO, device, directory) is refused before opening, so
+// the read can never block on a pipe. os.IsNotExist is preserved.
+func readFileCapped(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		if info, err = os.Stat(path); err != nil {
+			return nil, err
+		}
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file (%s); refusing to read it", path, info.Mode().Type())
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("%w: %s is %d bytes, over the %d-byte cap; refusing to read it", errConfigTooLarge, path, info.Size(), maxBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err != nil {
+		return nil, err
+	} else if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file (%s); refusing to read it", path, info.Mode().Type())
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%w: %s grew past the %d-byte cap while reading; refusing it", errConfigTooLarge, path, maxBytes)
+	}
+	return data, nil
+}
+
+// cappedWriter aborts a write once more than limit bytes have
+// been written, so an encoder streaming into it cannot grow the
+// destination past the cap.
+type cappedWriter struct {
+	w         io.Writer
+	remaining int64
+}
+
+func (c *cappedWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > c.remaining {
+		return 0, errConfigTooLarge
+	}
+	n, err := c.w.Write(p)
+	c.remaining -= int64(n)
+	return n, err
+}
+
+// marshalIndentCapped is json.MarshalIndent(v, "", "  ") with a
+// hard output cap, byte-identical for values under it (the
+// encoder's trailing newline is trimmed to match MarshalIndent;
+// callers append their own). The cap is enforced BEFORE encoding
+// by indentedJSONSize: encoding/json buffers the whole compact
+// and indented forms internally before writing anything, so a
+// capped writer alone would only bound the destination, not the
+// allocation a deeply-nested unknown config value expands into.
+// The capped writer stays as a second line of defence.
+func marshalIndentCapped(v interface{}, maxBytes int64) ([]byte, error) {
+	est, err := indentedJSONSize(v, 0, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	if est > maxBytes {
+		return nil, fmt.Errorf("%w: indented oauth_config.json would exceed the %d-byte cap; refusing to persist it — shrink or remove oversized unknown keys in oauth_config.json and retry", errConfigTooLarge, maxBytes)
+	}
+	var buf bytes.Buffer
+	buf.Grow(int(est) + 1)
+	enc := json.NewEncoder(&cappedWriter{w: &buf, remaining: maxBytes + 1})
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		if errors.Is(err, errConfigTooLarge) {
+			return nil, fmt.Errorf("%w: indented oauth_config.json would exceed the %d-byte cap; refusing to persist it", errConfigTooLarge, maxBytes)
+		}
+		return nil, err
+	}
+	out := buf.Bytes()
+	out = bytes.TrimSuffix(out, []byte("\n"))
+	if int64(len(out)) > maxBytes {
+		return nil, fmt.Errorf("%w: indented oauth_config.json would exceed the %d-byte cap; refusing to persist it", errConfigTooLarge, maxBytes)
+	}
+	return out, nil
+}
+
+// indentedJSONSize returns the exact size of v as rendered by
+// json.MarshalIndent(v, "", "  ") for the value shapes a config
+// raw map carries (decoded JSON values, native scalars,
+// map[string]int64, json.RawMessage), saturating at cap+1: as
+// soon as the running total passes cap it returns cap+1 without
+// walking the rest, and the remaining budget is passed down so a
+// deeply-nested value is refused after O(sqrt(cap)) levels of
+// indentation instead of after materialising its expansion.
+// Unknown leaf types fall back to estimating their compact
+// marshal's decoded form (callers never pass one).
+func indentedJSONSize(v interface{}, depth int, cap int64) (int64, error) {
+	add := func(total, n int64) int64 {
+		if total > cap || n > cap-total {
+			return cap + 1
+		}
+		return total + n
+	}
+	switch t := v.(type) {
+	case nil:
+		return 4, nil
+	case bool:
+		if t {
+			return 4, nil
+		}
+		return 5, nil
+	case string:
+		return add(0, jsonEscapedStringLen(t)), nil
+	case json.Number:
+		return add(0, int64(len(t))), nil
+	case json.RawMessage:
+		dec := json.NewDecoder(bytes.NewReader(t))
+		dec.UseNumber()
+		var decoded interface{}
+		if err := dec.Decode(&decoded); err != nil {
+			return 0, err
+		}
+		size, err := indentedJSONSize(decoded, depth, cap)
+		if err != nil {
+			return 0, err
+		}
+		// The encoder preserves raw string spellings ("\u0041"
+		// stays 8 bytes where the decoded estimate counts 3);
+		// 5 bytes of slack per raw byte keeps this an upper
+		// bound. Config raw maps carry no RawMessage today —
+		// this is defence for future callers.
+		return add(size, 5*int64(len(t))), nil
+	case int:
+		return add(0, int64(len(strconv.Itoa(t)))), nil
+	case int64:
+		return add(0, int64(len(strconv.FormatInt(t, 10)))), nil
+	case []byte:
+		// Base64 string form: 4 chars per 3 bytes, plus quotes.
+		return add(2, 4*int64((len(t)+2)/3)), nil
+	case map[string]interface{}:
+		if len(t) == 0 {
+			return 2, nil
+		}
+		total := int64(2 + 2*len(t) + 2*depth)
+		if total > cap {
+			return cap + 1, nil
+		}
+		for k, elem := range t {
+			total = add(total, int64(2*(depth+1))+jsonEscapedStringLen(k)+2)
+			if total > cap {
+				return cap + 1, nil
+			}
+			size, err := indentedJSONSize(elem, depth+1, cap-total)
+			if err != nil {
+				return 0, err
+			}
+			total = add(total, size)
+			if total > cap {
+				return cap + 1, nil
+			}
+		}
+		return total, nil
+	case map[string]int64:
+		if len(t) == 0 {
+			return 2, nil
+		}
+		total := int64(2 + 2*len(t) + 2*depth)
+		if total > cap {
+			return cap + 1, nil
+		}
+		for k, elem := range t {
+			total = add(total, int64(2*(depth+1))+jsonEscapedStringLen(k)+2+
+				int64(len(strconv.FormatInt(elem, 10))))
+			if total > cap {
+				return cap + 1, nil
+			}
+		}
+		return total, nil
+	case []interface{}:
+		if len(t) == 0 {
+			return 2, nil
+		}
+		total := int64(2 + 2*len(t) + 2*depth)
+		if total > cap {
+			return cap + 1, nil
+		}
+		for _, elem := range t {
+			total = add(total, int64(2*(depth+1)))
+			if total > cap {
+				return cap + 1, nil
+			}
+			size, err := indentedJSONSize(elem, depth+1, cap-total)
+			if err != nil {
+				return 0, err
+			}
+			total = add(total, size)
+			if total > cap {
+				return cap + 1, nil
+			}
+		}
+		return total, nil
+	default:
+		// Unknown leaf shape: marshal compactly, then estimate
+		// the decoded form so indentation is accounted for.
+		// Callers pass only the shapes above, so this never
+		// runs on the persist path.
+		data, err := json.Marshal(t)
+		if err != nil {
+			return 0, err
+		}
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.UseNumber()
+		var decoded interface{}
+		if err := dec.Decode(&decoded); err != nil {
+			return 0, err
+		}
+		return indentedJSONSize(decoded, depth, cap)
+	}
+}
+
+// jsonEscapedStringLen is the exact length of s as a JSON string
+// literal under encoding/json's default (HTML-escaping) rules.
+func jsonEscapedStringLen(s string) int64 {
+	n := int64(2)
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < 0x80 {
+			switch {
+			case c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t':
+				n += 2
+			case c == '<' || c == '>' || c == '&' || c < 0x20:
+				n += 6
+			default:
+				n++
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			n += 6 // repaired to \ufffd
+		} else if r == '\u2028' || r == '\u2029' {
+			n += 6
+		} else {
+			n += int64(size)
+		}
+		i += size
+	}
+	return n
+}
+
 // DefaultAdminPassword is the public bootstrap password applied
 // to a fresh install with no admin_password_hash. It is public
 // knowledge (README), so: a stored hash verifying against it
@@ -1386,7 +1668,7 @@ func validateEnv() error {
 		// would lock it out of its own token store with no
 		// in-band recovery). A NEW key should be generated:
 		// 64 hex characters, as minted on fresh installs.
-		log.Printf("WARNING: TOKEN_ENCRYPTION_KEY is shorter than 32 characters or looks low-entropy/human-chosen; it is brute-forceable against leaked ciphertexts and backups require a key of at least 32 characters (export will fail until it is replaced). Replace it with a generated key of at least 32 random characters (64 hex) and reconnect accounts, since rotating it makes stored tokens undecryptable.")
+		log.Printf("WARNING: TOKEN_ENCRYPTION_KEY is shorter than 32 characters or looks low-entropy/human-chosen; it is brute-forceable against leaked ciphertexts. A backup carrying it can still be exported for migration, but importing a backup with a short/weak token_encryption_key is rejected, so replace it with a generated key of at least 32 random characters (64 hex) and reconnect accounts, since rotating it makes stored tokens undecryptable.")
 	}
 	return nil
 }
@@ -1685,7 +1967,7 @@ func hasUnpairedSurrogateEscape(raw []byte) bool {
 
 func (c *Config) loadConfigFile() error {
 	raw := map[string]interface{}{}
-	data, err := os.ReadFile(c.path)
+	data, err := readFileCapped(c.path, maxConfigFileBytes)
 	switch {
 	case err == nil:
 		parsed, perr := decodeRawObject(data)
@@ -1971,15 +2253,16 @@ func (c *Config) loadConfigFile() error {
 	// about strongly but never refused on the live load path:
 	// refusing would lock an existing install out of every
 	// token sealed under it. The floor is enforced where a NEW
-	// key enters — backup import validation and LoadStrict
-	// (>=32) and fresh-install minting (64 hex) — and export
-	// refuses to hand out a backup carrying a short key.
+	// key enters — backup import validation rejects a
+	// short/weak key and fresh-install minting mints 64 hex —
+	// while export of a legacy weak key stays allowed so the
+	// install can still be migrated off it.
 	// Strict trial loads skip the warning: LoadStrict refuses
 	// the short key outright, and a warning on the throwaway
 	// config would only duplicate that refusal in the log.
 	if !c.strictTrial && c.tokenKey != "" &&
 		(len(c.tokenKey) < 32 || crypto.WeakSecretKey(c.tokenKey)) {
-		c.warnfKey("token_encryption_key", "token_encryption_key is shorter than 32 characters or looks low-entropy/human-chosen; it is brute-forceable against leaked ciphertexts and backup export will fail until it is replaced with a generated key of at least 32 random characters (64 hex, as minted on fresh installs) — rotating it makes stored tokens undecryptable, so reconnect accounts after rotating")
+		c.warnfKey("token_encryption_key", "token_encryption_key is shorter than 32 characters or looks low-entropy/human-chosen; it is brute-forceable against leaked ciphertexts. A backup carrying it can still be exported for migration, but importing a backup with a short/weak token_encryption_key is rejected, so replace it with a generated key of at least 32 random characters (64 hex, as minted on fresh installs) — rotating it makes stored tokens undecryptable, so reconnect accounts after rotating")
 	}
 
 	// client_secret / totp_secret are stored encrypted at rest
@@ -2392,7 +2675,7 @@ func canonicalJSONNumber(s string) string {
 // out. Returns the current file bytes (nil when absent). Must hold
 // c.mu.
 func (c *Config) externalChangeLocked() ([]byte, error) {
-	data, err := os.ReadFile(c.path)
+	data, err := readFileCapped(c.path, maxConfigFileBytes)
 	switch {
 	case err == nil:
 		if c.fileExists && configFileHash(data) == c.fileHash {
@@ -2558,7 +2841,7 @@ type sealedField struct{ binding, value string }
 
 func (c *Config) legacyTokenStoreSealedFields() ([]sealedField, int, error) {
 	path := filepath.Join(c.credentialsDir, "oauth_tokens.json")
-	data, err := os.ReadFile(path)
+	data, err := readFileCapped(path, maxTokenStoreFileBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, 0, nil
@@ -2647,7 +2930,7 @@ func (c *Config) ensureSecrets() error {
 	}
 
 	raw := map[string]interface{}{}
-	data, err := os.ReadFile(c.path)
+	data, err := readFileCapped(c.path, maxConfigFileBytes)
 	var rawKeyErr error
 	switch {
 	case err == nil:
@@ -2856,7 +3139,7 @@ func (c *Config) ensureSecrets() error {
 		// Writing would collapse/rename the offending keys.
 		return rawKeyErr
 	}
-	out, err := json.MarshalIndent(raw, "", "  ")
+	out, err := marshalIndentCapped(raw, maxConfigFileBytes)
 	if err != nil {
 		return err
 	}
@@ -3736,7 +4019,7 @@ func (c *Config) dischargeDurabilityLocked() error {
 	c.durabilityPending = false
 	c.landedBaseState, c.landedState = nil, nil
 	if c.pendingBakRemoval {
-		back, rerr := os.ReadFile(c.path)
+		back, rerr := readFileCapped(c.path, maxConfigFileBytes)
 		if rerr != nil {
 			return fmt.Errorf("reading persisted oauth_config.json before removing oauth_config.json.bak: %w", rerr)
 		}
@@ -3885,7 +4168,7 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 	// Marshal before writing the .bak, so no failure path sits
 	// between the .bak landing and the main write that could
 	// strand the copy without pendingBakRemoval set.
-	out, err := json.MarshalIndent(raw, "", "  ")
+	out, err := marshalIndentCapped(raw, maxConfigFileBytes)
 	if err != nil {
 		return err
 	}

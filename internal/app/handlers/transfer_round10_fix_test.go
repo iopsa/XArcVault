@@ -278,6 +278,12 @@ func TestUploadAmbiguousErrorLandedDetected(t *testing.T) {
 	landedUploadLookupDelay = 0
 	defer func() { landedUploadLookupDelay = oldDelay }()
 	cfg := testConfig(t)
+	// Round 14 M5: every same-name leg poisons its successor
+	// for skew+lookup; clear any tombstone left by an earlier
+	// upload test of abc/hello.txt so this leg is judged alone.
+	uploadTwinRegistry.Lock()
+	delete(uploadTwinRegistry.byKey, uploadTwinKey{"abc", "hello.txt"})
+	uploadTwinRegistry.Unlock()
 	// 308: the resumable client surfaces it immediately as a
 	// plain (ambiguous) error without its 32s chunk-retry loop,
 	// standing in for a network/5xx failure after the final chunk.

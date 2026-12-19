@@ -278,7 +278,7 @@ func TestEnumerateSharedBudgetAcrossParallelFolders(t *testing.T) {
 	// 420 descendants against a shared budget of 100: refused
 	// during enumeration, not after retaining a whole level.
 	nodes, err := enumerateDescendants(context.Background(), svc, "fold1",
-		func(string) error { return nil })
+		func([]string) error { return nil })
 	if !errors.Is(err, errTooManyDescendants) {
 		t.Fatalf("err=%v nodes=%d, want errTooManyDescendants", err, len(nodes))
 	}

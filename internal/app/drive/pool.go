@@ -611,7 +611,7 @@ type Pool struct {
 	// probe may not reflect yet (see quota.go): fresh probes have
 	// them subtracted until they expire, so invalidating the quota
 	// cache can never re-claim bytes a just-finished upload used.
-	pendingDeductions map[string][]pendingQuotaDeduction
+	pendingDeductions map[string]pendingDeductionList
 	// pendingPruneAt is the last cross-account pending-deduction
 	// prune (see adjustQuotaAfterUploadLocked): the full scan is
 	// throttled so upload bursts stay amortized O(1) per append.
@@ -708,7 +708,7 @@ func NewPool(cfg *config.Config) *Pool {
 		quotaBackoffClearGen: map[string]uint64{},
 		refreshSem:           make(chan struct{}, 1),
 		reserved:             map[string]int64{},
-		pendingDeductions:    map[string][]pendingQuotaDeduction{},
+		pendingDeductions:    map[string]pendingDeductionList{},
 		health:               map[string]accountHealth{},
 		healthGen:            map[string]uint64{},
 	}

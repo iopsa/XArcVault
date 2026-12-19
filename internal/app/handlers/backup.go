@@ -51,7 +51,10 @@ import (
 // the X-Step-Up-Password-B64 / X-Step-Up-Totp headers, import from those
 // headers or step_up_password / step_up_totp fields alongside the
 // backup object. Export validates the assembled backup with the same
-// validator import uses and refuses to hand out an unrestorable file.
+// validator import uses (minus the import-only rules: weak-key,
+// admin_domain_only-without-APP_DOMAIN and oversized-TOTP-secret
+// refusals, so a legacy install can still export for migration) and
+// refuses to hand out an unrestorable file.
 //
 // Passphrase-encrypted backups: export with an
 // X-Backup-Passphrase-B64 header (GET /api/admin/backup, same route
@@ -2410,7 +2413,11 @@ func encryptBackupEnvelopeContext(ctx context.Context, plaintext []byte, passphr
 	}
 	env.Ciphertext = base64.StdEncoding.EncodeToString(
 		gcm.Seal(nil, nonce, plaintext, env.aad()))
-	out, err := json.MarshalIndent(env, "", "  ")
+	// Capped: an envelope over the import limit could not be
+	// restored, and the marshal must not expand unbounded inside
+	// the export locks (the handler prechecks the exact size, so
+	// this only fires for direct callers).
+	out, err := marshalIndentCapped(env, maxBackupBytes-1)
 	if err != nil {
 		return nil, err
 	}
@@ -2439,7 +2446,7 @@ func encryptedBackupEnvelopeSize(plaintextLen int) int {
 	env.KDF.Salt = strings.Repeat("A", base64.StdEncoding.EncodedLen(16))
 	env.Cipher.Name = "aes-256-gcm"
 	env.Cipher.Nonce = strings.Repeat("A", base64.StdEncoding.EncodedLen(12))
-	header, _ := json.MarshalIndent(env, "", "  ")
+	header, _ := marshalIndentCapped(env, 4096)
 	return len(header) + base64.StdEncoding.EncodedLen(plaintextLen+16) + 1
 }
 
@@ -2606,6 +2613,422 @@ func backupPassphraseFromHeader(r *http.Request) (passphrase string, present, va
 // export validator enforces for contents).
 const maxBackupBytes = 5 << 20
 
+// errIndentedJSONTooLarge marks a marshalIndentCapped refusal:
+// the indented form would exceed the caller's cap.
+var errIndentedJSONTooLarge = errors.New("indented JSON too large")
+
+// cappedIndentWriter aborts a write once more than max bytes
+// have been written, so an encoder streaming into it cannot grow
+// the destination past the cap.
+type cappedIndentWriter struct {
+	buf      *bytes.Buffer
+	max      int
+	exceeded bool
+}
+
+func (w *cappedIndentWriter) Write(p []byte) (int, error) {
+	if w.buf.Len()+len(p) > w.max {
+		w.exceeded = true
+		return 0, errIndentedJSONTooLarge
+	}
+	return w.buf.Write(p)
+}
+
+// marshalIndentCapped is json.MarshalIndent(v, "", "  ") with a
+// hard output cap, byte-identical for values under it (the
+// encoder's trailing newline is trimmed to match MarshalIndent;
+// callers append their own). Backup config/token/service-account
+// values travel as json.RawMessage, and indenting a deeply
+// nested raw value expands quadratically (one indent run per
+// element per level): a few MiB of nested arrays in a stored
+// config or a crafted backup would otherwise allocate hundreds
+// of MiB inside the config+token locks before the size check
+// after the marshal could refuse it. encoding/json buffers the
+// whole compact and indented forms internally before writing
+// anything, so a capped writer alone would only bound the
+// destination, not that allocation; the exact indented size is
+// therefore estimated first (indentSizeEstimator, saturating at
+// the cap, no allocations on the raw-value scan) and the capped
+// writer stays as a second line of defence. The destination
+// buffer is grown to the exact estimated size, so the normal
+// path pays one scan and no regrowth.
+func marshalIndentCapped(v any, maxBytes int) ([]byte, error) {
+	est := &indentSizeEstimator{cap: int64(maxBytes)}
+	if err := est.value(v, 0); err != nil {
+		return nil, err
+	}
+	if est.exceeded {
+		return nil, fmt.Errorf("%w: indented JSON would exceed %d bytes", errIndentedJSONTooLarge, maxBytes)
+	}
+	var buf bytes.Buffer
+	buf.Grow(int(est.total) + 1)
+	w := &cappedIndentWriter{buf: &buf, max: maxBytes + 1}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		if w.exceeded || errors.Is(err, errIndentedJSONTooLarge) {
+			return nil, fmt.Errorf("%w: indented JSON would exceed %d bytes", errIndentedJSONTooLarge, maxBytes)
+		}
+		return nil, err
+	}
+	out := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	if len(out) > maxBytes {
+		return nil, fmt.Errorf("%w: indented JSON would exceed %d bytes", errIndentedJSONTooLarge, maxBytes)
+	}
+	return out, nil
+}
+
+// indentSizeEstimator accumulates the exact size of a value as
+// rendered by json.MarshalIndent(v, "", "  "), saturating just
+// past cap: once exceeded is set every add is a no-op and the
+// walks unwind immediately, so a deeply nested raw value is
+// refused after O(sqrt(cap)) levels of indentation instead of
+// after materialising its expansion. It knows the shapes the
+// backup paths marshal (backupFile, backupEnvelope, raw-message
+// maps, token records and their scalar/slice fields); unknown
+// leaf types fall back to a compact marshal of that leaf, which
+// underestimates indentation — the capped writer in
+// marshalIndentCapped is the backstop for those (callers never
+// pass one).
+type indentSizeEstimator struct {
+	cap      int64
+	total    int64
+	exceeded bool
+}
+
+func (e *indentSizeEstimator) add(n int64) {
+	if e.exceeded {
+		return
+	}
+	if n > e.cap-e.total {
+		e.exceeded = true
+		e.total = e.cap + 1
+		return
+	}
+	e.total += n
+}
+
+// objectField is one struct field for indentSizeEstimator.object.
+type indentObjectField struct {
+	key string
+	val any
+}
+
+func (e *indentSizeEstimator) object(depth int, fields []indentObjectField) error {
+	if len(fields) == 0 {
+		e.add(2)
+		return nil
+	}
+	e.add(1)
+	for i, f := range fields {
+		if i > 0 {
+			e.add(1)
+		}
+		e.add(1 + 2*int64(depth+1) + backupJSONEscapedStringLen(f.key) + 2)
+		if err := e.value(f.val, depth+1); err != nil {
+			return err
+		}
+		if e.exceeded {
+			return nil
+		}
+	}
+	e.add(2 + 2*int64(depth))
+	return nil
+}
+
+func (e *indentSizeEstimator) value(v any, depth int) error {
+	switch t := v.(type) {
+	case nil:
+		e.add(4)
+	case bool:
+		if t {
+			e.add(4)
+		} else {
+			e.add(5)
+		}
+	case int:
+		e.add(int64(len(strconv.Itoa(t))))
+	case int64:
+		e.add(int64(len(strconv.FormatInt(t, 10))))
+	case uint32:
+		e.add(int64(len(strconv.FormatUint(uint64(t), 10))))
+	case uint8:
+		e.add(int64(len(strconv.FormatUint(uint64(t), 10))))
+	case string:
+		e.add(backupJSONEscapedStringLen(t))
+	case []string:
+		if t == nil {
+			e.add(4)
+			break
+		}
+		if len(t) == 0 {
+			e.add(2)
+			break
+		}
+		e.add(1)
+		for i, s := range t {
+			if i > 0 {
+				e.add(1)
+			}
+			e.add(1 + 2*int64(depth+1) + backupJSONEscapedStringLen(s))
+			if e.exceeded {
+				return nil
+			}
+		}
+		e.add(2 + 2*int64(depth))
+	case json.RawMessage:
+		e.rawMessage(t, depth)
+	case map[string]json.RawMessage:
+		if t == nil {
+			e.add(4)
+			break
+		}
+		if len(t) == 0 {
+			e.add(2)
+			break
+		}
+		e.add(1)
+		first := true
+		for k, raw := range t {
+			if !first {
+				e.add(1)
+			}
+			first = false
+			e.add(1 + 2*int64(depth+1) + backupJSONEscapedStringLen(k) + 2)
+			e.rawMessage(raw, depth+1)
+			if e.exceeded {
+				return nil
+			}
+		}
+		e.add(2 + 2*int64(depth))
+	case map[string]drive.TokenRecord:
+		if t == nil {
+			e.add(4)
+			break
+		}
+		if len(t) == 0 {
+			e.add(2)
+			break
+		}
+		e.add(1)
+		first := true
+		for k, rec := range t {
+			if !first {
+				e.add(1)
+			}
+			first = false
+			e.add(1 + 2*int64(depth+1) + backupJSONEscapedStringLen(k) + 2)
+			if err := e.value(rec, depth+1); err != nil {
+				return err
+			}
+			if e.exceeded {
+				return nil
+			}
+		}
+		e.add(2 + 2*int64(depth))
+	case drive.TokenRecord:
+		// Mirrors drive.TokenRecord.MarshalJSON: the six known
+		// fields always, plus Extra verbatim except exact known
+		// keys (a case-variant shadow errors in the marshal;
+		// counting it here only overestimates a value that is
+		// refused either way).
+		fields := []indentObjectField{
+			{"token", t.Token},
+			{"refresh_token", t.RefreshToken},
+			{"token_uri", t.TokenURI},
+			{"client_id", t.ClientID},
+			{"client_secret", t.ClientSecret},
+			{"scopes", t.Scopes},
+		}
+		for k, raw := range t.Extra {
+			switch k {
+			case "token", "refresh_token", "token_uri", "client_id", "client_secret", "scopes":
+				continue
+			}
+			fields = append(fields, indentObjectField{k, raw})
+		}
+		return e.object(depth, fields)
+	case *backupFile:
+		if t == nil {
+			e.add(4)
+			break
+		}
+		return e.value(*t, depth)
+	case backupFile:
+		fields := []indentObjectField{
+			{"version", t.Version},
+			{"exported_at", t.ExportedAt},
+			{"warning", t.Warning},
+			{"config", t.Config},
+			{"tokens", t.Tokens},
+			{"service_accounts", t.ServiceAccounts},
+		}
+		if len(t.Warnings) > 0 {
+			fields = append(fields, indentObjectField{"warnings", t.Warnings})
+		}
+		if t.StepUpPassword != "" {
+			fields = append(fields, indentObjectField{"step_up_password", t.StepUpPassword})
+		}
+		if t.StepUpTOTP != "" {
+			fields = append(fields, indentObjectField{"step_up_totp", t.StepUpTOTP})
+		}
+		return e.object(depth, fields)
+	case *backupEnvelope:
+		if t == nil {
+			e.add(4)
+			break
+		}
+		return e.value(*t, depth)
+	case backupEnvelope:
+		return e.object(depth, []indentObjectField{
+			{"format", t.Format},
+			{"version", t.Version},
+			{"kdf", []indentObjectField{
+				{"name", t.KDF.Name},
+				{"time", t.KDF.Time},
+				{"memory_kib", t.KDF.MemoryKiB},
+				{"parallelism", t.KDF.Parallelism},
+				{"salt", t.KDF.Salt},
+			}},
+			{"cipher", []indentObjectField{
+				{"name", t.Cipher.Name},
+				{"nonce", t.Cipher.Nonce},
+			}},
+			{"ciphertext", t.Ciphertext},
+		})
+	case []indentObjectField:
+		return e.object(depth, t)
+	default:
+		data, err := json.Marshal(t)
+		if err != nil {
+			return err
+		}
+		e.add(int64(len(data)))
+	}
+	return nil
+}
+
+// rawMessage adds the exact indented size of raw rendered at
+// the given depth, in one allocation-free byte scan that
+// simulates encoding/json's compact-then-indent: whitespace
+// outside strings is dropped, '<'/'>'/'&' and invalid UTF-8
+// bytes inside strings expand to \uXXXX escapes, and every
+// element/closing bracket gains a newline plus its indent run.
+// Duplicate keys are counted as written (the marshal preserves
+// them), unlike a decode-based estimate. Invalid JSON may be
+// miscounted, which is harmless: the encoder then errors as it
+// did before, and its compacting buffer stays proportional to
+// the input.
+func (e *indentSizeEstimator) rawMessage(raw json.RawMessage, depth int) {
+	if raw == nil {
+		e.add(4)
+		return
+	}
+	containers := 0
+	pendingOpen := false
+	inString := false
+	for i := 0; i < len(raw); i++ {
+		if e.exceeded {
+			return
+		}
+		c := raw[i]
+		if inString {
+			switch {
+			case c == '\\':
+				e.add(2)
+				i++ // the escaped byte (hex digits of \uXXXX count singly after)
+			case c == '"':
+				e.add(1)
+				inString = false
+			case c == '<' || c == '>' || c == '&':
+				e.add(6)
+			case c < 0x80:
+				e.add(1)
+			default:
+				r, size := utf8.DecodeRune(raw[i:])
+				switch {
+				case r == utf8.RuneError && size == 1:
+					e.add(6)
+				case r == '\u2028' || r == '\u2029':
+					e.add(6)
+					i += size - 1
+				default:
+					e.add(int64(size))
+					i += size - 1
+				}
+			}
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			continue
+		}
+		if pendingOpen {
+			pendingOpen = false
+			if c == '}' || c == ']' {
+				// Empty container: "{}" / "[]" with no newline.
+				e.add(1)
+				containers--
+				continue
+			}
+			e.add(1 + 2*int64(depth+containers))
+		}
+		switch c {
+		case '{', '[':
+			e.add(1)
+			containers++
+			pendingOpen = true
+		case '}', ']':
+			if containers > 0 {
+				e.add(2 + 2*int64(depth+containers-1))
+				containers--
+			} else {
+				e.add(1)
+			}
+		case ',':
+			e.add(2 + 2*int64(depth+containers))
+		case ':':
+			e.add(2)
+		case '"':
+			e.add(1)
+			inString = true
+		default:
+			e.add(1)
+		}
+	}
+}
+
+// backupJSONEscapedStringLen is the exact length of s as a JSON
+// string literal under encoding/json's default (HTML-escaping)
+// rules.
+func backupJSONEscapedStringLen(s string) int64 {
+	n := int64(2)
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < 0x80 {
+			switch {
+			case c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t':
+				n += 2
+			case c == '<' || c == '>' || c == '&' || c < 0x20:
+				n += 6
+			default:
+				n++
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			n += 6 // repaired to \ufffd
+		} else if r == '\u2028' || r == '\u2029' {
+			n += 6
+		} else {
+			n += int64(size)
+		}
+		i += size
+	}
+	return n
+}
+
 // Backup warning bounds, shared by the import validator and the
 // export warning generator: export must never assemble a backup its
 // own validator rejects (one warning per skipped credentials file
@@ -2696,17 +3119,71 @@ const maxExportStateFileBytes = 16 << 20
 // errStateFileTooLarge marks a stat-cap refusal naming the file.
 var errStateFileTooLarge = errors.New("state file too large")
 
-// readStateFileCapped reads path refusing (by stat first, then
-// on actual length) a regular file over maxBytes.
-func readStateFileCapped(path string, maxBytes int64) ([]byte, error) {
-	if info, err := os.Stat(path); err == nil {
-		if info.Mode().IsRegular() && info.Size() > maxBytes {
-			return nil, fmt.Errorf("%w: %q is %d bytes, over the %d-byte limit for a backup snapshot; shrink or restore %s and try again", errStateFileTooLarge, filepath.Base(path), info.Size(), maxBytes, filepath.Base(path))
+// errStateFileNotRegular marks a refusal naming a state path
+// that is not a regular file (FIFO, device, directory, socket).
+var errStateFileNotRegular = errors.New("state file not regular")
+
+// trimStateFileSentinel strips the sentinel prefix from a
+// readStateFileCapped refusal so handlers can show the
+// actionable remainder.
+func trimStateFileSentinel(err error) string {
+	for _, sentinel := range []error{errStateFileTooLarge, errStateFileNotRegular} {
+		if errors.Is(err, sentinel) {
+			return strings.TrimPrefix(err.Error(), sentinel.Error()+": ")
 		}
-	} else if !os.IsNotExist(err) {
+	}
+	return err.Error()
+}
+
+// stateFileOpenFlags returns O_NONBLOCK for the shipped
+// platforms (linux/amd64+arm64, darwin/arm64 — see
+// scripts/build-release.sh) so opening a FIFO planted at a
+// state path cannot block inside the config+token locks; the
+// descriptor is then fstat-refused as non-regular. The flag
+// value is spelled numerically because syscall.O_NONBLOCK does
+// not exist on Windows, which this package still compiles for;
+// there (and on unlisted Unix arches whose O_NONBLOCK value
+// differs) the fstat check plus the capped read still bound
+// the read, matching drive's saCandidateOpenFlags split.
+func stateFileOpenFlags() int {
+	switch runtime.GOOS {
+	case "linux":
+		switch runtime.GOARCH {
+		case "amd64", "arm64", "386", "arm", "riscv64", "loong64", "ppc64", "ppc64le", "s390x":
+			return 0o4000 // O_NONBLOCK on these Linux arches
+		}
+	case "darwin", "freebsd", "netbsd", "openbsd", "dragonfly":
+		return 0x0004 // O_NONBLOCK on Darwin and the BSDs
+	}
+	return 0
+}
+
+// readStateFileCapped reads path refusing a non-regular file
+// and (by fstat first, then on actual length) a regular file
+// over maxBytes. The descriptor is checked rather than the
+// path, so a symlink swap between check and read cannot
+// smuggle a device in: a symlink to /dev/zero is refused
+// before a byte is read instead of being slurped until memory
+// runs out, a FIFO opens non-blocking and is refused instead
+// of wedging the locks, and a symlink to a regular file still
+// works. os.IsNotExist is preserved for a missing file.
+func readStateFileCapped(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|stateFileOpenFlags(), 0)
+	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(path)
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %q is not a regular file (%s); replace it with a regular file and try again", errStateFileNotRegular, filepath.Base(path), info.Mode().Type())
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("%w: %q is %d bytes, over the %d-byte limit for a backup snapshot; shrink or restore %s and try again", errStateFileTooLarge, filepath.Base(path), info.Size(), maxBytes, filepath.Base(path))
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
@@ -3751,13 +4228,22 @@ var errExportBackupTooLarge = errors.New("backup too large")
 // on up to 5 MiB — the redundant passes are gone, every check
 // still runs exactly once on the bytes being handed out.
 func marshalAndValidateExportBackup(backup *backupFile) ([]byte, error) {
-	data, err := json.MarshalIndent(backup, "", "  ")
+	// Capped at the import limit (minus the trailing newline
+	// the handler adds): a stored raw value whose indented form
+	// expands past it is refused by estimate, before the
+	// expansion is allocated inside the locks.
+	data, err := marshalIndentCapped(backup, maxBackupBytes-1)
 	if err != nil {
-		// A stored raw value that will not marshal is a
-		// validation refusal if the validator can name it;
-		// only an unnamed marshal failure is a 500.
+		// A stored raw value that will not marshal — or one
+		// whose expansion is over the limit — is a validation
+		// refusal if the validator can name a defect in it;
+		// only an unnamed marshal failure is a 500, and a valid
+		// but oversized backup is the clean too-large refusal.
 		if _, verr := validateBackup(backup); verr != nil {
 			return nil, verr
+		}
+		if errors.Is(err, errIndentedJSONTooLarge) {
+			return nil, fmt.Errorf("%w: Backup would exceed the %d-byte import limit, so it was not exported: it could not be restored. Remove service accounts or oversized stored values and export again.", errExportBackupTooLarge, maxBackupBytes)
 		}
 		return nil, fmt.Errorf("%w: %w", errExportBackupMarshal, err)
 	}
@@ -3798,8 +4284,11 @@ func marshalAndValidateExportBackup(backup *backupFile) ([]byte, error) {
 	if mutated(beforeConfig, backup.Config) ||
 		mutated(beforeTokens, backup.Tokens) ||
 		mutated(beforeSAs, backup.ServiceAccounts) {
-		data, err = json.MarshalIndent(backup, "", "  ")
+		data, err = marshalIndentCapped(backup, maxBackupBytes-1)
 		if err != nil {
+			if errors.Is(err, errIndentedJSONTooLarge) {
+				return nil, fmt.Errorf("%w: Backup would exceed the %d-byte import limit, so it was not exported: it could not be restored. Remove service accounts or oversized stored values and export again.", errExportBackupTooLarge, maxBackupBytes)
+			}
 			return nil, fmt.Errorf("%w: %w", errExportBackupMarshal, err)
 		}
 		if err := checkExportBackupRawKeys(data); err != nil {
@@ -3941,7 +4430,22 @@ func validateServiceAccounts(sas map[string]json.RawMessage) error {
 // extra PEM blocks. A substring check for "BEGIN PRIVATE KEY" let a
 // crafted/truncated key into the pool, where it failed only later at
 // token-exchange time as a clean-looking dead account.
+// Service-account RSA key bounds: Google issues 2048-bit keys
+// (~1.7 KiB PEM); 8192 bits (~6.5 KiB PEM) is generous headroom.
+// The length cap is judged before pem.Decode and the bit-length
+// bounds before the expensive key.Validate, so a crafted backup
+// cannot make validation parse or validate an arbitrarily large
+// key inside the import locks (the raw record cap alone allowed
+// a ~64 KiB private_key string).
+const (
+	maxServiceAccountPrivateKeyBytes = 8 << 10
+	maxServiceAccountPrivateKeyBits  = 8192
+)
+
 func validateServiceAccountPrivateKey(pemText string) error {
+	if len(pemText) > maxServiceAccountPrivateKeyBytes {
+		return fmt.Errorf("private_key is %d bytes, over the %d-byte limit for an RSA private key", len(pemText), maxServiceAccountPrivateKeyBytes)
+	}
 	if strings.Contains(pemText, "YOUR_PRIVATE_KEY") {
 		return fmt.Errorf("private_key is a template placeholder")
 	}
@@ -3973,11 +4477,19 @@ func validateServiceAccountPrivateKey(pemText string) error {
 	default:
 		return fmt.Errorf("private_key PEM block type %q is not a private key", block.Type)
 	}
-	if err := key.Validate(); err != nil {
+	// BitLen is cheap; Validate's primality work is not, so the
+	// bounds are judged first.
+	if key.N == nil {
 		return fmt.Errorf("private_key RSA key is invalid")
 	}
 	if key.N.BitLen() < 2048 {
 		return fmt.Errorf("private_key RSA key is %d bits, below the 2048-bit minimum", key.N.BitLen())
+	}
+	if key.N.BitLen() > maxServiceAccountPrivateKeyBits {
+		return fmt.Errorf("private_key RSA key is %d bits, over the %d-bit maximum", key.N.BitLen(), maxServiceAccountPrivateKeyBits)
+	}
+	if err := key.Validate(); err != nil {
+		return fmt.Errorf("private_key RSA key is invalid")
 	}
 	return nil
 }
@@ -4151,6 +4663,11 @@ func writeExportReadError(w http.ResponseWriter, what string, err error) {
 		writeJSON(w, http.StatusConflict, map[string]interface{}{
 			"detail": "Backup export refused: " + strings.TrimPrefix(err.Error(), errStateFileTooLarge.Error()+": ") + ". Nothing was exported.",
 			"code":   "state_file_too_large",
+		})
+	case errors.Is(err, errStateFileNotRegular):
+		writeJSON(w, http.StatusConflict, map[string]interface{}{
+			"detail": "Backup export refused: " + trimStateFileSentinel(err) + ". Nothing was exported.",
+			"code":   "state_file_not_regular",
 		})
 	case errors.Is(err, errDuplicateTopLevelKey):
 		writeJSON(w, http.StatusConflict, map[string]interface{}{
@@ -4587,7 +5104,16 @@ var backupStringKeys = []string{
 // sessions, or install undecryptable/plaintext secrets:
 //
 //   - secret_key and token_encryption_key are both required and at
-//     least 32 chars (a legacy backup without a token key, whose
+//     least 32 chars, and on IMPORT additionally not weak by
+//     crypto.WeakSecretKey however long they are (export still
+//     accepts a legacy weak key so the install can be migrated;
+//     importing one would install a guessable session-signing /
+//     secret-encryption key);
+//   - on IMPORT, admin_domain_only=true is refused when this
+//     install has no APP_DOMAIN and no ADMIN_DOMAIN_ONLY env
+//     override, because installing it would block local admin
+//     access and lock the operator out;
+//   - a legacy backup without a token key, whose
 //     tokens were sealed under secret_key, is rejected rather than
 //     trial-loaded into minting a fresh key that makes every token
 //     undecryptable; equal keys are accepted because the legacy
@@ -4598,7 +5124,8 @@ var backupStringKeys = []string{
 //   - known config keys have exactly their expected JSON types;
 //   - client_secret / totp_secret / token secret fields are enc:vN:
 //     sealed (never plaintext) and decryptable with the backup's key;
-//   - a TOTP secret decodes to >=16 bytes and its replay counter is
+//   - a TOTP secret decodes to >=16 bytes (and, on import,
+//     <=64 bytes) and its replay counter is
 //     not in the future (a future counter would reject every code);
 //   - every token record is a strict object with a usable refresh
 //     token and the Drive scope, keyed by a lowercase email;
@@ -4642,7 +5169,23 @@ func backupRevokedGrantAccounts(backup *backupFile) []string {
 	return out
 }
 
+// validateBackup is the export-direction validator: everything
+// import checks except the import-only refusals (weak keys,
+// admin_domain_only without APP_DOMAIN, oversized TOTP secret),
+// so a legacy install can still export a backup for migration.
 func validateBackup(backup *backupFile) (int64, error) {
+	return validateBackupMode(backup, false, nil)
+}
+
+// validateBackupForImport is validateBackup plus the
+// import-only refusals, judged against the live install cfg
+// (APP_DOMAIN / env overrides). cfg may be nil, in which case
+// the admin_domain_only lockout check cannot run and is skipped.
+func validateBackupForImport(backup *backupFile, cfg *config.Config) (int64, error) {
+	return validateBackupMode(backup, true, cfg)
+}
+
+func validateBackupMode(backup *backupFile, forImport bool, cfg *config.Config) (int64, error) {
 	if len(backup.Config) > 256 {
 		return 0, fmt.Errorf("backup config has too many keys")
 	}
@@ -4669,6 +5212,12 @@ func validateBackup(backup *backupFile) (int64, error) {
 	tokenKey, ok := backupConfigString(backup.Config, "token_encryption_key")
 	if !ok || len(tokenKey) < 32 {
 		return 0, fmt.Errorf("backup config token_encryption_key is missing or too short (minimum 32 characters); legacy backups without one cannot be imported")
+	}
+	if forImport && crypto.WeakSecretKey(secretKey) {
+		return 0, fmt.Errorf("backup config secret_key is too weak (it looks human-chosen or low-entropy, however long it is); rotate secret_key to a generated key of at least 32 random characters on the source server, export a fresh backup, and import that instead")
+	}
+	if forImport && crypto.WeakSecretKey(tokenKey) {
+		return 0, fmt.Errorf("backup config token_encryption_key is too weak (it looks human-chosen or low-entropy, however long it is); refusing to import it — export a fresh backup from a server with a generated token encryption key (rotating that key means reconnecting accounts and re-entering secrets) and import that instead")
 	}
 	// tokenKey == secretKey is the migrated-legacy state (see above)
 	// and restores fine; the backup contains both keys either way.
@@ -4764,17 +5313,40 @@ func validateBackup(backup *backupFile) (int64, error) {
 		var b bool
 		var str string
 		var num float64
-		if json.Unmarshal(raw, &b) != nil {
-			if json.Unmarshal(raw, &str) == nil {
-				switch strings.ToLower(strings.TrimSpace(str)) {
-				case "1", "true", "yes", "on", "y", "t", "enabled", "0", "false", "no", "off", "n", "f", "disabled":
-				default:
-					return 0, fmt.Errorf("backup config admin_domain_only must be a boolean")
-				}
-			} else if json.Unmarshal(raw, &num) == nil && (num == 0 || num == 1) {
-				// Legacy numeric boolean, as the loader migrates.
-			} else {
+		domainOnly := false
+		if json.Unmarshal(raw, &b) == nil {
+			domainOnly = b
+		} else if json.Unmarshal(raw, &str) == nil {
+			switch strings.ToLower(strings.TrimSpace(str)) {
+			case "1", "true", "yes", "on", "y", "t", "enabled":
+				domainOnly = true
+			case "0", "false", "no", "off", "n", "f", "disabled":
+			default:
 				return 0, fmt.Errorf("backup config admin_domain_only must be a boolean")
+			}
+		} else if json.Unmarshal(raw, &num) == nil && (num == 0 || num == 1) {
+			// Legacy numeric boolean, as the loader migrates.
+			domainOnly = num == 1
+		} else {
+			return 0, fmt.Errorf("backup config admin_domain_only must be a boolean")
+		}
+		// Importing admin_domain_only=true into an install with
+		// no APP_DOMAIN blocks loopback/local admin access with
+		// no domain that could satisfy the gate — a total
+		// lockout the settings path already refuses to create
+		// (round 13). An ADMIN_DOMAIN_ONLY env override wins
+		// over the file value, so the imported value cannot
+		// take effect and the import is safe either way.
+		if forImport && domainOnly && cfg != nil && !cfg.AppDomainSet() {
+			envOverridden := false
+			for _, key := range cfg.EnvLockedKeys() {
+				if key == "admin_domain_only" {
+					envOverridden = true
+					break
+				}
+			}
+			if !envOverridden {
+				return 0, fmt.Errorf("backup config admin_domain_only is true but APP_DOMAIN is not set on this server, so importing it would block local admin access and lock you out; set APP_DOMAIN to your panel domain (or ADMIN_DOMAIN_ONLY=false) and restart the server, then import again, or edit the backup to set admin_domain_only to false")
 			}
 		}
 	}
@@ -4842,8 +5414,20 @@ func validateBackup(backup *backupFile) (int64, error) {
 			return 0, fmt.Errorf("backup %s cannot be decrypted with the backup keys", key)
 		}
 		if key == "totp_secret" {
-			if n, err := crypto.TOTPSecretBytes(plain); err != nil || n < 16 {
+			n, err := crypto.TOTPSecretBytes(plain)
+			if err != nil && strings.Contains(err.Error(), "too long") {
+				// crypto caps decoding at 64 bytes, so an
+				// oversized secret surfaces as a decode error;
+				// name the cap instead of the floor. Such a
+				// secret cannot verify either, so refusing it
+				// in both directions loses nothing restorable.
+				return 0, fmt.Errorf("backup totp_secret decodes to over the 64-byte maximum for an authenticator secret; re-enroll TOTP on the source server, export a fresh backup, and import that instead")
+			}
+			if err != nil || n < 16 {
 				return 0, fmt.Errorf("backup totp_secret is not a valid base32 secret of at least 16 bytes")
+			}
+			if forImport && n > 64 {
+				return 0, fmt.Errorf("backup totp_secret decodes to %d bytes, over the 64-byte maximum for an authenticator secret; re-enroll TOTP on the source server, export a fresh backup, and import that instead", n)
 			}
 			if !counterPresent {
 				return 0, fmt.Errorf("backup config totp_last_counter is missing")
@@ -5119,8 +5703,15 @@ func resealPreservedTokens(prevTokens []byte, currentKey, backupKey string) (out
 	if currentKey == backupKey {
 		return nil, readable, unreadable, nil
 	}
-	out, merr := json.MarshalIndent(normalized, "", "  ")
+	// Capped at the token store's own read cap: a preserved
+	// record whose Extra values indent-expand past it could
+	// never be read back by the pool, and the expansion must
+	// not be allocated unbounded inside the import locks.
+	out, merr := marshalIndentCapped(normalized, maxExportStateFileBytes-1)
 	if merr != nil {
+		if errors.Is(merr, errIndentedJSONTooLarge) {
+			return nil, 0, 0, fmt.Errorf("existing token store would expand past %d bytes when re-sealed; shrink oauth_tokens.json and import again", maxExportStateFileBytes)
+		}
 		return nil, 0, 0, merr
 	}
 	return append(out, '\n'), readable, unreadable, nil
@@ -5152,6 +5743,44 @@ func importJournalMarkerPresent(cfg *config.Config) bool {
 	// as cleanup-only would allow mutations a rollback then
 	// undoes.
 	return config.ImportJournalMarkerDurable(cfg.ConfigPath())
+}
+
+// maxImportJournalSnapshotBytes mirrors config's unexported
+// maxImportJournalBytes (the recovery read cap): the journal
+// holds the pre-import snapshot base64-encoded under it.
+const maxImportJournalSnapshotBytes = 64 << 20
+
+// statStateFileSize returns path's size for the import snapshot
+// estimate: 0 for a missing or non-regular file (the capped
+// read that follows surfaces the real refusal) or a stat error.
+func statStateFileSize(path string) int64 {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return 0
+	}
+	return info.Size()
+}
+
+// importJournalSnapshotLowerBound is a lower bound on the
+// marshaled import journal for a snapshot of the given sizes:
+// base64 of each payload plus the path strings and fixed
+// overhead. Rejecting only when even the lower bound exceeds
+// the journal cap means the precheck never refuses an import
+// ValidateImportJournal would have accepted; near-boundary
+// cases fall through to that exact check after the reads.
+func importJournalSnapshotLowerBound(cfg *config.Config, tokensPath string, configSize, tokensSize int64, sas map[string][]byte) int64 {
+	b64 := func(n int64) int64 {
+		if n <= 0 {
+			return 0
+		}
+		return (n + 2) / 3 * 4
+	}
+	total := int64(64) + int64(len(cfg.ConfigPath())) + int64(len(tokensPath)) +
+		int64(len(cfg.CredentialsDir())) + b64(configSize) + b64(tokensSize)
+	for name, data := range sas {
+		total += int64(len(name)) + 2 + b64(int64(len(data)))
+	}
+	return total
 }
 
 // ImportBackup handles POST /api/admin/backup. The config+token locks
@@ -5458,7 +6087,7 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		if tokensMissing {
 			backup.Tokens = map[string]json.RawMessage{}
 		}
-		backupSV, err := validateBackup(&backup)
+		backupSV, err := validateBackupForImport(&backup, cfg)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, "Invalid backup: "+err.Error()+".")
 			return
@@ -5595,15 +6224,27 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 		}
 
-		configJSON, err := json.MarshalIndent(backup.Config, "", "  ")
+		// Capped at the state-file read cap: the backup body is
+		// at most maxBackupBytes, but a deeply nested raw value
+		// indent-expands quadratically, and an installed file
+		// past the cap could never be read back or exported.
+		configJSON, err := marshalIndentCapped(backup.Config, maxExportStateFileBytes-1)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, "Backup config is invalid.")
+			if errors.Is(err, errIndentedJSONTooLarge) {
+				writeErr(w, http.StatusBadRequest, fmt.Sprintf("Backup config would expand past %d bytes when restored; remove oversized or deeply nested values and import again. Nothing was changed.", maxExportStateFileBytes))
+			} else {
+				writeErr(w, http.StatusBadRequest, "Backup config is invalid.")
+			}
 			return
 		}
 		configJSON = append(configJSON, '\n')
-		tokensJSON, err := json.MarshalIndent(backup.Tokens, "", "  ")
+		tokensJSON, err := marshalIndentCapped(backup.Tokens, maxExportStateFileBytes-1)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, "Backup token store is invalid.")
+			if errors.Is(err, errIndentedJSONTooLarge) {
+				writeErr(w, http.StatusBadRequest, fmt.Sprintf("Backup token store would expand past %d bytes when restored; remove oversized or deeply nested values and import again. Nothing was changed.", maxExportStateFileBytes))
+			} else {
+				writeErr(w, http.StatusBadRequest, "Backup token store is invalid.")
+			}
 			return
 		}
 		tokensJSON = append(tokensJSON, '\n')
@@ -5640,16 +6281,76 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// base64 under a 64 MiB cap, so a state file past
 		// ~48 MiB can never be snapshotted — refuse by stat
 		// (409, naming the file) instead of slurping it inside
-		// the locks and failing journal validation after.
+		// the locks and failing journal validation after. The
+		// per-file caps alone still allowed ~128 MiB of snapshot
+		// reads (48+48+32) for a journal that could never fit,
+		// so the aggregate is estimated from stat first and
+		// refused before the config/token bytes are read; the
+		// service-account snapshot (itself stat-aggregate-capped
+		// inside readServiceAccounts) is read before them so its
+		// exact size joins the estimate, and skipped entirely
+		// when the backup does not manage service accounts —
+		// an unmanaged import must not fail on, or pay for, a
+		// snapshot recovery would never restore.
 		const maxPrevStateFileBytes = 48 << 20
+		journalSnapshotTooLarge := func(estimate int64) {
+			writeJSON(w, http.StatusConflict, map[string]interface{}{
+				"detail": fmt.Sprintf("Backup import refused: the current config, token store and service accounts would total at least %d bytes base64-encoded in the recovery journal, over the %d-byte journal cap; remove service accounts or shrink the token store/config and import again. Nothing was changed.", estimate, maxImportJournalSnapshotBytes),
+				"code":   "import_journal_too_large",
+			})
+		}
+		var prevSAs map[string][]byte
+		readPrevSAs := func() bool {
+			if backup.ServiceAccounts == nil || prevSAs != nil {
+				return true
+			}
+			sas, _, prevSAErr := readServiceAccounts(cfg.CredentialsDir())
+			if prevSAErr != nil {
+				if errors.Is(prevSAErr, errServiceAccountAggregateTooLarge) {
+					writeJSON(w, http.StatusConflict, map[string]interface{}{
+						"detail": "Backup import refused: " + strings.TrimPrefix(prevSAErr.Error(), errServiceAccountAggregateTooLarge.Error()+": ") + ". Nothing was changed.",
+						"code":   "service_accounts_too_large",
+					})
+					return false
+				}
+				writeBackup500(w, "reading current service accounts before import", prevSAErr)
+				return false
+			}
+			prevSAs = sas
+			return true
+		}
+		configStatSize := statStateFileSize(cfg.ConfigPath())
+		tokensStatSize := statStateFileSize(tokensPath)
+		// A single file past the per-file cap keeps its specific
+		// state_file_too_large refusal from the capped read
+		// below (which refuses by fstat, without reading), so the
+		// aggregate precheck only runs when both files are
+		// individually snapshot-able.
+		if configStatSize <= maxPrevStateFileBytes && tokensStatSize <= maxPrevStateFileBytes {
+			if estimate := importJournalSnapshotLowerBound(cfg, tokensPath, configStatSize, tokensStatSize, nil); estimate > maxImportJournalSnapshotBytes {
+				journalSnapshotTooLarge(estimate)
+				return
+			}
+			if !readPrevSAs() {
+				return
+			}
+			if estimate := importJournalSnapshotLowerBound(cfg, tokensPath, configStatSize, tokensStatSize, prevSAs); estimate > maxImportJournalSnapshotBytes {
+				journalSnapshotTooLarge(estimate)
+				return
+			}
+		}
 		prevConfig, prevConfigErr := readStateFileCapped(cfg.ConfigPath(), maxPrevStateFileBytes)
 		if prevConfigErr != nil && !os.IsNotExist(prevConfigErr) {
 			// Never proceed (and never delete the live file in a
 			// rollback) when the previous state cannot be captured.
-			if errors.Is(prevConfigErr, errStateFileTooLarge) {
+			if errors.Is(prevConfigErr, errStateFileTooLarge) || errors.Is(prevConfigErr, errStateFileNotRegular) {
+				code := "state_file_too_large"
+				if errors.Is(prevConfigErr, errStateFileNotRegular) {
+					code = "state_file_not_regular"
+				}
 				writeJSON(w, http.StatusConflict, map[string]interface{}{
-					"detail": "Backup import refused: " + strings.TrimPrefix(prevConfigErr.Error(), errStateFileTooLarge.Error()+": ") + ". Nothing was changed.",
-					"code":   "state_file_too_large",
+					"detail": "Backup import refused: " + trimStateFileSentinel(prevConfigErr) + ". Nothing was changed.",
+					"code":   code,
 				})
 				return
 			}
@@ -5658,26 +6359,28 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		prevTokens, prevTokensErr := readStateFileCapped(tokensPath, maxPrevStateFileBytes)
 		if prevTokensErr != nil && !os.IsNotExist(prevTokensErr) {
-			if errors.Is(prevTokensErr, errStateFileTooLarge) {
+			if errors.Is(prevTokensErr, errStateFileTooLarge) || errors.Is(prevTokensErr, errStateFileNotRegular) {
+				code := "state_file_too_large"
+				if errors.Is(prevTokensErr, errStateFileNotRegular) {
+					code = "state_file_not_regular"
+				}
 				writeJSON(w, http.StatusConflict, map[string]interface{}{
-					"detail": "Backup import refused: " + strings.TrimPrefix(prevTokensErr.Error(), errStateFileTooLarge.Error()+": ") + ". Nothing was changed.",
-					"code":   "state_file_too_large",
+					"detail": "Backup import refused: " + trimStateFileSentinel(prevTokensErr) + ". Nothing was changed.",
+					"code":   code,
 				})
 				return
 			}
 			writeBackup500(w, "reading current token store before import", prevTokensErr)
 			return
 		}
-		prevSAs, _, prevSAErr := readServiceAccounts(cfg.CredentialsDir())
-		if prevSAErr != nil {
-			if errors.Is(prevSAErr, errServiceAccountAggregateTooLarge) {
-				writeJSON(w, http.StatusConflict, map[string]interface{}{
-					"detail": "Backup import refused: " + strings.TrimPrefix(prevSAErr.Error(), errServiceAccountAggregateTooLarge.Error()+": ") + ". Nothing was changed.",
-					"code":   "service_accounts_too_large",
-				})
-				return
-			}
-			writeBackup500(w, "reading current service accounts before import", prevSAErr)
+		// Reached with prevSAs still unread only when a state
+		// file was over the per-file cap at stat time but shrank
+		// before its read; snapshot and aggregate-check now.
+		if !readPrevSAs() {
+			return
+		}
+		if estimate := importJournalSnapshotLowerBound(cfg, tokensPath, int64(len(prevConfig)), int64(len(prevTokens)), prevSAs); estimate > maxImportJournalSnapshotBytes {
+			journalSnapshotTooLarge(estimate)
 			return
 		}
 		// Missing/null tokens: preserve the existing accounts
@@ -5760,7 +6463,7 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// or startup recovery) would restore the
 			// pre-consume counter and the step-up code could
 			// replay within its validity window.
-			if fresh, ferr := os.ReadFile(cfg.ConfigPath()); ferr == nil {
+			if fresh, ferr := readStateFileCapped(cfg.ConfigPath(), maxPrevStateFileBytes); ferr == nil {
 				if len(fresh) == 0 {
 					// The one journal field the refresh can
 					// invalidate (full validation already ran
@@ -5773,6 +6476,16 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 				}
 				prevConfig, prevConfigErr = fresh, nil
 				journal.Config, journal.ConfigExists = prevConfig, true
+			} else if errors.Is(ferr, errStateFileTooLarge) || errors.Is(ferr, errStateFileNotRegular) {
+				code := "state_file_too_large"
+				if errors.Is(ferr, errStateFileNotRegular) {
+					code = "state_file_not_regular"
+				}
+				writeJSON(w, http.StatusConflict, map[string]interface{}{
+					"detail": "Backup import refused: " + trimStateFileSentinel(ferr) + ". Nothing was changed.",
+					"code":   code,
+				})
+				return
 			} else if !os.IsNotExist(ferr) {
 				writeBackup500(w, "re-reading current config before import", ferr)
 				return
@@ -6026,9 +6739,22 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// warning, and let the next startup finish cleanup.
 		if err := journal.MarkCommitted(); err != nil {
 			if errors.Is(err, config.ErrImportJournalCommitAmbiguous) {
-				cfg.MarkJournalCleanupPending()
-				log.Printf("backup: import journal commit ambiguous: %v (import verified; startup recovery will clean up)", err)
-				warnings = append(warnings, "the import completed and verified, but its recovery journal could not be finalized; restart the server to finish cleanup before importing again")
+				// Ambiguous is not automatically cleanup-only:
+				// only a DURABLE committed marker rules out a
+				// startup rollback of this verified import.
+				// Without one, mutations must block until the
+				// restart resolves the journal, exactly like a
+				// prepared journal — anything changed meanwhile
+				// could be rolled back at that restart.
+				if importJournalMarkerPresent(cfg) {
+					cfg.MarkJournalCleanupPending()
+					log.Printf("backup: import journal commit ambiguous: %v (import verified, committed marker durable; startup recovery will clean up)", err)
+					warnings = append(warnings, "the import completed and verified, but its recovery journal could not be finalized; restart the server to finish cleanup before importing again")
+				} else {
+					cfg.MarkJournalPending()
+					log.Printf("backup: import journal commit ambiguous and committed marker not durable: %v (import verified but journal may roll back at restart; mutations blocked until then)", err)
+					warnings = append(warnings, "the import completed and verified, but its recovery journal could not be finalized and may roll back at the next restart; WARNING: restart the server to run journal recovery before making any configuration changes — changes are blocked until then")
+				}
 			} else {
 				fail("Failed to commit the backup import journal: ", err)
 				return

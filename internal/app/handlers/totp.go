@@ -18,6 +18,57 @@ import (
 // codes, so abandoning setup cannot lock the admin out. All routes attach
 // RequireAuth.
 
+const (
+	// maxTOTPSecretBytes caps a TOTP secret at 512 bits decoded
+	// on every path that accepts or verifies one (enrollment
+	// and the login/step-up verify paths in login.go). The
+	// generated secret is 160 bits; anything larger only bloats
+	// the encrypted config and every HMAC, and a stored secret
+	// past the cap (hand-edited/imported) fails closed at
+	// verify time instead of being hashed.
+	maxTOTPSecretBytes = 64
+	// maxTOTPSecretEncoded bounds the base32 spelling of a
+	// maxTOTPSecretBytes secret (64 bytes = 103 chars + 1 pad),
+	// so an oversized secret is rejected by length before any
+	// decode allocation proportional to its size.
+	maxTOTPSecretEncoded = 104
+)
+
+// totpSecretDecodedLenCapped returns the decoded length of a
+// base32 TOTP secret when it decodes cleanly within
+// maxTOTPSecretBytes; ok=false for an oversized (by encoded
+// length first, then decoded), or undecodable secret.
+func totpSecretDecodedLenCapped(secret string) (int, bool) {
+	encoded := 0
+	for i := 0; i < len(secret); i++ {
+		if secret[i] != ' ' {
+			encoded++
+			if encoded > maxTOTPSecretEncoded {
+				return 0, false
+			}
+		}
+	}
+	n, err := crypto.TOTPSecretBytes(secret)
+	if err != nil || n > maxTOTPSecretBytes {
+		return 0, false
+	}
+	return n, true
+}
+
+// verifyTOTPCounterCapped is crypto.VerifyTOTPCounter with the
+// secret-size cap applied before the HMAC: an oversized stored
+// secret never verifies, even for its mathematically correct
+// code (re-enrollment / --clear-totp is the recovery, as with
+// the crypto floor for weak secrets). The length check decodes
+// at most maxTOTPSecretEncoded chars, so the double decode
+// against VerifyTOTPCounter's own is bounded and tiny.
+func verifyTOTPCounterCapped(secret, code string, t time.Time) (int64, bool) {
+	if _, ok := totpSecretDecodedLenCapped(secret); !ok {
+		return 0, false
+	}
+	return crypto.VerifyTOTPCounter(secret, code, t)
+}
+
 // TOTPSetup handles POST /api/admin/totp/setup. Generating a
 // candidate secret requires step-up proof (the password, since
 // TOTP is not enabled yet), so a stolen session cannot even start
@@ -99,7 +150,7 @@ func TOTPEnable(cfg *config.Config) http.Handler {
 		// and capped so an oversized client-supplied secret
 		// cannot bloat the encrypted config / every HMAC.
 		secret := strings.TrimSpace(body["secret"])
-		if n, err := crypto.TOTPSecretBytes(secret); err != nil || n < 16 || n > 64 {
+		if n, ok := totpSecretDecodedLenCapped(secret); !ok || n < 16 {
 			writeErr(w, http.StatusBadRequest, "The two-factor secret is too weak; use the generated secret.")
 			return
 		}

@@ -94,7 +94,18 @@ function formatArchiveDate(value) {
     try { formatted = archiveDateFormatter().format(date); } catch (error) {}
   }
   // Bounded: a huge folder must not grow this without limit.
-  if (archiveDateCache.size >= 2000) archiveDateCache.clear();
+  // Evict the oldest quarter (Map iterates in insertion order)
+  // instead of clearing all (round 14): clear-all thrashed on
+  // folders with >2000 unique timestamps, reformatting every
+  // row on each reload; batch eviction keeps 1500 entries hot
+  // and amortizes the sweep to once per 500 inserts.
+  if (archiveDateCache.size >= 2000) {
+    let evict = 500;
+    for (const oldest of archiveDateCache.keys()) {
+      archiveDateCache.delete(oldest);
+      if (--evict <= 0) break;
+    }
+  }
   archiveDateCache.set(value, formatted);
   return formatted;
 }

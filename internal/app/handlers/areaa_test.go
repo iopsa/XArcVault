@@ -278,7 +278,7 @@ func TestExportUnrestorableFailsLoudly(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "oauth_config.json")
-	content := fmt.Sprintf(`{"secret_key":"test-secret-key-0123456789abcdef","token_encryption_key":"short2","root_folder_id":"abc","admin_username":"admin","admin_password_hash":%q}`, hash)
+	content := fmt.Sprintf(`{"secret_key":"353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a","token_encryption_key":"short2","root_folder_id":"abc","admin_username":"admin","admin_password_hash":%q}`, hash)
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -440,7 +440,7 @@ func TestBackupRollbackDoesNotSealOldTokensUnderImportedKey(t *testing.T) {
 	// (previously this was discovered mid-replacement and rolled
 	// back; the old tokens must still never be sealed under the
 	// imported key).
-	backupKey := "backup-token-key-0123456789abcdef"
+	backupKey := "eb0106552b748dd873241cf72f319034e6bece6117616f27dc74a200bdf7fe9b"
 	aead, _ := crypto.NewSecretAEAD(backupKey)
 	enc, _ := crypto.EncryptSecret(aead, "new-refresh")
 	tokens := `{"new@example.com":{"refresh_token":"` + enc + `","scopes":["https://www.googleapis.com/auth/drive"]}}`
@@ -492,7 +492,7 @@ func TestAdminDomainOnlyIPv6Loopback(t *testing.T) {
 	t.Setenv("CREDENTIALS_DIR", filepath.Join(dir, "credentials"))
 	hash, _ := crypto.HashPassword(testAdminPassword)
 	path := filepath.Join(dir, "oauth_config.json")
-	content := fmt.Sprintf(`{"secret_key":"test-secret-key-0123456789abcdef","token_encryption_key":"test-token-key-0123456789abcdef0","admin_username":"admin","admin_password_hash":%q,"admin_domain_only":true}`, hash)
+	content := fmt.Sprintf(`{"secret_key":"353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a","token_encryption_key":"368301c2b7276bc34a983b3db7737af6cf03bb8826bd6365ef02143560e51f91","admin_username":"admin","admin_password_hash":%q,"admin_domain_only":true}`, hash)
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}

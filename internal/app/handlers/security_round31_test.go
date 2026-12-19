@@ -30,7 +30,7 @@ func round31ConfigWithPassword(t *testing.T, password string) *config.Config {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "oauth_config.json")
-	content := fmt.Sprintf(`{"secret_key":"test-secret-key-0123456789abcdef","token_encryption_key":"test-token-key-0123456789abcdef0","root_folder_id":"rootfolder123","primary_download_account":"primary@example.com","client_id":"123-abc.apps.googleusercontent.com","redirect_uri":"https://panel.example.com/api/auth/google/callback","backend_url":"https://api.example.com","auth_url":"https://auth.example.com","admin_username":"admin","admin_password_hash":%q}`, hash)
+	content := fmt.Sprintf(`{"secret_key":"353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a","token_encryption_key":"368301c2b7276bc34a983b3db7737af6cf03bb8826bd6365ef02143560e51f91","root_folder_id":"rootfolder123","primary_download_account":"primary@example.com","client_id":"123-abc.apps.googleusercontent.com","redirect_uri":"https://panel.example.com/api/auth/google/callback","backend_url":"https://api.example.com","auth_url":"https://auth.example.com","admin_username":"admin","admin_password_hash":%q}`, hash)
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}

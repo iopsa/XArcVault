@@ -1191,17 +1191,12 @@ func isServiceAccountCandidateName(name string) bool {
 // service-account key file is a few KiB; anything larger is not
 // probed unbounded).
 func probeServiceAccountFile(path string) (bool, error) {
-	f, err := os.Open(path)
+	data, err := readFileCapped(path, 4<<20)
 	if err != nil {
+		if errors.Is(err, errConfigTooLarge) {
+			return false, fmt.Errorf("%s is too large to be a service account file", path)
+		}
 		return false, err
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, 4<<20+1))
-	if err != nil {
-		return false, err
-	}
-	if len(data) > 4<<20 {
-		return false, fmt.Errorf("%s is too large to be a service account file", path)
 	}
 	var probe struct {
 		Type string `json:"type"`

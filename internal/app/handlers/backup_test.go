@@ -65,7 +65,7 @@ func strongTestConfig(t *testing.T) *config.Config {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "oauth_config.json")
-	content := fmt.Sprintf(`{"secret_key":"test-secret-key-0123456789abcdef","token_encryption_key":"test-token-key-0123456789abcdef0","root_folder_id":"abc","admin_username":"admin","admin_password_hash":%q}`, hash)
+	content := fmt.Sprintf(`{"secret_key":"353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a","token_encryption_key":"368301c2b7276bc34a983b3db7737af6cf03bb8826bd6365ef02143560e51f91","root_folder_id":"abc","admin_username":"admin","admin_password_hash":%q}`, hash)
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -176,8 +176,8 @@ func validBackupJSON(t *testing.T, configOverrides map[string]interface{}, token
 		t.Fatal(err)
 	}
 	cfgObj := map[string]interface{}{
-		"secret_key":           "backup-secret-key-0123456789abcde",
-		"token_encryption_key": "backup-token-key-0123456789abcdef",
+		"secret_key":           "48eda9d02f517a33dca485c2809bd6bf6d2b72dc612a3e6d68ad9f0c6a092291",
+		"token_encryption_key": "eb0106552b748dd873241cf72f319034e6bece6117616f27dc74a200bdf7fe9b",
 		"admin_username":       "admin",
 		"admin_password_hash":  hash,
 		"session_version":      0,
@@ -236,7 +236,7 @@ func TestBackupImportRejectsBadShape(t *testing.T) {
 		}
 	}
 	// Live config untouched by every rejection.
-	if cfg.SecretKey() != "test-secret-key-0123456789abcdef" {
+	if cfg.SecretKey() != "353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a" {
 		t.Fatalf("live secret changed by rejected backups: %q", cfg.SecretKey())
 	}
 }
@@ -483,14 +483,14 @@ func TestBackupRecursiveDuplicateKeys(t *testing.T) {
 	pool := drive.NewPool(cfg)
 	body := validBackupJSON(t, nil, "")
 	body = strings.Replace(body,
-		`"token_encryption_key":"backup-token-key-0123456789abcdef"}`,
-		`"token_encryption_key":"backup-token-key-0123456789abcdef","extra":{"x":[1,{"a":1,"a":2}]}}`, 1)
+		`"token_encryption_key":"eb0106552b748dd873241cf72f319034e6bece6117616f27dc74a200bdf7fe9b"}`,
+		`"token_encryption_key":"eb0106552b748dd873241cf72f319034e6bece6117616f27dc74a200bdf7fe9b","extra":{"x":[1,{"a":1,"a":2}]}}`, 1)
 	rec := httptest.NewRecorder()
 	ImportBackup(cfg, pool).ServeHTTP(rec, stepUpReq("POST", "/api/admin/backup", body))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("nested-duplicate import: got %d (%s), want 400", rec.Code, rec.Body.String())
 	}
-	if cfg.SecretKey() != "test-secret-key-0123456789abcdef" {
+	if cfg.SecretKey() != "353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a" {
 		t.Fatal("live config changed by refused nested-duplicate import")
 	}
 }
@@ -508,7 +508,7 @@ func TestBackupImportTrailingGarbage(t *testing.T) {
 			t.Errorf("trailing %q: got %d (%s), want 400", suffix, rec.Code, rec.Body.String())
 		}
 	}
-	if cfg.SecretKey() != "test-secret-key-0123456789abcdef" {
+	if cfg.SecretKey() != "353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a" {
 		t.Fatal("live config changed by trailing-garbage imports")
 	}
 }
@@ -561,7 +561,7 @@ func TestBackupPassphraseEnvelopeRoundTrip(t *testing.T) {
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "backup_decryption_failed") {
 		t.Fatalf("import wrong passphrase: got %d (%s), want 400 backup_decryption_failed", rec.Code, rec.Body.String())
 	}
-	if cfg.SessionVersion() != svBefore || cfg.SecretKey() != "test-secret-key-0123456789abcdef" {
+	if cfg.SessionVersion() != svBefore || cfg.SecretKey() != "353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a" {
 		t.Fatal("state changed by failed encrypted imports")
 	}
 	// Correct passphrase imports (step-up via headers).
@@ -591,7 +591,7 @@ func TestBackupEnvTokenKeyEncryptedExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "oauth_config.json")
-	content := fmt.Sprintf(`{"secret_key":"test-secret-key-0123456789abcdef","root_folder_id":"abc","admin_username":"admin","admin_password_hash":%q}`, hash)
+	content := fmt.Sprintf(`{"secret_key":"353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a","root_folder_id":"abc","admin_username":"admin","admin_password_hash":%q}`, hash)
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}

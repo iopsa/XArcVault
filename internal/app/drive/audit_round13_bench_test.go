@@ -41,8 +41,8 @@ func BenchmarkRound13TrimCacheMapSteadyState(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		m[i%max] = ancestryEntry{expires: now.Add(-time.Hour)}
 		m[max+i] = ancestryEntry{expires: now.Add(time.Hour)}
-		trimCacheMap(m, max, func(e ancestryEntry) bool {
-			return now.After(e.expires)
+		trimCacheMap(m, max, func(e ancestryEntry, trimNow time.Time) bool {
+			return trimNow.After(e.expires)
 		})
 	}
 }

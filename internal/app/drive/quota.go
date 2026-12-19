@@ -132,6 +132,20 @@ type pendingQuotaDeduction struct {
 	expires time.Time
 }
 
+// pendingDeductionList is one account's pending deductions
+// plus their running byte total. Probes used to re-sum the
+// whole list under quotaMu on every fresh quota store —
+// O(uploads in the TTL window) per probe, so a burst of
+// small uploads made every concurrent probe scan the burst.
+// total makes applying deductions O(expired prefix) instead:
+// appends add to it, expiry pruning subtracts each entry
+// exactly once, so both append and probe are amortized O(1).
+// total saturates at MaxInt64 instead of overflowing.
+type pendingDeductionList struct {
+	entries []pendingQuotaDeduction
+	total   int64
+}
+
 const pendingQuotaDeductionTTL = 3 * time.Minute
 
 // pendingDeductionPruneInterval throttles the cross-account
@@ -139,33 +153,68 @@ const pendingQuotaDeductionTTL = 3 * time.Minute
 // adjustQuotaAfterUploadLocked).
 const pendingDeductionPruneInterval = 30 * time.Second
 
+// saturatingAddPending adds bytes (> 0 on every production
+// path) to a pending total, saturating instead of wrapping.
+func saturatingAddPending(total, bytes int64) int64 {
+	if bytes > 0 && total > (1<<63-1)-bytes {
+		return 1<<63 - 1
+	}
+	return total + bytes
+}
+
 // prunePendingAccountLocked drops acct's expired deduction
-// prefix. Appends are chronological with a constant TTL, so
-// expired entries form a prefix and each is scanned once;
-// applyPendingDeductionsLocked still filters the whole list on
-// probe, so a (seeded/clock-skewed) unsorted list can only
-// retain expired entries longer, never deduct them. Caller
-// holds quotaMu.
+// prefix and subtracts it from the running total. Appends
+// are chronological with a constant TTL (expiry is
+// time.Now().Add(TTL), monotonic-clock based), so expired
+// entries form a prefix and each is scanned once over its
+// lifetime. A hypothetically unsorted list (only a seeded
+// test can build one) retains an expired entry behind a
+// live prefix in the total until the prefix expires: that
+// over-deducts — Free understated, never overcommitted —
+// the safe direction for quota accounting. Caller holds
+// quotaMu.
 func (p *Pool) prunePendingAccountLocked(acct string, now time.Time) {
-	list := p.pendingDeductions[acct]
+	list, ok := p.pendingDeductions[acct]
+	if !ok {
+		return
+	}
 	i := 0
-	for i < len(list) && !now.Before(list[i].expires) {
+	for i < len(list.entries) && !now.Before(list.entries[i].expires) {
 		i++
 	}
 	if i == 0 {
 		return
 	}
-	if i == len(list) {
+	if i == len(list.entries) {
 		delete(p.pendingDeductions, acct)
 		return
 	}
-	kept := list[i:]
-	if i > 1024 && i*2 >= len(list) {
+	if list.total == 1<<63-1 {
+		// Saturated total: subtracting the expired prefix
+		// would not recover the true remainder, so re-sum
+		// the kept entries. Only reachable with exabytes
+		// of uploads inside one TTL window; the re-sum is
+		// O(kept) once, then totals are exact again.
+		list.total = 0
+		for _, d := range list.entries[i:] {
+			list.total = saturatingAddPending(list.total, d.bytes)
+		}
+	} else {
+		for _, d := range list.entries[:i] {
+			list.total -= d.bytes
+		}
+		if list.total < 0 {
+			list.total = 0
+		}
+	}
+	kept := list.entries[i:]
+	if i > 1024 && i*2 >= len(list.entries) {
 		// Compact so the backing array stays proportional to
 		// live entries instead of the burst peak.
 		kept = append([]pendingQuotaDeduction(nil), kept...)
 	}
-	p.pendingDeductions[acct] = kept
+	list.entries = kept
+	p.pendingDeductions[acct] = list
 }
 
 // prunePendingDeductionsLocked prunes every account's expired
@@ -178,35 +227,26 @@ func (p *Pool) prunePendingDeductionsLocked(now time.Time) {
 }
 
 // applyPendingDeductionsLocked subtracts unexpired pending
-// deductions from a freshly probed quota. Caller holds quotaMu.
+// deductions from a freshly probed quota: prune the expired
+// prefix (amortized O(1) per entry lifetime), then subtract
+// the running total — no per-probe scan of live entries.
+// Caller holds quotaMu.
 func (p *Pool) applyPendingDeductionsLocked(email string, val AccountQuota) AccountQuota {
-	if val.Free < 0 || len(p.pendingDeductions[email]) == 0 {
+	if val.Free < 0 || len(p.pendingDeductions[email].entries) == 0 {
 		return val
 	}
-	now := time.Now()
-	kept := p.pendingDeductions[email][:0]
-	var pending int64
-	for _, d := range p.pendingDeductions[email] {
-		if now.Before(d.expires) {
-			kept = append(kept, d)
-			if d.bytes > 0 && pending > (1<<63-1)-d.bytes {
-				pending = 1<<63 - 1
-			} else {
-				pending += d.bytes
-			}
-		}
-	}
-	if len(kept) == 0 {
-		delete(p.pendingDeductions, email)
-	} else {
-		p.pendingDeductions[email] = kept
-	}
+	p.prunePendingAccountLocked(email, time.Now())
+	pending := p.pendingDeductions[email].total
 	if pending > 0 {
 		val.Free -= pending
 		if val.Free < 0 {
 			val.Free = 0
 		}
-		val.Usage += pending
+		if val.Usage > (1<<63-1)-pending {
+			val.Usage = 1<<63 - 1
+		} else {
+			val.Usage += pending
+		}
 	}
 	return val
 }
@@ -1380,7 +1420,7 @@ func (p *Pool) adjustQuotaAfterUploadLocked(email string, bytes int64) {
 	// probe store.
 	p.bumpQuotaAcctGenLocked(email)
 	if p.pendingDeductions == nil {
-		p.pendingDeductions = map[string][]pendingQuotaDeduction{}
+		p.pendingDeductions = map[string]pendingDeductionList{}
 	}
 	// Prune expired deductions on append, amortized: this
 	// account's expired prefix drops every time (each entry is
@@ -1398,10 +1438,13 @@ func (p *Pool) adjustQuotaAfterUploadLocked(email string, bytes int64) {
 	} else {
 		p.prunePendingAccountLocked(email, now)
 	}
-	p.pendingDeductions[email] = append(p.pendingDeductions[email],
-		pendingQuotaDeduction{bytes: bytes, expires: time.Now().Add(pendingQuotaDeductionTTL)})
+	list := p.pendingDeductions[email]
+	list.entries = append(list.entries,
+		pendingQuotaDeduction{bytes: bytes, expires: now.Add(pendingQuotaDeductionTTL)})
+	list.total = saturatingAddPending(list.total, bytes)
+	p.pendingDeductions[email] = list
 	hit, ok := p.quota[email]
-	if !ok || hit.val.Free < 0 || !time.Now().Before(hit.expires) || hit.val.Free < bytes {
+	if !ok || hit.val.Free < 0 || !now.Before(hit.expires) || hit.val.Free < bytes {
 		delete(p.quota, email)
 		return
 	}

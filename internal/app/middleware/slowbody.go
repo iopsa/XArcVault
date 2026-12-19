@@ -73,6 +73,16 @@ func guardSlowBody(w http.ResponseWriter, r *http.Request, next http.Handler) {
 	r.Body = &trackedBody{rc: r.Body, g: g}
 	gw := &guardWriter{ResponseWriter: w, g: g}
 	next.ServeHTTP(gw, r)
+	if !gw.wrote && !gw.hijacked && !g.done.Load() {
+		// The handler returned without writing anything (or
+		// after only an informational response): net/http is
+		// about to send its implicit 200. Answer explicitly
+		// first so the Connection: close the unfinished body
+		// requires is announced on that response instead of
+		// the connection just vanishing under it. A finished
+		// body leaves the implicit 200 exactly as it was.
+		gw.WriteHeader(http.StatusOK)
+	}
 	if !g.done.Load() && !gw.hijacked && gw.code != http.StatusSwitchingProtocols {
 		// Body unfinished at handler return: kill the drain
 		// (see above). The deadline is connection-scoped and
@@ -117,7 +127,17 @@ func (b *trackedBody) WriteTo(w io.Writer) (int64, error) {
 	if n > 0 && b.g.declared > 0 && b.g.read.Add(n) >= b.g.declared {
 		b.g.done.Store(true)
 	}
-	if err != nil {
+	// A nil error means WriteTo consumed the body to EOF —
+	// for a chunked body (no declared length to compare
+	// against) that is the only completion signal, and
+	// without it a fully-copied chunked upload was treated
+	// as unfinished and lost keep-alive. Any other error
+	// may be the destination writer failing mid-body (the
+	// body then is unfinished and must close), so it does
+	// not mark done unless the declared length was reached
+	// above; a body-stream error loses only keep-alive on
+	// an already-broken stream.
+	if err == nil || err == io.EOF {
 		b.g.done.Store(true)
 	}
 	return n, err

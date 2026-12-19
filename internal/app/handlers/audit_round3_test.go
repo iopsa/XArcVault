@@ -41,7 +41,7 @@ func TestImportInstallsSessionVersionInConfig(t *testing.T) {
 		t.Fatalf("config file does not carry target sv: %v %s", err, data)
 	}
 	// A session minted under the backup key at the backup version is dead.
-	token, err := crypto.SignAdmin("backup-secret-key-0123456789abcde", time.Hour, 20)
+	token, err := crypto.SignAdmin("48eda9d02f517a33dca485c2809bd6bf6d2b72dc612a3e6d68ad9f0c6a092291", time.Hour, 20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestImportTOTPCounterMaxSameSecret(t *testing.T) {
 	pool := drive.NewPool(cfg)
 	secret := enableTOTPForTest(t, cfg)
 	_, counterBefore := cfg.TOTPState()
-	aead, err := crypto.NewSecretAEAD("backup-token-key-0123456789abcdef")
+	aead, err := crypto.NewSecretAEAD("eb0106552b748dd873241cf72f319034e6bece6117616f27dc74a200bdf7fe9b")
 	if err != nil {
 		t.Fatal(err)
 	}

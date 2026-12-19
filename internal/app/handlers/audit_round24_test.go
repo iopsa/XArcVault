@@ -145,7 +145,7 @@ func TestImportBackupRefusesInnerSecretShadows(t *testing.T) {
 	pool := drive.NewPool(cfg)
 
 	// Secrets sealed under validBackupJSON's backup token key.
-	aead, err := crypto.NewSecretAEAD("backup-token-key-0123456789abcdef")
+	aead, err := crypto.NewSecretAEAD("eb0106552b748dd873241cf72f319034e6bece6117616f27dc74a200bdf7fe9b")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +214,7 @@ func TestImportBackupRefusesInnerSecretShadows(t *testing.T) {
 		})
 	}
 	// Nothing was touched by any refusal.
-	if cfg.SecretKey() != "test-secret-key-0123456789abcdef" {
+	if cfg.SecretKey() != "353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a" {
 		t.Fatalf("live secret changed by refused imports: %q", cfg.SecretKey())
 	}
 	if _, err := os.Stat(filepath.Join(cfg.CredentialsDir(), "oauth_tokens.json")); !os.IsNotExist(err) {
@@ -253,7 +253,7 @@ func TestImportBackupRefusesInnerSecretShadows(t *testing.T) {
 // so validateExportRoundTrip runs the same raw-key check on the
 // exact bytes.
 func TestValidateExportRoundTripRefusesInnerSecretShadow(t *testing.T) {
-	aead, err := crypto.NewSecretAEAD("backup-token-key-0123456789abcdef")
+	aead, err := crypto.NewSecretAEAD("eb0106552b748dd873241cf72f319034e6bece6117616f27dc74a200bdf7fe9b")
 	if err != nil {
 		t.Fatal(err)
 	}

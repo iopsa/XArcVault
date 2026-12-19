@@ -215,7 +215,7 @@ func TestBackupSessionCandidatesMatchMiddleware(t *testing.T) {
 // validation sequence inside the locks (marshal + raw-key scan
 // + validate + round-trip identity) on a mid-size backup.
 func BenchmarkMarshalAndValidateExportBackup(b *testing.B) {
-	aead, err := crypto.NewSecretAEAD("backup-token-key-0123456789abcdef")
+	aead, err := crypto.NewSecretAEAD("eb0106552b748dd873241cf72f319034e6bece6117616f27dc74a200bdf7fe9b")
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -240,8 +240,8 @@ func BenchmarkMarshalAndValidateExportBackup(b *testing.B) {
 		b.Fatal(err)
 	}
 	cfgObj := map[string]interface{}{
-		"secret_key":           "backup-secret-key-0123456789abcde",
-		"token_encryption_key": "backup-token-key-0123456789abcdef",
+		"secret_key":           "48eda9d02f517a33dca485c2809bd6bf6d2b72dc612a3e6d68ad9f0c6a092291",
+		"token_encryption_key": "eb0106552b748dd873241cf72f319034e6bece6117616f27dc74a200bdf7fe9b",
 		"admin_username":       "admin",
 		"admin_password_hash":  hash,
 		"session_version":      0,

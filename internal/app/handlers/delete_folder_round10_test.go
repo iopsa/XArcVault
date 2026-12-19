@@ -39,6 +39,11 @@ type fakeDeleteDrive struct {
 	deleteDelay time.Duration
 	curDeletes  atomic.Int32
 	maxDeletes  atomic.Int32
+	// listHook runs after a children listing is built
+	// (round 14: move a subfolder out mid-delete).
+	listHook func(parent string)
+	// deleteAttempts counts DELETE calls incl. failures.
+	deleteAttempts atomic.Int32
 }
 
 func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
@@ -68,11 +73,15 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 			files = append(files, c)
 		}
 		f.mu.Unlock()
+		if f.listHook != nil {
+			f.listHook(parent)
+		}
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"files": files})
 	})
 	mux.HandleFunc("/drive/v3/files/", func(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimPrefix(r.URL.Path, "/drive/v3/files/")
 		if r.Method == http.MethodDelete {
+			f.deleteAttempts.Add(1)
 			cur := f.curDeletes.Add(1)
 			for {
 				max := f.maxDeletes.Load()
@@ -119,12 +128,13 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 			}
 		}
 		gone := f.gone[id]
+		override, hasOverride := f.movedOut[id]
 		f.mu.Unlock()
 		if gone {
 			http.NotFound(w, r)
 			return
 		}
-		if override, ok := f.movedOut[id]; ok {
+		if hasOverride {
 			parents = override
 		}
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{

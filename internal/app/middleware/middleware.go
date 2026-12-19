@@ -33,6 +33,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -141,8 +142,8 @@ func (m *M) rejectionGuard(next http.Handler) http.Handler {
 		limiter = NewLimiter(300, time.Minute, "Too many requests. Try again shortly.", true)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ip := ClientIP(r)
-		slot, ok := limiter.reserve(ip)
+		key := bucketKeyFor(r)
+		slot, ok := limiter.reserveWeightedBucket(key, 1)
 		if !ok {
 			if guardExempt(r) {
 				next.ServeHTTP(w, r)
@@ -155,7 +156,7 @@ func (m *M) rejectionGuard(next http.Handler) http.Handler {
 		r = r.WithContext(context.WithValue(r.Context(), rejectionFlagKey{}, flag))
 		next.ServeHTTP(w, r)
 		if !flag.marked {
-			limiter.release(ip, slot)
+			limiter.releaseBucket(key, slot)
 		}
 	})
 }
@@ -492,31 +493,48 @@ func (m *M) originAllowed(r *http.Request, origin string) bool {
 	if IsLoopbackHost(host) || !m.isAppHost(host) {
 		return false
 	}
-	return hostPortKey(u.Host) == hostPortKey(r.Host)
+	originKey, originOK := hostPortKey(u.Host)
+	hostKey, hostOK := hostPortKey(r.Host)
+	return originOK && hostOK && originKey == hostKey
 }
 
 // hostPortKey normalises a host[:port] for exact same-origin
 // comparison: lowercased host (trailing dot removed via HostOnly)
-// plus the port, with the https default port 443 spelled as absent
-// (an Origin header never carries :443, a proxied Host header may).
-func hostPortKey(hostport string) string {
+// plus the port in canonical numeric form, with the https default
+// port 443 spelled as absent (an Origin header never carries
+// :443, a proxied Host header may). The port is compared
+// numerically, so a leading-zero spelling (https://host:0443,
+// which url.Parse accepts and HostOnly's validHostPort allows)
+// is the same origin as host / host:443 instead of failing the
+// string comparison. A present-but-empty, non-numeric or
+// out-of-range port (validHostPort's rules, as HostOnly already
+// enforced) reports ok=false and never matches.
+func hostPortKey(hostport string) (string, bool) {
 	host := HostOnly(hostport)
-	port := ""
 	rest := strings.TrimSpace(hostport)
+	port := ""
+	hasPort := false
 	if strings.HasPrefix(rest, "[") {
 		if i := strings.Index(rest, "]"); i != -1 && strings.HasPrefix(rest[i+1:], ":") {
-			port = rest[i+2:]
+			port, hasPort = rest[i+2:], true
 		}
 	} else if i := strings.LastIndex(rest, ":"); i != -1 {
-		port = rest[i+1:]
+		port, hasPort = rest[i+1:], true
 	}
-	if port == "443" {
-		port = ""
+	if !hasPort {
+		return host, true
 	}
-	if port == "" {
-		return host
+	if !validHostPort(port) {
+		return "", false
 	}
-	return host + ":" + port
+	n := 0
+	for i := 0; i < len(port); i++ {
+		n = n*10 + int(port[i]-'0')
+	}
+	if n == 443 {
+		return host, true
+	}
+	return host + ":" + strconv.Itoa(n), true
 }
 
 // IsSecureRequest reports whether the request must be treated as

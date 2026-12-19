@@ -89,12 +89,21 @@ type shortcutCacheEntry struct {
 	downloadID string
 	file       gdrive.File
 	expires    time.Time
+	// gen identifies this exact put (round 14): eviction by a
+	// request that read an older entry must not remove a
+	// fresher re-resolution stored under the same key while
+	// that request was still streaming.
+	gen uint64
 }
 
 var shortcutCache = struct {
 	sync.Mutex
 	entries map[shortcutCacheKey]shortcutCacheEntry
 	order   []shortcutCacheKey
+	// nextGen is monotonic for the process lifetime (never
+	// reset by clearShortcutCache) so a stale gen can never
+	// alias a later entry.
+	nextGen uint64
 }{entries: map[shortcutCacheKey]shortcutCacheEntry{}}
 
 // shortcutCacheRemoveFromOrderLocked drops every occurrence of
@@ -146,9 +155,11 @@ func shortcutCachePut(key shortcutCacheKey, downloadID string, file *gdrive.File
 	// order never carries the key twice.
 	shortcutCacheRemoveFromOrderLocked(key)
 	shortcutCache.order = append(shortcutCache.order, key)
+	shortcutCache.nextGen++
 	shortcutCache.entries[key] = shortcutCacheEntry{
 		downloadID: downloadID, file: *file,
 		expires: time.Now().Add(shortcutCacheTTL),
+		gen:     shortcutCache.nextGen,
 	}
 	for len(shortcutCache.order) > 0 && len(shortcutCache.entries) > shortcutCacheMaxEntries {
 		oldest := shortcutCache.order[0]
@@ -157,11 +168,43 @@ func shortcutCachePut(key shortcutCacheKey, downloadID string, file *gdrive.File
 	}
 }
 
+// shortcutCacheDelete removes key unconditionally. Production
+// eviction must use shortcutCacheEvict instead (round 14): a
+// request acting on a stale hit must not delete a fresher entry
+// re-resolved under the same key in the meantime.
 func shortcutCacheDelete(key shortcutCacheKey) {
 	shortcutCache.Lock()
 	delete(shortcutCache.entries, key)
 	shortcutCacheRemoveFromOrderLocked(key)
 	shortcutCache.Unlock()
+}
+
+// shortcutCacheEvict removes key only if the stored entry is
+// still the exact generation the caller read (round 14). A
+// gen of 0 never matches (puts start at 1).
+func shortcutCacheEvict(key shortcutCacheKey, gen uint64) {
+	shortcutCache.Lock()
+	if entry, ok := shortcutCache.entries[key]; ok && entry.gen == gen {
+		delete(shortcutCache.entries, key)
+		shortcutCacheRemoveFromOrderLocked(key)
+	}
+	shortcutCache.Unlock()
+}
+
+// genuineShortBody reports whether a short copy proves the
+// upstream body itself ended early (round 14), as opposed to
+// the client leaving: a disconnect / abandoned seek surfaces
+// as a write error or a cancelled request context, and an
+// idle stall as errIdleTimeout — none of those say the cached
+// shortcut resolution is stale, so none may evict it. Only a
+// clean EOF (chunked / no Content-Length) or an unexpected
+// EOF against the promised length, with the client still
+// present, is a genuine short body from upstream.
+func genuineShortBody(copied, expectedLen int64, err error, clientGone bool) bool {
+	if clientGone || expectedLen < 0 || copied >= expectedLen {
+		return false
+	}
+	return err == nil || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 func clearShortcutCache() {
@@ -384,8 +427,10 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		shortcutKey := shortcutCacheKey{pool: pool, stamp: found.Stamp,
 			root: cfg.RootFolderID(), id: fileID}
 		fromShortcutCache := false
+		var shortcutGen uint64
 		if wasShortcut {
 			if hit, ok := shortcutCacheGet(shortcutKey); ok {
+				shortcutGen = hit.gen
 				// Cached resolution, fresh ancestry: the
 				// target is re-verified against the archive
 				// subtree on EVERY hit (round 10), and a
@@ -393,7 +438,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 				hitVerdict := pool.CheckWithinArchiveRootFresh(resolveCtx, found.Service, hit.downloadID, found.Stamp)
 				switch {
 				case hitVerdict.Trashed:
-					shortcutCacheDelete(shortcutKey)
+					shortcutCacheEvict(shortcutKey, shortcutGen)
 					writeErr(w, http.StatusGone, "File is in the trash.")
 					return
 				case hitVerdict.Uncertain:
@@ -403,12 +448,17 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 					// in a way the walk could not confirm —
 					// so the next request re-resolves from
 					// the shortcut instead of re-trusting
-					// this entry for its whole TTL.
-					shortcutCacheDelete(shortcutKey)
+					// this entry for its whole TTL. But an
+					// Uncertain caused by the client leaving
+					// mid-walk proves nothing (round 14):
+					// keep the entry then.
+					if r.Context().Err() == nil {
+						shortcutCacheEvict(shortcutKey, shortcutGen)
+					}
 					writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
 					return
 				case !hitVerdict.Allowed:
-					shortcutCacheDelete(shortcutKey)
+					shortcutCacheEvict(shortcutKey, shortcutGen)
 					writeErr(w, http.StatusForbidden, "File is outside the archive.")
 					return
 				}
@@ -650,8 +700,14 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		resp, err := download()
 		initTimer.Stop()
 		if err != nil {
-			if fromShortcutCache {
-				shortcutCacheDelete(shortcutKey) // stale resolution: re-resolve next time
+			if fromShortcutCache && r.Context().Err() == nil {
+				// Stale resolution: re-resolve next time.
+				// A client disconnect during initiation
+				// (round 14) proves nothing about the
+				// cached entry, so keep it then; the
+				// idle-init timeout still evicts (the
+				// client is present, upstream hung).
+				shortcutCacheEvict(shortcutKey, shortcutGen)
 			}
 			pool.HandleAuthError(found.Stamp, err)
 			// Ticket holders are not necessarily the admin: never relay
@@ -671,7 +727,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// range clients and hang keep-alive connections.
 		if resp.StatusCode != status {
 			if fromShortcutCache {
-				shortcutCacheDelete(shortcutKey)
+				shortcutCacheEvict(shortcutKey, shortcutGen)
 			}
 			log.Printf("Download %s: upstream status %d, expected %d", fileID, resp.StatusCode, status)
 			writeErr(w, http.StatusBadGateway, "Failed to download the file.")
@@ -684,7 +740,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		if expectedLen >= 0 && resp.ContentLength >= 0 && resp.ContentLength != expectedLen {
 			if fromShortcutCache {
-				shortcutCacheDelete(shortcutKey)
+				shortcutCacheEvict(shortcutKey, shortcutGen)
 			}
 			log.Printf("Download %s: upstream Content-Length %d, expected %d", fileID, resp.ContentLength, expectedLen)
 			writeErr(w, http.StatusBadGateway, "Failed to download the file.")
@@ -705,13 +761,20 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		copied, err := copyIdleProgress(w, resp.Body, downloadIdleTimeout, func() {
 			_ = rc.SetWriteDeadline(time.Now().Add(downloadIdleTimeout))
 		})
-		if fromShortcutCache && expectedLen >= 0 && copied < expectedLen {
-			// Short body through a cached shortcut resolution
-			// (round 13 low): the cached target/metadata no
-			// longer matches what Drive serves, so evict —
-			// the next request re-resolves instead of
-			// repeating the truncated answer for the TTL.
-			shortcutCacheDelete(shortcutKey)
+		if fromShortcutCache && genuineShortBody(copied, expectedLen, err, r.Context().Err() != nil) {
+			// Genuine short body through a cached shortcut
+			// resolution (round 13 low): the cached
+			// target/metadata no longer matches what Drive
+			// serves, so evict — the next request
+			// re-resolves instead of repeating the
+			// truncated answer for the TTL. A short copy
+			// from a client disconnect / abandoned seek /
+			// idle stall is NOT this (round 14): the
+			// resolution may be perfectly good, and
+			// evicting on every seek-abandon would defeat
+			// the cache for exactly the range-seek traffic
+			// it exists for.
+			shortcutCacheEvict(shortcutKey, shortcutGen)
 		}
 		if err == nil && expectedLen >= 0 && copied < expectedLen {
 			// Upstream ended early despite promising expectedLen bytes

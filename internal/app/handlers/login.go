@@ -103,7 +103,7 @@ func Login(cfg *config.Config) http.Handler {
 				writeJSON(w, http.StatusOK, map[string]bool{"totp_required": true})
 				return
 			}
-			counter, valid := crypto.VerifyTOTPCounter(snap.TOTPSecret, code, time.Now())
+			counter, valid := verifyTOTPCounterCapped(snap.TOTPSecret, code, time.Now())
 			if !valid {
 				auditLogReq(cfg, r, "login_failed", auditUser+" (bad TOTP code)")
 				time.Sleep(1500 * time.Millisecond)
@@ -651,6 +651,11 @@ const authSuccessIPCap = 1024
 // mint fresh step-up buckets or dodge the success-IP exemption
 // bookkeeping. IPv4 and unparseable identities bucket as themselves.
 func authBucketKey(ip string) string {
+	if strings.IndexByte(ip, ':') == -1 {
+		// IPv4 or unparseable: bucketed as itself, no parse
+		// (net.ParseIP allocates) on the common path.
+		return ip
+	}
 	parsed := net.ParseIP(ip)
 	if parsed == nil || parsed.To4() != nil {
 		return ip
@@ -1345,7 +1350,7 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 		}
 		// Both factors: password proven, now the TOTP code. A wrong
 		// password above never reaches here, so it cannot burn codes.
-		ctr, valid := crypto.VerifyTOTPCounter(snap.TOTPSecret, code, time.Now())
+		ctr, valid := verifyTOTPCounterCapped(snap.TOTPSecret, code, time.Now())
 		if !valid {
 			return fail()
 		}
@@ -1376,7 +1381,7 @@ func verifyStepUpModeImpl(cfg *config.Config, w http.ResponseWriter, r *http.Req
 		return stepUpProof{passwordHash: snap.AdminPasswordHash, mode: mode, totpEnabled: totpEnabled, successIP: ip, successEligible: successEligible}, true
 	}
 	if code != "" {
-		if ctr, valid := crypto.VerifyTOTPCounter(snap.TOTPSecret, code, time.Now()); valid {
+		if ctr, valid := verifyTOTPCounterCapped(snap.TOTPSecret, code, time.Now()); valid {
 			if deferTOTP {
 				globalStepUpLimiter.release(ip, ipSlot)
 				globalAuthBudget.release(globalSlot)

@@ -174,23 +174,50 @@ func probeGoogleCredentials(ctx context.Context, clientID, clientSecret, redirec
 	var parsed struct {
 		Error       string `json:"error"`
 		Description string `json:"error_description"`
+		AccessToken string `json:"access_token"`
 	}
-	_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&parsed)
-	return classifyProbeResult(resp.StatusCode, parsed.Error, parsed.Description)
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 64<<10))
+	decodeErr := dec.Decode(&parsed)
+	if decodeErr == nil {
+		// Trailing junk after the JSON object means the body
+		// was not the token endpoint's documented answer.
+		var extra struct{}
+		if err := dec.Decode(&extra); err != io.EOF {
+			decodeErr = err
+			if decodeErr == nil {
+				decodeErr = io.ErrUnexpectedEOF
+			}
+		}
+	}
+	// A 2xx counts as acceptance only when the body actually
+	// parsed and carried an access_token (Google's documented
+	// success shape). An empty or unparseable 2xx — a proxy or
+	// captive portal answering 200 with HTML, say — proves
+	// nothing about the credentials. The error verdicts below
+	// likewise only count from a body that parsed.
+	hasAccessToken := decodeErr == nil && parsed.AccessToken != ""
+	probeErr, description := parsed.Error, parsed.Description
+	if decodeErr != nil {
+		probeErr, description = "", ""
+	}
+	return classifyProbeResult(resp.StatusCode, probeErr, description, hasAccessToken)
 }
 
 // classifyProbeResult maps the token endpoint's answer to a verdict.
-// Success is only: a 2xx with no error field, or the known
-// invalid_grant answer to the bogus code (Google authenticated the
-// client, then rejected the code). The error verdicts are only
-// trusted on the HTTP status Google actually sends them with
-// (400 for invalid_grant/redirect_uri_mismatch/invalid_request,
-// 400/401 for invalid_client/unauthorized_client): an
-// invalid_grant body riding a 3xx (redirect not followed) or a
-// 5xx (proxy/upstream failure) proves nothing about the
-// credentials and must not report them valid. A non-2xx with
-// no/unknown error is likewise a FAILURE, never "accepted".
-func classifyProbeResult(status int, probeErr, description string) (bool, string) {
+// Success is only: a 2xx whose parsed body carried an access_token
+// (hasAccessToken — an empty or unparseable 2xx, e.g. a proxy's
+// HTML 200, is not Google accepting anything), or the known
+// invalid_grant answer to the bogus code at 400 (Google
+// authenticated the client, then rejected the code). The error
+// verdicts are only trusted on the HTTP status Google actually
+// sends them with (400 for
+// invalid_grant/redirect_uri_mismatch/invalid_request, 400/401 for
+// invalid_client/unauthorized_client): an invalid_grant body
+// riding a 3xx (redirect not followed) or a 5xx (proxy/upstream
+// failure) proves nothing about the credentials and must not
+// report them valid. A non-2xx with no/unknown error is likewise
+// a FAILURE, never "accepted".
+func classifyProbeResult(status int, probeErr, description string, hasAccessToken bool) (bool, string) {
 	if probeErr != "" && (status >= 300 && status < 400 || status >= 500) {
 		// Redirect (not followed) or upstream/proxy failure:
 		// any error body is not Google's verdict on these
@@ -199,7 +226,7 @@ func classifyProbeResult(status int, probeErr, description string) (bool, string
 	}
 	switch probeErr {
 	case "":
-		if status >= 200 && status < 300 {
+		if status >= 200 && status < 300 && hasAccessToken {
 			return true, "Google accepted the client credentials."
 		}
 		return false, "Google's token endpoint answered HTTP " + strconv.Itoa(status) + " without confirming the credentials; try again."

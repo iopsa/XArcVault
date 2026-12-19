@@ -731,8 +731,8 @@ func findCacheStoreSeq(fileID string, found *Found, missing bool, gen findGenSna
 // has already validated gen/seq.
 func storeFindLocked(fileID string, found *Found, missing bool) {
 	if _, exists := findCache[fileID]; !exists {
-		trimCacheMap(findCache, metaMaxSize, func(e findCacheEntry) bool {
-			return nowSec() > e.expires
+		trimCacheMap(findCache, metaMaxSize, func(e findCacheEntry, now time.Time) bool {
+			return now.Unix() > e.expires
 		})
 	}
 	findCache[fileID] = findCacheEntry{

@@ -366,13 +366,13 @@ func TestRound10RevokedBackoff(t *testing.T) {
 func TestRound10PendingDeductionPruneScope(t *testing.T) {
 	p := guardTestPool(t)
 	expired := time.Now().Add(-time.Minute)
-	p.pendingDeductions = map[string][]pendingQuotaDeduction{
-		"a@example.com":     {{bytes: 10, expires: expired}},
-		"other@example.com": {{bytes: 10, expires: expired}},
+	p.pendingDeductions = map[string]pendingDeductionList{
+		"a@example.com":     {entries: []pendingQuotaDeduction{{bytes: 10, expires: expired}}, total: 10},
+		"other@example.com": {entries: []pendingQuotaDeduction{{bytes: 10, expires: expired}}, total: 10},
 	}
 	p.pendingPruneAt = time.Now() // cross-account prune just ran
 	p.AdjustQuotaAfterUpload("a@example.com", 100)
-	if list := p.pendingDeductions["a@example.com"]; len(list) != 1 || list[0].bytes != 100 {
+	if list := p.pendingDeductions["a@example.com"]; len(list.entries) != 1 || list.entries[0].bytes != 100 || list.total != 100 {
 		t.Fatalf("own deductions = %+v, want only the new 100", list)
 	}
 	if _, ok := p.pendingDeductions["other@example.com"]; !ok {
@@ -382,7 +382,7 @@ func TestRound10PendingDeductionPruneScope(t *testing.T) {
 	// removed accounts' expired entries.
 	for i := 0; i < quotaProbeSeqMax+10; i++ {
 		p.pendingDeductions[fmt.Sprintf("u%d@example.com", i)] =
-			[]pendingQuotaDeduction{{bytes: 1, expires: expired}}
+			pendingDeductionList{entries: []pendingQuotaDeduction{{bytes: 1, expires: expired}}, total: 1}
 	}
 	p.AdjustQuotaAfterUpload("a@example.com", 50)
 	if len(p.pendingDeductions) != 1 {

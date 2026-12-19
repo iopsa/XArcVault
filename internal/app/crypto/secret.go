@@ -122,8 +122,10 @@ var weakEncryptionKeyWarned sync.Map // [32]byte -> struct{}
 // period, or a predictable pattern the entropy estimator credits
 // with randomness it does not have — an alphabet/digit sequence
 // ("abcdefghijklmnopqrstuvwxyz0123456789", either direction, with
-// or without separators), a keyboard walk ("qwertyuiopasdf…",
-// "1qaz2wsx3edc…"), or a construction mostly covered by common
+// or without separators, step 1-3, or interleaved with a filler
+// character), a keyboard walk ("qwertyuiopasdf…",
+// "1qaz2wsx3edc…", separators or not), or a construction mostly
+// covered by common
 // dictionary words ("correcthorsebatterystaple…", leet spellings
 // folded). Generated keys pass easily — the minted
 // secret_key/token_encryption_key are 64 hex characters (32
@@ -199,6 +201,24 @@ func predictableKeyPattern(key string) bool {
 			(covered >= 12 && covered*5 >= len(alnum)*3) {
 			return true
 		}
+		// Interleaved sequence: every other character is the
+		// sequence and the rest is filler ("aXbXcXdX…", or two
+		// sequences woven together). Judge each parity
+		// subsequence by the same run thresholds, scaled to
+		// the subsequence length: a run of 10 in a random
+		// half-length subsequence is as improbable as in the
+		// whole key, so generated keys are unaffected.
+		for parity := 0; parity < 2; parity++ {
+			sub := make([]byte, 0, (len(alnum)+1)/2)
+			for i := parity; i < len(alnum); i += 2 {
+				sub = append(sub, alnum[i])
+			}
+			if longest, covered := sequenceRuns(sub); longest >= 10 ||
+				(longest >= 8 && longest*2 >= len(sub)) ||
+				(covered >= 12 && covered*5 >= len(sub)*3) {
+				return true
+			}
+		}
 		if longest, covered := keyboardWalkRuns(key); longest >= 12 ||
 			(longest >= 8 && longest*2 >= len(alnum)) ||
 			(covered >= 15 && covered*5 >= len(alnum)*3) {
@@ -209,8 +229,9 @@ func predictableKeyPattern(key string) bool {
 }
 
 // sequenceRuns returns the longest constant-step run (step
-// ±1/±2 within letters or within digits, wrapping z→a / 9→0, so
-// "xyzabc" and "789012" count) and the total length covered by
+// ±1/±2/±3 within letters or within digits, wrapping z→a / 9→0,
+// so "xyzabc", "789012" and "adgjmpsvy" count) and the total
+// length covered by
 // runs of 4+ (so "abcdef123456…" is judged in aggregate).
 func sequenceRuns(alnum []byte) (longest, covered int) {
 	stepOf := func(a, b byte) int {
@@ -228,12 +249,14 @@ func sequenceRuns(alnum []byte) (longest, covered int) {
 			diff += mod
 		}
 		switch diff {
-		case 1, 2:
+		case 1, 2, 3:
 			return diff
 		case mod - 1:
 			return -1
 		case mod - 2:
 			return -2
+		case mod - 3:
+			return -3
 		}
 		return 0
 	}
@@ -300,8 +323,12 @@ var keyboardPos = func() map[byte][2]int {
 // steps (rows and columns alike: "qwerty…", "1qaz2wsx…" — the
 // column jump z→2 is adjacent in this grid) and the total
 // covered by runs of 4+ (a keyboard column is exactly 4 keys:
-// "1qaz2wsx…" is eight 4-runs, judged in aggregate). Unmapped characters (separators,
-// non-ASCII) break a run; the same key twice is not a step.
+// "1qaz2wsx…" is eight 4-runs, judged in aggregate). Separator
+// characters a human types between keys ("1-q-a-z-2-w-s-x…",
+// "1_q_a_z…", "1 q a z…") are skipped, not run-breaking: the
+// walk does not stop being one because it was punctuated. Other
+// unmapped characters (non-ASCII) break a run; the same key
+// twice is not a step.
 func keyboardWalkRuns(key string) (longest, covered int) {
 	run := 0
 	var prev [2]int
@@ -315,6 +342,10 @@ func keyboardWalkRuns(key string) (longest, covered int) {
 		}
 	}
 	for i := 0; i < len(key); i++ {
+		switch key[i] {
+		case '-', '_', ' ', '\t', '.':
+			continue // separator between keys, not a step
+		}
 		pos, ok := keyboardPos[key[i]]
 		if !ok {
 			finish()

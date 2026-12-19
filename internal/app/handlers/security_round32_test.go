@@ -85,7 +85,7 @@ func TestParseBackupEnvelopeHeaderCiphertext(t *testing.T) {
 // under the canonical binding.
 func TestResealPreservedTokensBoundAndFEFF(t *testing.T) {
 	currentKey := "current-token-key-0123456789abcdef"
-	backupKey := "backup-token-key-0123456789abcdef0"
+	backupKey := "eb0106552b748dd873241cf72f319034e6bece6117616f27dc74a200bdf7fe9b"
 	store := map[string]map[string]string{
 		"\uFEFFUser@Example.com": {
 			"token":         "plain-access-token",
@@ -147,7 +147,7 @@ func TestJournalPendingBlock(t *testing.T) {
 	t.Setenv("BASE_DIR", dir)
 	t.Setenv("CREDENTIALS_DIR", filepath.Join(dir, "credentials"))
 	path := filepath.Join(dir, "oauth_config.json")
-	content := `{"secret_key":"test-secret-key-0123456789abcdef","token_encryption_key":"test-token-key-0123456789abcdef0","root_folder_id":"abc"}`
+	content := `{"secret_key":"353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a","token_encryption_key":"368301c2b7276bc34a983b3db7737af6cf03bb8826bd6365ef02143560e51f91","root_folder_id":"abc"}`
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}

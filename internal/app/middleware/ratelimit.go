@@ -279,7 +279,9 @@ func MarkLimiterNeutral(r *http.Request) {
 
 func (l *Limiter) wrap(next http.Handler, cost func(*http.Request) int) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ip := ClientIP(r)
+		// Bucket key from Wrap's stamp (derived once per
+		// request), shared by reserve and release below.
+		key := bucketKeyFor(r)
 		weight := 1
 		if cost != nil {
 			weight = cost(r)
@@ -294,7 +296,7 @@ func (l *Limiter) wrap(next http.Handler, cost func(*http.Request) int) http.Han
 		// prompts) and, in failuresOnly buckets, for successes;
 		// otherwise it stays as a recorded hit/failure. Prior
 		// failures are never erased.
-		slot, ok := l.reserveWeighted(ip, weight)
+		slot, ok := l.reserveWeightedBucket(key, weight)
 		if !ok {
 			l.writeBlocked(w)
 			return
@@ -309,14 +311,14 @@ func (l *Limiter) wrap(next http.Handler, cost func(*http.Request) int) http.Han
 			// neutral outcome releases the slot.
 			next.ServeHTTP(w, r)
 			if flag.neutral {
-				l.release(ip, slot)
+				l.releaseBucket(key, slot)
 			}
 			return
 		}
 		rec := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
 		next.ServeHTTP(rec, r)
 		if flag.neutral || rec.code < 400 {
-			l.release(ip, slot)
+			l.releaseBucket(key, slot)
 		}
 	})
 }
@@ -338,7 +340,13 @@ func (l *Limiter) writeBlocked(w http.ResponseWriter) {
 // within max. A rejected hit is not recorded, so it cannot permanently
 // block later requests.
 func (l *Limiter) allow(key string, weight int) bool {
-	key = clientBucketKey(key)
+	return l.allowBucket(clientBucketKey(key), weight)
+}
+
+// allowBucket is allow with the bucket key already derived
+// (bucketKeyFor); the string-keyed wrappers above/below exist
+// for callers holding a raw IP.
+func (l *Limiter) allowBucket(key string, weight int) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
@@ -449,7 +457,10 @@ func (l *Limiter) reserve(key string) (limiterSlot, bool) {
 }
 
 func (l *Limiter) reserveWeighted(key string, weight int) (limiterSlot, bool) {
-	key = clientBucketKey(key)
+	return l.reserveWeightedBucket(clientBucketKey(key), weight)
+}
+
+func (l *Limiter) reserveWeightedBucket(key string, weight int) (limiterSlot, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
@@ -481,7 +492,10 @@ func (l *Limiter) reserveWeighted(key string, weight int) (limiterSlot, bool) {
 // a released slot is almost always the most recent reservation, so
 // the common case is O(1) instead of a full-window scan.
 func (l *Limiter) release(key string, slot limiterSlot) {
-	key = clientBucketKey(key)
+	l.releaseBucket(clientBucketKey(key), slot)
+}
+
+func (l *Limiter) releaseBucket(key string, slot limiterSlot) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	bucket := l.hits[key]

@@ -190,7 +190,7 @@ func TestRound13TrimCacheMapHeadroom(t *testing.T) {
 	}
 	m[0] = ancestryEntry{expires: now.Add(-time.Hour)} // one expired
 	m[max] = ancestryEntry{expires: now.Add(time.Hour)}
-	trimCacheMap(m, max, func(e ancestryEntry) bool { return now.After(e.expires) })
+	trimCacheMap(m, max, func(e ancestryEntry, trimNow time.Time) bool { return trimNow.After(e.expires) })
 	if len(m) > max*3/4 {
 		t.Fatalf("len after trim = %d, want <= %d (headroom)", len(m), max*3/4)
 	}
@@ -201,7 +201,7 @@ func TestRound13TrimCacheMapHeadroom(t *testing.T) {
 	// without another eviction round.
 	for i := 0; i < max/4; i++ {
 		m[1000+i] = ancestryEntry{expires: now.Add(time.Hour)}
-		trimCacheMap(m, max, func(e ancestryEntry) bool { return now.After(e.expires) })
+		trimCacheMap(m, max, func(e ancestryEntry, trimNow time.Time) bool { return trimNow.After(e.expires) })
 	}
 	if len(m) != max {
 		t.Fatalf("len after headroom stores = %d, want %d (no re-trim)", len(m), max)

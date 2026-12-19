@@ -134,7 +134,7 @@ func TestBackupImportServiceAccountCollision(t *testing.T) {
 	if !strings.Contains(string(data), "keep me") {
 		t.Fatalf("colliding non-SA file was overwritten: %s", data)
 	}
-	if cfg.SecretKey() != "test-secret-key-0123456789abcdef" {
+	if cfg.SecretKey() != "353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a" {
 		t.Fatal("live config changed by refused import")
 	}
 }

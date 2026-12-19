@@ -36,7 +36,7 @@ func TestBackupPaddedIdentifiersNormalizedOnValidateAndInstall(t *testing.T) {
 		"redirect_uri":   " https://Example.com:443/cb ",
 		"backend_url":    " HTTPS://API.Example.COM:443/ ",
 		"auth_url":       " https://auth.example.com ",
-		"secret_key":     " backup-secret-key-0123456789abcde ",
+		"secret_key":     " 48eda9d02f517a33dca485c2809bd6bf6d2b72dc612a3e6d68ad9f0c6a092291 ",
 	}, `{}`)
 
 	// Validation normalizes the in-memory backup config.
@@ -55,7 +55,7 @@ func TestBackupPaddedIdentifiersNormalizedOnValidateAndInstall(t *testing.T) {
 		"backend_url":    "https://api.example.com",
 		"auth_url":       "https://auth.example.com",
 		// Secrets keep their whitespace: it is part of the value.
-		"secret_key": " backup-secret-key-0123456789abcde ",
+		"secret_key": " 48eda9d02f517a33dca485c2809bd6bf6d2b72dc612a3e6d68ad9f0c6a092291 ",
 	} {
 		if got, _ := backupConfigString(backup.Config, key); got != want {
 			t.Errorf("validated %s = %q, want %q", key, got, want)
@@ -143,7 +143,7 @@ func TestBackupExportPaddedStoredConfigNormalized(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "oauth_config.json")
-	content := fmt.Sprintf(`{"secret_key":"test-secret-key-0123456789abcdef","token_encryption_key":"test-token-key-0123456789abcdef0","root_folder_id":" root-folder-id ","client_id":" 123-abc.apps.googleusercontent.com ","admin_username":" boss ","backend_url":" HTTPS://API.Example.COM:443/ ","admin_password_hash":%q}`, hash)
+	content := fmt.Sprintf(`{"secret_key":"353570638a25a4f7649ea7ccdd726bfd89140c74caf17b65251467a1f7e39f0a","token_encryption_key":"368301c2b7276bc34a983b3db7737af6cf03bb8826bd6365ef02143560e51f91","root_folder_id":" root-folder-id ","client_id":" 123-abc.apps.googleusercontent.com ","admin_username":" boss ","backend_url":" HTTPS://API.Example.COM:443/ ","admin_password_hash":%q}`, hash)
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
