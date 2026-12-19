@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.5.4 — 2026-12-19
+
 ### Fixed
 - Audit round 14: moved-out subtree contents are no longer
   deleted (folder-chain verification before file phase); batch
