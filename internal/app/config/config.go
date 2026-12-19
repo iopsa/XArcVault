@@ -2456,6 +2456,16 @@ func (c *Config) loadConfigFile() error {
 			}
 		}
 		c.uploadTmpDir = defaultString(envPath("UPLOAD_TMP_DIR"), "/tmp")
+		if envPath("UPLOAD_TMP_DIR") == "" {
+			// Round 33 low: staging defaults to /tmp,
+			// which is RAM-backed tmpfs on many
+			// systems — a large upload then consumes
+			// memory, not disk, and the disk-space
+			// accounting measures the tmpfs size.
+			// Warn (never silently relocate: the
+			// deployment may rely on /tmp).
+			c.warnfKey("upload_tmp_dir", "UPLOAD_TMP_DIR is not set; uploads stage in /tmp, which is RAM-backed tmpfs on many systems. Set UPLOAD_TMP_DIR to a disk-backed directory for large uploads.")
+		}
 	}
 
 	// Backend URL is optional: empty means the frontend uses its own origin,

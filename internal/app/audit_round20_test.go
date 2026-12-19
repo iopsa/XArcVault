@@ -33,7 +33,7 @@ func TestInitialAuthMeEpochGuardFrontendWiring(t *testing.T) {
 		"const initialAuthEpoch = authEpoch;",
 		"const initialLoginEpoch = loginEpoch;",
 		"initialAuthEpoch === authEpoch && initialLoginEpoch === loginEpoch;",
-		`const me = await apiFetch(AUTH_URL + "/api/auth/me");`,
+		`const me = await apiFetch(AUTH_URL + "/api/auth/me", { timeoutMs: 15000 });`,
 		"if (initialAuthCurrent()) isAuthenticated = me.ok;",
 		"if (initialAuthCurrent()) isAuthenticated = false;",
 		// The initial sync/loads still run, against current state.
@@ -48,7 +48,7 @@ func TestInitialAuthMeEpochGuardFrontendWiring(t *testing.T) {
 	bind := strings.Index(init, "bindUiHandlers();")
 	captureAuth := strings.Index(init, "const initialAuthEpoch = authEpoch;")
 	captureLogin := strings.Index(init, "const initialLoginEpoch = loginEpoch;")
-	fetch := strings.Index(init, `apiFetch(AUTH_URL + "/api/auth/me")`)
+	fetch := strings.Index(init, `apiFetch(AUTH_URL + "/api/auth/me", { timeoutMs: 15000 })`)
 	if bind == -1 || captureAuth == -1 || captureLogin == -1 || fetch == -1 ||
 		!(bind < captureAuth && captureAuth < fetch && captureLogin < fetch) {
 		t.Error("DOMContentLoaded order is not bind handlers -> capture epochs -> fetch /api/auth/me")

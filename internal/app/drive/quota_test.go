@@ -1,9 +1,6 @@
 package drive
 
-import (
-	"testing"
-	"time"
-)
+import "testing"
 
 func TestChooseBestAccountSubtractsReservations(t *testing.T) {
 	results := []AccountQuota{
@@ -23,25 +20,6 @@ func TestChooseBestAccountSubtractsReservations(t *testing.T) {
 	if email, _ := chooseBestAccount(results, reserved, 90); email != "" {
 		t.Fatalf("got %s, want no account for need=90", email)
 	}
-}
-
-func TestReserveReleaseUpload(t *testing.T) {
-	p, _ := testPool(t)
-	p.quotaMu.Lock()
-	p.quota["a@example.com"] = quotaEntry{val: AccountQuota{Email: "a@example.com", Free: 100}, expires: time.Now().Add(time.Hour)}
-	p.quotaMu.Unlock()
-
-	if !p.ReserveUpload("a@example.com", 60) {
-		t.Fatal("first reservation should fit")
-	}
-	if p.ReserveUpload("a@example.com", 60) {
-		t.Fatal("second reservation over free space should fail")
-	}
-	p.ReleaseUpload("a@example.com", 60)
-	if !p.ReserveUpload("a@example.com", 60) {
-		t.Fatal("reservation after release should fit")
-	}
-	p.ReleaseUpload("a@example.com", 60)
 }
 
 func TestChooseBestAccountSkipsReconnectRequired(t *testing.T) {

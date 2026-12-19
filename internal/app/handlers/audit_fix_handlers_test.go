@@ -304,6 +304,15 @@ func newAuditFakeDrive(t *testing.T, f *auditFakeDrive) *gdrive.Service {
 		_ = json.NewEncoder(w).Encode(meta)
 	})
 	mux.HandleFunc("/upload/drive/v3/files", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("uploadType") == "multipart" {
+			size := fakeDriveMultipartMediaSize(r)
+			f.uploaded.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id": "uploaded1", "name": "hello.txt",
+				"size": fmt.Sprint(size), "webContentLink": "https://example.com/dl",
+			})
+			return
+		}
 		w.Header().Set("Location", f.srv.URL+"/upload/session1")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("{}"))

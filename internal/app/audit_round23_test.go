@@ -57,7 +57,7 @@ func TestFailedNavigationDisplayedStateFrontendWiring(t *testing.T) {
 	// The flag clears before the fetch and is set in the catch,
 	// not on the success path.
 	clear := strings.Index(load, "directoryLoadFailed = false;")
-	fetch := strings.Index(load, "await apiFetch(url, { signal: abortController.signal })")
+	fetch := strings.Index(load, "await apiFetch(url, {\n      signal: abortController.signal, timeoutMs: 45000\n    })")
 	if clear == -1 || fetch == -1 || clear > fetch {
 		t.Error("loadDirectory does not clear directoryLoadFailed before fetching")
 	}
@@ -355,8 +355,8 @@ func TestConnectGoogleDriveEpochGuardFrontendWiring(t *testing.T) {
 	if n := strings.Count(connect, "if (!authEpochCurrent(epoch)) {"); n != 3 {
 		t.Errorf("connectGoogleDrive has %d stale-epoch checks, want 3 (fetch, parse, poll)", n)
 	}
-	parse := strings.Index(connect, "const data = await res.json()")
-	navigate := strings.Index(connect, `popup = window.open(data.url, "_blank");`)
+	parse := strings.Index(connect, "const data = await readJsonOrEmpty(res);")
+	navigate := strings.Index(connect, `popup = window.open(oauthUrl, "_blank");`)
 	if parse == -1 || navigate == -1 ||
 		!strings.Contains(connect[parse:navigate], "if (!authEpochCurrent(epoch)) {") {
 		t.Error("connectGoogleDrive does not epoch-check after the parse, before navigating the popup")

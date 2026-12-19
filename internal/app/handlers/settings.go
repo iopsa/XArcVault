@@ -231,8 +231,12 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// change and never triggers step-up.
 
 		password := body["admin_password"]
-		if password != "" && len(password) < 8 {
-			writeErr(w, http.StatusBadRequest, "Admin password must be at least 8 characters.")
+		// Minimum 12 applies to NEW passwords only (including the
+		// forced default-password change, which shares this path):
+		// an existing shorter password keeps working at login,
+		// which has no length check.
+		if password != "" && len(password) < 12 {
+			writeErr(w, http.StatusBadRequest, "Admin password must be at least 12 characters.")
 			return
 		}
 		if len(password) > 72 {

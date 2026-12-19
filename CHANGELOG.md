@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Fixed
+- Audit round 33 (total): folder delete re-verifies the tree
+  between batches so items moved out mid-delete are kept, and
+  aborts instead of guessing when parentage cannot be proven;
+  mutation gate retries are bounded; permanent delete frees
+  quota immediately; uploads use 1 MiB chunks with progress
+  watchdog and retry another account on definite quota/auth
+  failure; download peeks the first byte and follows RFC 9110
+  Range handling; shared-drive items are handled consistently.
+- Frontend: every request class has a timeout, the login page
+  recovers if the app script fails to load, quota cards wrap on
+  narrow screens, toasts are capped, dropped folders keep empty
+  subfolders and cannot race each other, closing the tab during
+  an upload warns first, long names no longer overflow dialogs,
+  light-theme contrast meets WCAG AA, download double-clicks are
+  guarded, and table/progressbar ARIA is complete.
+- Security: removed tracked CI workflows, new passwords need at
+  least 12 characters (existing logins unchanged), plaintext
+  backup export needs an explicit confirmation, dependencies
+  updated, Docker base images updated and digest-pinned.
+
 ## v1.5.4 — 2026-12-19
 
 ### Fixed

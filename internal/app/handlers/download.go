@@ -242,6 +242,12 @@ func parseRangeList(header string, total int64) (satisfiable, valid bool) {
 		}
 		if _, present, invalid := parseRange("bytes="+part, total); present && !invalid {
 			satisfiable = true
+		} else if !present && !invalid {
+			// Semantically invalid part (end before
+			// start, zero suffix): the range-set is
+			// invalid, ignore the whole header
+			// (RFC 9110) instead of 416ing.
+			return false, false
 		}
 	}
 	return satisfiable, true
@@ -482,6 +488,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 				metaCtx, metaCancel := context.WithTimeout(resolveCtx, driveCallTimeout)
 				meta, err := found.Service.Files.Get(downloadID).
 					Fields("shortcutDetails(targetId,targetMimeType)").
+					SupportsAllDrives(true).
 					Context(metaCtx).Do()
 				metaCancel()
 				if err != nil {
@@ -505,6 +512,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			metaCtx, metaCancel := context.WithTimeout(resolveCtx, driveCallTimeout)
 			target, err := found.Service.Files.Get(targetID).
 				Fields("name, mimeType, size, parents, trashed, shortcutDetails(targetId,targetMimeType)").
+				SupportsAllDrives(true).
 				Context(metaCtx).Do()
 			metaCancel()
 			if err != nil {
@@ -579,15 +587,25 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 		var rng byteRange
 		var present bool
-		if !isExport {
+		if !isExport && r.Header.Get("If-Range") == "" {
+			// If-Range (round 33 low): this handler issues
+			// no ETag/Last-Modified validator, so no
+			// If-Range value can ever match the current
+			// representation — RFC 9110 then requires
+			// ignoring Range and serving the full body,
+			// which is what skipping the parse does. (The
+			// old code ignored If-Range and served the
+			// range against a possibly-changed file.)
 			var invalid bool
 			rangeHeader := r.Header.Get("Range")
 			if strings.Contains(rangeHeader, ",") {
 				// Multi-range: serve the full body (Range may
 				// be ignored) when at least one part is
 				// satisfiable, instead of 416-ing a valid
-				// header; no satisfiable part stays 416.
-				if satisfiable, valid := parseRangeList(rangeHeader, totalSize); !valid || !satisfiable {
+				// header; no satisfiable part stays 416, and
+				// a syntactically invalid header is ignored
+				// with 200 (round 33 low).
+				if satisfiable, valid := parseRangeList(rangeHeader, totalSize); valid && !satisfiable {
 					invalid = true
 				}
 			} else {
@@ -643,7 +661,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			if isExport {
 				return found.Service.Files.Export(downloadID, exportMime).Context(ctx).Download()
 			}
-			call := found.Service.Files.Get(downloadID).Context(ctx)
+			call := found.Service.Files.Get(downloadID).SupportsAllDrives(true).Context(ctx)
 			if present {
 				call.Header().Set("Range", "bytes="+strconv.FormatInt(rng.start, 10)+"-"+strconv.FormatInt(rng.end, 10))
 			}
@@ -686,7 +704,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		releaseSlot, slotOK := acquireDownloadSlot(ctx)
 		if !slotOK {
 			if r.Context().Err() == nil {
-				w.Header().Set("Retry-After", "5")
+				w.Header().Set("Retry-After", retryAfterHeader(5))
 				writeErr(w, http.StatusServiceUnavailable, "Too many downloads in progress. Try again shortly.")
 			}
 			return
@@ -696,8 +714,25 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// Bound time-to-first-byte: the idle copy deadline only starts
 		// once headers arrive, so a hung upstream initiation must not
 		// pin the handler (client disconnect also cancels via ctx).
-		initTimer := time.AfterFunc(downloadIdleTimeout, cancel)
+		// Mutex-guarded done flag (round 33 low): a bare
+		// Stop() races the callback — the timer could fire
+		// just as download() returned success and cancel
+		// the body mid-stream. Serializing through mu
+		// makes "init finished" and "cancel for stall"
+		// mutually exclusive.
+		var initMu sync.Mutex
+		initDone := false
+		initTimer := time.AfterFunc(downloadIdleTimeout, func() {
+			initMu.Lock()
+			defer initMu.Unlock()
+			if !initDone {
+				cancel()
+			}
+		})
 		resp, err := download()
+		initMu.Lock()
+		initDone = true
+		initMu.Unlock()
 		initTimer.Stop()
 		if err != nil {
 			if fromShortcutCache && r.Context().Err() == nil {
@@ -733,12 +768,29 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			writeErr(w, http.StatusBadGateway, "Failed to download the file.")
 			return
 		}
-		if isExport && resp.ContentLength >= 0 {
-			// Export size is only known from the upstream answer.
+		if !present && resp.ContentLength >= 0 {
+			// Full download: trust the upstream length
+			// over cached metadata (round 33 low). A
+			// stale/absent metadata size previously
+			// promised (and LimitReader-truncated to)
+			// the wrong byte count, silently cutting
+			// a grown file. Export size is likewise
+			// only known from the upstream answer.
 			expectedLen = resp.ContentLength
 			headers["Content-Length"] = strconv.FormatInt(expectedLen, 10)
+		} else if !present && resp.ContentLength < 0 && totalSize <= 0 {
+			// Chunked upstream and no metadata size to
+			// promise either: stream to EOF instead of
+			// truncating at a fabricated 0. (With a
+			// known metadata size the promise and the
+			// short-body guard stay: Drive media
+			// normally sends Content-Length, and a
+			// chunked short body must still truncate-
+			// error rather than read cleanly.)
+			expectedLen = -1
+			delete(headers, "Content-Length")
 		}
-		if expectedLen >= 0 && resp.ContentLength >= 0 && resp.ContentLength != expectedLen {
+		if present && expectedLen >= 0 && resp.ContentLength >= 0 && resp.ContentLength != expectedLen {
 			if fromShortcutCache {
 				shortcutCacheEvict(shortcutKey, shortcutGen)
 			}
@@ -751,6 +803,42 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			resp.Body = io.NopCloser(io.LimitReader(resp.Body, expectedLen))
 		}
 
+		// Peek the first chunk BEFORE WriteHeader (round 33
+		// low): an upstream that dies or stalls before its
+		// first byte previously produced a 200/206 header
+		// followed by a truncated body; now it is an
+		// honest 502 while headers are still ours to
+		// choose. The peek is idle-bounded by the same
+		// mutex-guarded cancel pattern as initiation.
+		peekBuf := make([]byte, 32<<10)
+		var peekMu sync.Mutex
+		peekDone := false
+		peekTimer := time.AfterFunc(downloadIdleTimeout, func() {
+			peekMu.Lock()
+			defer peekMu.Unlock()
+			if !peekDone {
+				cancel()
+			}
+		})
+		peekN, peekErr := 0, error(nil)
+		for peekN == 0 && peekErr == nil {
+			peekN, peekErr = resp.Body.Read(peekBuf)
+		}
+		peekMu.Lock()
+		peekDone = true
+		peekMu.Unlock()
+		peekTimer.Stop()
+		if (peekErr != nil && peekErr != io.EOF) ||
+			(peekN == 0 && peekErr == io.EOF && expectedLen > 0) {
+			if fromShortcutCache && r.Context().Err() == nil {
+				shortcutCacheEvict(shortcutKey, shortcutGen)
+			}
+			pool.HandleAuthError(found.Stamp, peekErr)
+			log.Printf("Download %s: upstream failed before first byte: %v", fileID, peekErr)
+			writeErr(w, http.StatusBadGateway, "Failed to download the file.")
+			return
+		}
+
 		for k, v := range headers {
 			w.Header().Set(k, v)
 		}
@@ -758,9 +846,23 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		_ = rc.SetWriteDeadline(time.Now().Add(downloadIdleTimeout))
 		w.WriteHeader(status)
 
-		copied, err := copyIdleProgress(w, resp.Body, downloadIdleTimeout, func() {
-			_ = rc.SetWriteDeadline(time.Now().Add(downloadIdleTimeout))
-		})
+		var copied int64
+		err = nil
+		if peekN > 0 {
+			var wn int
+			wn, err = w.Write(peekBuf[:peekN])
+			copied += int64(wn)
+			if err == nil && wn != peekN {
+				err = io.ErrShortWrite
+			}
+		}
+		if err == nil && peekErr != io.EOF {
+			var rest int64
+			rest, err = copyIdleProgress(w, resp.Body, downloadIdleTimeout, func() {
+				_ = rc.SetWriteDeadline(time.Now().Add(downloadIdleTimeout))
+			})
+			copied += rest
+		}
 		if fromShortcutCache && genuineShortBody(copied, expectedLen, err, r.Context().Err() != nil) {
 			// Genuine short body through a cached shortcut
 			// resolution (round 13 low): the cached

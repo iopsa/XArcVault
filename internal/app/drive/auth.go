@@ -421,16 +421,26 @@ func (p *Pool) ClearHealth(email string) {
 		}
 		p.pruneHealthGenLocked(func(e string) bool { return pooled[e] })
 	}
-	p.healthMu.Unlock()
-	p.mu.Unlock()
 	// The account's grant just changed (connect/reconnect): a
 	// StorageStatus round or cached quota from before the clear
 	// describes the old grant and must not be served — and
 	// neither may its ancestry/meta/node/find verdicts, which
-	// were computed under the old grant's visibility.
+	// were computed under the old grant's visibility. The
+	// clears run while mu+healthMu are still held (round 33
+	// low): releasing first left a window where a caller with
+	// the NEW stamp was served old-grant cache entries before
+	// the invalidation landed, and where new-grant stores
+	// landed only to be swept by the clear. Lock order
+	// mu -> healthMu -> cache mutexes is the established one
+	// (withCurrentStamp holds healthMu across cache stores;
+	// no cache path takes healthMu/mu while holding a cache
+	// mutex), and clearAccountCaches bounds each cache-lock
+	// hold by batching.
 	p.clearAccountCaches(email)
 	p.InvalidateQuota(email)
 	p.invalidateStorageStatus()
+	p.healthMu.Unlock()
+	p.mu.Unlock()
 }
 
 // ClearAllHealth drops every account's recorded health and
@@ -486,12 +496,14 @@ func (p *Pool) ClearAllHealth() {
 	}
 	p.health = map[string]accountHealth{}
 	p.revokedBackoff = map[string]revokedBackoffMark{}
-	p.healthMu.Unlock()
-	p.mu.Unlock()
 	// Restored grants: no pre-import cache of any kind
 	// (quota, ancestry, meta, node, find, status round) may
-	// be served for them.
+	// be served for them. ClearCaches runs under mu+healthMu
+	// for the same reason as ClearHealth (round 33 low): no
+	// window serving old-grant entries to new-stamp callers.
 	p.ClearCaches()
+	p.healthMu.Unlock()
+	p.mu.Unlock()
 }
 
 // persistingTokenSource wraps an oauth2 token source and persists any
@@ -519,6 +531,15 @@ type persistingTokenSource struct {
 	// Token() returns the in-memory token immediately until it
 	// passes, without attempting persistence or logging.
 	nextPersistRetry time.Time
+	// persisting/pending (round 33 low): persistence (token-store
+	// read-modify-write + fsync under tokenMu) runs OUTSIDE s.mu
+	// so concurrent Token() calls for this account are not
+	// serialized behind disk IO. One persist is in flight at a
+	// time; a newer rotation seen meanwhile is remembered in
+	// pending and persisted by the in-flight goroutine's loop
+	// (or the next Token() after a failure backoff).
+	persisting bool
+	pending    string
 }
 
 func (s *persistingTokenSource) Token() (*oauth2.Token, error) {
@@ -531,45 +552,90 @@ func (s *persistingTokenSource) Token() (*oauth2.Token, error) {
 	if refresh == "" {
 		return tok, err
 	}
-	// Serialize rotation persistence so concurrent Token() calls cannot
-	// interleave compare-and-swap attempts for the same account.
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if refresh == s.current {
+		s.mu.Unlock()
+		return tok, nil
+	}
+	// refresh == s.pending with no persist in flight and the
+	// backoff expired is the retry trigger for a rotation whose
+	// earlier persist failed: fall through and persist it now
+	// instead of treating pending as already handled forever.
+	if s.persisting {
+		// A persist is already in flight outside the mutex;
+		// remember the newest rotation for its loop instead
+		// of queueing this Token() behind disk IO.
+		s.pending = refresh
+		s.mu.Unlock()
 		return tok, nil
 	}
 	if time.Now().Before(s.nextPersistRetry) {
 		// Persist-failure backoff: the rotation stays in memory
 		// and a Token() after the deadline retries the CAS.
+		s.pending = refresh
+		s.mu.Unlock()
 		return tok, nil
 	}
-	expected := s.current
-	applied, merr := s.pool.persistRotatedRefreshToken(s.email, expected, refresh)
-	if merr != nil {
-		// Backoff on EVERY persist error, not just journal-
-		// pending: disk-full/permission/corrupt-store failures
-		// otherwise retry (and log) under s.mu on every Token()
-		// call, serializing the account's Drive traffic behind
-		// a known-failing write.
-		s.nextPersistRetry = time.Now().Add(journalRotationRetryBackoff)
-		if !errors.Is(merr, config.ErrJournalPending) {
-			logErr("Failed to persist rotated refresh token for "+s.email+":", merr)
-		}
-		// Journal-pending already logged (throttled per
-		// account) inside persistRotatedRefreshToken.
-		// s.current stays at expected, so a later Token() retries
-		// the same compare-and-swap instead of losing the
-		// rotation (including after a journal-pending block
-		// clears without a restart).
-		return tok, nil
-	}
-	s.nextPersistRetry = time.Time{}
-	// Whether applied or superseded by a newer grant, this source's
-	// latest known rotation is refresh: a future rotation CASes against
-	// it and still cannot overwrite the newer stored grant.
-	_ = applied
-	s.current = refresh
+	s.persisting = true
+	s.pending = refresh
+	s.mu.Unlock()
+	// Persist synchronously for THIS caller (rotation durability
+	// before the API call proceeds, as before) but without
+	// holding s.mu: concurrent Token() calls return immediately
+	// and only record their newest rotation in pending.
+	s.persistPending()
 	return tok, nil
+}
+
+// persistPending drains s.pending one CAS at a time until no
+// newer rotation is waiting or a persist fails (backoff armed;
+// pending keeps the rotation for a later Token() retry). The
+// caller must have set persisting=true; this clears it.
+func (s *persistingTokenSource) persistPending() {
+	for {
+		s.mu.Lock()
+		refresh := s.pending
+		expected := s.current
+		if refresh == "" || refresh == expected {
+			s.pending = ""
+			s.persisting = false
+			s.mu.Unlock()
+			return
+		}
+		s.mu.Unlock()
+		applied, merr := s.pool.persistRotatedRefreshToken(s.email, expected, refresh)
+		s.mu.Lock()
+		if merr != nil {
+			// Backoff on EVERY persist error, not just
+			// journal-pending: disk-full/permission/
+			// corrupt-store failures otherwise retry (and
+			// log) on every Token() call. s.current stays
+			// at expected and pending keeps the newest
+			// rotation, so a later Token() retries the CAS
+			// instead of losing it (including after a
+			// journal-pending block clears).
+			s.nextPersistRetry = time.Now().Add(journalRotationRetryBackoff)
+			s.persisting = false
+			s.mu.Unlock()
+			if !errors.Is(merr, config.ErrJournalPending) {
+				logErr("Failed to persist rotated refresh token for "+s.email+":", merr)
+			}
+			// Journal-pending already logged (throttled
+			// per account) inside persistRotatedRefreshToken.
+			return
+		}
+		s.nextPersistRetry = time.Time{}
+		// Whether applied or superseded by a newer grant,
+		// this source's latest known rotation is refresh: a
+		// future rotation CASes against it and still cannot
+		// overwrite the newer stored grant.
+		_ = applied
+		s.current = refresh
+		if s.pending == refresh {
+			s.pending = ""
+		}
+		s.mu.Unlock()
+	}
 }
 
 // persistRotatedRefreshToken stores a rotated refresh token only if the

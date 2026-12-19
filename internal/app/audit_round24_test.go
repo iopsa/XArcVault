@@ -33,7 +33,7 @@ func TestLoginAfterExpiredReloadFrontendWiring(t *testing.T) {
 
 	load := jsFunctionSlice(t, js, "async function loadDirectory(folderId = null) {")
 	unauthAt := strings.Index(load, "if (!isAuthenticated) {")
-	fetchAt := strings.Index(load, "const res = await apiFetch(url, { signal: abortController.signal })")
+	fetchAt := strings.Index(load, "const res = await apiFetch(url, {\n      signal: abortController.signal, timeoutMs: 45000\n    })")
 	if unauthAt == -1 || fetchAt == -1 || unauthAt > fetchAt {
 		t.Fatal("loadDirectory has no unauthenticated branch before the fetch")
 	}
@@ -41,7 +41,7 @@ func TestLoginAfterExpiredReloadFrontendWiring(t *testing.T) {
 	wantAll24(t, "loadDirectory unauthenticated branch", unauth,
 		"folderHistory = displayedFolderHistory.map((entry) => ({ ...entry }));",
 		"renderDirectoryTitle(displayedFolderHistory);",
-		`createArchiveState("Sign in to open the admin panel")`,
+		`createArchiveState("Sign in to open the admin panel", false, true)`,
 	)
 	// The restore happens before the branch returns, not after.
 	if strings.Index(unauth, "folderHistory = displayedFolderHistory") >

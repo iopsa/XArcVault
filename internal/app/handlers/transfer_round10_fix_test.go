@@ -110,6 +110,21 @@ func newRound10FakeDrive(t *testing.T, f *round10FakeDrive) *gdrive.Service {
 		}
 		f.getCalls.Add(1)
 		if r.URL.Query().Get("alt") == "media" {
+			if rng := r.Header.Get("Range"); rng != "" {
+				// Honor single range over "hello" (round 33).
+				var start, end int
+				if _, err := fmt.Sscanf(rng, "bytes=%d-%d", &start, &end); err == nil &&
+					start >= 0 && start < 5 && end >= start {
+					if end > 4 {
+						end = 4
+					}
+					w.Header().Set("Content-Range",
+						fmt.Sprintf("bytes %d-%d/5", start, end))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = io.WriteString(w, "hello"[start:end+1])
+					return
+				}
+			}
 			_, _ = io.WriteString(w, "hello")
 			return
 		}
@@ -134,6 +149,23 @@ func newRound10FakeDrive(t *testing.T, f *round10FakeDrive) *gdrive.Service {
 		_ = json.NewEncoder(w).Encode(meta)
 	})
 	mux.HandleFunc("/upload/drive/v3/files", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("uploadType") == "multipart" {
+			f.uploadAttempted.Store(true)
+			size := fakeDriveMultipartMediaSize(r)
+			if f.uploadStatus != 0 {
+				w.WriteHeader(f.uploadStatus)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"error": map[string]interface{}{
+						"code": f.uploadStatus, "message": "storageQuotaExceeded",
+						"errors": []map[string]interface{}{{"reason": "storageQuotaExceeded"}},
+					}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id": "uploaded1", "name": "hello.txt",
+				"size": fmt.Sprint(size), "webContentLink": "https://example.com/dl"})
+			return
+		}
 		w.Header().Set("Location", f.srv.URL+"/upload/session1")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("{}"))
@@ -303,6 +335,11 @@ func TestUploadAmbiguousErrorLandedDetected(t *testing.T) {
 func TestUploadDefinitiveErrorNoLandedLookup(t *testing.T) {
 	t.Setenv("UPLOAD_TMP_DIR", t.TempDir())
 	cfg := testConfig(t)
+	// Clear any same-name tombstone (see ambiguous test):
+	// judged alone, the pre-leg snapshot runs exactly once.
+	uploadTwinRegistry.Lock()
+	delete(uploadTwinRegistry.byKey, uploadTwinKey{"abc", "hello.txt"})
+	uploadTwinRegistry.Unlock()
 	fake := &round10FakeDrive{uploadStatus: http.StatusForbidden, landed: true}
 	pool := drive.NewPool(cfg)
 	pool.SetClient("a@example.com", newRound10FakeDrive(t, fake))
@@ -392,8 +429,17 @@ func TestDownloadShortcutCachedAndMultiRange(t *testing.T) {
 		t.Fatalf("multi-range: %d %q CR=%q", rec.Code, rec.Body.String(),
 			rec.Header().Get("Content-Range"))
 	}
-	// No satisfiable part: 416. Malformed part: 416.
-	for _, hdr := range []string{"bytes=100-200,300-400", "bytes=0-1,foo"} {
+	// No satisfiable part: 416. Malformed part: the
+	// range-set is invalid and ignored with 200 (round 33,
+	// RFC 9110).
+	req = downloadReq("target1", "")
+	req.Header.Set("Range", "bytes=0-1,foo")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "hello" {
+		t.Fatalf("Range malformed multi: got %d %q, want 200 full body", rec.Code, rec.Body.String())
+	}
+	for _, hdr := range []string{"bytes=100-200,300-400"} {
 		req = downloadReq("target1", "")
 		req.Header.Set("Range", hdr)
 		rec = httptest.NewRecorder()

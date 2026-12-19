@@ -47,7 +47,7 @@ func TestNavigationPendingTargetFrontendWiring(t *testing.T) {
 	)
 	// The pending target is recorded before the fetch is sent.
 	record := strings.Index(load, "pendingFolderLoad = true;")
-	fetch := strings.Index(load, "await apiFetch(url, { signal: abortController.signal })")
+	fetch := strings.Index(load, "await apiFetch(url, {\n      signal: abortController.signal, timeoutMs: 45000\n    })")
 	if record == -1 || fetch == -1 || record > fetch {
 		t.Error("loadDirectory does not record the pending target before fetching")
 	}
@@ -82,7 +82,7 @@ func TestNavigationPendingTargetFrontendWiring(t *testing.T) {
 	upload := jsFunctionSlice(t, js, "function handleUpload(event) {")
 	wantAll22(t, "handleUpload", upload,
 		"const destinationFolderId = navigationFolderId();",
-		"archiveUploadQueue.push(...items.map((item) => ({ ...item, destinationFolderId })));",
+		"archiveUploadQueue.push(\n    ...emptyDirs.map((emptyDirPath) => ({ emptyDirPath, destinationFolderId })),\n    ...items.map((item) => ({ ...item, destinationFolderId })));",
 	)
 	for name, body := range map[string]string{"handleCreateFolder": create, "handleUpload": upload} {
 		if strings.Contains(body, "= currentFolderId") {

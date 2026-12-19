@@ -11,8 +11,8 @@
     <title>XArcVault</title>
     <!-- Versioned assets are served immutable by the backend:
          bump ?v= on every app.js/style.css change. -->
-    <link rel="stylesheet" href="/style.css?v=44">
-    <script src="/theme-init.js?v=18"></script>
+    <link rel="stylesheet" href="/style.css?v=45">
+    <script src="/theme-init.js?v=19"></script>
 </head>
 <body class="admin-page">
     <a class="skip-link" href="#workspace">Skip to workspace</a>
@@ -33,10 +33,11 @@
             </div>
         </header>
 
-        <main id="workspace">
+        <main id="workspace" tabindex="-1">
             <section id="login-page" class="login-page" aria-label="Sign in">
                 <div class="login-card">
                     <h2>Enter the vault.</h2>
+                    <noscript><p class="field-hint">JavaScript is required to sign in and use the panel.</p></noscript>
                     <form id="auth-form">
                         <div class="form-group">
                             <label for="password">Admin password</label>
@@ -154,7 +155,8 @@
                         <span id="item-count">Syncing</span>
                     </div>
                 </div>
-                <div class="directory-frame admin-directory" role="table" aria-label="Archive directory">
+                <div class="directory-frame admin-directory" role="table" aria-label="Archive directory" aria-colcount="6" aria-rowcount="2">
+                    <div role="rowgroup">
                     <div id="directory-head" class="directory-head" role="row">
                         <span role="columnheader">TYPE</span>
                         <span role="columnheader">NAME</span>
@@ -163,10 +165,13 @@
                         <span role="columnheader">OWNER</span>
                         <span role="columnheader">ACTION</span>
                     </div>
-                    <div id="directory-list" class="directory-list" aria-live="polite" aria-busy="true">
-                        <div class="state-row loading-state">
-                            <span class="state-mark" aria-hidden="true">···</span>
-                            <span>Reading archive index</span>
+                    </div>
+                    <div id="directory-list" class="directory-list" role="rowgroup" aria-live="polite" aria-busy="true">
+                        <div class="state-row loading-state" role="row">
+                            <div class="state-cell" role="cell" aria-colspan="6">
+                                <span class="state-mark" aria-hidden="true">···</span>
+                                <span>Reading archive index</span>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -293,7 +298,7 @@
                 <div class="form-group">
                     <label for="setting-admin-password">New admin password</label>
                     <input type="password" id="setting-admin-password" autocomplete="new-password" placeholder="Leave blank to keep current">
-                    <small class="field-hint">Minimum 8 characters. Leave blank to keep the current password.</small>
+                    <small class="field-hint">Minimum 12 characters. Leave blank to keep the current password.</small>
                 </div>
                 <div class="form-group">
                     <label class="checkbox-row" for="setting-admin-domain-only">
@@ -503,7 +508,7 @@
     <div id="backup-passphrase-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="backup-passphrase-title">
         <div class="modal-content" tabindex="-1">
             <h3 id="backup-passphrase-title">Backup passphrase.</h3>
-            <p class="modal-sub" id="backup-passphrase-sub">Enter a passphrase to encrypt this backup, or leave it empty for a plaintext backup.</p>
+            <p class="modal-sub" id="backup-passphrase-sub">Enter a passphrase to encrypt this backup, or tick the box below to export plaintext.</p>
             <form id="backup-passphrase-form">
                 <p class="field-hint stepup-error hidden" id="backup-passphrase-error" role="alert"></p>
                 <div class="form-group">
@@ -513,6 +518,12 @@
                 <div class="form-group" id="backup-passphrase-confirm-group">
                     <label for="backup-passphrase-confirm">Confirm passphrase</label>
                     <input type="password" id="backup-passphrase-confirm" autocomplete="new-password" placeholder="Repeat passphrase" aria-describedby="backup-passphrase-sub backup-passphrase-error">
+                </div>
+                <div class="form-group hidden" id="backup-plaintext-confirm-group">
+                    <label class="checkbox-row" for="backup-plaintext-confirm">
+                        <input type="checkbox" id="backup-plaintext-confirm">
+                        <span>Export without encryption — I understand the plaintext file contains OAuth tokens and secret keys</span>
+                    </label>
                 </div>
                 <div class="modal-actions">
                     <button type="button" class="btn" id="backup-passphrase-cancel-btn">Cancel</button>
@@ -524,6 +535,6 @@
 
     <div id="toast-container" aria-live="polite" aria-atomic="false"></div>
     <script src="/config.js"></script>
-    <script src="/app.js?v=48"></script>
+    <script src="/app.js?v=50"></script>
 </body>
 </html>

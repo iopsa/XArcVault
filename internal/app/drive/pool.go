@@ -446,6 +446,12 @@ type metaEntry struct {
 type quotaEntry struct {
 	val     AccountQuota
 	expires time.Time
+	// epoch/gen identify the grant that probed this row;
+	// stamped=false for rows seeded without a stamp (tests),
+	// which are served to any stamp as before.
+	epoch   uint64
+	gen     uint64
+	stamped bool
 }
 
 // Pool holds all connected Drive clients (service accounts + OAuth2 users).
@@ -946,13 +952,17 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 		}
 		partial = nil
 		storeGen := p.tokenStoreGen.Load()
-		tokens, undecryptable, reseal, err := p.readTokensWithSkipped(ctx)
+		tokens, undecryptable, reseal, droppedAccounts, err := p.readTokensWithSkipped(ctx)
 		resealNeeded = reseal
 		if err != nil {
 			return err
 		}
 		if undecryptable > 0 {
 			partial = append(partial, fmt.Sprintf("%d undecryptable token record(s) skipped", undecryptable))
+		}
+		if droppedAccounts > 0 {
+			log.Printf("Token store has more than %d OAuth accounts; pooling the first %d in sorted order and ignoring %d — remove stray accounts from oauth_tokens.json", maxOAuthAccounts, maxOAuthAccounts, droppedAccounts)
+			partial = append(partial, fmt.Sprintf("more than %d OAuth accounts: %d past the cap ignored", maxOAuthAccounts, droppedAccounts))
 		}
 		if loadAfterTokensReadHook != nil {
 			loadAfterTokensReadHook()

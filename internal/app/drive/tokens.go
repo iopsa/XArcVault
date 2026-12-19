@@ -90,15 +90,110 @@ func readTokenStoreFile(path string) ([]byte, error) {
 // ensureTokensEncrypted re-read. The tokenMu wait is bounded
 // by ctx: a stuck mutation (fsync stall) must not pin a
 // detached reload past its budget.
-func (p *Pool) readTokensWithSkipped(ctx context.Context) (map[string]TokenRecord, int, bool, error) {
+func (p *Pool) readTokensWithSkipped(ctx context.Context) (map[string]TokenRecord, int, bool, int, error) {
 	if err := lockMutexCtx(ctx, &p.tokenMu); err != nil {
-		return nil, 0, false, err
+		return nil, 0, false, 0, err
 	}
 	defer p.tokenMu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return nil, 0, false, err
+		return nil, 0, false, 0, err
 	}
-	return p.readTokensLockedEx2()
+	return p.readTokensLockedCapped()
+}
+
+// readTokensLockedCapped is readTokensLockedEx2 with the Load
+// account cap applied BEFORE mass decryption (round 33 low): a
+// store stuffed with thousands of records previously decrypted
+// every record on every Load, then pooled only the first
+// maxOAuthAccounts sorted accounts. Now only records belonging
+// to the first maxOAuthAccounts valid normalized accounts (all
+// their spelling variants, mirroring normalizedTokenAccounts)
+// are decrypted; records past the cap and unusable-key records
+// are dropped from the returned map without decryption (they
+// stay on disk; normalizedTokenAccounts still logs unusable
+// keys among the kept set — dropped unusable keys are counted
+// in neither return, as they were never pooled). A plaintext
+// secret field in a dropped record still flags reseal (checked
+// by form, no decryption), so migration sealing is not skipped
+// for records past the cap. Returns the dropped-account count
+// for Load's degraded surfacing.
+func (p *Pool) readTokensLockedCapped() (map[string]TokenRecord, int, bool, int, error) {
+	out := map[string]TokenRecord{}
+	data, err := readTokenStoreFile(p.tokensPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return out, 0, false, 0, nil
+		}
+		return nil, 0, false, 0, fmt.Errorf("reading oauth_tokens.json: %w", err)
+	}
+	if err := checkTokenStoreTopLevelKeys(data); err != nil {
+		return nil, 0, false, 0, err
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, 0, false, 0, fmt.Errorf("oauth_tokens.json is corrupt: %w", err)
+	}
+	if out == nil {
+		return nil, 0, false, 0, fmt.Errorf("oauth_tokens.json is corrupt: top level is not an object")
+	}
+	aead, err := p.tokenAEAD()
+	if err != nil {
+		return nil, 0, false, 0, fmt.Errorf("token encryption key unavailable: %w", err)
+	}
+	// Cap selection on normalized valid accounts, sorted — the
+	// same set/order Load pools from.
+	valid := map[string]bool{}
+	for raw := range out {
+		if email := NormalizeAccountEmail(raw); email != "" && ValidAccountEmail(email) {
+			valid[email] = true
+		}
+	}
+	dropped := 0
+	keep := valid
+	if len(valid) > maxOAuthAccounts {
+		emails := make([]string, 0, len(valid))
+		for email := range valid {
+			emails = append(emails, email)
+		}
+		sort.Strings(emails)
+		keep = make(map[string]bool, maxOAuthAccounts)
+		for _, email := range emails[:maxOAuthAccounts] {
+			keep[email] = true
+		}
+		dropped = len(emails) - maxOAuthAccounts
+	}
+	skipped := 0
+	reseal := false
+	for email, rec := range out {
+		normalized := NormalizeAccountEmail(email)
+		if !keep[normalized] {
+			// Past the cap or unusable key: no decryption.
+			// Plaintext-form secrets still need resealing.
+			if (rec.Token != "" && !isEncryptedSecret(rec.Token)) ||
+				(rec.RefreshToken != "" && !isEncryptedSecret(rec.RefreshToken)) ||
+				(rec.ClientSecret != "" && !isEncryptedSecret(rec.ClientSecret)) {
+				reseal = true
+			}
+			if valid[normalized] {
+				delete(out, email) // past-cap account
+			}
+			// Unusable-key records stay in the map (still
+			// encrypted) so normalizedTokenAccounts logs
+			// them loudly as before; they are never pooled.
+			continue
+		}
+		dec, need, derr := decryptRecordEx(aead, email, rec)
+		if need {
+			reseal = true
+		}
+		if derr != nil {
+			skipped++
+			logErr("Skipping account "+safeKeyForLog(email)+" (token cannot be decrypted):", derr)
+			delete(out, email)
+			continue
+		}
+		out[email] = dec
+	}
+	return out, skipped, reseal, dropped, nil
 }
 
 // readTokensLocked assumes tokenMu is held.

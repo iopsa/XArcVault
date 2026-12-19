@@ -63,7 +63,7 @@ func TestLoginCancelledCompletionDiscardedFrontendWiring(t *testing.T) {
 		"const loginCancelled = () => epoch !== loginEpoch;",
 		// Cancelled success revokes the issued session and reports
 		// honestly when revocation fails.
-		`const out = await apiFetch(AUTH_URL + "/api/auth/logout", { method: "POST" });`,
+		`const out = await apiFetch(AUTH_URL + "/api/auth/logout", { method: "POST", timeoutMs: 15000 });`,
 		"revoked = out.ok;",
 		`toast("Sign-in cancelled.", "info");`,
 		`toast("Sign-in was cancelled, but the session could not be revoked. Reload the page and sign out.", "error");`,

@@ -1,7 +1,11 @@
 # syntax=docker/dockerfile:1
-# Base images are pinned to exact patch releases so a rebuild cannot
-# silently pick up a different toolchain or userland. Bump deliberately.
-FROM golang:1.26.0-alpine3.21 AS build
+# Base images are pinned to exact patch releases (and digests,
+# verified against Docker Hub 2026-12-19) so a rebuild cannot
+# silently pick up a different toolchain or userland. Bump
+# deliberately: the Go patch level matters — govulncheck flags
+# 41 reachable standard-library vulnerabilities in go1.26.0 that
+# are fixed by go1.26.12.
+FROM golang:1.26.12-alpine3.25@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -11,7 +15,7 @@ RUN CGO_ENABLED=0 go build -trimpath \
     -ldflags="-s -w -X xarcvault/internal/app.Version=${VERSION}" \
     -o /xarcvault .
 
-FROM alpine:3.21.3
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 RUN apk add --no-cache ca-certificates \
  && adduser -D -H -u 10001 xarcvault \
  && mkdir -p /data/credentials \

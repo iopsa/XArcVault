@@ -547,16 +547,13 @@ func (p *Pool) AncestryDelete(id string) {
 	p.ancestryDeletes.mark(id)
 }
 
-// MarkInArchive pre-seeds an uploaded file as inside the archive
-// (mirrors ancestryCacheSet(driveRes.data.id, true) on upload
-// success). The uploading account is not part of this API, so
-// the mark is stored under the empty account; positive verdicts
-// are never short-circuited by checkWithin (only certain
-// negatives are, keyed by the checking account), so this is a
-// compat record, not an authorization shortcut.
-func (p *Pool) MarkInArchive(id string) {
-	p.ancestrySet("", id, true)
-}
+// MarkInArchive is a no-op kept for call-site compatibility
+// (round 33 low): positive ancestry verdicts are never read back
+// (checkWithin only short-circuits certain negatives), so storing
+// one was write-only cache churn that could evict a useful
+// negative verdict for the same key. Uploads/creates therefore
+// seed nothing; the next check walks (nodeMeta-cached) as before.
+func (p *Pool) MarkInArchive(id string) {}
 
 // --- parents metadata cache ( Improvement over the original Node version: one files.get for
 // both ancestry walk and metadata reuse) ---
@@ -973,58 +970,67 @@ func nodeMetaClearPool(p *Pool) {
 // a new-grant walk already in flight must keep its verdict
 // (its stores are stamp-current); deleting its just-stored
 // entries here only costs a refetch.
+// clearAccountBatch bounds one lock hold of clearAccountCaches'
+// map scans (round 33 low): the caches hold up to ancestryMaxSize/
+// metaMaxSize entries, and scanning+deleting them all under the
+// cache mutex stalled every concurrent lookup for the duration.
+// Deleting in batches and dropping the lock between them bounds
+// each hold; entries stored meanwhile under the NEW grant may
+// also be swept (only costs a refetch — stores are stamp-gated,
+// so nothing old-grant can land after the generation bump that
+// precedes this clear; see ClearHealth).
+const clearAccountBatch = 512
+
+// deleteKeysBatched deletes every key matching match from m,
+// holding mu for at most clearAccountBatch deletions at a time.
+// The scan restarts after each batch; with no matches (the common
+// reconnect of a quiet account) it is one scan under one hold,
+// exactly as before.
+func deleteKeysBatched[K comparable, V any](mu *sync.Mutex, m map[K]V, match func(K) bool) {
+	for {
+		mu.Lock()
+		deleted := 0
+		for key := range m {
+			if match(key) {
+				delete(m, key)
+				deleted++
+				if deleted >= clearAccountBatch {
+					break
+				}
+			}
+		}
+		mu.Unlock()
+		if deleted < clearAccountBatch {
+			return
+		}
+	}
+}
+
 func (p *Pool) clearAccountCaches(email string) {
-	p.ancestryMu.Lock()
-	for key := range p.ancestry {
-		if key.email == email {
-			delete(p.ancestry, key)
-		}
-	}
-	for key := range p.ancestrySeq {
-		if key.email == email {
-			delete(p.ancestrySeq, key)
-		}
-	}
-	for key := range p.ancestryCalls {
-		if key.email == email {
-			delete(p.ancestryCalls, key)
-		}
-	}
-	p.ancestryMu.Unlock()
-
-	p.metaMu.Lock()
-	for key := range p.meta {
-		if key.email == email {
-			delete(p.meta, key)
-		}
-	}
-	for key := range p.metaSeq {
-		if key.email == email {
-			delete(p.metaSeq, key)
-		}
-	}
-	p.metaMu.Unlock()
-
-	nodeMetaMu.Lock()
-	for key := range nodeMetaCache {
-		if key.pool == p && key.email == email {
-			delete(nodeMetaCache, key)
-		}
-	}
-	for key := range nodeMetaSeq {
-		if key.pool == p && key.email == email {
-			delete(nodeMetaSeq, key)
-		}
-	}
-	nodeMetaMu.Unlock()
-
-	p.nodeCallMu.Lock()
-	for key := range p.nodeCalls {
-		if key.email == email {
-			delete(p.nodeCalls, key)
-		}
-	}
-	p.nodeCallMu.Unlock()
+	deleteKeysBatched(&p.ancestryMu, p.ancestry, func(key accountNodeKey) bool {
+		return key.email == email
+	})
+	deleteKeysBatched(&p.ancestryMu, p.ancestrySeq, func(key accountNodeKey) bool {
+		return key.email == email
+	})
+	deleteKeysBatched(&p.ancestryMu, p.ancestryCalls, func(key ancestryCallKey) bool {
+		return key.email == email
+	})
+	deleteKeysBatched(&p.metaMu, p.meta, func(key accountNodeKey) bool {
+		return key.email == email
+	})
+	deleteKeysBatched(&p.metaMu, p.metaSeq, func(key accountNodeKey) bool {
+		return key.email == email
+	})
+	deleteKeysBatched(&nodeMetaMu, nodeMetaCache, func(key nodeMetaKey) bool {
+		return key.pool == p && key.email == email
+	})
+	deleteKeysBatched(&nodeMetaMu, nodeMetaSeq, func(key nodeMetaKey) bool {
+		return key.pool == p && key.email == email
+	})
+	deleteKeysBatched(&p.nodeCallMu, p.nodeCalls, func(key nodeCallKey) bool {
+		return key.email == email
+	})
 
 	// Find cache is package-wide: drop entries this account
 	// found and cached-missing verdicts (a definitive miss
@@ -1037,7 +1043,8 @@ func (p *Pool) clearAccountCaches(email string) {
 	// FindFile stamp-validates before returning.
 	findCacheMu.Lock()
 	for id, entry := range findCache {
-		if entry.missing || (entry.found != nil && entry.found.Email == email) {
+		if (entry.pool == nil || entry.pool == p) &&
+			(entry.missing || (entry.found != nil && entry.found.Email == email)) {
 			delete(findCache, id)
 		}
 	}
@@ -1321,7 +1328,7 @@ func (p *Pool) fetchNode(ctx context.Context, svc *gdrive.Service, id string, st
 	nodeSeq := beginNodeMetaFetch(p, stamp.Email, id)
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
-	f, err := svc.Files.Get(id).Fields("parents, trashed, mimeType").Context(cctx).Do()
+	f, err := svc.Files.Get(id).Fields("parents, trashed, mimeType").SupportsAllDrives(true).Context(cctx).Do()
 	if err != nil {
 		p.HandleAuthError(stamp, err)
 		return nodeMeta{}, err
@@ -1749,7 +1756,7 @@ func (p *Pool) withinRootInner(ctx context.Context, svc *gdrive.Service, id stri
 	seq := p.beginAncestryFetch(stamp.Email, id)
 	// The walk always runs (nodeMeta caches each node for nodeMetaTTL), so a
 	// trashed ancestor is caught even when an old ancestry verdict exists.
-	// The ancestry cache is still maintained for MarkInArchive/compat.
+	// Only certain-negative verdicts are stored (see below).
 	node, err := p.cachedNodeMode(ctx, svc, id, stamp, fresh)
 	if err != nil {
 		// Unreadable node — including the root itself — is
@@ -1813,11 +1820,12 @@ func (p *Pool) withinRootInner(ctx context.Context, svc *gdrive.Service, id stri
 		if res.allowed {
 			// Proof is this node plus the successful chain
 			// only: failed sibling branches explored earlier
-			// are not depended on.
+			// are not depended on. The positive verdict is
+			// NOT stored (round 33 low): positives are never
+			// read back, and storing one overwrote/evicted a
+			// certain-negative entry for the same key, forcing
+			// later outside-archive probes to re-walk.
 			proof := proofWith(id, res.proof)
-			if res.certain && !allowTrashed {
-				p.ancestrySetSeqVisited(stamp, id, true, gen, seq, root, proof)
-			}
 			out := withinResult{allowed: true, certain: res.certain, proof: proof}
 			if out.certain {
 				memo[id] = out
@@ -2085,6 +2093,19 @@ func (p *Pool) isDescendantMatch(ctx context.Context, svc *gdrive.Service, match
 		for _, parent := range dedupeStrings(parents) {
 			if parent == root && root != "" {
 				continue // resolved at the root; do not queue it
+			}
+			// Bound the stack (round 33 low): the node budget
+			// caps expansions, but each expansion could queue
+			// up to ancestryMaxNodes parents, so a crafted
+			// multi-parent DAG grew the stack toward
+			// budget*parents frames. Parents past the bound
+			// stay unexplored and the branch is unresolved
+			// (fail closed), never a false negative. A match
+			// among them was already proven above over the
+			// raw parents list.
+			if len(stack) >= ancestryMaxNodes*4 {
+				setUnresolved(cur.id, errAncestryTooLarge)
+				continue
 			}
 			// Queue unless already expanded/failed at this
 			// depth or shallower; a deeper prior expansion

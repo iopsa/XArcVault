@@ -322,7 +322,7 @@ func TestRound6LockMutexCtxAndBoundedRead(t *testing.T) {
 	p.tokenMu.Lock()
 	ctx3, cancel3 := context.WithCancel(context.Background())
 	cancel3()
-	if _, _, _, err := p.readTokensWithSkipped(ctx3); !errors.Is(err, context.Canceled) {
+	if _, _, _, _, err := p.readTokensWithSkipped(ctx3); !errors.Is(err, context.Canceled) {
 		t.Fatalf("readTokensWithSkipped err = %v, want context.Canceled", err)
 	}
 	p.tokenMu.Unlock()

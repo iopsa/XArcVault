@@ -157,12 +157,6 @@ func copyStaging(dst io.Writer, src io.Reader, limit int64, ensure func(target i
 	}
 }
 
-// listenCopy streams the upload part into the temp file, flagging the first
-// byte over the account/size limit (busboy fileSize limit equivalent).
-func listenCopy(dst io.Writer, src io.Reader, limit int64) (int64, error) {
-	return copyStaging(dst, src, limit, nil, nil)
-}
-
 // errShortBody means the upstream body ended before the promised
 // Content-Length: the client must not be left with a silently truncated
 // file (or a hung keep-alive connection waiting for the rest).
@@ -181,9 +175,12 @@ var errShortBody = errors.New("upstream body shorter than promised content lengt
 // wrap the real body (LimitReader/NopCloser) must still close/cancel the
 // underlying body themselves, as Download does.
 // downloadBufPools recycles copy buffers by size class.
-// Upstream reads are TLS-record sized (~16KiB), so the old
-// single 256KiB class pinned up to 8 queued chunks x 256KiB =
-// 2MiB per download to hold ~128KiB of data. The reader starts
+// Upstream reads are TLS-record sized (~16KiB), so a single
+// 256KiB class would pin up to 8 queued chunks x 256KiB =
+// 2MiB per download to hold ~128KiB of data (round 33 low:
+// bound stated exactly — 8 queued + 1 in the reader, at most
+// ~2.25MiB in the largest class, ~288KiB in the starting
+// class). The reader starts
 // in the 32KiB class and adapts: a Read that fills its buffer
 // doubles the next class (fast/local sources that return large
 // reads still get 256KiB buffers), a Read returning at most a

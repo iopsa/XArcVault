@@ -161,6 +161,18 @@ func (f *round13UploadFake) service(t *testing.T) *gdrive.Service {
 		_ = json.NewEncoder(w).Encode(meta)
 	})
 	mux.HandleFunc("/upload/drive/v3/files", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("uploadType") == "multipart" {
+			// Round 33 M3: files up to one 1MiB chunk
+			// upload as a single multipart request.
+			size := fakeDriveMultipartMediaSize(r)
+			if f.onUpload != nil {
+				f.onUpload()
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id": "uploaded1", "name": "hello.txt",
+				"size": fmt.Sprint(size), "webContentLink": "https://example.com/dl"})
+			return
+		}
 		w.Header().Set("Location", f.srv.URL+"/upload/session1")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("{}"))

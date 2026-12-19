@@ -251,6 +251,69 @@ func (p *Pool) applyPendingDeductionsLocked(email string, val AccountQuota) Acco
 	return val
 }
 
+// CancelPendingQuotaDeduction cancels up to bytes of an account's
+// pending completed-upload deductions after a PERMANENT delete of
+// that many bytes (round 33 M2): the deleted bytes free quota
+// immediately, so keeping the full pending deduction made the
+// account look full for the rest of the deduction TTL even though
+// the delete already invalidated the cached quota for a re-probe.
+// Only the permanent-delete paths call this, capped at the pending
+// total; oldest entries cancel first. It also marks any in-flight
+// StorageStatus round stale for the account, like an invalidation.
+func (p *Pool) CancelPendingQuotaDeduction(email string, bytes int64) {
+	if bytes <= 0 || email == "" {
+		return
+	}
+	p.quotaMu.Lock()
+	p.prunePendingAccountLocked(email, time.Now())
+	list, ok := p.pendingDeductions[email]
+	if ok && list.total > 0 {
+		remaining := bytes
+		for remaining > 0 && len(list.entries) > 0 {
+			if list.entries[0].bytes <= remaining {
+				remaining -= list.entries[0].bytes
+				list.total -= list.entries[0].bytes
+				list.entries = list.entries[1:]
+			} else {
+				list.entries[0].bytes -= remaining
+				list.total -= remaining
+				remaining = 0
+			}
+		}
+		if list.total < 0 {
+			list.total = 0
+		}
+		if len(list.entries) == 0 {
+			delete(p.pendingDeductions, email)
+		} else {
+			p.pendingDeductions[email] = list
+		}
+	}
+	p.quotaMu.Unlock()
+	p.markStorageStatusStale(email)
+}
+
+// markStorageStatusStale flags accounts whose quota changed while
+// a StorageStatus round is in flight, so its rows for them are
+// served marked Stale instead of fresh (see invalidateQuota).
+// Caller must not hold quotaMu (lock order quotaMu -> statusMu is
+// only taken with quotaMu released, as in invalidateQuota).
+func (p *Pool) markStorageStatusStale(emails ...string) {
+	if len(emails) == 0 {
+		return
+	}
+	p.statusMu.Lock()
+	if p.statusCall != nil {
+		if p.statusCall.invalidated == nil {
+			p.statusCall.invalidated = map[string]bool{}
+		}
+		for _, e := range emails {
+			p.statusCall.invalidated[e] = true
+		}
+	}
+	p.statusMu.Unlock()
+}
+
 func quotaCacheTTL(q AccountQuota) time.Duration {
 	if q.Health != HealthOK || q.Free < 0 {
 		return quotaErrorTTL
@@ -388,6 +451,13 @@ func (p *Pool) quotaGenCurrentLocked(email string, snap quotaGenSnapshot) bool {
 // caller arriving after the invalidation must not join a probe
 // that started before it). Caller holds quotaMu.
 func (p *Pool) bumpQuotaAcctGenLocked(email string) {
+	p.bumpQuotaAcctGenOnlyLocked(email)
+	p.detachQuotaCallsLocked(map[string]bool{email: true})
+}
+
+// bumpQuotaAcctGenOnlyLocked is the generation bump without the
+// probe detach, for callers detaching a batch at once.
+func (p *Pool) bumpQuotaAcctGenOnlyLocked(email string) {
 	if p.quotaAcctGen == nil {
 		p.quotaAcctGen = map[string]uint64{}
 	}
@@ -401,8 +471,15 @@ func (p *Pool) bumpQuotaAcctGenLocked(email string) {
 	trimMapSample(p.quotaAcctGen, quotaProbeSeqMax)
 	p.quotaAcctGenCounter++
 	p.quotaAcctGen[email] = p.quotaAcctGenCounter
+}
+
+// detachQuotaCallsLocked detaches in-flight probes for the given
+// accounts in ONE scan of quotaCalls (round 33 low: invalidating
+// N accounts used to scan the whole call map per account under
+// quotaMu). Caller holds quotaMu.
+func (p *Pool) detachQuotaCallsLocked(emails map[string]bool) {
 	for key, call := range p.quotaCalls {
-		if key.email == email {
+		if emails[key.email] {
 			delete(p.quotaCalls, key)
 			// Mark superseded BEFORE cancelling: waiters on
 			// this call must re-join/re-probe instead of
@@ -427,7 +504,7 @@ func (p *Pool) bumpQuotaAcctGenLocked(email string) {
 func (p *Pool) storeQuotaGen(email string, val AccountQuota, gen quotaGenSnapshot) AccountQuota {
 	p.quotaMu.Lock()
 	defer p.quotaMu.Unlock()
-	return p.storeQuotaGenLocked(email, val, gen, true)
+	return p.storeQuotaGenLocked(email, val, gen, true, HealthStamp{})
 }
 
 // storeQuotaGenLocked is storeQuotaGen under quotaMu. cacheable
@@ -435,7 +512,7 @@ func (p *Pool) storeQuotaGen(email string, val AccountQuota, gen quotaGenSnapsho
 // the caller (with pending deductions applied) but never cached,
 // so a timed-out probe cannot poison the error cache for the
 // next caller.
-func (p *Pool) storeQuotaGenLocked(email string, val AccountQuota, gen quotaGenSnapshot, cacheable bool) AccountQuota {
+func (p *Pool) storeQuotaGenLocked(email string, val AccountQuota, gen quotaGenSnapshot, cacheable bool, stamp HealthStamp) AccountQuota {
 	// Pending completed-upload deductions apply whether or not the
 	// probe result is cacheable: the caller must not act on
 	// pre-upload free space either.
@@ -446,7 +523,14 @@ func (p *Pool) storeQuotaGenLocked(email string, val AccountQuota, gen quotaGenS
 	if p.quota == nil {
 		p.quota = map[string]quotaEntry{}
 	}
-	p.quota[email] = quotaEntry{val: val, expires: time.Now().Add(quotaCacheTTL(val))}
+	// Stamp the row with the grant that probed it (round 33
+	// low): a caller holding a different grant generation must
+	// not be served this row (see quotaCached) — the window
+	// between a reconnect's generation bump and its quota
+	// invalidation otherwise served the old grant's row, error
+	// rows included, to the new grant.
+	p.quota[email] = quotaEntry{val: val, expires: time.Now().Add(quotaCacheTTL(val)),
+		epoch: stamp.epoch, gen: stamp.gen, stamped: stamp.Email != ""}
 	return val
 }
 
@@ -508,12 +592,17 @@ func (p *Pool) storeQuotaProbe(email string, val AccountQuota, gen quotaGenSnaps
 func (p *Pool) storeQuotaProbeStamp(stamp HealthStamp, val AccountQuota, gen quotaGenSnapshot, seq uint64, cacheable bool) AccountQuota {
 	stored := val
 	p.withCurrentStamp(stamp, func() {
-		stored = p.storeQuotaProbeEx(stamp.Email, val, gen, seq, cacheable)
+		stored = p.storeQuotaProbeExStamp(stamp, val, gen, seq, cacheable)
 	})
 	return stored
 }
 
 func (p *Pool) storeQuotaProbeEx(email string, val AccountQuota, gen quotaGenSnapshot, seq uint64, cacheable bool) AccountQuota {
+	return p.storeQuotaProbeExStamp(HealthStamp{Email: email}, val, gen, seq, cacheable)
+}
+
+func (p *Pool) storeQuotaProbeExStamp(stamp HealthStamp, val AccountQuota, gen quotaGenSnapshot, seq uint64, cacheable bool) AccountQuota {
+	email := stamp.Email
 	p.quotaMu.Lock()
 	defer p.quotaMu.Unlock()
 	if seq != p.quotaProbeSeq[email] {
@@ -522,7 +611,14 @@ func (p *Pool) storeQuotaProbeEx(email string, val AccountQuota, gen quotaGenSna
 		// applied to the value it acts on.
 		return p.applyPendingDeductionsLocked(email, val)
 	}
-	return p.storeQuotaGenLocked(email, val, gen, cacheable)
+	// Unstamped store (email-only caller): stamp.Email is set but
+	// epoch/gen are zero, which would falsely pin the row to
+	// generation 0 — pass an empty stamp so it stays unstamped.
+	storeStamp := stamp
+	if stamp.epoch == 0 && stamp.gen == 0 {
+		storeStamp = HealthStamp{}
+	}
+	return p.storeQuotaGenLocked(email, val, gen, cacheable, storeStamp)
 }
 
 // quotaCallKey identifies one in-flight quota probe: account
@@ -589,7 +685,8 @@ func (p *Pool) quotaReturn(stamp HealthStamp, val AccountQuota) AccountQuota {
 func (p *Pool) quotaCached(stamp HealthStamp) (AccountQuota, bool) {
 	epoch := p.cacheEpoch.Load()
 	p.quotaMu.Lock()
-	if hit, ok := p.quota[stamp.Email]; ok && time.Now().Before(hit.expires) {
+	if hit, ok := p.quota[stamp.Email]; ok && time.Now().Before(hit.expires) &&
+		(!hit.stamped || (hit.epoch == stamp.epoch && hit.gen == stamp.gen)) {
 		val := hit.val
 		p.quotaMu.Unlock()
 		if p.cacheEpoch.Load() != epoch {
@@ -629,6 +726,9 @@ func (p *Pool) quotaFor(ctx context.Context, stamp HealthStamp, svc *gdrive.Serv
 		p.quotaMu.Lock()
 		hit, ok := p.quota[email]
 		gen := p.quotaGenSnapshotLocked(email)
+		if ok && hit.stamped && (hit.epoch != stamp.epoch || hit.gen != stamp.gen) {
+			ok = false // probed under another grant generation
+		}
 		if ok && time.Now().Before(hit.expires) {
 			p.quotaMu.Unlock()
 			// A ClearCaches (changed-snapshot swap) landed while
@@ -1189,46 +1289,10 @@ func chooseBestAccount(results []AccountQuota, reserved map[string]int64, need i
 	return bestEmail, maxFree
 }
 
-// ReserveUpload promises bytes of an account's free space to one in-flight
-// upload, so parallel uploads spread across accounts instead of all piling
-// onto the same cached quota and failing late at Google. Always pair with
-// ReleaseUpload. Returns false when the account no longer has room.
-func (p *Pool) ReserveUpload(email string, bytes int64) bool {
-	if bytes <= 0 {
-		return true
-	}
-	p.quotaMu.Lock()
-	defer p.quotaMu.Unlock()
-	if hit, ok := p.quota[email]; ok && time.Now().Before(hit.expires) {
-		// Current-cap recompute, as in Grow: the cached Free
-		// embeds the probe-time cap. An EXPIRED row is treated
-		// like an empty cache (the documented legacy
-		// behaviour above): its Free may be arbitrarily stale
-		// in either direction, so it must neither block a
-		// reservation the account now fits nor prove room it
-		// no longer has — the strict UploadReservation path
-		// is the one that re-probes and fails closed.
-		if free := p.quotaFreeCurrentCap(hit.val); free >= 0 &&
-			free-p.reserved[email] < bytes {
-			return false
-		}
-	}
-	p.reserved[email] += bytes
-	return true
-}
-
-// ReleaseUpload returns a reservation made by ReserveUpload.
-func (p *Pool) ReleaseUpload(email string, bytes int64) {
-	if bytes <= 0 {
-		return
-	}
-	p.quotaMu.Lock()
-	defer p.quotaMu.Unlock()
-	p.reserved[email] -= bytes
-	if p.reserved[email] <= 0 {
-		delete(p.reserved, email)
-	}
-}
+// (Round 33: the legacy ReserveUpload/ReleaseUpload pair was
+// removed — production uploads use the strict UploadReservation
+// in accessors.go, and the legacy pair silently succeeded on an
+// empty/expired quota cache.)
 
 // quotaInvalidateMark records one coalesced invalidation.
 type quotaInvalidateMark struct {
@@ -1336,28 +1400,24 @@ func (p *Pool) invalidateQuota(clearBackoffEpoch bool, emails ...string) {
 		p.quotaInvalidateAt[e] = quotaInvalidateMark{at: now, seq: seq}
 		// Per-account generation only: other accounts'
 		// in-flight probe stores must survive this
-		// invalidation.
-		p.bumpQuotaAcctGenLocked(e)
+		// invalidation. The probe detach is batched after the
+		// loop (one quotaCalls scan, not one per account).
+		p.bumpQuotaAcctGenOnlyLocked(e)
 		changed = append(changed, e)
 	}
-	p.quotaMu.Unlock()
-	if len(changed) == 0 {
-		return
+	if len(changed) > 0 {
+		set := make(map[string]bool, len(changed))
+		for _, e := range changed {
+			set[e] = true
+		}
+		p.detachQuotaCallsLocked(set)
 	}
+	p.quotaMu.Unlock()
 	// Mark the in-flight StorageStatus round's rows for these
 	// accounts stale (detaching the round on every per-account
 	// invalidation amplified detached rounds; serving the rows
 	// as fresh hid that they may predate the invalidation).
-	p.statusMu.Lock()
-	if p.statusCall != nil {
-		if p.statusCall.invalidated == nil {
-			p.statusCall.invalidated = map[string]bool{}
-		}
-		for _, e := range changed {
-			p.statusCall.invalidated[e] = true
-		}
-	}
-	p.statusMu.Unlock()
+	p.markStorageStatusStale(changed...)
 }
 
 // InvalidateQuotaAll drops every cached quota entry and detaches
@@ -1404,8 +1464,12 @@ func (p *Pool) AdjustQuotaAfterUpload(email string, bytes int64) {
 		return
 	}
 	p.quotaMu.Lock()
-	defer p.quotaMu.Unlock()
 	p.adjustQuotaAfterUploadLocked(email, bytes)
+	p.quotaMu.Unlock()
+	// Round 33 low: an in-flight StorageStatus round's row for
+	// this account predates the adjustment; mark it stale like
+	// an invalidation does instead of serving it as fresh.
+	p.markStorageStatusStale(email)
 }
 
 // adjustQuotaAfterUploadLocked is AdjustQuotaAfterUpload under quotaMu.

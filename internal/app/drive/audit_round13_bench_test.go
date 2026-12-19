@@ -101,18 +101,6 @@ func BenchmarkRound13QuotaForCacheHit(b *testing.B) {
 	}
 }
 
-func BenchmarkRound13ReserveUpload(b *testing.B) {
-	p := reservationTestPool(1<<40, time.Now().Add(time.Hour))
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if !p.ReserveUpload("a@example.com", 1) {
-			b.Fatal("reserve failed")
-		}
-		p.ReleaseUpload("a@example.com", 1)
-	}
-}
-
 func BenchmarkRound13DedupeParents(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()

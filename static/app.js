@@ -13,8 +13,79 @@ const API_URL = AUTH_URL;
 const BACKEND_URL = ARCHIVE_CONFIG.backendUrl || window.location.origin;
 
 // All API calls carry the HttpOnly session cookie.
-function apiFetch(url, options = {}) {
-  return fetch(url, { credentials: "include", ...options });
+//
+// Every request gets a timeout (options.timeoutMs, default 30s;
+// 0 disables it for streaming/large transfers such as backup
+// export/import, whose body phase must not be cut off). Without
+// one, a hung connection locked the UI forever: the directory
+// list stayed inert, modals stayed in their "…ing" state, and
+// only the health poll (its own 5s controller) ever gave up.
+// Callers with legitimately slow work pass a longer budget:
+// listings/move picker 45s, storage probe 60s, folder create 90s
+// (the server may queue it behind another creation), folder
+// delete 300s (a large tree is enumerated and deleted item by
+// item). A caller-supplied signal (superseded directory/move
+// loads, preview close) is combined with the timeout signal, and
+// a timeout is rethrown as a named TimeoutError with a readable
+// message — never as AbortError, which callers treat as "stale,
+// stay silent". The seq/epoch guards in each caller still drop a
+// timeout that lands after the load was superseded, so no false
+// error is shown for a navigation the admin already left.
+const API_DEFAULT_TIMEOUT_MS = 30000;
+function apiTimeoutError(timeoutMs) {
+  const err = new Error(timeoutMs
+    ? "Request timed out after " + Math.max(1, Math.round(timeoutMs / 1000)) +
+      " seconds. Check your connection and try again."
+    : "Request timed out. Check your connection and try again.");
+  err.name = "TimeoutError";
+  return err;
+}
+async function apiFetch(url, options = {}) {
+  const { timeoutMs = API_DEFAULT_TIMEOUT_MS, signal: callerSignal, ...rest } =
+    options;
+  let signal = callerSignal || null;
+  let timeoutSignal = null;
+  if (timeoutMs > 0 && typeof AbortSignal !== "undefined" &&
+      typeof AbortSignal.timeout === "function") {
+    timeoutSignal = AbortSignal.timeout(timeoutMs);
+    signal = callerSignal && typeof AbortSignal.any === "function"
+      ? AbortSignal.any([callerSignal, timeoutSignal])
+      : (callerSignal || timeoutSignal);
+  }
+  try {
+    return await fetch(url, {
+      credentials: "include", ...rest, ...(signal ? { signal } : {})
+    });
+  } catch (err) {
+    // A caller abort (superseded load, modal closed) keeps its
+    // AbortError identity even if the timeout fired at the same
+    // moment: the caller has already moved on.
+    if (timeoutSignal?.aborted && !callerSignal?.aborted) {
+      throw apiTimeoutError(timeoutMs);
+    }
+    throw err;
+  }
+}
+// readJsonOrEmpty parses a JSON body, treating a malformed/empty
+// body as {} (the shape every caller already defaults from) but
+// rethrowing aborts: a timeout that fires while the body is
+// still streaming must surface as a timeout, not as a successful
+// empty response that renders an empty listing/settings form.
+async function readJsonOrEmpty(res) {
+  try {
+    return await res.json();
+  } catch (err) {
+    if (err?.name === "TimeoutError") throw apiTimeoutError(0);
+    if (err?.name === "AbortError") throw err;
+    return {};
+  }
+}
+// downloadPathFor builds the download path from the file id
+// (URL-encoded) instead of concatenating the server-supplied
+// download_url verbatim: an id containing /, ? or # must not be
+// able to reshape the request path/query.
+function downloadPathFor(file) {
+  return "/api/download/" + encodeURIComponent(String(file?.id ?? ""));
 }
 
 // File names come from Google Drive and are attacker-controlled, so they must
@@ -43,17 +114,32 @@ function createArchiveCell(className) {
   return cell;
 }
 
-function createArchiveState(message, isError = false) {
+// createArchiveState(message, isError, inTable): the state row
+// is also used outside the directory table (quota cards, audit
+// log, move picker, preview), where role=row/cell would be
+// orphaned table semantics. Only directory usages pass inTable,
+// and then the content sits in a single cell spanning all six
+// columns so the row's cell count matches the header's.
+function createArchiveState(message, isError = false, inTable = false) {
   const state = document.createElement("div");
   state.className = "state-row" + (isError ? " error-state" : "");
-  state.setAttribute("role", "row");
   const mark = document.createElement("span");
   mark.className = "state-mark";
   mark.setAttribute("aria-hidden", "true");
   mark.textContent = isError ? "!" : "—";
   const text = document.createElement("span");
   text.textContent = message;
-  state.append(mark, text);
+  if (inTable) {
+    state.setAttribute("role", "row");
+    const cell = document.createElement("div");
+    cell.className = "state-cell";
+    cell.setAttribute("role", "cell");
+    cell.setAttribute("aria-colspan", "6");
+    cell.append(mark, text);
+    state.appendChild(cell);
+  } else {
+    state.append(mark, text);
+  }
   return state;
 }
 
@@ -183,8 +269,22 @@ function toastIcon(type) {
   }
   return toastIconTemplates[key].cloneNode(true);
 }
+// Cap stacked non-persistent toasts: a queue of failing uploads
+// fired one toast per file and buried the panel. Persistent
+// toasts (pool warnings, the deleting indicator) are exempt —
+// they carry state the admin must act on — and are not counted.
+const MAX_NON_PERSISTENT_TOASTS = 5;
+function capNonPersistentToasts(container) {
+  const timed = Array.from(
+    container.querySelectorAll(".glass-toast:not([data-persistent])"));
+  while (timed.length >= MAX_NON_PERSISTENT_TOASTS) {
+    timed.shift()?.remove();
+  }
+}
 function toast(message, type = "success", duration = 2800, options = {}) {
   const container = ensureToastContainer();
+  const persist = options.persist === true || !(duration > 0);
+  if (!persist) capNonPersistentToasts(container);
   const el = document.createElement("div");
   el.className = "glass-toast " + type +
     (options.className ? " " + options.className : "");
@@ -230,10 +330,10 @@ function toast(message, type = "success", duration = 2800, options = {}) {
   } else {
     body.textContent = message;
   }
+  if (persist) el.dataset.persistent = "true";
   container.appendChild(el);
   requestAnimationFrame(() => el.classList.add("show"));
 
-  const persist = options.persist === true || !(duration > 0);
   let timer = null;
   let removed = false;
   let hovered = false;
@@ -796,6 +896,8 @@ function clearSecretFields() {
    "stepup-password", "stepup-totp",
    "backup-passphrase", "backup-passphrase-confirm"]
     .forEach(clearFieldValue);
+  const plaintextConfirm = document.getElementById("backup-plaintext-confirm");
+  if (plaintextConfirm) plaintextConfirm.checked = false;
   clearTOTPSecretDom();
 }
 
@@ -828,6 +930,7 @@ function resetAuthedUi() {
   }
   archiveUploadDone = 0;
   archiveUploadFailed = 0;
+  archiveEmptyDirsCreated = 0;
   clearToasts();
   try { sessionStorage.removeItem(POOL_WARNINGS_STORAGE_KEY); } catch (error) {}
   directorySeq++;
@@ -958,10 +1061,11 @@ function resetAuthedUi() {
   try { history.replaceState({ folderHistory: [], currentFolderId: null }, ""); } catch (error) {}
   const directoryList = document.getElementById("directory-list");
   if (directoryList) {
-    directoryList.replaceChildren(createArchiveState("Sign in to open the admin panel"));
+    directoryList.replaceChildren(createArchiveState("Sign in to open the admin panel", false, true));
     directoryList.inert = false;
     directoryList.setAttribute("aria-busy", "false");
   }
+  syncDirectoryTableAria();
   syncBreadcrumbBusy();
   const itemCount = document.getElementById("item-count");
   if (itemCount) itemCount.textContent = "Auth required";
@@ -1253,7 +1357,7 @@ function closeFolderModal() {
   if (input) input.value = "";
   if (btn) {
     btn.disabled = false;
-    btn.textContent = "Create";
+    btn.textContent = "Create folder";
   }
 }
 
@@ -1311,9 +1415,13 @@ async function handleCreateFolder(event) {
       if (parentId) formData.append("parent_id", parentId);
       const res = await apiFetch(API_URL + "/api/folder", {
         method: "POST",
-        body: formData
+        body: formData,
+        // The server may queue this behind another creation
+        // (30s slot wait + 30s hold); the per-attempt timeout
+        // must outlast that or a legitimate create aborts.
+        timeoutMs: 90000
       });
-      const data = await res.json().catch(() => ({}));
+      const data = await readJsonOrEmpty(res);
       const busy = res.status === 503 && data.code === "folder_create_busy";
       if ((busy || res.status === 429) && Date.now() < retryDeadline) {
         const waitMs = Math.min(
@@ -1355,7 +1463,7 @@ async function handleCreateFolder(event) {
     }
     if (btn && modalCurrent()) {
       btn.disabled = false;
-      btn.textContent = "Create";
+      btn.textContent = "Create folder";
     }
   }
 }
@@ -1383,6 +1491,11 @@ function showConfirmDialog({ title = "Confirm", message = "Are you sure?", okTex
     okBtn.className = danger ? "btn btn-danger" : "btn btn-primary";
     confirmResolver = resolve;
     openGlassModal("confirm-modal");
+    // Danger dialogs start focus on Cancel, not the modal
+    // container: a stray Enter/Space right after opening must
+    // not be one Tab away from the destructive action, and
+    // keyboard users land on a real control.
+    if (danger) scheduleModalFocus("confirm-modal", "confirm-cancel-btn");
   });
 }
 
@@ -1757,6 +1870,15 @@ function bindUiHandlers() {
 // as this script loads (end of body), not at DOMContentLoaded.
 initThemeToggle();
 
+// Boot-shell fallback handshake (theme-init.js): reaching this
+// point means app.js loaded, parsed, and ran its top level, so
+// the login page will not stay hidden behind a dead shell.
+// Cancel the fallback timer that would drop boot-authed.
+window.__xarcvaultAppAlive = true;
+if (window.__xarcvaultBootTimer) {
+  clearTimeout(window.__xarcvaultBootTimer);
+  window.__xarcvaultBootTimer = null;
+}
 document.addEventListener("DOMContentLoaded", async () => {
   if (!history.state) {
     history.replaceState({ folderHistory: [], currentFolderId: null }, "");
@@ -1841,7 +1963,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   const initialAuthCurrent = () =>
     initialAuthEpoch === authEpoch && initialLoginEpoch === loginEpoch;
   try {
-    const me = await apiFetch(AUTH_URL + "/api/auth/me");
+    const me = await apiFetch(AUTH_URL + "/api/auth/me", { timeoutMs: 15000 });
     if (initialAuthCurrent()) isAuthenticated = me.ok;
     if (me.ok) {
       const meData = await me.json().catch(() => ({}));
@@ -1896,7 +2018,8 @@ async function updateRamPill(forceRefresh = false) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 5000);
   try {
-    const res = await apiFetch(API_URL + "/api/health", { signal: controller.signal });
+    const res = await apiFetch(API_URL + "/api/health",
+      { signal: controller.signal, timeoutMs: 0 }); // own 5s controller above
     if (!authEpochCurrent(epoch)) return;
     if (res.status === 401) {
       // Session expired server-side (round 9): the poll is the
@@ -1981,10 +2104,11 @@ function renderMustChangeDirectoryState() {
   const directoryList = document.getElementById("directory-list");
   if (directoryList) {
     directoryList.replaceChildren(
-      createArchiveState("Set a new admin password in Settings to continue."));
+      createArchiveState("Set a new admin password in Settings to continue.", false, true));
     directoryList.inert = false;
     directoryList.setAttribute("aria-busy", "false");
   }
+  syncDirectoryTableAria();
   syncBreadcrumbBusy();
   const itemCount = document.getElementById("item-count");
   if (itemCount) itemCount.textContent = "Password change required";
@@ -2139,7 +2263,7 @@ async function handleLogin(event) {
       // rather than claiming the cancel fully took effect.
       let revoked = false;
       try {
-        const out = await apiFetch(AUTH_URL + "/api/auth/logout", { method: "POST" });
+        const out = await apiFetch(AUTH_URL + "/api/auth/logout", { method: "POST", timeoutMs: 15000 });
         revoked = out.ok;
       } catch (error) {}
       if (revoked) toast("Sign-in cancelled.", "info");
@@ -2204,7 +2328,7 @@ async function handleLogout() {
   let res = null;
   let unreachable = false;
   try {
-    res = await apiFetch(AUTH_URL + "/api/auth/logout", { method: "POST" });
+    res = await apiFetch(AUTH_URL + "/api/auth/logout", { method: "POST", timeoutMs: 15000 });
   } catch (error) {
     unreachable = true;
   } finally {
@@ -2384,6 +2508,7 @@ async function openSettingsModal(initialFocusId = "setting-root-folder") {
   let sessionExpired = false;
   try {
     const res = await apiFetch(AUTH_URL + "/api/admin/settings", {
+      timeoutMs: 30000
     });
     if (!loadCurrent()) return;
     if (res.status === 401) {
@@ -2392,10 +2517,12 @@ async function openSettingsModal(initialFocusId = "setting-root-folder") {
       throw new Error("Your admin session expired. Sign in again.");
     }
     if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
+      const err = await readJsonOrEmpty(res);
       throw new Error(err.detail || "Failed to load settings.");
     }
-    const data = await res.json();
+    const data = await res.json().catch((err) => {
+      throw err?.name === "TimeoutError" ? apiTimeoutError(0) : err;
+    });
     if (!loadCurrent()) return;
     captureSettingsVersion(res, data);
     totpEnabledKnown = !!data.totp_enabled;
@@ -2635,7 +2762,8 @@ async function handleSaveSettings(event) {
     // released in finally; runSecurityAction refuses to start while
     // a save is in flight, mirroring the guard at the top.
     settingsSaveInFlight = true;
-    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/settings", { method: "POST", headers }, payload,
+    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/settings",
+      { method: "POST", headers, timeoutMs: 120000 }, payload,
       bothFactorsStepUpHint());
     // Stale session/form: drop the completion entirely — in
     // particular a 401 here must not clear a newer session.
@@ -2819,7 +2947,8 @@ async function clearAuditLog() {
     }
     try {
       // Confirm-only (user decision round 10): no step-up proof.
-      const res = await apiFetch(AUTH_URL + "/api/admin/audit", { method: "DELETE" });
+      const res = await apiFetch(AUTH_URL + "/api/admin/audit",
+        { method: "DELETE", timeoutMs: 60000 });
       if (!authEpochCurrent(epoch)) return;
       if (res.status === 401) { clearExpiredSession(); return; }
       if (!res.ok) {
@@ -2869,7 +2998,7 @@ async function loadAuditLog() {
   const seq = ++auditSeq;
   list.replaceChildren(createArchiveState("Reading audit log"));
   try {
-    const res = await apiFetch(AUTH_URL + "/api/admin/audit");
+    const res = await apiFetch(AUTH_URL + "/api/admin/audit", { timeoutMs: 30000 });
     if (seq !== auditSeq) return;
     if (res.status === 401) {
       clearExpiredSession();
@@ -2892,7 +3021,17 @@ async function loadAuditLog() {
   }
 }
 
+// One in-flight download per file: a double-click minted two
+// tickets and started two downloads of the same file.
+const downloadingFileIds = new Set();
 async function downloadAdminFile(file) {
+  const downloadKey = String(file?.id ?? "");
+  if (downloadingFileIds.has(downloadKey)) {
+    toast("That download is already starting.", "info");
+    return;
+  }
+  downloadingFileIds.add(downloadKey);
+  toast("Preparing download: " + (file?.name || "file"), "info", 1500);
   // Epoch captured before the ticket request (round 18): if the
   // session ended (logout/expiry/revocation) while the ticket was
   // being minted, the download must not start into the signed-out
@@ -2901,8 +3040,9 @@ async function downloadAdminFile(file) {
   const epoch = authEpoch;
   let sessionExpired = false;
   try {
-    const res = await apiFetch(API_URL + file.download_url + "/ticket", {
+    const res = await apiFetch(API_URL + downloadPathFor(file) + "/ticket", {
       method: "POST",
+      timeoutMs: 30000
     });
     if (!authEpochCurrent(epoch)) return;
     if (res.status === 401) {
@@ -2911,17 +3051,17 @@ async function downloadAdminFile(file) {
       throw new Error("Your admin session expired. Sign in again.");
     }
     if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
+      const data = await readJsonOrEmpty(res);
       if (!authEpochCurrent(epoch)) return;
       throw new Error(data.detail || "Failed to download file.");
     }
 
-    const data = await res.json().catch(() => ({}));
+    const data = await readJsonOrEmpty(res);
     if (!authEpochCurrent(epoch)) return;
     if (!data.ticket) throw new Error("Failed to authorize download.");
 
     const link = document.createElement("a");
-    const downloadUrl = new URL(BACKEND_URL + file.download_url);
+    const downloadUrl = new URL(BACKEND_URL + downloadPathFor(file));
     downloadUrl.searchParams.set("ticket", data.ticket);
     link.href = downloadUrl;
     document.body.appendChild(link);
@@ -2938,8 +3078,64 @@ async function downloadAdminFile(file) {
     if (authEpochCurrent(epoch) || sessionExpired) {
       toast(err.message || "Failed to download file.", "error");
     }
+  } finally {
+    downloadingFileIds.delete(downloadKey);
   }
 }
+
+// Directory table ARIA bookkeeping: aria-rowcount must cover
+// rows not yet rendered by the chunked renderer (plus header,
+// parent, section, show-more/truncated and retry rows), and the
+// columns CSS hides on narrow screens (LAST MODIFIED / OWNER at
+// <=860px, the ACTION header at <=640px) must leave the
+// accessibility tree too, or screen-reader table navigation
+// announces columns that are not on screen. New rows stamp
+// aria-hidden at creation (createAdminDirectoryRow); a
+// breakpoint change re-stamps the rows already rendered.
+const directoryNarrowMql = window.matchMedia("(max-width: 860px)");
+const directoryTinyMql = window.matchMedia("(max-width: 640px)");
+function syncDirectoryTableAria(updateCells = false) {
+  const frame = document.querySelector(".directory-frame");
+  const list = document.getElementById("directory-list");
+  if (!frame || !list) return;
+  const narrow = directoryNarrowMql.matches;
+  const head = document.getElementById("directory-head");
+  head?.querySelectorAll("span").forEach((span, index) => {
+    const hidden = (narrow && (index === 2 || index === 4)) ||
+      (directoryTinyMql.matches && index === 5);
+    if (hidden) span.setAttribute("aria-hidden", "true");
+    else span.removeAttribute("aria-hidden");
+  });
+  if (updateCells) {
+    list.querySelectorAll(".date-cell, .owner-cell").forEach((cell) => {
+      if (narrow) cell.setAttribute("aria-hidden", "true");
+      else cell.removeAttribute("aria-hidden");
+    });
+  }
+  frame.setAttribute("aria-colcount", narrow ? "4" : "6");
+  let rows;
+  // A state row replacing the listing (must-change gate) has no
+  // directory rows on screen even though currentListing may
+  // still hold the previous folder: count what is displayed.
+  if (currentListing && list.querySelector(".directory-row")) {
+    const remaining = currentListing.files.length -
+      (currentListing.rendered || 0);
+    rows = 1 + (currentListing.isRoot ? 0 : 1) +
+      currentListing.files.length +
+      (currentListing.mixed ? 2 : 0) +
+      (currentListing.files.length === 0 ? 1
+        : (remaining > 0 || currentListing.truncated) ? 1 : 0) +
+      (list.querySelector(".load-error-row") ? 1 : 0);
+  } else {
+    rows = 1 + list.children.length;
+  }
+  frame.setAttribute("aria-rowcount", String(rows));
+}
+directoryNarrowMql.addEventListener?.("change",
+  () => syncDirectoryTableAria(true));
+directoryTinyMql.addEventListener?.("change",
+  () => syncDirectoryTableAria(true));
+syncDirectoryTableAria(true);
 
 // Rows carry data-action/data-id/data-index and one delegated
 // listener on #directory-list dispatches them (see
@@ -2979,6 +3175,7 @@ function createAdminDirectoryRow(file, index) {
   }
 
   const dateCell = createArchiveCell("date-cell");
+  if (directoryNarrowMql.matches) dateCell.setAttribute("aria-hidden", "true");
   dateCell.textContent = formatArchiveDate(file.modified_time);
   const sizeCell = createArchiveCell("size-cell");
   sizeCell.textContent = file.is_folder ? "—" : formatBytes(file.size);
@@ -2986,6 +3183,7 @@ function createAdminDirectoryRow(file, index) {
 
   if (isAuthenticated) {
     const ownerCell = createArchiveCell("owner-cell");
+    if (directoryNarrowMql.matches) ownerCell.setAttribute("aria-hidden", "true");
     ownerCell.textContent = file.owner || "—";
     ownerCell.title = file.owner || "Owner unavailable";
     const actionCell = createArchiveCell("action-cell");
@@ -3135,12 +3333,15 @@ function createAdminParentRow() {
   button.dataset.action = "parent";
   nameCell.appendChild(button);
   const dateCell = createArchiveCell("date-cell");
+  if (directoryNarrowMql.matches) dateCell.setAttribute("aria-hidden", "true");
   dateCell.textContent = "";
   const sizeCell = createArchiveCell("size-cell");
   sizeCell.textContent = "—";
   row.append(typeCell, nameCell, dateCell, sizeCell);
   if (isAuthenticated) {
-    row.append(createArchiveCell("owner-cell"), createArchiveCell("action-cell"));
+    const ownerCell = createArchiveCell("owner-cell");
+    if (directoryNarrowMql.matches) ownerCell.setAttribute("aria-hidden", "true");
+    row.append(ownerCell, createArchiveCell("action-cell"));
   }
   return row;
 }
@@ -3150,7 +3351,7 @@ function createAdminParentRow() {
 // and offers an explicit retry of the folder that failed,
 // instead of replacing everything with a dead error state.
 function createDirectoryRetryRow(message, folderId) {
-  const row = createArchiveState(message, true);
+  const row = createArchiveState(message, true, true);
   row.classList.add("load-error-row");
   const btn = document.createElement("button");
   btn.type = "button";
@@ -3158,7 +3359,7 @@ function createDirectoryRetryRow(message, folderId) {
   btn.textContent = "Retry";
   btn.dataset.action = "retry-load";
   btn.dataset.folderId = folderId || "";
-  row.appendChild(btn);
+  (row.querySelector(".state-cell") || row).appendChild(btn);
   return row;
 }
 
@@ -3190,7 +3391,12 @@ function appendDirectoryChunk() {
         const sec = document.createElement("div");
         sec.className = "sec-row";
         sec.setAttribute("role", "row");
-        sec.textContent = section;
+        const secCell = document.createElement("div");
+        secCell.className = "state-cell";
+        secCell.setAttribute("role", "cell");
+        secCell.setAttribute("aria-colspan", "6");
+        secCell.textContent = section;
+        sec.appendChild(secCell);
         fragment.appendChild(sec);
       }
     }
@@ -3204,12 +3410,17 @@ function appendDirectoryChunk() {
     const row = document.createElement("div");
     row.className = "state-row show-more-row";
     row.setAttribute("role", "row");
+    const cell = document.createElement("div");
+    cell.className = "state-cell";
+    cell.setAttribute("role", "cell");
+    cell.setAttribute("aria-colspan", "6");
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "btn btn-compact";
     btn.textContent = "Show more (" + remaining + " remaining)";
     btn.dataset.action = "show-more";
-    row.appendChild(btn);
+    cell.appendChild(btn);
+    row.appendChild(cell);
     currentListing.showMoreRow = row;
     fragment.appendChild(row);
   } else if (currentListing.truncated) {
@@ -3218,12 +3429,14 @@ function appendDirectoryChunk() {
         ? "Showing " + currentListing.files.length +
           " items \u2014 loading the rest failed. Reload to try again."
         : "Showing the first " + currentListing.files.length +
-          " items \u2014 this folder has more. Split it into subfolders to see the rest.");
+          " items \u2014 this folder has more. Split it into subfolders to see the rest.",
+      false, true);
     note.classList.add("truncated-row");
     currentListing.truncatedRow = note;
     fragment.appendChild(note);
   }
   directoryList.appendChild(fragment);
+  syncDirectoryTableAria();
   return firstNewRow;
 }
 
@@ -3299,7 +3512,8 @@ function renderDirectory(preserve = null) {
   listing.rendered = 0;
   listing.section = null;
   if (listing.files.length === 0) {
-    directoryList.appendChild(createArchiveState("This directory is empty"));
+    directoryList.appendChild(createArchiveState("This directory is empty", false, true));
+    syncDirectoryTableAria();
   } else {
     // Computed once per listing, not per chunk.
     listing.mixed = listing.files.some((f) => f.is_folder) &&
@@ -3500,7 +3714,7 @@ async function loadDirectory(folderId = null) {
   // Only a list with no real rows yet gets the placeholder.
   // Kept rows are inert + delegation-guarded until it lands.
   if (!directoryList.querySelector(".directory-row")) {
-    directoryList.replaceChildren(createArchiveState("Reading archive index"));
+    directoryList.replaceChildren(createArchiveState("Reading archive index", false, true));
   }
   directoryList.setAttribute("aria-busy", "true");
   syncBreadcrumbBusy();
@@ -3525,18 +3739,20 @@ async function loadDirectory(folderId = null) {
       folderHistory = displayedFolderHistory.map((entry) => ({ ...entry }));
       renderDirectoryTitle(displayedFolderHistory);
       preserve?.cleanup?.();
-      directoryList.replaceChildren(createArchiveState("Sign in to open the admin panel"));
+      directoryList.replaceChildren(createArchiveState("Sign in to open the admin panel", false, true));
       itemCount.textContent = "Auth required";
       return;
     }
-    const res = await apiFetch(url, { signal: abortController.signal });
-    const data = await res.json().catch(() => ({}));
+    const res = await apiFetch(url, {
+      signal: abortController.signal, timeoutMs: 45000
+    });
+    const data = await readJsonOrEmpty(res);
     if (seq !== directorySeq) return; // superseded by navigation/logout
     if (res.status === 401 && isAuthenticated) {
       preserve?.cleanup?.();
       clearExpiredSession();
       toast("Your admin session expired. Sign in again.", "error");
-      directoryList.replaceChildren(createArchiveState("Sign in to open the admin panel"));
+      directoryList.replaceChildren(createArchiveState("Sign in to open the admin panel", false, true));
       itemCount.textContent = "Auth required";
       return;
     }
@@ -3556,7 +3772,7 @@ async function loadDirectory(folderId = null) {
       currentListing = null;
       directoryList.replaceChildren();
       if (!data.is_root) directoryList.appendChild(createAdminParentRow());
-      directoryList.appendChild(createArchiveState(data.message));
+      directoryList.appendChild(createArchiveState(data.message, false, true));
       itemCount.textContent = "Unavailable";
       return;
     }
@@ -3629,6 +3845,7 @@ async function loadDirectory(folderId = null) {
       directoryList.setAttribute("aria-busy",
         currentListing?.rendering ? "true" : "false");
       syncBreadcrumbBusy();
+      syncDirectoryTableAria();
       if (preserve && !preserve.renderPending) preserve.cleanup?.();
     }
   }
@@ -3703,10 +3920,21 @@ let archiveUploadQueue = [];
 let archiveUploading = false;
 let archiveUploadDone = 0;
 let archiveUploadFailed = 0;
+let archiveEmptyDirsCreated = 0;
 let activeUploadXhr = null; // in-flight upload, aborted on logout/reset
 let uploadLoopSeq = 0; // invalidates a superseded queue loop's cleanup
 let currentUploadLoopId = 0;
 let uploadCancelAllLoopId = 0; // loop whose queue Cancel all stopped
+
+// Leaving mid-upload kills the transfer and the queue with no
+// resume: warn, but only while an upload is actually running
+// or queued (never for a merely selected file).
+window.addEventListener("beforeunload", (event) => {
+  if (archiveUploading || archiveUploadQueue.length) {
+    event.preventDefault();
+    event.returnValue = "";
+  }
+});
 
 function syncUploadCancelButtons(visible = archiveUploading) {
   const cancelBtn = document.getElementById("upload-cancel-btn");
@@ -3778,8 +4006,20 @@ function seedFolderCache(parentId, name, folderId) {
   }
 }
 let pendingArchiveSelection = [];
+// Empty directories from a dropped folder, as relative paths.
+// The folder picker (webkitdirectory) never exposes empty
+// directories, so only drops can fill this; handleUpload queues
+// them for explicit creation or they would silently vanish.
+let pendingEmptyDirs = [];
+// Drop-walk generation: a slow folder walk must not overwrite a
+// newer selection (second drop, or a picker choice) when it
+// finally lands. Every new selection source bumps this; a walk
+// that finds its generation stale drops its result untouched.
+let dropWalkSeq = 0;
 
 function updateFileLabel(input) {
+  dropWalkSeq++;
+  pendingEmptyDirs = [];
   const label = document.getElementById("file-input-label");
   const dropzone = document.getElementById("upload-dropzone");
   if (!input.files || input.files.length === 0) {
@@ -3804,6 +4044,8 @@ function updateFileLabel(input) {
 }
 
 function updateFolderLabel(input) {
+  dropWalkSeq++;
+  pendingEmptyDirs = [];
   const label = document.getElementById("file-input-label");
   const dropzone = document.getElementById("upload-dropzone");
   if (!input.files || input.files.length === 0) {
@@ -3827,16 +4069,46 @@ function updateFolderLabel(input) {
 
 function syncUploadSubmitButton() {
   const btn = document.getElementById("start-upload-btn");
-  if (btn) btn.disabled = pendingArchiveSelection.length === 0;
+  if (btn) {
+    btn.disabled = pendingArchiveSelection.length === 0 &&
+      pendingEmptyDirs.length === 0;
+  }
 }
 
 function resetFileLabel() {
+  dropWalkSeq++;
   const label = document.getElementById("file-input-label");
   const dropzone = document.getElementById("upload-dropzone");
   if (label) label.textContent = "Drop files here or choose from disk";
   if (dropzone) dropzone.classList.remove("has-files");
   pendingArchiveSelection = [];
+  pendingEmptyDirs = [];
   syncUploadSubmitButton();
+}
+
+// Bounded parallelism for the drop walk: entry.file/readEntries
+// are async filesystem calls; walking strictly one child at a
+// time made a large dropped folder take minutes with no sign of
+// progress, while unbounded Promise.all would fire thousands of
+// concurrent calls. The limiter slot is held only for the call
+// itself, never while recursing, so it cannot deadlock.
+function createDropWalkLimiter(max = 8) {
+  let active = 0;
+  const queue = [];
+  const pump = () => {
+    while (active < max && queue.length) {
+      const job = queue.shift();
+      active++;
+      job.fn().then(job.resolve, job.resolve).finally(() => {
+        active--;
+        pump();
+      });
+    }
+  };
+  return (fn) => new Promise((resolve) => {
+    queue.push({ fn, resolve });
+    pump();
+  });
 }
 
 // collectDroppedEntry walks one dropped FileSystemEntry
@@ -3847,26 +4119,50 @@ function resetFileLabel() {
 // what dataTransfer.files holds for a directory — uploading it
 // created a bogus empty file). Directory readers return entries
 // in batches, so readEntries is called until it yields none.
-function collectDroppedEntry(entry, prefix, items) {
+// A directory with no children at all is recorded in
+// walk.emptyDirs (its ancestors are created as part of its
+// chain, so only truly empty leaves need recording); a
+// directory whose read failed is not recorded — creating a
+// folder that may not be empty would misrepresent the drop.
+function collectDroppedEntry(entry, prefix, walk) {
   return new Promise((resolve) => {
-    if (!entry) { resolve(); return; }
+    if (!entry || !walk.isCurrent()) { resolve(); return; }
     if (entry.isFile) {
-      entry.file((file) => {
-        items.push({ file, relativePath: prefix + file.name });
-        resolve();
-      }, () => resolve());
+      walk.limit(() => new Promise((done) => {
+        entry.file((file) => {
+          if (walk.isCurrent()) {
+            walk.items.push({ file, relativePath: prefix + file.name });
+            walk.onProgress();
+          }
+          done();
+        }, () => done());
+      })).then(resolve, resolve);
       return;
     }
     if (entry.isDirectory) {
+      const dirPath = prefix + entry.name;
       const reader = entry.createReader();
+      let sawChild = false;
+      let readFailed = false;
       const readBatch = () => {
-        reader.readEntries(async (entries) => {
-          if (!entries.length) { resolve(); return; }
-          for (const child of entries) {
-            await collectDroppedEntry(child, prefix + entry.name + "/", items);
+        if (!walk.isCurrent()) { resolve(); return; }
+        walk.limit(() => new Promise((done) => {
+          reader.readEntries(
+            (entries) => done(entries),
+            () => { readFailed = true; done(null); });
+        })).then(async (entries) => {
+          if (!entries || !entries.length) {
+            if (!sawChild && !readFailed && walk.isCurrent()) {
+              walk.emptyDirs.push(dirPath);
+            }
+            resolve();
+            return;
           }
+          sawChild = true;
+          await Promise.all(entries.map((child) =>
+            collectDroppedEntry(child, dirPath + "/", walk)));
           readBatch();
-        }, () => resolve());
+        });
       };
       readBatch();
       return;
@@ -3908,13 +4204,43 @@ function initDropzone() {
         if (file) looseFiles.push(file);
       }
     }
+    const hasFallbackFiles = !entries.length && !looseFiles.length &&
+      transfer.files && transfer.files.length;
+    if (!entries.length && !looseFiles.length && !hasFallbackFiles) {
+      return; // e.g. dropped text: keep the current selection
+    }
+    // This drop supersedes any walk/selection before it. Clear
+    // the pending selection up front so Start upload cannot
+    // submit the previous selection while the walk runs; a
+    // newer drop or picker choice bumps dropWalkSeq again and
+    // this walk then drops its result without touching the UI.
+    const seq = ++dropWalkSeq;
     const epoch = authEpoch;
+    pendingArchiveSelection = [];
+    pendingEmptyDirs = [];
+    syncUploadSubmitButton();
+    const label = document.getElementById("file-input-label");
+    if (label && sawDirectory) {
+      label.textContent = "Reading dropped folder\u2026";
+    }
     let items = looseFiles.map((file) => ({ file, relativePath: file.name }));
+    const emptyDirs = [];
     if (entries.length) {
-      for (const entry of entries) {
-        await collectDroppedEntry(entry, "", items);
-      }
-    } else if (!items.length && transfer.files && transfer.files.length) {
+      const walk = {
+        items,
+        emptyDirs,
+        limit: createDropWalkLimiter(8),
+        isCurrent: () => seq === dropWalkSeq,
+        onProgress: () => {
+          if (label && seq === dropWalkSeq && items.length % 100 === 0) {
+            label.textContent = "Reading dropped folder\u2026 (" +
+              items.length + " files found)";
+          }
+        }
+      };
+      await Promise.all(entries.map((entry) =>
+        collectDroppedEntry(entry, "", walk)));
+    } else if (hasFallbackFiles) {
       // No entry API (older browser): plain files only. A
       // dropped directory surfaces here as a zero-byte,
       // typeless File; never queue that as an upload.
@@ -3923,21 +4249,36 @@ function initDropzone() {
         .map((file) => ({ file, relativePath: file.name }));
       sawDirectory = items.length !== transfer.files.length;
     }
+    if (seq !== dropWalkSeq) return; // superseded by a newer selection
     // Signed out while a large folder was being walked: the
     // selection belongs to the dead session, drop it.
     if (epoch !== authEpoch || !isAuthenticated) return;
-    if (!items.length) {
+    if (!items.length && !emptyDirs.length) {
       toast(sawDirectory
         ? "That folder contained no files to upload."
         : "Nothing uploadable was dropped.", "error");
+      resetFileLabel();
       return;
     }
+    // Parents before children, duplicates out: creation order
+    // for the empty-folder queue items in handleUpload.
+    const uniqueEmptyDirs = Array.from(new Set(emptyDirs)).sort((a, b) =>
+      a.split("/").length - b.split("/").length || a.localeCompare(b));
     pendingArchiveSelection = items;
-    const label = document.getElementById("file-input-label");
+    pendingEmptyDirs = uniqueEmptyDirs;
     if (label) {
-      label.textContent = items.length === 1
-        ? items[0].relativePath
-        : items.length + " files selected";
+      const parts = [];
+      if (items.length) {
+        parts.push(items.length === 1
+          ? items[0].relativePath
+          : items.length + " files selected");
+      }
+      if (uniqueEmptyDirs.length) {
+        parts.push(uniqueEmptyDirs.length + " empty folder" +
+          (uniqueEmptyDirs.length === 1 ? "" : "s") +
+          (items.length ? "" : " selected"));
+      }
+      label.textContent = parts.join(" + ");
     }
     dz.classList.add("has-files");
     // The pending selection is the source now; clear both
@@ -3962,7 +4303,8 @@ function updateArchiveQueueStatus(extra = "") {
   const el = document.getElementById("upload-queue-status");
   if (!el) return;
   const total = archiveUploadDone + archiveUploadFailed + archiveUploadQueue.length + (archiveUploading ? 1 : 0);
-  const current = archiveUploadDone + archiveUploadFailed + (archiveUploading ? 1 : 0);
+  const current = archiveUploadDone + archiveUploadFailed +
+    archiveEmptyDirsCreated + (archiveUploading ? 1 : 0);
   const base = total > 0
     ? `Queue: ${current}/${total}` + (archiveUploadFailed ? ` · failed ${archiveUploadFailed}` : "")
     : "";
@@ -4020,9 +4362,10 @@ async function ensureArchiveFolder(parentId, name, uploadLoopId = 0) {
     if (parentId) formData.append("parent_id", parentId);
     const res = await apiFetch(API_URL + "/api/folder", {
       method: "POST",
-      body: formData
+      body: formData,
+      timeoutMs: 90000 // server-side creation queue, see handleCreateFolder
     });
-    const data = await res.json().catch(() => ({}));
+    const data = await readJsonOrEmpty(res);
     const busy = res.status === 503 && data.code === "folder_create_busy";
     if ((res.status === 429 || busy) && Date.now() < retryDeadline) {
       // A sign-out/reset during the request cleared the queue
@@ -4067,8 +4410,11 @@ async function ensureArchiveFolder(parentId, name, uploadLoopId = 0) {
   }
 }
 
-async function resolveArchiveUploadFolderId(relativePath, fileName, destinationFolderId = navigationFolderId(), uploadLoopId = 0) {
-  const { dirs } = normalizeArchiveRelPath(relativePath, fileName);
+// ensureArchiveFolderChain creates dirs parent-first under the
+// destination via the find-or-create /api/folder endpoint (the
+// same one manual creation and file uploads use, with its
+// cache), returning the deepest folder id.
+async function ensureArchiveFolderChain(dirs, destinationFolderId, uploadLoopId = 0) {
   let parentId = destinationFolderId || null;
   for (const dir of dirs) {
     // Cancel all stops between nested folders too, not only
@@ -4080,6 +4426,11 @@ async function resolveArchiveUploadFolderId(relativePath, fileName, destinationF
     parentId = await ensureArchiveFolder(parentId, dir, uploadLoopId);
   }
   return parentId;
+}
+
+async function resolveArchiveUploadFolderId(relativePath, fileName, destinationFolderId = navigationFolderId(), uploadLoopId = 0) {
+  const { dirs } = normalizeArchiveRelPath(relativePath, fileName);
+  return ensureArchiveFolderChain(dirs, destinationFolderId, uploadLoopId);
 }
 
 function uploadSingleArchiveFile(file, folderId) {
@@ -4297,6 +4648,34 @@ async function processArchiveUploadQueue() {
       break;
     }
     const item = archiveUploadQueue.shift();
+    if (item.emptyDirPath) {
+      // Empty dropped folder: create its chain explicitly
+      // (parents first; ancestors shared with files hit the
+      // folder cache) instead of letting it vanish.
+      updateArchiveQueueStatus(item.emptyDirPath);
+      try {
+        await ensureArchiveFolderChain(
+          item.emptyDirPath.split("/").filter(Boolean),
+          item.destinationFolderId, loopId);
+        if (uploadCancelAllRequested(loopId)) break;
+        if (epoch !== authEpoch || !isAuthenticated) break;
+        archiveEmptyDirsCreated += 1;
+      } catch (err) {
+        if (uploadCancelAllRequested(loopId)) break;
+        if (epoch !== authEpoch || !isAuthenticated) break;
+        archiveUploadFailed += 1;
+        if (err?.status === 401) { stopReason = "expired"; break; }
+        if (err?.code === "must_change_password") {
+          mustChangePassword = true;
+          stopReason = "must-change";
+          break;
+        }
+        toast("Failed: " + item.emptyDirPath + " — " +
+          (err.message || err), "error");
+      }
+      updateArchiveQueueStatus();
+      continue;
+    }
     updateArchiveQueueStatus(item.file.name);
     try {
       const folderId = await resolveArchiveUploadFolderId(item.relativePath, item.file.name, item.destinationFolderId, loopId);
@@ -4373,6 +4752,7 @@ async function processArchiveUploadQueue() {
     const done = archiveUploadDone;
     archiveUploadDone = 0;
     archiveUploadFailed = 0;
+    archiveEmptyDirsCreated = 0;
     document.getElementById("upload-progress-container")?.classList.add("hidden");
     const queueStatus = document.getElementById("upload-queue-status");
     if (queueStatus) queueStatus.textContent = "";
@@ -4404,6 +4784,7 @@ async function processArchiveUploadQueue() {
     const doneBeforeCancel = cancelled ? archiveUploadDone : 0;
     archiveUploadDone = 0;
     archiveUploadFailed = 0;
+    archiveEmptyDirsCreated = 0;
     if (doneBeforeCancel > 0) {
       toast("Upload canceled. " + doneBeforeCancel + " file" +
         (doneBeforeCancel === 1 ? "" : "s") + " uploaded before cancel.", "info");
@@ -4417,6 +4798,7 @@ async function processArchiveUploadQueue() {
     const failedBeforeCancel = archiveUploadFailed;
     archiveUploadDone = 0;
     archiveUploadFailed = 0;
+    archiveEmptyDirsCreated = 0;
     document.getElementById("upload-progress-container")?.classList.add("hidden");
     const queueStatus = document.getElementById("upload-queue-status");
     if (queueStatus) queueStatus.textContent = "";
@@ -4433,6 +4815,7 @@ async function processArchiveUploadQueue() {
   if (epoch !== authEpoch) {
     archiveUploadDone = 0;
     archiveUploadFailed = 0;
+    archiveEmptyDirsCreated = 0;
     document.getElementById("upload-progress-container")?.classList.add("hidden");
     const queueStatus = document.getElementById("upload-queue-status");
     if (queueStatus) queueStatus.textContent = "";
@@ -4440,13 +4823,25 @@ async function processArchiveUploadQueue() {
   }
   const done = archiveUploadDone;
   const failed = archiveUploadFailed;
+  const foldersCreated = archiveEmptyDirsCreated;
   archiveUploadDone = 0;
   archiveUploadFailed = 0;
+  archiveEmptyDirsCreated = 0;
 
   loadDirectory(navigationFolderId());
 
-  if (failed === 0) showSuccessModal("Uploaded " + done + " files successfully");
-  else showSuccessModal("Done: " + done + " succeeded, " + failed + " failed", true);
+  const foldersNote = foldersCreated
+    ? foldersCreated + " empty folder" + (foldersCreated === 1 ? "" : "s")
+    : "";
+  if (failed === 0) {
+    showSuccessModal(done
+      ? "Uploaded " + done + " files successfully" +
+        (foldersNote ? " and created " + foldersNote : "")
+      : "Created " + foldersNote + " successfully");
+  } else {
+    showSuccessModal("Done: " + done + " succeeded, " + failed + " failed" +
+      (foldersNote ? ", " + foldersNote + " created" : ""), true);
+  }
 
   setTimeout(() => {
     if (!archiveUploading && !archiveUploadQueue.length) {
@@ -4472,20 +4867,21 @@ function handleUpload(event) {
   const folderInput = document.getElementById("folder-input");
 
   let items = pendingArchiveSelection.slice();
-  if (!items.length && fileInput && fileInput.files && fileInput.files.length) {
+  let emptyDirs = pendingEmptyDirs.slice();
+  if (!items.length && !emptyDirs.length && fileInput && fileInput.files && fileInput.files.length) {
     items = Array.from(fileInput.files).map((file) => ({
       file,
       relativePath: file.webkitRelativePath || file.name
     }));
   }
-  if (!items.length && folderInput && folderInput.files && folderInput.files.length) {
+  if (!items.length && !emptyDirs.length && folderInput && folderInput.files && folderInput.files.length) {
     items = Array.from(folderInput.files).map((file) => ({
       file,
       relativePath: file.webkitRelativePath || file.name
     }));
   }
 
-  if (!items.length) {
+  if (!items.length && !emptyDirs.length) {
     toast("Select a file or folder first.", "error");
     return;
   }
@@ -4495,8 +4891,19 @@ function handleUpload(event) {
   // being navigated to, not the one being left, and later
   // navigation does not retarget the queued files.
   const destinationFolderId = navigationFolderId();
-  archiveUploadQueue.push(...items.map((item) => ({ ...item, destinationFolderId })));
-  toast(items.length + " files added to upload queue.");
+  // Empty folders first (already sorted parents-before-children
+  // at drop time), so the structure exists even if a file then
+  // fails; shared ancestors are cache hits for the files.
+  archiveUploadQueue.push(
+    ...emptyDirs.map((emptyDirPath) => ({ emptyDirPath, destinationFolderId })),
+    ...items.map((item) => ({ ...item, destinationFolderId })));
+  toast((items.length ? items.length + " files" : "") +
+    (items.length && emptyDirs.length ? " and " : "") +
+    (emptyDirs.length
+      ? emptyDirs.length + " empty folder" +
+        (emptyDirs.length === 1 ? "" : "s")
+      : "") +
+    " added to upload queue.");
   if (fileInput) fileInput.value = "";
   if (folderInput) folderInput.value = "";
   resetFileLabel();
@@ -4538,8 +4945,12 @@ async function deleteItem(fileId, filename, isFolder = false) {
   let sessionExpired = false;
   let deleted = false;
   try {
-    const res = await apiFetch(API_URL + "/api/files/" + fileId, {
+    const res = await apiFetch(
+      API_URL + "/api/files/" + encodeURIComponent(String(fileId)), {
       method: "DELETE",
+      // A folder tree is enumerated and deleted item by item
+      // across owners; that legitimately takes minutes.
+      timeoutMs: isFolder ? 300000 : 60000
     });
     if (!authEpochCurrent(epoch)) return;
     if (res.status === 401) {
@@ -4548,7 +4959,7 @@ async function deleteItem(fileId, filename, isFolder = false) {
       throw new Error("Your admin session expired. Sign in again.");
     }
     if (!res.ok) {
-      const errData = await res.json().catch(() => ({}));
+      const errData = await readJsonOrEmpty(res);
       if (!authEpochCurrent(epoch)) return;
       throw new Error(errData.detail || "Failed to delete file.");
     }
@@ -4636,14 +5047,16 @@ async function handleRenameSubmit(event) {
     btn.textContent = "Renaming...";
   }
   try {
-    const res = await apiFetch(API_URL + "/api/files/" + targetId, {
+    const res = await apiFetch(
+      API_URL + "/api/files/" + encodeURIComponent(String(targetId)), {
       method: "PATCH",
       headers: {
         "Content-Type": "application/json"
       },
-      body: JSON.stringify({ name })
+      body: JSON.stringify({ name }),
+      timeoutMs: 60000
     });
-    const data = await res.json().catch(() => ({}));
+    const data = await readJsonOrEmpty(res);
     if (res.status === 401) {
       // Only clear the session this submit belonged to: a stale
       // 401 must not sign out a newer session.
@@ -4899,8 +5312,10 @@ async function loadMoveFolder(folderId, options = {}) {
     } else {
       const url = new URL(API_URL + "/api/files");
       if (folderId) url.searchParams.set("folder_id", folderId);
-      const res = await apiFetch(url, { signal: abortController.signal });
-      data = await res.json().catch(() => ({}));
+      const res = await apiFetch(url, {
+        signal: abortController.signal, timeoutMs: 45000
+      });
+      data = await readJsonOrEmpty(res);
       if (seq !== moveSeq) return;
       if (res.status === 401) {
         clearExpiredSession();
@@ -5036,14 +5451,16 @@ async function handleMoveHere() {
   if (btn) btn.textContent = "Moving...";
   syncMovePickerButtons();
   try {
-    const res = await apiFetch(API_URL + "/api/files/" + targetId, {
+    const res = await apiFetch(
+      API_URL + "/api/files/" + encodeURIComponent(String(targetId)), {
       method: "PATCH",
       headers: {
         "Content-Type": "application/json"
       },
-      body: JSON.stringify({ parent_id: destinationId })
+      body: JSON.stringify({ parent_id: destinationId }),
+      timeoutMs: 60000
     });
-    const data = await res.json().catch(() => ({}));
+    const data = await readJsonOrEmpty(res);
     if (res.status === 401) {
       // Only clear the session this submit belonged to: a stale
       // 401 must not sign out a newer session.
@@ -5186,17 +5603,22 @@ async function connectGoogleDriveOnce(loginHint) {
       clearExpiredSession();
       throw new Error("Your admin session expired. Sign in again.");
     }
-    const data = await res.json().catch(() => ({}));
+    const data = await readJsonOrEmpty(res);
     if (!authEpochCurrent(epoch)) { return; }
-    if (!data.url) {
+    let oauthUrl = null;
+    try {
+      const parsed = new URL(data.url);
+      if (parsed.protocol === "https:") oauthUrl = parsed.toString();
+    } catch (error) { /* not a URL at all */ }
+    if (!oauthUrl) {
       showSuccessModal(data.detail || "Failed to start Google Drive connection.", true);
       return;
     }
-    popup = window.open(data.url, "_blank");
+    popup = window.open(oauthUrl, "_blank");
     if (!popup) {
       toastWithAction("Popup blocked.", "Open Google sign-in", () => {
         if (!authEpochCurrent(epoch)) return;
-        popup = window.open(data.url, "_blank");
+        popup = window.open(oauthUrl, "_blank");
         if (popup) {
           try { popup.opener = null; } catch (error) {}
           startPoll();
@@ -5379,6 +5801,7 @@ async function openWizard() {
   // Prefill credentials already stored so a re-run does not start blank.
   try {
     const res = await apiFetch(AUTH_URL + "/api/admin/settings", {
+      timeoutMs: 30000
     });
     if (seq !== wizardSeq) return; // wizard closed/reopened meanwhile
     if (res.ok) {
@@ -5465,7 +5888,8 @@ async function validateWizardCredentials() {
   results.replaceChildren(createArchiveState("Checking credentials with Google"));
 
   try {
-    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/oauth/validate", { method: "POST" }, payload);
+    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/oauth/validate",
+      { method: "POST", timeoutMs: 60000 }, payload);
     if (seq !== wizardSeq) return;
     if (res.status === 401) {
       sessionExpired = true;
@@ -5546,7 +5970,8 @@ async function saveWizardCredentials() {
   validateBtn.disabled = true;
   setWizardCredentialInputsDisabled(true);
   try {
-    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/oauth/credentials", { method: "POST" }, payload);
+    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/oauth/credentials",
+      { method: "POST", timeoutMs: 120000 }, payload);
     if (seq !== wizardSeq) return;
     if (res.status === 401) {
       sessionExpired = true;
@@ -5643,7 +6068,8 @@ async function removeStorageAccount(email, button) {
   let sessionExpired = false;
   try {
     const res = await fetchWithStepUp(
-      AUTH_URL + "/api/storage/accounts/" + encodeURIComponent(email), { method: "DELETE" });
+      AUTH_URL + "/api/storage/accounts/" + encodeURIComponent(email),
+      { method: "DELETE", timeoutMs: 60000 });
     const data = await res.json().catch(() => ({}));
     if (!authEpochCurrent(epoch)) return;
     if (res.status === 401) {
@@ -6089,6 +6515,8 @@ async function loadStoragePoolQuotaOnce() {
   try {
     // Requires an admin token — the endpoint is no longer gated by Host alone.
     const res = await apiFetch(AUTH_URL + "/api/storage/status", {
+      // One Google quota probe per pooled account.
+      timeoutMs: 60000
     });
     if (seq !== storageSeq) return; // superseded, or signed out meanwhile
     if (res.status === 401) {
@@ -6096,7 +6524,9 @@ async function loadStoragePoolQuotaOnce() {
       return;
     }
     if (!res.ok) throw new Error("Failed to fetch quota status.");
-    const data = await res.json();
+    const data = await res.json().catch((err) => {
+      throw err?.name === "TimeoutError" ? apiTimeoutError(0) : err;
+    });
     if (seq !== storageSeq || !isAuthenticated) return;
     // Strict shape (round 8 M4): a non-array success body is
     // malformed, not an empty clean pool.
@@ -6213,6 +6643,12 @@ async function loadStoragePoolQuotaOnce() {
 
       const track = document.createElement("div");
       track.className = "progress-bar-bg";
+      track.setAttribute("role", "progressbar");
+      track.setAttribute("aria-label", "Storage used for " + quota.email);
+      track.setAttribute("aria-valuemin", "0");
+      track.setAttribute("aria-valuemax", "100");
+      track.setAttribute("aria-valuenow", usedPercent);
+      track.setAttribute("aria-valuetext", usedPercent + "% used");
       const fill = document.createElement("div");
       fill.className = "progress-bar-fill";
       fill.style.width = parsedPercent + "%";
@@ -6261,6 +6697,7 @@ async function loadStoragePoolQuotaOnce() {
 
 function toastWithAction(message, actionLabel, onAction, duration = 8000) {
   const container = ensureToastContainer();
+  capNonPersistentToasts(container);
   const el = document.createElement("div");
   // glass-toast-with-action: the base toast grid reserves a 20px
   // first column for the icon toast() renders; this toast has no
@@ -6380,8 +6817,16 @@ async function readTextPreviewCapped(res) {
   return { text: new TextDecoder().decode(bytes), truncated };
 }
 
+// In-flight preview ticket/text fetch, aborted when the modal
+// closes or another preview supersedes it: without this the
+// transfer (and its ticket) ran to completion behind a closed
+// modal. Media elements stop via closePreview detaching src.
+let previewAbortController = null;
 async function previewFile(file) {
   const seq = ++previewSeq;
+  previewAbortController?.abort();
+  const abortController = new AbortController();
+  previewAbortController = abortController;
   const epoch = authEpoch;
   const body = document.getElementById("preview-body");
   document.getElementById("preview-title").textContent = file.name;
@@ -6400,17 +6845,19 @@ async function previewFile(file) {
     return true;
   };
   try {
-    const res = await apiFetch(API_URL + file.download_url + "/ticket", { method: "POST" });
+    const res = await apiFetch(API_URL + downloadPathFor(file) + "/ticket", {
+      method: "POST", signal: abortController.signal, timeoutMs: 30000
+    });
     if (seq !== previewSeq) return; // closed or another preview opened
     if (res.status === 401) { sessionExpired(); return; }
     if (!res.ok) throw new Error("Failed to authorize preview.");
-    const data = await res.json().catch(() => ({}));
+    const data = await readJsonOrEmpty(res);
     if (seq !== previewSeq) return;
     if (!data.ticket) throw new Error("Failed to authorize preview.");
-    const url = new URL(BACKEND_URL + file.download_url);
+    const url = new URL(BACKEND_URL + downloadPathFor(file));
     url.searchParams.set("ticket", data.ticket);
     url.searchParams.set("inline", "1");
-    const mime = file.mime_type || "";
+    const mime = (file.mime_type || "").toLowerCase();
     let el;
     let truncatedNote = null;
     // An expired ticket / 404 must not leave a broken-media icon or
@@ -6432,21 +6879,36 @@ async function previewFile(file) {
     if (mime.startsWith("image/")) {
       el = document.createElement("img");
       el.alt = file.name;
+      // No thumbnail endpoint exists, so a huge image still
+      // downloads/decodes at full size (CSS only caps display);
+      // async decoding at least keeps the panel responsive
+      // while it does.
+      el.decoding = "async";
+      el.referrerPolicy = "no-referrer";
       el.addEventListener("error", onMediaError);
       el.src = url;
     } else if (mime.startsWith("video/")) {
       el = document.createElement("video");
       el.controls = true;
+      el.preload = "metadata";
+      el.playsInline = true;
       el.addEventListener("error", onMediaError);
       el.src = url;
     } else if (mime.startsWith("audio/")) {
       el = document.createElement("audio");
       el.controls = true;
+      el.preload = "metadata";
       el.addEventListener("error", onMediaError);
       el.src = url;
     } else if (mime === "application/pdf") {
       el = document.createElement("iframe");
       el.title = file.name;
+      el.referrerPolicy = "no-referrer";
+      // Deliberately no sandbox attribute: sandboxing (even
+      // allow-scripts) blocks the browser's built-in PDF viewer
+      // in Chrome, turning the preview into a blank frame. The
+      // ticket URL is same-origin and short-lived, and the
+      // backend serves PDFs inline only for this preview path.
       // Escape inside the frame never reaches the parent document's
       // modal handler. When the frame document is accessible
       // (same-origin, non-viewer), forward Escape to closePreview.
@@ -6472,7 +6934,9 @@ async function previewFile(file) {
       if (!(Number.isFinite(knownSize) && knownSize === 0)) {
         headers.Range = "bytes=0-" + (TEXT_PREVIEW_CAP_BYTES - 1);
       }
-      const textRes = await apiFetch(url, { headers });
+      const textRes = await apiFetch(url, {
+        headers, signal: abortController.signal, timeoutMs: 30000
+      });
       if (seq !== previewSeq) {
         try { await textRes.body?.cancel(); } catch (error) {}
         return;
@@ -6526,6 +6990,8 @@ async function previewFile(file) {
 
 function closePreview() {
   previewSeq++;
+  previewAbortController?.abort();
+  previewAbortController = null;
   // Stop playback and release the stream: hiding the modal alone would
   // keep audio/video playing (and downloading) behind the panel.
   document.querySelectorAll("#preview-body video, #preview-body audio").forEach((media) => {
@@ -6774,8 +7240,10 @@ function showBackupWarningsToast(title, warnings) {
 // Backup passphrase entry is a masked modal, never window.prompt:
 // a prompt echoes the passphrase on screen, and export needs a
 // confirmation entry — one typo would otherwise produce an
-// encrypted backup that can never be restored. Resolves the
-// passphrase ("" = plaintext) or null when canceled.
+// encrypted backup that can never be restored. Resolves
+// { passphrase, plaintextConfirmed } ("" passphrase = plaintext,
+// export only with the explicit contains-secrets checkbox
+// ticked) or null when canceled.
 function encodeBackupPassphrase(passphrase) {
   // NFC-normalize like the backend (normalizeBackupPassphrase) so
   // the same typed passphrase derives the same key regardless of
@@ -6801,10 +7269,14 @@ function promptBackupPassphrase(mode, invokerId = null) {
     document.getElementById("backup-passphrase-title").textContent =
       exporting ? "Encrypt this backup?" : "Backup passphrase.";
     document.getElementById("backup-passphrase-sub").textContent = exporting
-      ? "Enter a passphrase (at least 12 characters) to encrypt the backup, or leave it empty for a plaintext backup."
+      ? "Enter a passphrase (at least 12 characters) to encrypt the backup, or tick the box below to export a plaintext backup containing OAuth tokens and secret keys."
       : "If this backup is passphrase-encrypted, enter its passphrase. Leave empty for a plaintext backup.";
     document.getElementById("backup-passphrase-confirm-group")
       ?.classList.toggle("hidden", !exporting);
+    document.getElementById("backup-plaintext-confirm-group")
+      ?.classList.toggle("hidden", !exporting);
+    const plaintextConfirm = document.getElementById("backup-plaintext-confirm");
+    if (plaintextConfirm) plaintextConfirm.checked = false;
     const input = document.getElementById("backup-passphrase");
     const confirm = document.getElementById("backup-passphrase-confirm");
     input.value = "";
@@ -6830,6 +7302,8 @@ function promptBackupPassphrase(mode, invokerId = null) {
 function resolveBackupPassphrase(value) {
   clearFieldValue("backup-passphrase");
   clearFieldValue("backup-passphrase-confirm");
+  const plaintextConfirm = document.getElementById("backup-plaintext-confirm");
+  if (plaintextConfirm) plaintextConfirm.checked = false;
   closeGlassModal("backup-passphrase-modal");
   if (backupPassphraseResolver) {
     const resolve = backupPassphraseResolver;
@@ -8033,24 +8507,42 @@ function submitBackupPassphrase(event) {
         fail("Passphrases do not match.", "backup-passphrase-confirm");
         return;
       }
+    } else if (!document.getElementById("backup-plaintext-confirm")?.checked) {
+      // Plaintext export is an explicit opt-in, never the
+      // fall-through of an empty passphrase field: the file
+      // contains OAuth tokens and secret keys, and the backend
+      // refuses it without the confirmation header.
+      fail("Enter a passphrase to encrypt the backup, or tick the box to export plaintext containing OAuth tokens and secret keys.",
+        "backup-plaintext-confirm");
+      return;
     }
   }
-  resolveBackupPassphrase(passphrase);
+  resolveBackupPassphrase({
+    passphrase,
+    plaintextConfirmed: backupPassphraseMode === "export" && !passphrase &&
+      !!document.getElementById("backup-plaintext-confirm")?.checked
+  });
 }
 
 async function handleBackupExport() {
   const epoch = authEpoch;
-  const passphrase = await promptBackupPassphrase("export", "backup-export-btn");
-  if (passphrase === null) {
+  const prompt = await promptBackupPassphrase("export", "backup-export-btn");
+  if (prompt === null) {
     if (authEpochCurrent(epoch)) toast("Backup export canceled.", "info");
     return;
   }
   if (!authEpochCurrent(epoch)) return;
   try {
+    const passphrase = prompt.passphrase;
+    // Defense in depth: submitBackupPassphrase already refuses
+    // an unticked plaintext export; never send the confirmation
+    // header for a prompt that did not carry the tick.
+    if (!passphrase && !prompt.plaintextConfirmed) return;
     const headers = passphrase
       ? { "X-Backup-Passphrase-B64": encodeBackupPassphrase(passphrase) }
-      : {};
-    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/backup", { headers }, null,
+      : { "X-Backup-Confirm-Plaintext": "contains-secrets" };
+    const res = await fetchWithStepUp(AUTH_URL + "/api/admin/backup",
+      { headers, timeoutMs: 0 }, null,
       bothFactorsStepUpHint());
     if (!authEpochCurrent(epoch)) return;
     if (!res.ok) {
@@ -8119,12 +8611,13 @@ async function handleBackupImport() {
     toast("Import canceled.", "info");
     return;
   }
-  const passphrase = await promptBackupPassphrase("import", "backup-import-btn");
-  if (passphrase === null) {
+  const prompt = await promptBackupPassphrase("import", "backup-import-btn");
+  if (prompt === null) {
     if (authEpochCurrent(epoch)) toast("Import canceled.", "info");
     return;
   }
   if (!authEpochCurrent(epoch)) return;
+  const passphrase = prompt.passphrase;
   try {
     // Send the file's raw bytes untouched, with step-up proof in
     // headers (no jsonBody, so fetchWithStepUp never merges proof
@@ -8144,7 +8637,8 @@ async function handleBackupImport() {
           ? { "X-Backup-Passphrase-B64": encodeBackupPassphrase(passphrase) }
           : {})
       },
-      body: file
+      body: file,
+      timeoutMs: 0
     }, null, bothFactorsStepUpHint());
     const data = await res.json().catch(() => ({}));
     // Signed out while the import ran: the panel is already reset;

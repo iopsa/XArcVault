@@ -44,7 +44,7 @@ func (p *Pool) FindFile(ctx context.Context, fileID string) *Found {
 	}
 	for attempt := 0; attempt < 3; attempt++ {
 		gen := findCacheGeneration()
-		if hit, cached := findCacheGet(fileID); cached {
+		if hit, cached := findCacheGetForPool(p, fileID); cached {
 			// A clear, or this file's delete, landing while the
 			// hit was read invalidates it; re-read once. An
 			// unrelated file's delete does not.
@@ -155,9 +155,9 @@ func (p *Pool) runFindScan(ctx context.Context, key findCallKey, call *findCall,
 	snap := p.snapshot()
 	found, definitiveMissing := p.scanPool(context.WithoutCancel(ctx), snap, "name, mimeType, size, parents, trashed", fileID, timeout)
 	if found != nil {
-		findCacheStoreSeq(fileID, found, false, gen, seq)
+		findCacheStoreSeqPool(p, fileID, found, false, gen, seq)
 	} else if definitiveMissing {
-		findCacheStoreSeq(fileID, nil, true, gen, seq)
+		findCacheStoreSeqPool(p, fileID, nil, true, gen, seq)
 	}
 	findCacheMu.Lock()
 	if findCalls[key] == call {
@@ -231,7 +231,7 @@ func (p *Pool) findFileOwnerOnce(ctx context.Context, fileID string) *Found {
 			defer func() { <-sem }()
 			cctx, ccancel := context.WithTimeout(ctx, lookupTimeout)
 			defer ccancel()
-			f, err := svc.Files.Get(fileID).Fields("name, mimeType, size, parents, trashed, owners(emailAddress)").Context(cctx).Do()
+			f, err := svc.Files.Get(fileID).Fields("name, mimeType, size, parents, trashed, owners(emailAddress)").SupportsAllDrives(true).Context(cctx).Do()
 			if err != nil || f == nil {
 				if err != nil && ctx.Err() == nil {
 					p.HandleAuthError(stamp, err)
@@ -244,46 +244,60 @@ func (p *Pool) findFileOwnerOnce(ctx context.Context, fileID string) *Found {
 
 	// qualify applies the owner-selection rule to one result: it wins when
 	// its account owns the file, or the owner is another pooled account.
+	// Every owner entry is considered, not just Owners[0] (round 33
+	// low): an empty/foreign first entry must not hide a pooled owner.
 	qualify := func(r *result) *Found {
 		if r == nil {
 			return nil
 		}
-		owner := ""
-		if len(r.f.Owners) > 0 && r.f.Owners[0] != nil {
+		acting := NormalizeAccountEmail(r.email)
+		var pooledOwner string
+		for _, o := range r.f.Owners {
+			if o == nil {
+				continue
+			}
 			// Drive may report the owner with different casing
 			// than the pooled (normalized) account email; compare
 			// and look up canonically or the owning account is
 			// missed and a mere viewer is returned instead.
-			owner = NormalizeAccountEmail(r.f.Owners[0].EmailAddress)
-		}
-		if owner != "" && owner == NormalizeAccountEmail(r.email) {
-			return &Found{Service: r.svc, Email: r.email, File: r.f, Stamp: r.stamp}
-		}
-		if owner != "" {
-			if ownerSvc, ownerStamp := p.ClientByEmailStamped(owner); ownerSvc != nil {
-				return &Found{Service: ownerSvc, Email: owner, File: r.f, Stamp: ownerStamp}
+			owner := NormalizeAccountEmail(o.EmailAddress)
+			if owner == "" {
+				continue
 			}
+			if owner == acting {
+				return &Found{Service: r.svc, Email: r.email, File: r.f, Stamp: r.stamp}
+			}
+			if pooledOwner == "" {
+				if ownerSvc, _ := p.ClientByEmailStamped(owner); ownerSvc != nil {
+					pooledOwner = owner
+				}
+			}
+		}
+		if pooledOwner != "" {
+			ownerSvc, ownerStamp := p.ClientByEmailStamped(pooledOwner)
+			return &Found{Service: ownerSvc, Email: pooledOwner, File: r.f, Stamp: ownerStamp}
 		}
 		return nil
 	}
-	// determined returns the final answer once it cannot change: the
-	// first qualifying result in snapshot order with every earlier
-	// account resolved, or (all resolved) the first seen result.
+	// Determination is incremental (round 33 low): qualify runs
+	// ONCE per result as it arrives (the old determined() rescanned
+	// and re-qualified every resolved result per outcome — O(n^2)
+	// normalizations and pool lookups per scan), and the winner is
+	// final once every account before it has resolved.
+	qualified := make([]*Found, len(snap.emails))
+	winnerIdx := -1
+	var seen *result
+	seenIdx := -1
+	prefix := 0 // first unresolved index; only advances
 	determined := func() (*Found, bool) {
-		var seen *result
-		for i, r := range results {
-			if !resolved[i] {
-				return nil, false
-			}
-			if r == nil {
-				continue
-			}
-			if seen == nil {
-				seen = r
-			}
-			if found := qualify(r); found != nil {
-				return found, true
-			}
+		for prefix < len(results) && resolved[prefix] {
+			prefix++
+		}
+		if winnerIdx >= 0 && prefix > winnerIdx {
+			return qualified[winnerIdx], true
+		}
+		if prefix < len(results) {
+			return nil, false
 		}
 		if seen != nil {
 			return &Found{Service: seen.svc, Email: seen.email, File: seen.f, Stamp: seen.stamp}, true
@@ -297,6 +311,15 @@ func (p *Pool) findFileOwnerOnce(ctx context.Context, fileID string) *Found {
 		remaining--
 		resolved[o.idx] = true
 		results[o.idx] = o.r
+		if o.r != nil {
+			if seen == nil || o.idx < seenIdx {
+				seen, seenIdx = o.r, o.idx
+			}
+			qualified[o.idx] = qualify(o.r)
+			if qualified[o.idx] != nil && (winnerIdx < 0 || o.idx < winnerIdx) {
+				winnerIdx = o.idx
+			}
+		}
 		if found, done := determined(); done {
 			// Cancel stragglers and drain their outcomes so no
 			// goroutine outlives the scan.
@@ -465,7 +488,7 @@ func (p *Pool) scanPool(ctx context.Context, snap poolSnapshot, fields googleapi
 		}
 		cctx, ccancel := context.WithTimeout(ctx, lookupTimeout)
 		defer ccancel()
-		f, err := svc.Files.Get(fileID).Fields(fields).Context(cctx).Do()
+		f, err := svc.Files.Get(fileID).Fields(fields).SupportsAllDrives(true).Context(cctx).Do()
 		if err != nil || f == nil {
 			if err != nil {
 				if ctx.Err() == nil {
@@ -630,6 +653,12 @@ type findCacheEntry struct {
 	found   *Found
 	missing bool
 	expires int64
+	// pool is the pool whose scan produced this verdict (round
+	// 33 low): the cache map is package-wide, but a verdict from
+	// another pool (different account set/grants) must never
+	// answer this pool's lookup — a cached-missing especially.
+	// nil only for entries seeded without a pool (tests).
+	pool *Pool
 }
 
 func findCacheGeneration() findGenSnapshot {
@@ -641,6 +670,14 @@ func findCacheGeneration() findGenSnapshot {
 // findCacheGet returns (found, true) on a cache hit — found is nil for a
 // cached-missing entry — and (nil, false) when there is no usable entry.
 func findCacheGet(fileID string) (*Found, bool) {
+	return findCacheGetForPool(nil, fileID)
+}
+
+// findCacheGetForPool is findCacheGet scoped to one pool: an
+// entry produced by a different pool is a miss (and is evicted
+// only when it is expired — the other pool may still use it;
+// the next store from either pool replaces it).
+func findCacheGetForPool(pool *Pool, fileID string) (*Found, bool) {
 	findCacheMu.Lock()
 	defer findCacheMu.Unlock()
 	now := time.Now()
@@ -648,6 +685,9 @@ func findCacheGet(fileID string) (*Found, bool) {
 	hit, ok := findCache[fileID]
 	if !ok || now.Unix() > hit.expires {
 		delete(findCache, fileID)
+		return nil, false
+	}
+	if pool != nil && hit.pool != nil && hit.pool != pool {
 		return nil, false
 	}
 	if hit.missing {
@@ -719,17 +759,25 @@ func findCacheStoreGen(fileID string, found *Found, missing bool, gen findGenSna
 // check: a scan superseded by a newer scan of the same file must
 // not store.
 func findCacheStoreSeq(fileID string, found *Found, missing bool, gen findGenSnapshot, seq uint64) {
+	findCacheStoreSeqPool(nil, fileID, found, missing, gen, seq)
+}
+
+func findCacheStoreSeqPool(pool *Pool, fileID string, found *Found, missing bool, gen findGenSnapshot, seq uint64) {
 	findCacheMu.Lock()
 	defer findCacheMu.Unlock()
 	if gen.clear != findCacheGen || seq != findCacheSeq[fileID] || findDeletes.deletedAfter(fileID, gen.deletes) {
 		return
 	}
-	storeFindLocked(fileID, found, missing)
+	storeFindLockedPool(pool, fileID, found, missing)
 }
 
 // storeFindLocked writes the entry. Caller holds findCacheMu and
 // has already validated gen/seq.
 func storeFindLocked(fileID string, found *Found, missing bool) {
+	storeFindLockedPool(nil, fileID, found, missing)
+}
+
+func storeFindLockedPool(pool *Pool, fileID string, found *Found, missing bool) {
 	if _, exists := findCache[fileID]; !exists {
 		trimCacheMap(findCache, metaMaxSize, func(e findCacheEntry, now time.Time) bool {
 			return now.Unix() > e.expires
@@ -739,6 +787,7 @@ func storeFindLocked(fileID string, found *Found, missing bool) {
 		found:   found,
 		missing: missing,
 		expires: nowSec() + findTTL,
+		pool:    pool,
 	}
 }
 

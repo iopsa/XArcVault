@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,29 @@ import (
 // fakeUploadDrive is a minimal Drive API for upload integration tests:
 // about.get quota, files.get for the root folder, and the resumable
 // upload initiation + chunk PUT.
+// fakeDriveMultipartMediaSize extracts the media part size
+// from a Drive multipart/related upload body (round 33 M3:
+// files up to one chunk upload single-request multipart
+// instead of resumable). Returns -1 when unparseable.
+func fakeDriveMultipartMediaSize(r *http.Request) int64 {
+	_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || params["boundary"] == "" {
+		_, _ = io.Copy(io.Discard, r.Body)
+		return -1
+	}
+	mr := multipart.NewReader(r.Body, params["boundary"])
+	var size int64 = -1
+	for {
+		part, err := mr.NextPart()
+		if err != nil {
+			break
+		}
+		n, _ := io.Copy(io.Discard, part)
+		size = n // media is the last part
+	}
+	return size
+}
+
 type fakeUploadDrive struct {
 	srv        *httptest.Server
 	aboutCalls atomic.Int32
@@ -54,6 +78,15 @@ func newFakeUploadDrive(t *testing.T, limit int64) (*fakeUploadDrive, *gdrive.Se
 		})
 	})
 	mux.HandleFunc("/upload/drive/v3/files", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("uploadType") == "multipart" {
+			size := fakeDriveMultipartMediaSize(r)
+			f.uploaded.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"id": "uploaded1", "name": "hello.txt",
+				"size": fmt.Sprint(size), "webContentLink": "https://example.com/dl",
+			})
+			return
+		}
 		w.Header().Set("Location", f.srv.URL+"/upload/session1")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("{}"))

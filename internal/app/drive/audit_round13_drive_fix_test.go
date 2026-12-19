@@ -492,9 +492,9 @@ func TestRound13ReloadThrottledCancelledCaller(t *testing.T) {
 }
 
 // Low: quotaBackoffClearGen values are never reissued after
-// eviction/reset (ABA), and ReserveUpload ignores expired
-// quota rows.
-func TestRound13BackoffClearGenABAAndReserveExpired(t *testing.T) {
+// eviction/reset (ABA). (The ReserveUpload expired-row segment
+// was removed with that dead API in round 33.)
+func TestRound13BackoffClearGenABA(t *testing.T) {
 	p := guardTestPool(t)
 	p.quotaMu.Lock()
 	p.bumpBackoffClearGenLocked("a@example.com")
@@ -515,15 +515,6 @@ func TestRound13BackoffClearGenABAAndReserveExpired(t *testing.T) {
 		t.Fatalf("clear gen reissued after ClearCaches reset: v2=%d v3=%d", v2, v3)
 	}
 
-	p2 := reservationTestPool(0, time.Now().Add(-time.Hour)) // expired, Free 0
-	if !p2.ReserveUpload("a@example.com", 60) {
-		t.Fatal("expired quota row blocked ReserveUpload")
-	}
-	p2.ReleaseUpload("a@example.com", 60)
-	p3 := reservationTestPool(0, time.Now().Add(time.Hour)) // fresh, Free 0
-	if p3.ReserveUpload("a@example.com", 60) {
-		t.Fatal("fresh full quota row did not block ReserveUpload")
-	}
 }
 
 // Proof chains: multi-parent union traversal, overflow cap,

@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -187,7 +188,9 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 				Q(query).
 				PageSize(1000).
 				Fields("nextPageToken, files(id, name, mimeType, size, modifiedTime, owners(emailAddress))").
-				OrderBy("folder, name")
+				OrderBy("folder, name").
+				SupportsAllDrives(true).
+				IncludeItemsFromAllDrives(true)
 			if pageToken != "" {
 				call = call.PageToken(pageToken)
 			}
@@ -213,7 +216,7 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 				bufs.items = items
 				pool.HandleAuthError(stamp, err)
 				log.Printf("Failed to list folder %s: %v", target, err)
-				writeErr(w, http.StatusInternalServerError, "Failed to load files.")
+				writeErr(w, driveErrorStatus(err), "Failed to load files.")
 				return
 			}
 			pagesFetched++
@@ -621,7 +624,14 @@ func (b *listBuffers) toFileItem(f *gdrive.File) fileItem {
 		IsFolder: isFolder,
 		MimeType: f.MimeType,
 	}
-	if !isFolder && f.Size > 0 {
+	// Size 0 is a real size for an ordinary empty file
+	// (round 33 low: it previously rendered as null,
+	// indistinguishable from "unknown"). Native Workspace
+	// types and shortcuts report no size in listings, so
+	// they keep null; a positive size always shows.
+	if !isFolder && (f.Size > 0 ||
+		(f.Size == 0 && f.MimeType != shortcutMimeType &&
+			!strings.HasPrefix(f.MimeType, "application/vnd.google-apps."))) {
 		item.Size = b.ptrSize(f.Size)
 	}
 	if f.ModifiedTime != "" {
@@ -635,13 +645,23 @@ func (b *listBuffers) toFileItem(f *gdrive.File) fileItem {
 		// Download resolves/exports them.
 		item.DownloadURL = b.ptrString("/api/download/" + f.Id)
 	}
-	if len(f.Owners) > 0 && f.Owners[0] != nil && f.Owners[0].EmailAddress != "" {
+	// First KNOWN owner, not blindly Owners[0] (round 33
+	// low): Drive sometimes leads with an entry whose
+	// email is omitted (shared-drive items).
+	ownerRaw := ""
+	for _, o := range f.Owners {
+		if o != nil && o.EmailAddress != "" {
+			ownerRaw = o.EmailAddress
+			break
+		}
+	}
+	if ownerRaw != "" {
 		// Canonical (lowercased) so the panel can match the owner
 		// against pooled account emails regardless of the casing
 		// Drive reports. Cached per listing (see listBuffers);
 		// normalizeEmailFast avoids the allocation entirely for
 		// an already-canonical address.
-		raw := f.Owners[0].EmailAddress
+		raw := ownerRaw
 		if raw != b.lastOwnerRaw {
 			b.lastOwnerRaw = raw
 			b.lastOwnerNorm = normalizeEmailFast(raw)

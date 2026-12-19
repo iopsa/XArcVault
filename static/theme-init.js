@@ -22,5 +22,17 @@ try {
   }
   if (localStorage.getItem('xarcvault-authed') === '1') {
     document.documentElement.classList.add('boot-authed');
+    // Boot-shell fallback: only app.js (checkAuthStatus) normally
+    // removes boot-authed. If app.js fails to load/parse/run, the
+    // login page would stay hidden forever behind a dead shell.
+    // app.js marks window.__xarcvaultAppAlive once it has run far
+    // enough to register its boot handler and clears this timer;
+    // 10s is long enough that a slow-but-working app.js download
+    // does not flash the login page for a signed-in admin.
+    window.__xarcvaultBootTimer = setTimeout(function () {
+      if (!window.__xarcvaultAppAlive) {
+        document.documentElement.classList.remove('boot-authed');
+      }
+    }, 10000);
   }
 } catch (e) {}

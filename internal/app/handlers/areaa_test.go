@@ -531,6 +531,9 @@ func TestBackupExportImportWithTOTPStepUp(t *testing.T) {
 	}
 	export := func(password, totp string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("GET", "/api/admin/backup", nil)
+		// Confirmed plaintext export (the confirmation gate has
+		// its own test); this test pins the TOTP step-up.
+		req.Header.Set(backupPlaintextConfirmHeader, backupPlaintextConfirmValue)
 		if password != "" {
 			req.Header.Set("X-Step-Up-Password-B64", base64.StdEncoding.EncodeToString([]byte(password)))
 		}

@@ -5,7 +5,7 @@
    admin needs: login page first, then the dashboard. */
 @font-face{font-family:'Ubuntu';src:url('/fonts/ubuntu-400.woff2') format('woff2');font-weight:400;font-style:normal;font-display:swap}
 @font-face{font-family:'Ubuntu';src:url('/fonts/ubuntu-500.woff2') format('woff2');font-weight:500;font-style:normal;font-display:swap}
-:root{--bg:#f4f1ea;--ink:#1d1a15;--muted:#7a7263;--line:#d8d0bf;--accent:#8a5a2b;--card:#fbf9f4;--warn:#a33b2e;--warnbg:#f7e3de;--on-accent:#fff;--success:#8a5a2b;--warning:#b07d2b;--danger:#a33b2e}
+:root{--bg:#f4f1ea;--ink:#1d1a15;--muted:#6f675a;--line:#d8d0bf;--accent:#8a5a2b;--card:#fbf9f4;--warn:#a33b2e;--warnbg:#f7e3de;--on-accent:#fff;--success:#8a5a2b;--warning:#8f620e;--danger:#a33b2e}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#16140f;--ink:#ece5d3;--muted:#9a917c;--line:#37321f;--accent:#d29a55;--card:#1e1b14;--warn:#e08a7a;--warnbg:#3a201b;--on-accent:#16140f;--success:#d29a55;--warning:#e0b36a;--danger:#e08a7a}}
 :root[data-theme="dark"]{--bg:#16140f;--ink:#ece5d3;--muted:#9a917c;--line:#37321f;--accent:#d29a55;--card:#1e1b14;--warn:#e08a7a;--warnbg:#3a201b;--on-accent:#16140f;--success:#d29a55;--warning:#e0b36a;--danger:#e08a7a}
 
@@ -30,6 +30,7 @@ a{color:var(--accent)}
 
 .skip-link{position:fixed;top:0;left:1rem;z-index:11000;padding:.8rem 1rem;background:var(--ink);color:var(--bg);font:600 .72rem ui-monospace,Menlo,monospace;text-transform:uppercase;transform:translateY(-110%);border-radius:0 0 10px 10px}
 .skip-link:focus{transform:translateY(0)}
+#workspace:focus{outline:none}
 
 .site-shell{max-width:1280px;margin:0 auto;padding:48px 24px 80px}
 .toprow{display:flex;align-items:center;justify-content:space-between;gap:12px}
@@ -88,7 +89,7 @@ h1 em{color:var(--accent)}
 .form-group{margin-bottom:16px}
 .form-group label{display:block;font:11px ui-monospace,Menlo,monospace;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);margin-bottom:7px}
 .form-group input[type="text"],.form-group input[type="password"],.form-group input[type="email"],.form-group input[type="url"],.form-group input[type="number"]{width:100%;background:var(--bg);border:1px solid var(--line);color:var(--ink);border-radius:999px;padding:11px 18px;font:14px ui-monospace,Menlo,monospace}
-.form-group input:focus{border-color:var(--accent);outline:none}
+.form-group input:focus{border-color:var(--accent);outline:2px solid var(--accent);outline-offset:1px}
 .form-group input[type="file"]{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:999px;padding:6px;font:13px ui-monospace,Menlo,monospace;color:var(--muted);cursor:pointer}
 .form-group input[type="file"]::file-selector-button{background:transparent;border:1px solid var(--line);color:var(--accent);border-radius:999px;padding:8px 16px;margin-right:12px;cursor:pointer;font:600 11px ui-monospace,Menlo,monospace;letter-spacing:.12em;text-transform:uppercase}
 .form-group input[type="file"]::file-selector-button:hover{border-color:var(--accent)}
@@ -147,6 +148,8 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
 .upload-progress-card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px 22px;margin-top:16px}
 .upload-progress-meta{display:flex;justify-content:space-between;gap:12px;align-items:baseline}
 .upload-progress-meta strong{font-family:'Ubuntu',system-ui,sans-serif;font-weight:500}
+.upload-progress-meta>div{min-width:0}
+#upload-filename{display:block;overflow-wrap:anywhere;min-width:0}
 #upload-percentage{font:20px ui-monospace,Menlo,monospace;color:var(--accent)}
 .progress-bar-bg{height:8px;background:var(--bg);border:1px solid var(--line);border-radius:999px;overflow:hidden;margin:14px 0 10px}
 .progress-bar-fill{height:100%;width:0;background:var(--accent);border-radius:999px;transition:width .25s}
@@ -179,6 +182,8 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
 .date-cell,.size-cell,.owner-cell{font:13px ui-monospace,Menlo,monospace;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sec-row{font:10.5px ui-monospace,Menlo,monospace;letter-spacing:.18em;text-transform:uppercase;color:var(--muted);padding:16px 8px 2px}
 .state-row{padding:40px 8px;color:var(--muted);font-style:italic;display:flex;gap:12px;align-items:center}
+.state-cell{display:flex;gap:12px;align-items:center;min-width:0;overflow-wrap:anywhere}
+.sec-row .state-cell,.show-more-row .state-cell{display:block}
 .state-row.error-state{color:var(--warn)}
 .state-mark{color:var(--accent);font-style:normal}
 .show-more-row{justify-content:center;padding:18px 8px}
@@ -192,8 +197,8 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
 .pool-summary{display:flex;flex-wrap:wrap;gap:6px 14px;font:12.5px ui-monospace,Menlo,monospace;letter-spacing:.08em;color:var(--muted);padding:6px 0 14px}
 .quota-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:16px}
 .quota-card{content-visibility:auto;contain-intrinsic-size:auto 176px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px 22px}
-.quota-card-header{display:flex;justify-content:space-between;gap:10px;align-items:center}
-.quota-email{font-family:'Ubuntu',system-ui,sans-serif;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.quota-card-header{display:flex;flex-wrap:wrap;justify-content:space-between;gap:10px;align-items:center}
+.quota-email{font-family:'Ubuntu',system-ui,sans-serif;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1 1 auto}
 .quota-info{display:flex;flex-wrap:wrap;gap:6px 16px;font:12.5px ui-monospace,Menlo,monospace;color:var(--muted);margin-top:10px}
 .quota-used-label{font:12.5px ui-monospace,Menlo,monospace;color:var(--muted)}
 .quota-footer{display:flex;gap:8px 16px;font:12.5px ui-monospace,Menlo,monospace;color:var(--muted);flex-wrap:wrap;margin-top:14px}
@@ -202,8 +207,8 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
 .modal{position:fixed;inset:0;background:rgba(10,9,6,.82);display:flex;align-items:center;justify-content:center;z-index:50;padding:20px}
 .modal-content{width:min(560px,100%);max-height:92vh;overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px 26px;position:relative}
 .modal-content-wide{width:min(760px,100%)}
-.modal-content h3{font-size:30px;font-weight:400;margin:6px 0 8px}
-.modal-sub{color:var(--muted);margin:0 0 20px}
+.modal-content h3{font-size:30px;font-weight:400;margin:6px 0 8px;overflow-wrap:anywhere;min-width:0}
+.modal-sub{color:var(--muted);margin:0 0 20px;overflow-wrap:anywhere;min-width:0}
 .modal-actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;margin-top:20px}
 .settings-group{font:11px ui-monospace,Menlo,monospace;letter-spacing:.18em;text-transform:uppercase;color:var(--accent);border-top:1px solid var(--line);padding-top:18px;margin:22px 0 14px}
 .env-locked-note{color:var(--warn)}
@@ -211,7 +216,7 @@ code{font:13px ui-monospace,Menlo,monospace;word-break:break-all}
 .settings-warnings strong{color:var(--warn)}
 .settings-warnings ul{margin:8px 0 0;padding-left:1.2em;display:grid;gap:4px;overflow-wrap:anywhere}
 .wizard-launch{text-transform:none;letter-spacing:0;font-family:'Ubuntu',system-ui,sans-serif;font-size:15px;color:var(--ink);border-radius:14px;padding:12px 18px}
-.move-folder-title{font-family:'Ubuntu',system-ui,sans-serif;font-weight:500;margin-bottom:10px}
+.move-folder-title{font-family:'Ubuntu',system-ui,sans-serif;font-weight:500;margin-bottom:10px;overflow-wrap:anywhere;min-width:0}
 .move-folder-list{border-top:1px solid var(--line);max-height:46vh;overflow:auto}
 .move-folder-row{content-visibility:auto;contain-intrinsic-size:auto 48px;display:flex;width:100%;align-items:center;gap:10px;background:none;border:0;border-bottom:1px solid var(--line);color:var(--ink);font-family:'Ubuntu',system-ui,sans-serif;text-align:left;padding:11px 8px;cursor:pointer}
 .move-folder-row:hover{color:var(--accent)}

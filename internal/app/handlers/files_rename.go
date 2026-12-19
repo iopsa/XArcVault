@@ -218,6 +218,7 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		metaCtx, metaCancel := context.WithTimeout(ctx, driveCallTimeout)
 		fresh, merr := found.Service.Files.Get(fileID).
 			Fields("id, name, parents, mimeType, trashed").
+			SupportsAllDrives(true).
 			Context(metaCtx).Do()
 		metaCancel()
 		if merr != nil {
@@ -227,6 +228,11 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 				return
 			}
 			log.Printf("Failed to refresh %s before update: %v", fileID, merr)
+			if driveErrorStatus(merr) == http.StatusNotFound {
+				pool.AncestryDelete(fileID)
+				pool.MetaDelete(fileID)
+				drive.FindCacheDelete(fileID)
+			}
 			writeErr(w, driveErrorStatus(merr), "Failed to update the file.")
 			return
 		}
@@ -279,7 +285,7 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 				descendant, derr := pool.IsDescendantOrSelfFresh(ctx, found.Service, fileID, parentID, found.Stamp)
 				if derr != nil {
 					log.Printf("Failed to verify move destination %s: %v", parentID, derr)
-					writeErr(w, http.StatusInternalServerError, "Failed to verify the destination folder.")
+					writeErr(w, http.StatusBadGateway, "Failed to verify the destination folder.")
 					return
 				}
 				if descendant {
@@ -346,7 +352,7 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		if nameChange {
 			patch.Name = name
 		}
-		call := found.Service.Files.Update(fileID, patch).Fields("id, name, parents")
+		call := found.Service.Files.Update(fileID, patch).Fields("id, name, parents").SupportsAllDrives(true)
 		if parentChange {
 			call = call.AddParents(parentID)
 			// Drop every current parent except the destination so a move does
@@ -372,6 +378,19 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 				return
 			}
 			log.Printf("Failed to update %s: %v", fileID, err)
+			if driveErrorStatus(err) == http.StatusNotFound || isTransientDriveError(err) {
+				// Ambiguous/gone: the rename/move may
+				// have landed despite the error; cached
+				// name/parents/ancestry must not keep
+				// serving the pre-update state (round
+				// 33 low).
+				pool.AncestryDelete(fileID)
+				pool.MetaDelete(fileID)
+				drive.FindCacheDelete(fileID)
+				if parentID != "" {
+					pool.MetaDelete(parentID)
+				}
+			}
 			writeErr(w, driveErrorStatus(err), "Failed to update the file.")
 			return
 		}

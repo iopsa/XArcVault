@@ -257,6 +257,23 @@ func Run() {
 		os.Exit(1)
 	})
 
+	// Periodic stale staging-temp cleanup (round 33 low):
+	// startup-only cleanup left crash/panic orphans on disk
+	// for the whole process lifetime. Hourly, same 24h age
+	// bound, skipping temps an in-flight upload owns.
+	go func() {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				cleanupStaleUploadTemps(cfg.UploadTmpDir(), 24*time.Hour)
+			}
+		}
+	}()
+
 	listener, err := net.Listen("tcp", server.Addr)
 	if err != nil {
 		log.Fatalf("Failed to listen on %s: %v", server.Addr, err)
@@ -338,6 +355,9 @@ func cleanupStaleUploadTemps(dir string, maxAge time.Duration) {
 		info, err := e.Info()
 		if err != nil || info.ModTime().After(cutoff) {
 			continue
+		}
+		if handlers.UploadTempActive(filepath.Join(dir, e.Name())) {
+			continue // in-flight upload owns it (round 33 low)
 		}
 		if err := os.Remove(filepath.Join(dir, e.Name())); err == nil {
 			removed++
@@ -550,7 +570,7 @@ func runSetPassword(cfgPath string, args []string) {
 	}
 	defer instanceLock.Release()
 	if !parsed.hasPassword {
-		fmt.Fprint(os.Stderr, "New admin password (min. 8 characters): ")
+		fmt.Fprint(os.Stderr, "New admin password (min. 12 characters): ")
 		reader := bufio.NewReader(os.Stdin)
 		line, err := reader.ReadString('\n')
 		if err != nil && line == "" {
@@ -558,8 +578,8 @@ func runSetPassword(cfgPath string, args []string) {
 		}
 		password = strings.TrimRight(line, "\r\n")
 	}
-	if len(password) < 8 || len(password) > 72 {
-		log.Fatalf("Password must be 8-72 characters.")
+	if len(password) < 12 || len(password) > 72 {
+		log.Fatalf("Password must be 12-72 characters.")
 	}
 	if password == config.DefaultAdminPassword {
 		log.Fatalf("Password must not be the public default %q; choose a different password.", config.DefaultAdminPassword)

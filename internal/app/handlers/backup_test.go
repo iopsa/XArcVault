@@ -85,6 +85,12 @@ func stepUpReq(method, target, body string) *http.Request {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("X-Step-Up-Password-B64", base64.StdEncoding.EncodeToString([]byte(testAdminPassword)))
+	if method == "GET" && target == "/api/admin/backup" {
+		// Plaintext export needs the explicit contains-secrets
+		// confirmation on top of step-up; tests that exercise
+		// the refusal build their request by hand instead.
+		req.Header.Set(backupPlaintextConfirmHeader, backupPlaintextConfirmValue)
+	}
 	return req
 }
 

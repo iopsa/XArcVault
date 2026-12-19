@@ -61,7 +61,11 @@ import (
 // and step-up proof) returns a versioned envelope
 // (argon2id -> AES-256-GCM) instead of the plaintext JSON;
 // import detects the envelope and takes the passphrase from the
-// same header. Plaintext export/import are unchanged. An
+// same header. Plaintext IMPORT is unchanged; plaintext
+// EXPORT additionally requires an explicit confirmation
+// header (X-Backup-Confirm-Plaintext: contains-secrets) on top
+// of step-up, so an empty/absent passphrase can never silently
+// produce a file holding every token and key. An
 // env-only token encryption key may be exported ONLY encrypted:
 // the key is then inside the envelope, never in a plaintext file.
 //
@@ -134,6 +138,13 @@ const (
 	// a paste error or a work-amplification attempt.
 	maxBackupPassphraseRunes = 1024
 	backupPassphraseHeader   = "X-Backup-Passphrase-B64"
+	// backupPlaintextConfirmHeader/Value: the explicit opt-in a
+	// plaintext (no-passphrase) export must carry. The value is
+	// descriptive on purpose — sending it means the caller
+	// acknowledged the file contains secrets, not just that a
+	// passphrase field happened to be left empty.
+	backupPlaintextConfirmHeader = "X-Backup-Confirm-Plaintext"
+	backupPlaintextConfirmValue  = "contains-secrets"
 	// Export KDF parameters. Import accepts a bounded range
 	// (see validateHeader) for compatibility, but an envelope
 	// weaker than these on either axis is warned about on
@@ -581,7 +592,7 @@ func acquireBackupArgon2WaitWeight(cfg *config.Config, r *http.Request, slots in
 }
 
 func writeBackupBusy(w http.ResponseWriter) {
-	w.Header().Set("Retry-After", "5")
+	w.Header().Set("Retry-After", retryAfterHeader(5))
 	writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{
 		"detail": "Another backup encryption/decryption is in progress. Wait a few seconds and try again. Nothing was changed.",
 		"code":   "backup_busy",
@@ -4691,8 +4702,9 @@ func writeExportReadError(w http.ResponseWriter, what string, err error) {
 
 // ExportBackup handles GET /api/admin/backup: downloads the backup JSON.
 // With an X-Backup-Passphrase-B64 header (min 12 bytes) the download
-// is the encrypted envelope instead; without it, plaintext as
-// before. Step-up proof is required either way.
+// is the encrypted envelope instead; without it, plaintext — but
+// only with the explicit X-Backup-Confirm-Plaintext:
+// contains-secrets header. Step-up proof is required either way.
 // The config+token locks are taken first and step-up is verified
 // inside them, so the proof, the snapshot and the keys that decrypt
 // it are one consistent moment: no settings change, connect/delete
@@ -4748,6 +4760,21 @@ func ExportBackup(cfg *config.Config) http.Handler {
 		// confirmed under the locks below.
 		proof, ok := verifyStepUpDeferred(cfg, w, r, nil, stepUpBoth)
 		if !ok {
+			return
+		}
+		// Plaintext gate, after step-up proof (so unauthenticated
+		// callers still get the step-up refusal, and no TOTP code
+		// is consumed — consumption is deferred below) and before
+		// the locks/snapshot: without a passphrase the file holds
+		// every OAuth token and the keys that decrypt every
+		// secret, so it needs an explicit acknowledgement, not
+		// merely an absent passphrase header.
+		if passphrase == "" &&
+			r.Header.Get(backupPlaintextConfirmHeader) != backupPlaintextConfirmValue {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+				"detail": "Plaintext backup export requires explicit confirmation: the file contains OAuth tokens and the keys that decrypt every stored secret. Send header " + backupPlaintextConfirmHeader + ": " + backupPlaintextConfirmValue + ", or export with a backup passphrase (encrypted backup). Nothing was exported.",
+				"code":   "backup_plaintext_confirmation_required",
+			})
 			return
 		}
 		unlockWrites, lockErr := cfg.LockWritesContext(r.Context())

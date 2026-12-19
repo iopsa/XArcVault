@@ -294,9 +294,9 @@ func (p *Pool) ReloadThrottled(ctx context.Context) bool {
 
 // --- upload reservations (strict, incremental, idle-expiring) ---
 //
-// ReserveUpload (quota.go) silently succeeds when the quota cache is empty
-// or expired, which let chunked uploads (no Content-Length) bypass quota
-// accounting entirely. UploadReservation is the strict path used by the
+// A naive reservation silently succeeding when the quota cache is
+// empty or expired let chunked uploads (no Content-Length) bypass
+// quota accounting entirely. UploadReservation is the strict path used by the
 // upload handler: Grow re-probes quota when the cache is stale and fails
 // closed when the account's free space cannot be proven, reservations grow
 // incrementally as staging grows, and a reservation with no progress for
@@ -385,6 +385,17 @@ func (r *UploadReservation) Bytes() int64 {
 	return r.bytes
 }
 
+// Live reports whether the reservation still holds its bytes
+// (not idle-swept, not released). The upload staging fast path
+// checks it (round 33 low): a reservation swept while staging
+// trickled must be reclaimed via Grow/Ensure before more bytes
+// are staged against quota another upload may have taken.
+func (r *UploadReservation) Live() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.released && !r.done
+}
+
 // Touch records progress (staging write / Drive upload read) so the idle
 // TTL only fires for genuinely stalled or abandoned uploads.
 func (r *UploadReservation) Touch() {
@@ -433,11 +444,20 @@ func (r *UploadReservation) Grow(ctx context.Context, delta int64) bool {
 		return false
 	}
 	r.pool.sweepExpiredReservationsOpportunistic()
+	// Re-register (round 33 low): the sweep unregisters
+	// long-released reservations so a forgotten Release cannot
+	// leak registry entries forever; a Grow that reclaims a
+	// swept reservation must put it back under sweep watch.
+	registerReservation(r)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.done {
 		return false
 	}
+	// Activity stamp up front: a sweep collecting while the
+	// quota probe below runs unlocked must not reclaim a
+	// reservation that is actively being grown.
+	r.last = time.Now()
 	need := delta
 	if r.released {
 		need += r.bytes // swept while idle: re-claim everything or nothing
@@ -524,7 +544,6 @@ func (r *UploadReservation) ReleaseAndAdjustQuota(uploadedBytes int64) {
 	r.mu.Unlock()
 	unregisterReservation(r)
 	r.pool.quotaMu.Lock()
-	defer r.pool.quotaMu.Unlock()
 	if !released && reservedBytes > 0 {
 		r.pool.reserved[r.email] -= reservedBytes
 		if r.pool.reserved[r.email] <= 0 {
@@ -533,6 +552,11 @@ func (r *UploadReservation) ReleaseAndAdjustQuota(uploadedBytes int64) {
 	}
 	if uploadedBytes > 0 {
 		r.pool.adjustQuotaAfterUploadLocked(r.email, uploadedBytes)
+	}
+	r.pool.quotaMu.Unlock()
+	if uploadedBytes > 0 {
+		// In-flight StorageStatus rows predate this upload.
+		r.pool.markStorageStatusStale(r.email)
 	}
 }
 
@@ -574,6 +598,7 @@ func (p *Pool) SweepExpiredReservations() {
 func (p *Pool) sweepExpiredReservations(force bool) {
 	now := time.Now()
 	var expired []*UploadReservation
+	var forgotten []*UploadReservation
 	reservationRegistry.Lock()
 	set := reservationRegistry.live[p]
 	if !force && len(set) > reservationSweepSmall &&
@@ -586,10 +611,24 @@ func (p *Pool) sweepExpiredReservations(force bool) {
 		r.mu.Lock()
 		if !r.released && r.pins == 0 && now.Sub(r.last) > uploadReservationIdleTTL {
 			expired = append(expired, r)
+		} else if (r.done || r.released) && r.pins == 0 &&
+			now.Sub(r.last) > uploadReservationIdleTTL {
+			// Registry leak guard (round 33 low): a
+			// reservation whose Release was never called
+			// (handler bug/panic path) stayed registered
+			// forever. Its bytes were already reclaimed
+			// by the idle sweep (or never claimed); drop
+			// the registry entry. A later Grow re-registers
+			// before reclaiming, so this cannot strand a
+			// live claim.
+			forgotten = append(forgotten, r)
 		}
 		r.mu.Unlock()
 	}
 	reservationRegistry.Unlock()
+	for _, r := range forgotten {
+		unregisterReservation(r)
+	}
 	if sweepBeforeRecheckHook != nil {
 		sweepBeforeRecheckHook()
 	}

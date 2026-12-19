@@ -44,6 +44,12 @@ type fakeDeleteDrive struct {
 	listHook func(parent string)
 	// deleteAttempts counts DELETE calls incl. failures.
 	deleteAttempts atomic.Int32
+	// deleteHook runs after a successful DELETE (round 33:
+	// move a subtree/top out mid-delete-phase).
+	deleteHook func(id string)
+	// failGetIDs fails GETs for an id with a status (round
+	// 33: top parents fetch failure).
+	failGetIDs map[string]int
 }
 
 func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
@@ -106,7 +112,17 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 				f.gone[id] = true
 			}
 			f.mu.Unlock()
+			if f.deleteHook != nil {
+				f.deleteHook(id)
+			}
 			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if code, ok := f.failGetIDs[id]; ok {
+			w.WriteHeader(code)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"error": map[string]interface{}{"code": code, "message": "boom"},
+			})
 			return
 		}
 		if f.canDeleteStatus != 0 &&
@@ -136,6 +152,12 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 		}
 		if hasOverride {
 			parents = override
+		} else if len(parents) == 0 {
+			// Top folder of a delete: it sits under the
+			// archive root (round 33: delete refuses a
+			// top with no parents, so the fake must
+			// report one like real Drive).
+			parents = []string{"abc"}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"id": id, "parents": parents,

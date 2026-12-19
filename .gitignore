@@ -27,3 +27,8 @@ xarchive-backup*.json
 # Release artifacts
 dist/
 .dist-staging.*
+
+# CI is deliberately not used; keep local CI drafts out of VCS
+.forgejo/
+.gitea/
+scripts/check.sh

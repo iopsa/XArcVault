@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -147,37 +148,46 @@ type byteRange struct {
 	start, end int64
 }
 
+// parseRange parses a single-range Range header (round 33
+// low, RFC 9110 §14.2): present=true with rng set for a
+// satisfiable range; invalid=true ONLY for a syntactically
+// valid range that cannot be satisfied (416). A syntactically
+// invalid header (wrong unit, malformed numbers, end before
+// start, zero suffix) is IGNORED — present=false,
+// invalid=false, serve the full body with 200 — instead of
+// the old blanket 416. Overflow clamps: a huge end clamps to
+// the last byte, a huge suffix to the whole file, and a huge
+// start is simply unsatisfiable.
 func parseRange(header string, total int64) (rng byteRange, present, invalid bool) {
 	if header == "" {
 		return
 	}
-	if total <= 0 {
-		// Any range of a 0-byte file is unsatisfiable (416), including the
-		// suffix form, which would otherwise yield end=-1.
-		invalid = true
-		return
-	}
-	// ^bytes=(\d*)-(\d*)$ as a byte scan (no regexp, no
-	// submatch allocations on every range download).
 	trimmed := strings.TrimSpace(header)
-	rest, ok := strings.CutPrefix(trimmed, "bytes=")
-	if !ok {
-		invalid = true
-		return
+	if len(trimmed) < len("bytes=") || !strings.EqualFold(trimmed[:len("bytes=")], "bytes=") {
+		return // unknown range unit: ignore
 	}
+	rest := trimmed[len("bytes="):]
 	rawStart, rawEnd, ok := strings.Cut(rest, "-")
-	if !ok || !allDigits(rawStart) || !allDigits(rawEnd) {
-		invalid = true
-		return
+	if !ok || !allDigits(rawStart) || !allDigits(rawEnd) ||
+		(rawStart == "" && rawEnd == "") {
+		return // malformed: ignore
 	}
-	if rawStart == "" && rawEnd == "" {
-		invalid = true
-		return
+	// parseClamped parses a digit string, clamping overflow
+	// to math.MaxInt64 instead of erroring.
+	parseClamped := func(raw string) int64 {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return math.MaxInt64
+		}
+		return n
 	}
 	if rawStart == "" {
 		// Suffix range: last N bytes ("bytes=-500").
-		suffixLen, err := strconv.ParseInt(rawEnd, 10, 64)
-		if err != nil || suffixLen <= 0 {
+		suffixLen := parseClamped(rawEnd)
+		if suffixLen <= 0 {
+			return // zero suffix: invalid range-set, ignore
+		}
+		if total <= 0 {
 			invalid = true
 			return
 		}
@@ -187,26 +197,20 @@ func parseRange(header string, total int64) (rng byteRange, present, invalid boo
 		}
 		rng = byteRange{start: start, end: total - 1}
 	} else {
-		start, err := strconv.ParseInt(rawStart, 10, 64)
-		if err != nil || start >= total {
-			invalid = true
+		start := parseClamped(rawStart)
+		if total <= 0 || start >= total {
+			invalid = true // valid syntax, unsatisfiable
 			return
 		}
 		end := total - 1
 		if rawEnd != "" {
-			e, err := strconv.ParseInt(rawEnd, 10, 64)
-			if err != nil {
-				invalid = true
-				return
+			end = parseClamped(rawEnd)
+			if end < start {
+				return // invalid range-set: ignore
 			}
-			end = e
-		}
-		if end > total-1 {
-			end = total - 1
-		}
-		if end < start {
-			invalid = true
-			return
+			if end > total-1 {
+				end = total - 1
+			}
 		}
 		rng = byteRange{start: start, end: end}
 	}

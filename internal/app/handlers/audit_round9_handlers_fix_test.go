@@ -55,25 +55,6 @@ func round9Multipart(t *testing.T, fieldBytes int) (*multipart.Reader, *round9Co
 	return multipart.NewReader(cr, mw.Boundary()), cr, mw.FormDataContentType()
 }
 
-func TestRound9DrainPartBoundedNoUnboundedClose(t *testing.T) {
-	oldCap, oldTimeout := drainPartCapBytes, drainPartTimeout
-	drainPartCapBytes, drainPartTimeout = 1024, 5*time.Second
-	t.Cleanup(func() { drainPartCapBytes, drainPartTimeout = oldCap, oldTimeout })
-
-	mr, cr, _ := round9Multipart(t, 1<<20)
-	part, err := mr.NextPart()
-	if err != nil {
-		t.Fatal(err)
-	}
-	rec := httptest.NewRecorder()
-	if drainPart(http.NewResponseController(rec), part) {
-		t.Fatal("drainPart reported EOF for a 1MiB part drained with a 1KiB cap")
-	}
-	if cr.n > 64<<10 {
-		t.Fatalf("drainPart consumed %d bytes, want bounded near the 1KiB cap", cr.n)
-	}
-}
-
 func TestRound9UploadOversizedFieldAbandonedBounded(t *testing.T) {
 	t.Setenv("UPLOAD_TMP_DIR", t.TempDir())
 	oldCap, oldTimeout := drainRestCapBytes, drainRestTimeout

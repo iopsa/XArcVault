@@ -7,9 +7,12 @@ import (
 	"io"
 	"log"
 	"math"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,8 +61,6 @@ const (
 
 // Bounded-drain budgets (vars so tests can shrink them).
 var (
-	drainPartCapBytes = int64(8 << 20)
-	drainPartTimeout  = 10 * time.Second
 	drainRestCapBytes = int64(8 << 20)
 	drainRestTimeout  = 10 * time.Second
 )
@@ -262,6 +263,16 @@ type diskStagingReservation struct {
 var (
 	diskStagingMu   sync.Mutex
 	diskStagingLive = map[*diskStagingReservation]struct{}{}
+	// diskStagingGen bumps on every promise/staged change
+	// (round 33 low): reserveInitial/grow statfs OUTSIDE the
+	// mutex, and a snapshot taken before another upload
+	// staged its promised bytes double-counted that space
+	// (avail still included it while the other's unwritten
+	// promise had already shrunk by the same amount). A
+	// generation change during statfs invalidates the
+	// snapshot and the check retries; after a few retries it
+	// statfses under the lock instead of spinning.
+	diskStagingGen uint64
 )
 
 func newDiskStagingReservation(dir string) *diskStagingReservation {
@@ -277,7 +288,19 @@ func newDiskStagingReservation(dir string) *diskStagingReservation {
 func (d *diskStagingReservation) release() {
 	diskStagingMu.Lock()
 	delete(diskStagingLive, d)
+	diskStagingGen++
 	diskStagingMu.Unlock()
+}
+
+// diskAvailSnapshot statfses dir outside diskStagingMu and
+// reports whether the snapshot is still generation-fresh;
+// stale snapshots must be retaken (see diskStagingGen).
+func diskAvailSnapshot(dir string) (avail int64, gen uint64, err error) {
+	diskStagingMu.Lock()
+	gen = diskStagingGen
+	diskStagingMu.Unlock()
+	avail, err = diskFreeBytesFn(dir)
+	return avail, gen, err
 }
 
 // promisedBytes reports the current staging promise, so ensure
@@ -320,18 +343,36 @@ func (d *diskStagingReservation) reserveInitial(declared int64) error {
 	// against the slightly older avail snapshot), and bytes
 	// another upload staged meanwhile reduce its unwritten
 	// promise by the same amount they reduced avail.
-	avail, err := diskFreeBytesFn(d.dir)
-	if err != nil {
-		return err
+	for attempt := 0; ; attempt++ {
+		avail, gen, err := diskAvailSnapshot(d.dir)
+		if err != nil {
+			return err
+		}
+		diskStagingMu.Lock()
+		if gen != diskStagingGen && attempt < 8 {
+			diskStagingMu.Unlock()
+			continue // snapshot may double-count staged bytes
+		}
+		if gen != diskStagingGen {
+			// Churn outlasted retries: statfs under
+			// the lock for a snapshot that cannot
+			// go stale mid-check.
+			avail, err = diskFreeBytesFn(d.dir)
+			if err != nil {
+				diskStagingMu.Unlock()
+				return err
+			}
+		}
+		need := middleware.SaturatingAdd(declared, d.othersUnwrittenLocked())
+		if avail < need {
+			diskStagingMu.Unlock()
+			return errDiskFull
+		}
+		d.promised = declared
+		diskStagingGen++
+		diskStagingMu.Unlock()
+		return nil
 	}
-	diskStagingMu.Lock()
-	defer diskStagingMu.Unlock()
-	need := middleware.SaturatingAdd(declared, d.othersUnwrittenLocked())
-	if avail < need {
-		return errDiskFull
-	}
-	d.promised = declared
-	return nil
 }
 
 // grow extends the promise to target staged bytes, failing with
@@ -343,31 +384,50 @@ func (d *diskStagingReservation) grow(target int64) error {
 	diskStagingMu.Lock()
 	if d.lastTarget > d.staged {
 		d.staged = d.lastTarget // previous chunk is on disk by now
+		diskStagingGen++
 	}
 	promised := d.promised
 	diskStagingMu.Unlock()
 	if target > promised {
-		// statfs outside the mutex (see reserveInitial).
-		avail, err := diskFreeBytesFn(d.dir)
-		if err != nil {
-			return err
-		}
-		diskStagingMu.Lock()
-		defer diskStagingMu.Unlock()
-		// Re-check against the current promise: only this
-		// upload's goroutine grows its own reservation, so
-		// promised cannot have moved, but others' unwritten
-		// promises are recomputed fresh here.
-		if target > d.promised {
-			need := middleware.SaturatingAdd(target-d.promised, d.othersUnwrittenLocked())
-			need = middleware.SaturatingAdd(need, diskSafetyMargin)
-			if avail < need {
-				return errDiskFull
+		// statfs outside the mutex (see reserveInitial),
+		// generation-guarded against double-counting
+		// bytes another upload staged meanwhile.
+		for attempt := 0; ; attempt++ {
+			avail, gen, err := diskAvailSnapshot(d.dir)
+			if err != nil {
+				return err
 			}
-			d.promised = target
+			diskStagingMu.Lock()
+			if gen != diskStagingGen && attempt < 8 {
+				diskStagingMu.Unlock()
+				continue
+			}
+			if gen != diskStagingGen {
+				avail, err = diskFreeBytesFn(d.dir)
+				if err != nil {
+					diskStagingMu.Unlock()
+					return err
+				}
+			}
+			// Re-check against the current promise:
+			// only this upload's goroutine grows its
+			// own reservation, so promised cannot
+			// have moved, but others' unwritten
+			// promises are recomputed fresh here.
+			if target > d.promised {
+				need := middleware.SaturatingAdd(target-d.promised, d.othersUnwrittenLocked())
+				need = middleware.SaturatingAdd(need, diskSafetyMargin)
+				if avail < need {
+					diskStagingMu.Unlock()
+					return errDiskFull
+				}
+				d.promised = target
+				diskStagingGen++
+			}
+			d.lastTarget = target
+			diskStagingMu.Unlock()
+			return nil
 		}
-		d.lastTarget = target
-		return nil
 	}
 	diskStagingMu.Lock()
 	defer diskStagingMu.Unlock()
@@ -422,9 +482,15 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			tmpPath = ""
 			stateMu.Unlock()
 			if p != "" {
+				unregisterUploadTemp(p)
 				_ = os.Remove(p)
 			}
 		}
+		// Panic-safe temp cleanup (round 33 low): every
+		// exit path already removes the staging file, but a
+		// panic between CreateTemp and the leg previously
+		// orphaned it until the startup sweep.
+		defer removeTmp()
 		rc := http.NewResponseController(w)
 		fail := func(status int, detail string) {
 			stateMu.Lock()
@@ -829,6 +895,33 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				return fmt.Errorf("%w: %w", errStagingWrite, err)
 			}
 			rounded := roundedReservationNeed(targetBytes, limitFor(target.free), declaredBytes > 0)
+			if !target.reservation.Live() {
+				// Swept while staging trickled (round 33
+				// low): reclaim the full reservation
+				// before staging more against quota
+				// another upload may have taken. Grow(0)
+				// re-reserves the swept bytes or fails;
+				// on failure fall through to the switch
+				// logic below via the delta path.
+				if !target.reservation.Grow(ctx, 0) && rounded <= target.reservation.Bytes() {
+					switched := false
+					if declaredBytes <= 0 {
+						switched = switchAccount(targetBytes)
+					} else if declaredSwitches < maxAccountSwitches {
+						declaredSwitches++
+						switched = pickTarget(func(_ string, free int64) int64 {
+							if free < targetBytes {
+								return middleware.SaturatingAdd(free, 1)
+							}
+							return roundedReservationNeed(targetBytes, limitFor(free), true)
+						})
+					}
+					if !switched {
+						return errReserveFailed
+					}
+					rounded = roundedReservationNeed(targetBytes, limitFor(target.free), declaredBytes > 0)
+				}
+			}
 			if rounded > target.reservation.Bytes() {
 				delta := rounded - target.reservation.Bytes()
 				if !target.reservation.Grow(ctx, delta) {
@@ -889,7 +982,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// promise, ensureInner is pure bookkeeping — no
 			// network, no statfs — so skip the heartbeat
 			// entirely instead of arming it per 256KiB flush.
-			if target != nil && targetBytes <= limitFor(target.free) &&
+			if target != nil && target.reservation.Live() && targetBytes <= limitFor(target.free) &&
 				roundedReservationNeed(targetBytes, limitFor(target.free), declaredBytes > 0) <= target.reservation.Bytes() &&
 				targetBytes <= diskRes.promisedBytes() {
 				return ensureInner(targetBytes)
@@ -991,6 +1084,18 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			mimeType = part.Header.Get("Content-Type")
 			if mimeType == "" {
 				mimeType = "application/octet-stream"
+			}
+			// Validate the part mime BEFORE staging or
+			// quota work (round 33 low): a malformed
+			// Content-Type previously staged the whole
+			// file and only failed at the Drive leg.
+			// Folder/shortcut mimes are not uploadable
+			// file types either.
+			if mediaType, _, merr := mime.ParseMediaType(mimeType); merr != nil ||
+				len(mimeType) > 255 || mediaType == drive.FolderMimeType ||
+				mediaType == shortcutMimeType {
+				failPart(part, http.StatusBadRequest, "Invalid file Content-Type.")
+				return
 			}
 
 			reject := func(status int, detail string) {
@@ -1124,15 +1229,23 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				return
 			}
 			target.stamp = stamp
-			var destStatus int
-			var destDetail string
-			var destOK bool
-			withUploadHeartbeat(func() {
-				destStatus, destDetail, destOK = checkDestFolder(ctx, cfg, pool, svc, uploadFolder, stamp)
-			})
-			if !destOK {
-				reject(destStatus, destDetail)
-				return
+			// Round 33 low: when the pre-staging check
+			// already proved the destination through this
+			// very account's service, repeating the same
+			// (cached-verdict) check seconds later is a
+			// wasted Drive walk; the authoritative fresh
+			// re-verify still runs before the leg.
+			if !(destProven && checkerSvc == svc) {
+				var destStatus int
+				var destDetail string
+				var destOK bool
+				withUploadHeartbeat(func() {
+					destStatus, destDetail, destOK = checkDestFolder(ctx, cfg, pool, svc, uploadFolder, stamp)
+				})
+				if !destOK {
+					reject(destStatus, destDetail)
+					return
+				}
 			}
 			if respondedNow() {
 				// Abandon the unread part (never Close it:
@@ -1154,6 +1267,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			stateMu.Lock()
 			tmpPath = tmp.Name()
 			stateMu.Unlock()
+			registerUploadTemp(tmp.Name())
 
 			log.Printf("[Upload] Receiving '%s', staging to disk...", filename)
 			resetReadIdle()
@@ -1278,122 +1392,126 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 		releaseUploadDest := registerUploadDest(uploadFolder)
 		releaseGate()
 		defer releaseUploadDest()
-		// The account may have switched during staging, and the
-		// destination may have been trashed/moved (or the root
-		// changed) while the file was receiving: re-verify FRESH
-		// (uncached Drive reads) through the account that will
-		// actually upload, immediately before the Drive leg. A
-		// cached verdict from before staging must not land the
-		// file in a folder that is no longer in the archive.
-		if status, detail, ok := checkDestFolderFresh(ctx, cfg, pool, svc, uploadFolder, stamp); !ok {
-			removeTmp()
-			fail(status, detail)
-			return
-		}
-
-		// Re-validate/extend the reservation right before the Drive leg
-		// (it may have been idle-swept while staging finished), then pin
-		// it so the sweep cannot reclaim it mid-leg however long Google
-		// takes between chunk reads.
-		if !target.reservation.Ensure(ctx) {
-			removeTmp()
-			fail(http.StatusRequestEntityTooLarge,
-				"Storage is fully reserved by uploads already in progress. Try again shortly.")
-			return
-		}
-		unpin := target.reservation.Pin()
-		defer unpin()
-
-		log.Printf("[Upload] Sending '%s' to Google Drive (%s)", filename, target.email)
-		src, oerr := os.Open(stagedPath)
-		if oerr != nil {
-			removeTmp()
-			log.Printf("[Upload] staged file open failed: %v", oerr)
-			fail(http.StatusInternalServerError, "Failed to stage the upload.")
-			return
-		}
-
-		// Idle-progress watchdog for the Drive leg + reservation heartbeat.
-		uploadCtx, uploadCancel := context.WithCancel(ctx)
-		var lastProgress atomic.Int64
-		lastProgress.Store(time.Now().UnixNano())
-		progress := func() {
+		// Drive leg, with bounded retry on another account
+		// for DEFINITIVE quota/auth failures (round 33 M4):
+		// the staged file is already on disk, so a leg that
+		// Google definitively refused (nothing landed) can
+		// be re-attempted via the next account instead of
+		// failing the whole upload. Each attempt gets a
+		// fresh reservation claim, fresh destination
+		// re-verify, twin registration and landed snapshot.
+		// Ambiguous errors never blind-retry: they keep the
+		// landed-lookup path below.
+		var uploaded *gdrive.File
+		legTried := map[string]bool{}
+		for attempt := 0; ; attempt++ {
+			// The account may have switched during
+			// staging (or on a leg retry), and the
+			// destination may have been trashed/moved
+			// while the file was receiving: re-verify
+			// FRESH through the account that will
+			// actually upload, immediately before the
+			// leg. A cached verdict from before staging
+			// must not land the file in a folder that
+			// is no longer in the archive.
+			if status, detail, ok := checkDestFolderFresh(ctx, cfg, pool, svc, uploadFolder, stamp); !ok {
+				removeTmp()
+				fail(status, detail)
+				return
+			}
+			// Re-validate/extend the reservation right
+			// before the leg (it may have been
+			// idle-swept while staging finished), then
+			// pin it so the sweep cannot reclaim it
+			// mid-leg however long Google takes between
+			// chunk reads.
+			if !target.reservation.Ensure(ctx) {
+				removeTmp()
+				fail(http.StatusRequestEntityTooLarge,
+					"Storage is fully reserved by uploads already in progress. Try again shortly.")
+				return
+			}
+			unpin := target.reservation.Pin()
+			log.Printf("[Upload] Sending '%s' to Google Drive (%s)", filename, target.email)
+			src, oerr := os.Open(stagedPath)
+			if oerr != nil {
+				unpin()
+				removeTmp()
+				log.Printf("[Upload] staged file open failed: %v", oerr)
+				fail(http.StatusInternalServerError, "Failed to stage the upload.")
+				return
+			}
+			// Idle-progress watchdog for the Drive leg +
+			// reservation heartbeat. Progress touches on
+			// every chunk read AND every chunk ack
+			// (ProgressUpdater), with 1MiB chunks (see
+			// resumeUpload), so a slow-but-progressing
+			// leg is not killed (round 33 M3).
+			uploadCtx, uploadCancel := context.WithCancel(ctx)
+			var lastProgress atomic.Int64
 			lastProgress.Store(time.Now().UnixNano())
-			target.reservation.Touch()
-		}
-		watchdogDone := make(chan struct{})
-		go func() {
-			ticker := time.NewTicker(30 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-watchdogDone:
-					return
-				case <-ticker.C:
-					idle := time.Since(time.Unix(0, lastProgress.Load()))
-					if idle > uploadDriveIdleTimeout {
-						log.Printf("[Upload] Drive leg stalled for %s, cancelling", idle)
-						uploadCancel()
+			res := target.reservation
+			progress := func() {
+				lastProgress.Store(time.Now().UnixNano())
+				res.Touch()
+			}
+			watchdogDone := make(chan struct{})
+			go func() {
+				ticker := time.NewTicker(30 * time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-watchdogDone:
 						return
+					case <-ticker.C:
+						idle := time.Since(time.Unix(0, lastProgress.Load()))
+						if idle > uploadDriveIdleTimeout {
+							log.Printf("[Upload] Drive leg stalled for %s, cancelling", idle)
+							uploadCancel()
+							return
+						}
 					}
 				}
+			}()
+			// Snapshot pre-existing candidate ids +
+			// twin registration per attempt (round 11
+			// M4 / round 12 M3; see lookupLandedUpload).
+			// When a twin already overlaps, the landed
+			// claim is suppressed regardless, so the
+			// snapshot list call is skipped (round 33
+			// low).
+			twin := acquireUploadTwin(uploadFolder, filename)
+			var landedSnap landedSnapshot
+			if !twin.Overlapped() {
+				landedSnap = snapshotLandedCandidates(ctx, svc, uploadFolder, filename, stagedSize)
 			}
-		}()
-		// Round 11 M4: snapshot the ids of pre-existing
-		// parent+name+size candidates BEFORE the Drive leg,
-		// so the ambiguous-error landed lookup below can
-		// only claim a NEW id. Without it, a same-name/
-		// same-size twin created inside the clock-skew
-		// window before the leg (e.g. a concurrent upload)
-		// could be falsely claimed as this upload's file.
-		// Bounded inside; a failed/incomplete snapshot
-		// never blocks the upload — it only means no
-		// landed claim can be proven afterwards.
-		// Round 12 M3: register this parent+name for the
-		// whole Drive leg. A concurrent same-name upload into
-		// the same folder poisons BOTH landed claims: its
-		// file is a new id created during our leg, exactly
-		// what the snapshot cannot distinguish from ours.
-		twin := acquireUploadTwin(uploadFolder, filename)
-		// Definitive leg outcome releases a clean tombstone;
-		// an ambiguous unproven outcome poisons successors
-		// briefly (see Release/ReleaseClean).
-		twinClean := false
-		defer func() {
-			if twinClean {
+			driveLegStart := time.Now()
+			legUploaded, uerr := resumeUpload(uploadCtx, svc, gdrive.File{
+				Name:    filename,
+				Parents: []string{uploadFolder},
+			}, &touchReader{r: src, touch: progress}, mimeType, "id, name, size, webContentLink", progress)
+			close(watchdogDone)
+			uploadCancel()
+			src.Close()
+			unpin()
+			if uerr == nil {
+				uploaded = legUploaded
 				twin.ReleaseClean()
-			} else {
-				twin.Release()
+				break
 			}
-		}()
-		landedSnap := snapshotLandedCandidates(ctx, svc, uploadFolder, filename, stagedSize)
-		driveLegStart := time.Now()
-		uploaded, uerr := resumeUpload(uploadCtx, svc, gdrive.File{
-			Name:    filename,
-			Parents: []string{uploadFolder},
-		}, &touchReaderAt{f: src, touch: progress}, stagedSize, mimeType, "id, name, size, webContentLink")
-		close(watchdogDone)
-		uploadCancel()
-		src.Close()
-		if uerr != nil {
 			ambiguous := isAmbiguousDriveUploadError(uerr)
 			if ambiguous || isQuotaExceeded(uerr) {
-				// The file may have landed despite the error
-				// (round 10): the cached quota can no longer
-				// be trusted either way, so force a re-probe
-				// instead of advertising pre-upload free
-				// space to the next upload.
+				// The file may have landed despite the
+				// error (round 10), or the account is
+				// full: cached quota can no longer be
+				// trusted either way.
 				pool.InvalidateQuota(target.email)
 			}
 			pool.HandleAuthError(target.stamp, uerr)
 			if ambiguous {
-				// Detect a landed upload (parent+name+size,
-				// created during this Drive leg) and report
-				// it as the success it is, instead of a 502
-				// that invites a duplicate retry. The lookup
-				// runs detached from the client context: even
-				// if the client disconnected, accounting the
-				// landed bytes matters. Bounded inside.
+				// Detect a landed upload and report it
+				// as the success it is (detached from
+				// the client context, bounded inside).
 				if landed := lookupLandedUploadGated(context.WithoutCancel(ctx), svc,
 					uploadFolder, filename, stagedSize,
 					driveLegStart.Add(-landedUploadClockSkew), landedSnap, twin); landed != nil {
@@ -1403,18 +1521,53 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				}
 			}
 			if !ambiguous || uploaded != nil {
-				twinClean = true
+				twin.ReleaseClean()
+			} else {
+				twin.Release()
 			}
-			if uploaded == nil {
+			if uploaded != nil {
+				break
+			}
+			if attempt+1 >= uploadLegMaxAttempts || ambiguous ||
+				!isDefinitiveQuotaAuthUploadError(uerr) || ctx.Err() != nil {
 				removeTmp()
-				// Never relay Google's error verbatim (paths/quota internals).
+				// Never relay Google's error verbatim.
 				log.Printf("[Upload] Google Drive upload failed: %v", uerr)
 				fail(http.StatusBadGateway, "Failed to upload the file to Google Drive.")
 				return
 			}
+			// Definitive quota/auth refusal: claim the
+			// staged bytes on another account and retry
+			// the leg. pickTarget releases the failed
+			// account's reservation only once the
+			// successor claims the bytes.
+			legTried[target.email] = true
+			log.Printf("[Upload] Drive leg definitively refused on %s (%v); retrying on another account", target.email, uerr)
+			tried = map[string]bool{}
+			for email := range legTried {
+				tried[email] = true
+			}
+			if !pickTarget(func(_ string, free int64) int64 {
+				if free < stagedSize {
+					return middleware.SaturatingAdd(free, 1)
+				}
+				return stagedSize
+			}) {
+				removeTmp()
+				log.Printf("[Upload] Google Drive upload failed (no other account fits): %v", uerr)
+				fail(http.StatusBadGateway, "Failed to upload the file to Google Drive.")
+				return
+			}
+			nextSvc, nextStamp := pool.ClientByEmailStamped(target.email)
+			if nextSvc == nil {
+				removeTmp()
+				fail(http.StatusInternalServerError, "Upload preparation failed: the upload account is no longer available.")
+				return
+			}
+			svc, stamp = nextSvc, nextStamp
+			target.stamp = stamp
 		}
 
-		twinClean = true // leg outcome definitive from here
 		// Round 13 M1 post-leg recheck: a delete claim on the
 		// destination (or an ancestor) that registered during
 		// the leg despite the in-flight registry — e.g. the
@@ -1509,32 +1662,120 @@ type uploadResponse struct {
 	FileInfo    uploadFileInfo `json:"file_info"`
 }
 
-// touchReaderAt reports read progress (reservation heartbeat + Drive-leg
-// idle watchdog) while the resumable uploader pulls chunks.
-type touchReaderAt struct {
-	f     *os.File
+// touchReader reports read progress (reservation heartbeat +
+// Drive-leg idle watchdog) while the uploader pulls chunks.
+type touchReader struct {
+	r     io.Reader
 	touch func()
 }
 
-func (t *touchReaderAt) ReadAt(p []byte, off int64) (int, error) {
-	n, err := t.f.ReadAt(p, off)
+func (t *touchReader) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
 	if n > 0 && t.touch != nil {
 		t.touch()
 	}
 	return n, err
 }
 
-// resumeUpload performs a resumable (chunked) upload with known size
-// (mirrors uploadType: 'resumable' in the original implementation). The Go client
-// requires an io.ReaderAt — os.File satisfies it natively.
-func resumeUpload(ctx context.Context, svc *gdrive.Service, meta gdrive.File, src io.ReaderAt, size int64, mimeType, fields string) (*gdrive.File, error) {
-	call := svc.Files.Create(&meta).Fields(googleapi.Field(fields)).Context(ctx)
-	call = call.ResumableMedia(ctx, src, size, mimeType)
-	file, err := call.Do()
-	if err != nil {
-		return nil, err
+// uploadChunkBytes is the Drive leg chunk size (round 33
+// M3): 1MiB instead of the library default 16MiB, so each
+// in-flight upload pins ~1MiB of chunk buffer instead of
+// 16MiB, and chunk acks (ProgressUpdater) arrive often
+// enough that a slow-but-progressing leg keeps touching the
+// idle watchdog. Files up to one chunk go as a single
+// multipart request; larger files use a resumable session.
+const uploadChunkBytes = 1 << 20
+
+// uploadLegMaxAttempts bounds Drive-leg attempts across
+// accounts for definitive quota/auth failures (round 33
+// M4). A var so tests can shrink it.
+var uploadLegMaxAttempts = 3
+
+// resumeUpload sends the staged file to Drive with bounded
+// chunk size and progress callbacks. Media+ChunkSize is
+// required for the chunk size to take effect: the deprecated
+// ResumableMedia path hardcodes the 16MiB default and
+// ignores ChunkSize (verified against google.golang.org/api
+// gensupport). ProgressUpdater fires after every acked
+// chunk on the resumable path.
+func resumeUpload(ctx context.Context, svc *gdrive.Service, meta gdrive.File, src io.Reader, mimeType, fields string, progress func()) (*gdrive.File, error) {
+	call := svc.Files.Create(&meta).
+		Fields(googleapi.Field(fields)).
+		SupportsAllDrives(true).
+		Context(ctx)
+	call = call.Media(src,
+		googleapi.ChunkSize(uploadChunkBytes),
+		googleapi.ContentType(mimeType))
+	if progress != nil {
+		call = call.ProgressUpdater(func(curr, total int64) { progress() })
 	}
-	return file, nil
+	return call.Do()
+}
+
+// isDefinitiveQuotaAuthUploadError reports Drive-leg failures
+// that definitively landed nothing AND may succeed on
+// another pooled account (round 33 M4): storage quota
+// exceeded, dead/insufficient auth. Other definitive 4xx
+// (bad request, destination permission) would fail the same
+// way everywhere or are judged by the fresh destination
+// check, so they do not retry.
+func isDefinitiveQuotaAuthUploadError(err error) bool {
+	if err == nil || isAmbiguousDriveUploadError(err) {
+		return false
+	}
+	if isQuotaExceeded(err) {
+		return true
+	}
+	var gerr *googleapi.Error
+	if errors.As(err, &gerr) {
+		if gerr.Code == http.StatusUnauthorized {
+			return true
+		}
+		if gerr.Code == http.StatusForbidden {
+			for _, e := range gerr.Errors {
+				switch e.Reason {
+				case "authError", "insufficientPermissions",
+					"insufficientFilePermissions":
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// Active staging temp registry (round 33 low): the periodic
+// stale-temp cleanup must never delete a file an in-flight
+// upload still owns, however old its mtime (a progressing
+// Drive leg does not refresh mtime).
+var uploadTempRegistry = struct {
+	sync.Mutex
+	paths map[string]int
+}{paths: map[string]int{}}
+
+func registerUploadTemp(path string) {
+	uploadTempRegistry.Lock()
+	uploadTempRegistry.paths[filepath.Clean(path)]++
+	uploadTempRegistry.Unlock()
+}
+
+func unregisterUploadTemp(path string) {
+	uploadTempRegistry.Lock()
+	key := filepath.Clean(path)
+	if uploadTempRegistry.paths[key] <= 1 {
+		delete(uploadTempRegistry.paths, key)
+	} else {
+		uploadTempRegistry.paths[key]--
+	}
+	uploadTempRegistry.Unlock()
+}
+
+// UploadTempActive reports whether path is an in-flight
+// upload's staging file (server stale-temp cleanup guard).
+func UploadTempActive(path string) bool {
+	uploadTempRegistry.Lock()
+	defer uploadTempRegistry.Unlock()
+	return uploadTempRegistry.paths[filepath.Clean(path)] > 0
 }
 
 // isQuotaExceeded detects Drive's storageQuotaExceeded (403).
@@ -1565,8 +1806,14 @@ func isAmbiguousDriveUploadError(err error) bool {
 	}
 	var gerr *googleapi.Error
 	if errors.As(err, &gerr) && gerr.Code != 0 {
+		// 308 Resume Incomplete (round 33): the chunk
+		// may have been received; on the multipart path
+		// it surfaces as a googleapi error instead of
+		// the resumable client's plain error, and must
+		// stay ambiguous (landed lookup, no blind retry).
 		return gerr.Code == http.StatusRequestTimeout ||
 			gerr.Code == http.StatusTooManyRequests ||
+			gerr.Code == http.StatusPermanentRedirect ||
 			gerr.Code >= 500
 	}
 	return true
@@ -1590,7 +1837,17 @@ var uploadPostLegClaimWait = 30 * time.Second
 // by the caller throughout, so no new delete can claim the
 // destination in the gap.
 func waitDeleteClaimRelease(ctx context.Context, cfg *config.Config, pool *drive.Pool, svc *gdrive.Service, stamp drive.HealthStamp, uploadFolder string) bool {
+	// ONE shared deadline for the whole wait (round 33
+	// low): poll checks and the final fresh verify each
+	// previously got their own driveCallTimeout on top of
+	// uploadPostLegClaimWait, stacking to ~3x the budget.
 	deadline := time.Now().Add(uploadPostLegClaimWait)
+	remaining := func() time.Duration {
+		if d := time.Until(deadline); d > 0 {
+			return d
+		}
+		return 0
+	}
 	gen := deleteRegistryGeneration()
 	for time.Now().Before(deadline) {
 		if deleteClaimCount.Load() == 0 {
@@ -1598,32 +1855,42 @@ func waitDeleteClaimRelease(ctx context.Context, cfg *config.Config, pool *drive
 		}
 		if deleteRegistryGeneration() != gen {
 			gen = deleteRegistryGeneration()
-			checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), driveCallTimeout)
+			checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), remaining())
 			blocked, err := folderDeleteBlocks(checkCtx, pool, svc, stamp, uploadFolder)
 			cancel()
 			if err == nil && !blocked {
 				break
 			}
 		}
+		wait := 250 * time.Millisecond
+		if rem := remaining(); rem < wait {
+			wait = rem
+		}
 		select {
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(wait):
 		case <-ctx.Done():
 			// Client gone: still bounded by deadline; keep
 			// waiting detached so accounting stays honest.
-			time.Sleep(250 * time.Millisecond)
+			time.Sleep(wait)
 		}
 	}
 	if deleteClaimCount.Load() != 0 {
-		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), driveCallTimeout)
+		if remaining() <= 0 {
+			return false
+		}
+		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), remaining())
 		blocked, err := folderDeleteBlocks(checkCtx, pool, svc, stamp, uploadFolder)
 		cancel()
 		if err != nil || blocked {
 			return false
 		}
 	}
+	if remaining() <= 0 {
+		return false
+	}
 	// Destination must still verify fresh (not trashed/moved
 	// out/deleted by the racing operation).
-	verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), driveCallTimeout)
+	verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), remaining())
 	defer cancel()
 	_, _, ok := checkDestFolderFresh(verifyCtx, cfg, pool, svc, uploadFolder, stamp)
 	return ok
@@ -1706,6 +1973,8 @@ func listLandedCandidates(ctx context.Context, svc *gdrive.Service, parent, name
 		for attempt := 0; ; attempt++ {
 			call := svc.Files.List().Q(query).PageSize(100).
 				Fields(googleapi.Field(fields)).
+				SupportsAllDrives(true).
+				IncludeItemsFromAllDrives(true).
 				Context(ctx)
 			if pageToken != "" {
 				call = call.PageToken(pageToken)
@@ -1860,19 +2129,27 @@ func pruneUploadTwinRegistryLocked(now time.Time) {
 			delete(uploadTwinRegistry.byKey, key)
 		}
 	}
-	for len(uploadTwinRegistry.byKey) >= uploadTwinRegistryMax {
-		var oldestKey uploadTwinKey
-		var oldestAt time.Time
-		found := false
+	// Evict oldest tombstones in one sorted pass (round 33
+	// low: rescanning for the oldest per eviction was
+	// O(n^2) at the 1024 cap).
+	if len(uploadTwinRegistry.byKey) >= uploadTwinRegistryMax {
+		type tombstone struct {
+			key uploadTwinKey
+			at  time.Time
+		}
+		var tombs []tombstone
 		for key, entry := range uploadTwinRegistry.byKey {
-			if entry.count == 0 && (!found || entry.releasedAt.Before(oldestAt)) {
-				oldestKey, oldestAt, found = key, entry.releasedAt, true
+			if entry.count == 0 {
+				tombs = append(tombs, tombstone{key, entry.releasedAt})
 			}
 		}
-		if !found {
-			return
+		sort.Slice(tombs, func(i, j int) bool { return tombs[i].at.Before(tombs[j].at) })
+		for _, tb := range tombs {
+			if len(uploadTwinRegistry.byKey) < uploadTwinRegistryMax {
+				break
+			}
+			delete(uploadTwinRegistry.byKey, tb.key)
 		}
-		delete(uploadTwinRegistry.byKey, oldestKey)
 	}
 }
 
@@ -2129,34 +2406,6 @@ func drainRestFrom(r *http.Request, rc *http.ResponseController, mr *multipart.R
 	}
 	_ = rc.SetReadDeadline(time.Time{})
 	_ = rc.SetWriteDeadline(time.Time{})
-}
-
-// drainPart discards one rejected part, bounded in bytes and wall
-// time, reporting whether the part reached EOF within the budget.
-// Callers must not Close/NextPart a part for which it reports
-// false (round 9 H4: Close drains unbounded).
-func drainPart(rc *http.ResponseController, part *multipart.Part) bool {
-	deadline := time.Now().Add(drainPartTimeout)
-	_ = rc.SetReadDeadline(deadline)
-	var drained int64
-	buf := make([]byte, 64<<10)
-	for drained < drainPartCapBytes && time.Now().Before(deadline) {
-		want := int64(len(buf))
-		if rem := drainPartCapBytes - drained; rem < want {
-			want = rem
-		}
-		n, err := part.Read(buf[:want])
-		drained += int64(n)
-		if err == io.EOF {
-			_ = rc.SetReadDeadline(time.Time{})
-			return true
-		}
-		if err != nil {
-			break
-		}
-	}
-	_ = rc.SetReadDeadline(time.Time{})
-	return false
 }
 
 func minTime(a, b time.Time) time.Time {

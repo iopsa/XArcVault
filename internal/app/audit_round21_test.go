@@ -105,7 +105,7 @@ func TestModalCompletionGenerationGuardFrontendWiring(t *testing.T) {
 			captures: []string{
 				"const targetId = renameTargetId;",
 				"const seq = renameModalSeq;",
-				`apiFetch(API_URL + "/api/files/" + targetId, {`,
+				`API_URL + "/api/files/" + encodeURIComponent(String(targetId)), {`,
 				"invalidateFolderCacheForId(targetId);",
 			},
 			identity: []string{"renameTargetId"},
@@ -122,7 +122,7 @@ func TestModalCompletionGenerationGuardFrontendWiring(t *testing.T) {
 				"const targetName = moveTargetName;",
 				"const destinationId = moveFolderId;",
 				"const seq = moveModalSeq;",
-				`apiFetch(API_URL + "/api/files/" + targetId, {`,
+				`API_URL + "/api/files/" + encodeURIComponent(String(targetId)), {`,
 				"body: JSON.stringify({ parent_id: destinationId })",
 				"invalidateFolderCacheForId(targetId);",
 				"invalidateFolderCacheKey(destinationId, targetName);",
