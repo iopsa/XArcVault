@@ -27,13 +27,13 @@ func TestRound34ReverifyScheduler(t *testing.T) {
 	if sch.interval() != deleteReverifyInterval {
 		t.Fatalf("initial interval %v, want %v", sch.interval(), deleteReverifyInterval)
 	}
-	// 1000 folders at 250ms/32 workers ~= 7.8s reverify cost:
-	// interval must scale to ~31s so reverify stays ~20% of
-	// wall time instead of dominating it (the old fixed 2s
-	// interval timed a 10k-node delete out).
+	// 1000 folders at 250ms/32 workers ~= 7.8s reverify cost
+	// (per-folder era): interval scales to 2x cost (round 35
+	// H3; batch verification made the cost itself ~0.4s, so
+	// the interval normally stays at the 2s floor).
 	sch.record(7800*time.Millisecond, time.Now())
-	if got := sch.interval(); got != 31200*time.Millisecond {
-		t.Fatalf("scaled interval %v, want 31.2s", got)
+	if got := sch.interval(); got != 15600*time.Millisecond {
+		t.Fatalf("scaled interval %v, want 15.6s", got)
 	}
 	// Cap: move-out window stays bounded.
 	sch.record(time.Minute, time.Now())
@@ -93,10 +93,12 @@ func TestRound34NeededAncestorFolders(t *testing.T) {
 	}
 }
 
-// Round 34 H2: all contents owned by pooled B under top
-// owner A, plus a child invisible to A: the top cross-check
-// through every pooled account must keep the folder instead
-// of orphaning the invisible child with a success.
+// Round 34 H2 / round 35 medium: all contents owned by
+// pooled B under top owner A, plus a child invisible to A.
+// Round 34 kept the folder via the final cross-check;
+// round 35 enumerates the top level through every pooled
+// account, so the invisible child is enumerated and
+// deleted via B -- success, with nothing orphaned.
 func TestRound34DeleteCrossCheckAllPooled(t *testing.T) {
 	cfg := testConfig(t)
 	gone := map[string]bool{}
@@ -119,12 +121,16 @@ func TestRound34DeleteCrossCheckAllPooled(t *testing.T) {
 	req := httptest.NewRequest("DELETE", "/api/files/fold1", nil)
 	rec := httptest.NewRecorder()
 	deleteFolderTree(cfg, pool, rec, req, "fold1", round12Found(pool, svcA))
-	if rec.Code == http.StatusOK {
-		t.Fatalf("delete claimed success (%s); invisible child would be orphaned", rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got %d (%s), want 200 (hidden top child deleted via owner)", rec.Code, rec.Body.String())
 	}
+	deleted := map[string]bool{}
 	for _, id := range append(fakeA.deleted, fakeB.deleted...) {
-		if id == "fold1" || id == "fileHidden" {
-			t.Fatalf("%s deleted despite cross-check (A=%v B=%v)", id, fakeA.deleted, fakeB.deleted)
+		deleted[id] = true
+	}
+	for _, id := range []string{"fileB", "fileHidden", "fold1"} {
+		if !deleted[id] {
+			t.Fatalf("%s not deleted (A=%v B=%v)", id, fakeA.deleted, fakeB.deleted)
 		}
 	}
 }

@@ -25,8 +25,11 @@ try {
     // Boot-shell fallback: only app.js (checkAuthStatus) normally
     // removes boot-authed. If app.js fails to load/parse/run, the
     // login page would stay hidden forever behind a dead shell.
-    // app.js marks window.__xarcvaultAppAlive once it has run far
-    // enough to register its boot handler and clears this timer.
+    // app.js marks window.__xarcvaultAppAlive only at the end of
+    // checkAuthStatus (round 35) and clears these timers there:
+    // top-level execution alone no longer cancels the fallback,
+    // so a DOMContentLoaded handler that throws before auth state
+    // resolves cannot leave the boot shell locked forever.
     // 30s (round 34, was 10s): app.js is ~90 KB gzip, so on a
     // ~100 kbps link it legitimately needs >10s and the old
     // fallback flashed the login form at a signed-in admin.
@@ -41,5 +44,19 @@ try {
         document.documentElement.classList.add('boot-stalled');
       }
     }, 30000);
+    // Second timer (round 35): if auth state still has not
+    // resolved a minute in (app.js handler error, or a load so
+    // slow the shell would otherwise sit on Loading… forever),
+    // release the shell and show the login page. A legitimately
+    // slow load that resolves before this is untouched; one
+    // slower than this may flash login before the dashboard,
+    // which beats a permanently locked shell.
+    window.__xarcvaultBootReleaseTimer = setTimeout(function () {
+      if (!window.__xarcvaultAppAlive &&
+          document.documentElement.classList.contains('boot-authed')) {
+        document.documentElement.classList.remove('boot-authed');
+        document.documentElement.classList.remove('boot-stalled');
+      }
+    }, 60000);
   }
 } catch (e) {}

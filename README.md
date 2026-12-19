@@ -39,7 +39,7 @@ Only you can open it — every page needs your admin password.
 
 - A Linux VPS (Debian 12+ / Ubuntu 22.04+, 512 MB RAM is enough), or
   macOS (Apple silicon). No Windows builds — use Linux, Docker, or WSL2.
-- Go 1.26+ only if you build from source.
+- Go 1.26.12+ only if you build from source.
 - One or more Google accounts.
 
 ## Quick start

@@ -484,6 +484,15 @@ type quotaEntry struct {
 	epoch   uint64
 	gen     uint64
 	stamped bool
+	// rowSeq identifies this probed row generation
+	// (round 35): assigned on every probe store, preserved
+	// by relative adjustments (upload adjust / delete
+	// credit). A delete credits only against the row it
+	// snapshotted before deleting; a probe stored
+	// mid-delete (usage may already reflect part of the
+	// delete) has a different rowSeq and must not be
+	// credited again.
+	rowSeq uint64
 }
 
 // Pool holds all connected Drive clients (service accounts + OAuth2 users).
@@ -620,6 +629,9 @@ type Pool struct {
 	// in-flight stores, never resurrect a stale one.
 	quotaProbeSeq        map[string]uint64
 	quotaProbeSeqCounter uint64
+	// quotaRowSeqCounter issues quotaEntry.rowSeq values
+	// (guarded by quotaMu, monotonic: never reissued).
+	quotaRowSeqCounter uint64
 	// quotaInvalidateAt coalesces redundant per-account quota
 	// invalidations (concurrent chunked uploads invalidating the
 	// same scanned set): email -> last invalidation + probe seq.

@@ -202,8 +202,69 @@ func (p *Pool) revokedBackoffActive(stamp HealthStamp) bool {
 // on every request that touches the dead account is pure spam
 // (and each invalidation churned the quota generation/backoff
 // state). The window expiry re-arms the full handling.
+// isAuthFailure reports a definitive authentication/
+// authorization failure of the GRANT itself (round 35 H2):
+// 401, or a 403 whose reason is authError /
+// insufficientPermissions (missing scope) / domainPolicy.
+// A per-file permission refusal
+// (insufficientFilePermissions, plain 403/404) is NOT an
+// auth failure: that account simply cannot see that file,
+// which asymmetric-sharing logic elsewhere treats as
+// "cannot see", never as a dead grant.
+func isAuthFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isTokenRevoked(err) {
+		return true
+	}
+	var gerr *googleapi.Error
+	if !errors.As(err, &gerr) {
+		return false
+	}
+	if gerr.Code == http.StatusUnauthorized {
+		return true
+	}
+	if gerr.Code == http.StatusForbidden {
+		for _, e := range gerr.Errors {
+			switch e.Reason {
+			case "authError", "insufficientPermissions", "domainPolicy":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsAuthFailure is isAuthFailure for handlers deciding
+// whether a Drive error is a dead-grant verdict (fail
+// closed + health mark) or a per-file cannot-see answer.
+func IsAuthFailure(err error) bool { return isAuthFailure(err) }
+
 func (p *Pool) HandleAuthError(stamp HealthStamp, err error) {
-	if stamp.Email == "" || !isTokenRevoked(err) {
+	if stamp.Email == "" || err == nil {
+		return
+	}
+	if !isTokenRevoked(err) {
+		// Round 35 H2: a definitive 401 / auth-403 that is
+		// not a proven revocation still marks the account
+		// health error (stamp-guarded, sticky
+		// reconnect_required preserved by
+		// markHealthStampLocked) and drops its cached
+		// quota row, instead of being silently ignored
+		// while callers treated the account as merely
+		// unable to see a file. Per-file permission
+		// refusals (insufficientFilePermissions, plain
+		// 403/404) do not mark: the grant is fine.
+		if isAuthFailure(err) {
+			p.healthMu.Lock()
+			if p.stampCurrentLocked(stamp) {
+				p.markHealthStampLocked(stamp, HealthError,
+					"Google rejected this account's authorization. Reconnect this account if it persists.")
+				p.invalidateQuota(false, stamp.Email)
+			}
+			p.healthMu.Unlock()
+		}
 		return
 	}
 	// Check + mark + quota invalidation are ONE healthMu

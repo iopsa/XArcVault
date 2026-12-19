@@ -23,17 +23,18 @@
          them at the end of <body> (config.js itself stays a
          separate no-store script; inlining it would need a
          backend/CSP change). -->
-    <link rel="preload" href="/fonts/ubuntu-400.woff2?v=1" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="/fonts/ubuntu-400.woff2?v=1" as="font" type="font/woff2" crossorigin fetchpriority="low">
     <link rel="preload" href="/config.js" as="script">
-    <link rel="preload" href="/app.js?v=51" as="script">
+    <link rel="preload" href="/app.js?v=52" as="script" fetchpriority="low">
     <link rel="stylesheet" href="/style.css?v=46">
-    <script src="/theme-init.js?v=20"></script>
+    <script src="/theme-init.js?v=21"></script>
 </head>
 <body class="admin-page">
-    <!-- Neutral boot shell: shown only if app.js has not run
-         within 30s for a last-known-authenticated admin
-         (theme-init.js boot-stalled), instead of flashing the
-         login form. app.js removes the class when it arrives. -->
+    <!-- Neutral boot shell: shown only if auth state has not
+         resolved within 30s for a last-known-authenticated
+         admin (theme-init.js boot-stalled), instead of flashing
+         the login form. checkAuthStatus removes the class; a
+         60s timer releases the shell if it never runs. -->
     <div id="boot-loading" role="status">Loading…</div>
     <a class="skip-link" href="#workspace">Skip to workspace</a>
     <div class="site-shell">
@@ -319,7 +320,7 @@
                 <div class="form-group">
                     <label for="setting-admin-password">New admin password</label>
                     <input type="password" id="setting-admin-password" autocomplete="new-password" placeholder="Leave blank to keep current" aria-describedby="setting-admin-password-hint">
-                    <small class="field-hint" id="setting-admin-password-hint">Minimum 12 characters, maximum 72. Leave blank to keep the current password.</small>
+                    <small class="field-hint" id="setting-admin-password-hint">Minimum 12 characters, maximum 72 bytes. Leave blank to keep the current password.</small>
                 </div>
                 <div class="form-group">
                     <label class="checkbox-row" for="setting-admin-domain-only">
@@ -556,6 +557,6 @@
 
     <div id="toast-container" aria-live="polite" aria-atomic="false"></div>
     <script src="/config.js"></script>
-    <script src="/app.js?v=51"></script>
+    <script src="/app.js?v=52"></script>
 </body>
 </html>

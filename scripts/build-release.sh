@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Cross-compile release binaries into dist/ with SHA256SUMS.
 # Usage: VERSION=v1.3.2 ./scripts/build-release.sh
+# Requires Bun: the staged static/ in each tarball is minified
+# by scripts/minify-static.sh (round 35; the repo copy stays
+# readable). The script fails closed without Bun.
 # The test suite gates the release: a failing vet/test aborts before any
 # artifact is built. Set SKIP_TESTS=1 only for a local dry run.
 #
@@ -15,12 +18,16 @@ set -euo pipefail
 umask 022
 cd "$(dirname "$0")/.."
 
-# Toolchain floor (round 34): go.mod pins go/toolchain 1.26.12 --
-# govulncheck flags reachable stdlib vulnerabilities in older
-# releases. With GOTOOLCHAIN=auto (the default) the go command
-# fetches/uses 1.26.12 itself; fail clearly instead of building
-# vulnerable or erroring obscurely when it cannot (GOTOOLCHAIN=local
-# with an older go, or a pre-toolchain-support go).
+# Toolchain floor (round 34, wording corrected round 35):
+# go.mod's "go 1.26.12" line is a FLOOR, not an exact pin
+# (there is no toolchain line): any Go >= 1.26.12 builds,
+# and with GOTOOLCHAIN=auto (the default) an older local
+# go fetches a toolchain satisfying the floor itself.
+# govulncheck flags reachable stdlib vulnerabilities in
+# older releases, so fail clearly instead of building
+# vulnerable or erroring obscurely when the floor cannot
+# be met (GOTOOLCHAIN=local with an older go, or a
+# pre-toolchain-support go).
 require_go_version() {
   local ver major minor patch rest
   ver="$(go env GOVERSION 2>/dev/null || true)"
@@ -33,7 +40,7 @@ require_go_version() {
       exit 1 ;;
   esac
   if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && { [ "$minor" -lt 26 ] || { [ "$minor" -eq 26 ] && [ "$patch" -lt 12 ]; }; }; }; then
-    echo "error: Go $ver is too old; XArcVault requires Go >= 1.26.12 (go.mod toolchain pin). Install Go 1.26.12+ or unset GOTOOLCHAIN=local so the pinned toolchain is used." >&2
+    echo "error: Go $ver is too old; XArcVault requires Go >= 1.26.12 (the go.mod floor). Install Go 1.26.12+ or unset GOTOOLCHAIN=local so a toolchain satisfying the floor is fetched." >&2
     exit 1
   fi
 }
@@ -91,7 +98,8 @@ for target in "${TARGETS[@]}"; do
     -o "${stage}/${bin}" .
 
   # The binary serves static/ from next to itself (or $BASE_DIR).
-  cp -r static "${stage}/static"
+  # Ship the minified copy (round 35), never the readable source.
+  ./scripts/minify-static.sh static "${stage}/static"
   cp README.md LICENSE CHANGELOG.md oauth_config.example.json "${stage}/"
   # Ship the systemd unit and the build scripts so a tarball install
   # is complete without a source checkout (README's systemd install
@@ -100,7 +108,7 @@ for target in "${TARGETS[@]}"; do
   # in scripts/ must never leak into a release tarball.
   mkdir -p "${stage}/deploy" "${stage}/scripts"
   cp deploy/xarcvault.service "${stage}/deploy/"
-  cp scripts/build.sh scripts/build-release.sh "${stage}/scripts/"
+  cp scripts/build.sh scripts/build-release.sh scripts/minify-static.sh "${stage}/scripts/"
 
   # mktemp -d stages are 0700 and cp -r preserves source modes
   # (the repo may be 660/770): normalize the whole stage so the

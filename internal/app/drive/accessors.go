@@ -364,8 +364,13 @@ func unregisterForgottenReservation(r *UploadReservation) {
 	reservationRegistry.Lock()
 	defer reservationRegistry.Unlock()
 	r.mu.Lock()
-	stillForgotten := (r.done || r.released) && r.pins == 0 &&
-		time.Since(r.last) > uploadReservationIdleTTL
+	// done is terminal (Release already ran or is
+	// running): unregister regardless of last activity.
+	// released-but-not-done may still Grow back, so it
+	// must also be idle (round 35 low).
+	stillForgotten := r.pins == 0 &&
+		(r.done || (r.released &&
+			time.Since(r.last) > uploadReservationIdleTTL))
 	r.mu.Unlock()
 	if !stillForgotten {
 		return
@@ -427,9 +432,14 @@ func (r *UploadReservation) Live() bool {
 // TTL only fires for genuinely stalled or abandoned uploads.
 func (r *UploadReservation) Touch() {
 	r.mu.Lock()
-	if !r.released {
-		r.last = time.Now()
-	}
+	// Round 35 low: refresh even when idle-swept
+	// (released): staging progress on a swept reservation
+	// is activity proof, and without it the forgotten-
+	// sweep unregistered a reservation whose upload was
+	// actively staging (Grow re-registers, but the window
+	// leaked it outside sweep watch). Bytes are still
+	// reclaimed until Grow re-reserves them.
+	r.last = time.Now()
 	r.mu.Unlock()
 }
 

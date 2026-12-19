@@ -520,6 +520,7 @@ let connectDriveInFlight = false;
 let stepUpResolver = null;
 let backupPassphraseResolver = null;
 let backupPassphraseSubmitting = false; // checker load in flight
+let backupPassphraseSubmitSeq = 0; // invalidates a hung submit
 let backupPassphraseMode = "export";
 // Modal stack: confirm/step-up dialogs open OVER settings/wizard, so a
 // single "active modal" variable loses the one underneath (Escape/backdrop
@@ -1915,19 +1916,19 @@ function bindUiHandlers() {
 // as this script loads (end of body), not at DOMContentLoaded.
 initThemeToggle();
 
-// Boot-shell fallback handshake (theme-init.js): reaching this
-// point means app.js loaded, parsed, and ran its top level, so
-// the login page will not stay hidden behind a dead shell.
-// Cancel the fallback timer that would drop boot-authed.
-window.__xarcvaultAppAlive = true;
-// A very slow load may already have shown the neutral
-// "Loading…" shell (theme-init.js fallback): app.js is here
-// now, so take it down before auth state resolves.
+// Boot-shell fallback handshake (theme-init.js), round 35:
+// reaching this point only proves app.js loaded/parsed/ran its
+// top level — the DOMContentLoaded handler below can still
+// throw before checkAuthStatus resolves auth state, which used
+// to lock the shell (boot-authed on, fallback timer already
+// canceled). So __xarcvaultAppAlive is set and the timers are
+// cleared at the END of checkAuthStatus instead; until then
+// the 30s timer may show the neutral "Loading…" shell and the
+// 60s timer releases boot-authed to the login page.
+// A very slow load may already have shown that shell: app.js
+// is here now, so take it down while auth state resolves (the
+// timers re-add/release it if the handler never gets there).
 document.documentElement.classList.remove("boot-stalled");
-if (window.__xarcvaultBootTimer) {
-  clearTimeout(window.__xarcvaultBootTimer);
-  window.__xarcvaultBootTimer = null;
-}
 document.addEventListener("DOMContentLoaded", async () => {
   if (!history.state) {
     history.replaceState({ folderHistory: [], currentFolderId: null }, "");
@@ -2234,6 +2235,19 @@ function checkAuthStatus() {
     document.getElementById("tab-btn-storage")?.setAttribute("aria-selected", "false");
     if (document.getElementById("tab-btn-files")) document.getElementById("tab-btn-files").tabIndex = 0;
     if (document.getElementById("tab-btn-storage")) document.getElementById("tab-btn-storage").tabIndex = -1;
+  }
+  // Boot-shell handshake (round 35): auth state is resolved and
+  // rendered, so the theme-init fallback timers have nothing
+  // left to rescue. Idempotent — later calls (login/logout)
+  // re-clear already-null timers.
+  window.__xarcvaultAppAlive = true;
+  if (window.__xarcvaultBootTimer) {
+    clearTimeout(window.__xarcvaultBootTimer);
+    window.__xarcvaultBootTimer = null;
+  }
+  if (window.__xarcvaultBootReleaseTimer) {
+    clearTimeout(window.__xarcvaultBootReleaseTimer);
+    window.__xarcvaultBootReleaseTimer = null;
   }
 }
 
@@ -2577,10 +2591,17 @@ async function openSettingsModal(initialFocusId = "setting-root-folder") {
       const err = await readJsonOrEmpty(res);
       throw new Error(err.detail || "Failed to load settings.");
     }
-    const data = await res.json().catch((err) => {
-      throw err?.name === "TimeoutError" ? apiTimeoutError(0) : err;
-    });
+    const data = await readJsonOrEmpty(res);
     if (!loadCurrent()) return;
+    // Malformed JSON parses to {} via readJsonOrEmpty (round
+    // 35): never open the form empty over it — a save would
+    // overwrite the stored settings with blanks. The real
+    // response always carries these two fields.
+    if (!data || typeof data !== "object" || Array.isArray(data) ||
+        typeof data.totp_enabled !== "boolean" ||
+        typeof data.settings_version !== "string") {
+      throw new Error("Failed to load settings: the server returned an unreadable response.");
+    }
     captureSettingsVersion(res, data);
     totpEnabledKnown = !!data.totp_enabled;
 
@@ -4146,6 +4167,20 @@ let pendingEmptyDirs = [];
 // finally lands. Every new selection source bumps this; a walk
 // that finds its generation stale drops its result untouched.
 let dropWalkSeq = 0;
+// Walkers awaiting a FileSystemEntry callback race it against
+// this generation's cancellation (round 35): entry.file /
+// readEntries callbacks that never return used to strand the
+// walk's workers forever — cancel only bumped the seq, which a
+// stuck await never observes. Every bump resolves the waiters
+// registered by walks from earlier generations.
+let dropWalkCancelWaiters = [];
+function bumpDropWalkSeq() {
+  dropWalkSeq++;
+  const waiters = dropWalkCancelWaiters;
+  dropWalkCancelWaiters = [];
+  waiters.forEach((resolve) => resolve());
+  return dropWalkSeq;
+}
 // Hard cap on one drop (files + folders, round 34): the walk
 // used to build a promise per entry and unbounded result
 // arrays, so dropping a 100k-file tree could hang/OOM the tab
@@ -4153,6 +4188,27 @@ let dropWalkSeq = 0;
 // refused with a message — never silently truncated, which
 // would upload a partial tree the admin thinks is complete.
 const MAX_DROP_ENTRIES = 20000;
+// One refusal for every selection source (round 35): the file/
+// folder pickers used to accept unbounded selections the drop
+// path refused. Same cap, same message, nothing selected.
+function toastSelectionTooLarge() {
+  toast("That drop contains more than " +
+    MAX_DROP_ENTRIES.toLocaleString("en") +
+    " files and folders, so nothing was selected. " +
+    "Drop it in smaller batches.", "error", 0, { persist: true });
+}
+function rejectOversizedPickerSelection(input) {
+  // Clear both inputs: the rejected pick must not linger as a
+  // change-event-dead value, and the previous source's files
+  // must not resurface under the reset label.
+  input.value = "";
+  const fileInput = document.getElementById("file-input");
+  const folderInput = document.getElementById("folder-input");
+  if (fileInput) fileInput.value = "";
+  if (folderInput) folderInput.value = "";
+  resetFileLabel();
+  toastSelectionTooLarge();
+}
 let activeDropWalkSeq = 0; // seq that owns the cancel button
 function syncDropWalkCancelButton(visible, seq = activeDropWalkSeq) {
   if (visible) activeDropWalkSeq = seq;
@@ -4162,7 +4218,7 @@ function syncDropWalkCancelButton(visible, seq = activeDropWalkSeq) {
 }
 
 function updateFileLabel(input) {
-  dropWalkSeq++;
+  bumpDropWalkSeq();
   syncDropWalkCancelButton(false);
   pendingEmptyDirs = [];
   const label = document.getElementById("file-input-label");
@@ -4170,6 +4226,10 @@ function updateFileLabel(input) {
   if (!input.files || input.files.length === 0) {
     resetFileLabel();
     pendingArchiveSelection = [];
+    return;
+  }
+  if (input.files.length > MAX_DROP_ENTRIES) {
+    rejectOversizedPickerSelection(input);
     return;
   }
   pendingArchiveSelection = Array.from(input.files).map((file) => ({
@@ -4189,7 +4249,7 @@ function updateFileLabel(input) {
 }
 
 function updateFolderLabel(input) {
-  dropWalkSeq++;
+  bumpDropWalkSeq();
   syncDropWalkCancelButton(false);
   pendingEmptyDirs = [];
   const label = document.getElementById("file-input-label");
@@ -4197,6 +4257,10 @@ function updateFolderLabel(input) {
   if (!input.files || input.files.length === 0) {
     resetFileLabel();
     pendingArchiveSelection = [];
+    return;
+  }
+  if (input.files.length > MAX_DROP_ENTRIES) {
+    rejectOversizedPickerSelection(input);
     return;
   }
   pendingArchiveSelection = Array.from(input.files).map((file) => ({
@@ -4222,7 +4286,7 @@ function syncUploadSubmitButton() {
 }
 
 function resetFileLabel() {
-  dropWalkSeq++;
+  bumpDropWalkSeq();
   syncDropWalkCancelButton(false);
   const label = document.getElementById("file-input-label");
   const dropzone = document.getElementById("upload-dropzone");
@@ -4263,14 +4327,30 @@ async function collectDroppedEntries(entries, walk) {
     waiters = [];
     waiting.forEach((resolve) => resolve());
   };
-  const entryFile = (entry) => new Promise((resolve) => {
-    entry.file((file) => resolve(file), () => resolve(null));
+  // Callback race (round 35): a file/readEntries callback that
+  // never returns must not strand its worker. Cancellation —
+  // supersession/cancel via bumpDropWalkSeq, or the entry cap
+  // below — resolves the race as a failed read; the seq/tooLarge
+  // checks then drop the partial walk untouched.
+  let cancelWalk;
+  const walkCancelled = new Promise((resolve) => {
+    cancelWalk = resolve;
+    dropWalkCancelWaiters.push(resolve);
   });
-  const readBatch = (reader) => new Promise((resolve) => {
-    reader.readEntries(
-      (batch) => resolve(batch),
-      () => resolve(null));
-  });
+  const entryFile = (entry) => Promise.race([
+    new Promise((resolve) => {
+      entry.file((file) => resolve(file), () => resolve(null));
+    }),
+    walkCancelled.then(() => null)
+  ]);
+  const readBatch = (reader) => Promise.race([
+    new Promise((resolve) => {
+      reader.readEntries(
+        (batch) => resolve(batch),
+        () => resolve(null));
+    }),
+    walkCancelled.then(() => null)
+  ]);
   const process = async ({ entry, prefix }) => {
     if (!entry || !walk.isCurrent() || walk.tooLarge) return;
     if (entry.isFile) {
@@ -4293,7 +4373,12 @@ async function collectDroppedEntries(entries, walk) {
       if (!batch.length) break;
       sawChild = true;
       for (const child of batch) {
-        if (!walk.countEntry()) { stack.length = 0; notify(); return; }
+        if (!walk.countEntry()) {
+          stack.length = 0;
+          cancelWalk(); // unstrand workers stuck in callbacks
+          notify();
+          return;
+        }
         stack.push({ entry: child, prefix: dirPath + "/" });
       }
       notify();
@@ -4369,7 +4454,7 @@ function initDropzone() {
     // submit the previous selection while the walk runs; a
     // newer drop or picker choice bumps dropWalkSeq again and
     // this walk then drops its result without touching the UI.
-    const seq = ++dropWalkSeq;
+    const seq = bumpDropWalkSeq();
     const epoch = authEpoch;
     pendingArchiveSelection = [];
     pendingEmptyDirs = [];
@@ -4427,10 +4512,7 @@ function initDropzone() {
     // selection belongs to the dead session, drop it.
     if (epoch !== authEpoch || !isAuthenticated) return;
     if (dropTooLarge) {
-      toast("That drop contains more than " +
-        MAX_DROP_ENTRIES.toLocaleString("en") +
-        " files and folders, so nothing was selected. " +
-        "Drop it in smaller batches.", "error", 0, { persist: true });
+      toastSelectionTooLarge();
       resetFileLabel();
       return;
     }
@@ -6217,7 +6299,19 @@ async function saveWizardCredentials() {
     // No toast into a closed/reopened wizard or a newer session;
     // the expiry this save itself detected still reports. The
     // snapshot survives a failed save so it can be retried as-is.
-    if (seq === wizardSeq || sessionExpired) {
+    if (isTimeoutError(err) && seq === wizardSeq) {
+      // Ambiguous mutation (round 35): the server may already
+      // have stored the credentials and reloaded the pool.
+      // Reconcile from the server (storage/health refresh)
+      // instead of claiming failure; the wizard stays on this
+      // step with its snapshot, so verify before saving again.
+      toast("Saving credentials timed out, so the result is " +
+        "uncertain: the server may already have saved them. " +
+        "Storage status has been refreshed — verify the " +
+        "accounts and Settings before saving again.",
+        "error", 0, { persist: true });
+      refreshAccountHealthOrQuota(true);
+    } else if (seq === wizardSeq || sessionExpired) {
       toast(err.message || "Failed to save credentials.", "error");
     }
   } finally {
@@ -6318,7 +6412,21 @@ async function removeStorageAccount(email, button) {
     }
     loadStoragePoolQuota(true);
   } catch (err) {
-    if (authEpochCurrent(epoch) || sessionExpired) {
+    if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+      // Ambiguous mutation (round 35): the account may already
+      // be removed. Reconcile the quota cards from the server
+      // instead of claiming failure over a stale card.
+      archiveFolderCache.clear();
+      toast("Removing the account timed out, so the result is " +
+        "uncertain: it may already be removed. The storage " +
+        "pool has been refreshed — check it before trying again.",
+        "error", 0, { persist: true });
+      loadStoragePoolQuota(true);
+      if (button) {
+        button.disabled = false;
+        button.textContent = "Remove";
+      }
+    } else if (authEpochCurrent(epoch) || sessionExpired) {
       toast(err.message || "Failed to remove account.", "error");
       if (button) {
         button.disabled = false;
@@ -6748,9 +6856,10 @@ async function loadStoragePoolQuotaOnce() {
       return;
     }
     if (!res.ok) throw new Error("Failed to fetch quota status.");
-    const data = await res.json().catch((err) => {
-      throw err?.name === "TimeoutError" ? apiTimeoutError(0) : err;
-    });
+    // readJsonOrEmpty (round 35): a malformed body becomes {}
+    // and the strict shape check below reports it as malformed
+    // instead of leaking a raw SyntaxError message.
+    const data = await readJsonOrEmpty(res);
     if (seq !== storageSeq || !isAuthenticated) return;
     // Strict shape (round 8 M4): a non-array success body is
     // malformed, not an empty clean pool.
@@ -7332,7 +7441,36 @@ async function handleRevokeSessions() {
     toast("All sessions revoked. Sign in again.");
     loadDirectory(null);
   } catch (err) {
-    if (authEpochCurrent(epoch)) {
+    if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+      // Ambiguous mutation (round 35): revocation includes this
+      // session, so probe auth state instead of claiming
+      // failure — a dead session means it almost certainly
+      // went through (same pattern as backup import).
+      let sessionGone = false;
+      let sessionAlive = false;
+      try {
+        const me = await apiFetch(AUTH_URL + "/api/auth/me",
+          { timeoutMs: 15000 });
+        sessionGone = me.status === 401;
+        sessionAlive = me.ok;
+        if (me.ok) await readJsonOrEmpty(me).catch(() => ({}));
+      } catch (probeError) { /* uncertain either way */ }
+      if (!authEpochCurrent(epoch)) return;
+      if (sessionGone) {
+        resetAuthedUi();
+        toast("Revoking sessions timed out, and this session " +
+          "has ended, so the revocation likely completed. " +
+          "Sign in again.", "error", 0, { persist: true });
+        loadDirectory(null);
+      } else {
+        toast("Revoking sessions timed out, so the result is " +
+          "uncertain: other sessions may or may not have been " +
+          "revoked" + (sessionAlive
+            ? " (this session is still active)" : "") +
+          ". Try again if you still want every session signed out.",
+          "error", 0, { persist: true });
+      }
+    } else if (authEpochCurrent(epoch)) {
       toast(err.message || "Failed to revoke sessions.", "error");
     }
   }
@@ -7350,6 +7488,27 @@ function renderTOTPSettings(enabled) {
   if (enabled) document.getElementById("totp-setup-area")?.classList.add("hidden");
 }
 
+// reconcileTOTPEnabled reloads just the TOTP state from the
+// settings GET after an ambiguous security-action timeout
+// (round 35) and renders it, without repopulating the settings
+// form (unsaved edits and its CAS token stay untouched).
+// Returns true/false, or null when the state could not be read.
+async function reconcileTOTPEnabled(epoch) {
+  try {
+    const res = await apiFetch(AUTH_URL + "/api/admin/settings",
+      { timeoutMs: 15000 });
+    if (!res.ok || !authEpochCurrent(epoch)) return null;
+    const data = await readJsonOrEmpty(res);
+    if (!authEpochCurrent(epoch) ||
+        typeof data?.totp_enabled !== "boolean") return null;
+    totpEnabledKnown = data.totp_enabled;
+    renderTOTPSettings(data.totp_enabled);
+    return data.totp_enabled;
+  } catch (probeError) {
+    return null;
+  }
+}
+
 async function handleTOTPSetup() {
   const epoch = authEpoch;
   try {
@@ -7365,7 +7524,21 @@ async function handleTOTPSetup() {
     document.getElementById("totp-setup-area")?.classList.remove("hidden");
     document.getElementById("totp-enable-code")?.focus();
   } catch (err) {
-    if (authEpochCurrent(epoch)) {
+    if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+      // Ambiguous (round 35): a new pending secret may already
+      // exist server-side, but it never reached this page, and
+      // any earlier secret is presumed overwritten. Clear the
+      // stale secret, reconcile the on/off state, and have the
+      // admin start setup again for a secret they can see.
+      clearTOTPSecretDom();
+      await reconcileTOTPEnabled(epoch);
+      if (authEpochCurrent(epoch)) {
+        toast("Starting two-factor setup timed out, so the " +
+          "result is uncertain and any secret shown before may " +
+          "no longer be valid. Start the setup again to get a " +
+          "fresh secret.", "error", 0, { persist: true });
+      }
+    } else if (authEpochCurrent(epoch)) {
       toast(err.message || "Failed to start two-factor setup.", "error");
     }
   }
@@ -7390,7 +7563,24 @@ async function handleTOTPEnable() {
     renderTOTPSettings(true);
     toast("Two-factor authentication enabled.");
   } catch (err) {
-    if (authEpochCurrent(epoch)) {
+    if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+      // Ambiguous mutation (round 35): reconcile the on/off
+      // state from the server instead of claiming failure. If
+      // it is on, the pending secret is spent — clear it. If
+      // still off, the secret/code form stays for a retry.
+      const enabled = await reconcileTOTPEnabled(epoch);
+      if (!authEpochCurrent(epoch)) return;
+      if (enabled === true) clearTOTPSecretDom();
+      toast("Enabling two-factor authentication timed out, so " +
+        "the result is uncertain: " + (enabled === true
+          ? "the reloaded status shows it is ON, so login now " +
+            "requires an authenticator code."
+          : enabled === false
+            ? "the reloaded status shows it is still off. " +
+              "Check the code and try again."
+            : "verify the status in Settings before trying again."),
+        "error", 0, { persist: true });
+    } else if (authEpochCurrent(epoch)) {
       toast(err.message || "Failed to enable two-factor authentication.", "error");
     }
   }
@@ -7421,7 +7611,26 @@ async function handleTOTPDisable() {
     renderTOTPSettings(false);
     toast("Two-factor authentication disabled.");
   } catch (err) {
-    if (authEpochCurrent(epoch)) {
+    if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+      // Ambiguous mutation (round 35): reconcile the on/off
+      // state from the server instead of claiming failure. If
+      // it is off, the proof fields are spent — clear them. If
+      // still on, retry needs a fresh code.
+      const enabled = await reconcileTOTPEnabled(epoch);
+      if (!authEpochCurrent(epoch)) return;
+      if (enabled === false) {
+        clearFieldValue("totp-disable-password");
+        clearFieldValue("totp-disable-code");
+      }
+      toast("Disabling two-factor authentication timed out, so " +
+        "the result is uncertain: " + (enabled === false
+          ? "the reloaded status shows it is off."
+          : enabled === true
+            ? "the reloaded status shows it is still ON. " +
+              "Try again with a fresh authenticator code."
+            : "verify the status in Settings before trying again."),
+        "error", 0, { persist: true });
+    } else if (authEpochCurrent(epoch)) {
       toast(err.message || "Failed to disable two-factor authentication.", "error");
     }
   }
@@ -7549,6 +7758,25 @@ function loadPassphraseCheck() {
   return passphraseCheckPromise;
 }
 
+// resetBackupPassphraseControls unlocks the dialog after a
+// checker-load submit (round 35). A submit whose lazy load
+// hangs used to leave the flag set and every control disabled:
+// cancel + reopen then showed a dead dialog whose submit
+// early-returned until the old load settled.
+function resetBackupPassphraseControls() {
+  backupPassphraseSubmitting = false;
+  const submitBtn = document.getElementById("backup-passphrase-submit-btn");
+  if (submitBtn) {
+    submitBtn.disabled = false;
+    submitBtn.textContent = "Continue";
+  }
+  ["backup-passphrase", "backup-passphrase-confirm",
+   "backup-plaintext-confirm"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = false;
+  });
+}
+
 function promptBackupPassphrase(mode, invokerId = null) {
   return new Promise((resolve) => {
     if (backupPassphraseResolver) {
@@ -7556,6 +7784,12 @@ function promptBackupPassphrase(mode, invokerId = null) {
       backupPassphraseResolver = null;
       stale(null);
     }
+    // A fresh prompt supersedes any submit still awaiting the
+    // checker from a canceled prompt: invalidate it so its
+    // completion cannot unlock/reset this dialog, and start
+    // with controls enabled.
+    backupPassphraseSubmitSeq++;
+    resetBackupPassphraseControls();
     backupPassphraseMode = mode;
     const exporting = mode === "export";
     document.getElementById("backup-passphrase-title").textContent =
@@ -7596,6 +7830,11 @@ function promptBackupPassphrase(mode, invokerId = null) {
 }
 
 function resolveBackupPassphrase(value) {
+  // Invalidate a submit still awaiting the checker (cancel
+  // during the lazy load) and unlock the controls, so the
+  // next prompt never inherits the hung submit's lock.
+  backupPassphraseSubmitSeq++;
+  resetBackupPassphraseControls();
   clearFieldValue("backup-passphrase");
   clearFieldValue("backup-passphrase-confirm");
   const plaintextConfirm = document.getElementById("backup-plaintext-confirm");
@@ -7662,6 +7901,7 @@ async function submitBackupPassphrase(event) {
       // disable during the load so the checked passphrase is
       // the submitted one.
       const resolverAtSubmit = backupPassphraseResolver;
+      const submitSeq = ++backupPassphraseSubmitSeq;
       const submitBtn = document.getElementById("backup-passphrase-submit-btn");
       const lockIds = ["backup-passphrase", "backup-passphrase-confirm",
         "backup-plaintext-confirm"];
@@ -7678,34 +7918,23 @@ async function submitBackupPassphrase(event) {
       try {
         passphraseWeak = await loadPassphraseCheck();
       } catch (loadError) {
-        backupPassphraseSubmitting = false;
-        if (submitBtn) {
-          submitBtn.disabled = false;
-          submitBtn.textContent = "Continue";
-        }
-        lockIds.forEach((id) => {
-          const el = document.getElementById(id);
-          if (el) el.disabled = false;
-        });
-        if (backupPassphraseResolver === resolverAtSubmit) {
-          fail("Could not load the passphrase strength checker, so " +
-            "the export was not started. Check your connection and " +
-            "try again.", "backup-passphrase");
-        }
+        // Superseded by cancel/reopen while loading: that path
+        // already reset the controls; do not touch the new
+        // dialog's lock or error line.
+        if (submitSeq !== backupPassphraseSubmitSeq ||
+            backupPassphraseResolver !== resolverAtSubmit) return;
+        resetBackupPassphraseControls();
+        fail("Could not load the passphrase strength checker, so " +
+          "the export was not started. Check your connection and " +
+          "try again.", "backup-passphrase");
         return;
       }
-      backupPassphraseSubmitting = false;
-      if (submitBtn) {
-        submitBtn.disabled = false;
-        submitBtn.textContent = "Continue";
-      }
-      lockIds.forEach((id) => {
-        const el = document.getElementById(id);
-        if (el) el.disabled = false;
-      });
       // Canceled (or reopened for another prompt) while the
-      // checker loaded: drop this completion untouched.
-      if (backupPassphraseResolver !== resolverAtSubmit) return;
+      // checker loaded: drop this completion untouched — in
+      // particular do not unlock a newer submit's controls.
+      if (submitSeq !== backupPassphraseSubmitSeq ||
+          backupPassphraseResolver !== resolverAtSubmit) return;
+      resetBackupPassphraseControls();
       if (passphraseWeak(passphrase)) {
         fail("Passphrase is too weak: use a longer, less repetitive passphrase.",
           "backup-passphrase");

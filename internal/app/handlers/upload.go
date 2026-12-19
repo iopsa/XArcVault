@@ -55,9 +55,26 @@ const (
 	// multipartOverheadAllowance covers boundaries/headers/fields when
 	// comparing a declared Content-Length against the file-size limit.
 	multipartOverheadAllowance = 64 << 10
-	// diskSafetyMargin keeps staging from filling the disk to the last byte.
-	diskSafetyMargin = 1 << 20
+	// diskHeadroomMax caps the staging headroom kept free
+	// beyond all promises (round 35 low): headroom is
+	// min(diskHeadroomMax, 5% of free space), applied by
+	// BOTH reserveInitial and grow -- previously
+	// reserveInitial had no margin at all and grow kept a
+	// flat 1MiB regardless of disk size.
+	diskHeadroomMax = 512 << 20
 )
+
+// diskHeadroom is the free space staging promises must
+// leave untouched: 5% of avail, capped at diskHeadroomMax.
+func diskHeadroom(avail int64) int64 {
+	if avail <= 0 {
+		return 0
+	}
+	if h := avail / 20; h < diskHeadroomMax {
+		return h
+	}
+	return diskHeadroomMax
+}
 
 // Bounded-drain budgets (vars so tests can shrink them).
 var (
@@ -255,9 +272,21 @@ var diskFreeBytesFn = diskFreeBytes
 // staged are reflected in statfs itself and are not double-counted.
 type diskStagingReservation struct {
 	dir        string
-	promised   int64 // bytes this upload may stage in total
+	promised   int64 // bytes this upload may stage in total (exact, round 35)
 	staged     int64 // bytes known written (previous ensure target)
 	lastTarget int64 // most recent ensure target, staged by next call
+	// checkedTo is how far a statfs check has proven room
+	// (rounded up to reserveChunkBytes, round 34), and
+	// checkedGen the diskStagingGen at that check. The
+	// PROMISE other uploads see is the exact target
+	// (round 35 low): the rounded promise previously
+	// counted up to 8MiB of phantom unwritten bytes
+	// against other uploads and false-refused them 507.
+	// Growing within checkedTo needs no new statfs only
+	// while no other reservation changed since the check
+	// (generation match); otherwise the proof is stale.
+	checkedTo  int64
+	checkedGen uint64
 }
 
 var (
@@ -330,9 +359,9 @@ func (d *diskStagingReservation) othersUnwrittenLocked() int64 {
 
 // reserveInitial promises a declared Content-Length up front, so a
 // second declared upload is refused immediately instead of both
-// staging until the disk fills. No safety margin here: a file that
-// exactly fits the free space was accepted before and still is
-// (grow() applies the margin only to growth beyond the promise).
+// staging until the disk fills. Round 35 low: the disk
+// headroom applies here too -- staging must not promise
+// the disk to the last byte.
 func (d *diskStagingReservation) reserveInitial(declared int64) error {
 	// statfs runs OUTSIDE diskStagingMu (round 9 M12): a hung
 	// filesystem must not block every other upload's staging
@@ -364,12 +393,15 @@ func (d *diskStagingReservation) reserveInitial(declared int64) error {
 			}
 		}
 		need := middleware.SaturatingAdd(declared, d.othersUnwrittenLocked())
+		need = middleware.SaturatingAdd(need, diskHeadroom(avail))
 		if avail < need {
 			diskStagingMu.Unlock()
 			return errDiskFull
 		}
 		d.promised = declared
+		d.checkedTo = declared
 		diskStagingGen++
+		d.checkedGen = diskStagingGen
 		diskStagingMu.Unlock()
 		return nil
 	}
@@ -385,74 +417,81 @@ func (d *diskStagingReservation) grow(target int64) error {
 	if d.lastTarget > d.staged {
 		d.staged = d.lastTarget // previous chunk is on disk by now
 		diskStagingGen++
+		// Our own staged bookkeeping does not stale our
+		// checkedTo proof (avail shrank by the same
+		// bytes our unwritten promise shrank).
+		d.checkedGen = diskStagingGen
 	}
-	promised := d.promised
+	// Within the exact promise, or within the statfs-
+	// proven checkedTo while no other reservation changed
+	// since the check: pure bookkeeping, promise stays
+	// exact (round 35 low, no phantom rounding).
+	if target <= d.promised ||
+		(target <= d.checkedTo && d.checkedGen == diskStagingGen) {
+		if target > d.promised {
+			d.promised = target
+			diskStagingGen++
+			d.checkedGen = diskStagingGen
+		}
+		d.lastTarget = target
+		diskStagingMu.Unlock()
+		return nil
+	}
 	diskStagingMu.Unlock()
-	if target > promised {
-		// statfs outside the mutex (see reserveInitial),
-		// generation-guarded against double-counting
-		// bytes another upload staged meanwhile.
-		for attempt := 0; ; attempt++ {
-			avail, gen, err := diskAvailSnapshot(d.dir)
+	// statfs outside the mutex (see reserveInitial),
+	// generation-guarded against double-counting bytes
+	// another upload staged meanwhile.
+	for attempt := 0; ; attempt++ {
+		avail, gen, err := diskAvailSnapshot(d.dir)
+		if err != nil {
+			return err
+		}
+		diskStagingMu.Lock()
+		if gen != diskStagingGen && attempt < 8 {
+			diskStagingMu.Unlock()
+			continue
+		}
+		if gen != diskStagingGen {
+			avail, err = diskFreeBytesFn(d.dir)
 			if err != nil {
+				diskStagingMu.Unlock()
 				return err
 			}
-			diskStagingMu.Lock()
-			if gen != diskStagingGen && attempt < 8 {
-				diskStagingMu.Unlock()
-				continue
-			}
-			if gen != diskStagingGen {
-				avail, err = diskFreeBytesFn(d.dir)
-				if err != nil {
-					diskStagingMu.Unlock()
-					return err
-				}
-			}
-			// Re-check against the current promise:
-			// only this upload's goroutine grows its
-			// own reservation, so promised cannot
-			// have moved, but others' unwritten
-			// promises are recomputed fresh here.
-			if target > d.promised {
-				// Round the promise up to reserveChunkBytes
-				// increments (round 34 low): chunked uploads
-				// previously statfsed on EVERY 256KiB staging
-				// flush (4096 statfs/GiB, some under the
-				// global mutex on the churn fallback). Now
-				// statfs runs once per 8MiB of growth; the
-				// rounded promise is what other uploads see.
-				// Exact-fit fallback: if the rounded promise
-				// does not fit but the exact target does,
-				// promise exactly the target.
-				desired := middleware.SaturatingAdd(target, reserveChunkBytes-1) / reserveChunkBytes * reserveChunkBytes
-				if desired < target {
-					desired = target
-				}
-				others := d.othersUnwrittenLocked()
-				need := middleware.SaturatingAdd(desired-d.promised, others)
-				need = middleware.SaturatingAdd(need, diskSafetyMargin)
-				if avail < need {
-					exactNeed := middleware.SaturatingAdd(target-d.promised, others)
-					exactNeed = middleware.SaturatingAdd(exactNeed, diskSafetyMargin)
-					if avail < exactNeed {
-						diskStagingMu.Unlock()
-						return errDiskFull
-					}
-					desired = target
-				}
-				d.promised = desired
-				diskStagingGen++
-			}
-			d.lastTarget = target
-			diskStagingMu.Unlock()
-			return nil
 		}
+		if target > d.promised {
+			// Prove room for the rounded checkedTo
+			// (statfs once per reserveChunkBytes of
+			// growth, round 34) but promise only the
+			// exact target (round 35). Exact-fit
+			// fallback: if the rounded proof does not
+			// fit but the exact target does, check
+			// exactly the target.
+			desired := middleware.SaturatingAdd(target, reserveChunkBytes-1) / reserveChunkBytes * reserveChunkBytes
+			if desired < target {
+				desired = target
+			}
+			others := d.othersUnwrittenLocked()
+			headroom := diskHeadroom(avail)
+			need := middleware.SaturatingAdd(desired-d.promised, others)
+			need = middleware.SaturatingAdd(need, headroom)
+			if avail < need {
+				exactNeed := middleware.SaturatingAdd(target-d.promised, others)
+				exactNeed = middleware.SaturatingAdd(exactNeed, headroom)
+				if avail < exactNeed {
+					diskStagingMu.Unlock()
+					return errDiskFull
+				}
+				desired = target
+			}
+			d.checkedTo = desired
+			d.promised = target
+			diskStagingGen++
+			d.checkedGen = diskStagingGen
+		}
+		d.lastTarget = target
+		diskStagingMu.Unlock()
+		return nil
 	}
-	diskStagingMu.Lock()
-	defer diskStagingMu.Unlock()
-	d.lastTarget = target
-	return nil
 }
 
 // poolUnavailableForUpload reports whether no account can serve an
@@ -1574,6 +1613,26 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 					}
 				}
 			}()
+			// Panic-safe leg cleanup (round 35 low): a
+			// panic in snapshot/resumeUpload previously
+			// leaked the watchdog goroutine, the staged
+			// file descriptor and the reservation pin.
+			// cleanup runs exactly once, on the normal
+			// path below or via this defer on panic.
+			var tr *touchReader
+			var legCleanupOnce sync.Once
+			legCleanup := func() {
+				legCleanupOnce.Do(func() {
+					if tr != nil {
+						tr.Close()
+					}
+					close(watchdogDone)
+					uploadCancel()
+					src.Close()
+					unpin()
+				})
+			}
+			defer legCleanup()
 			// Twin registration once (above); snapshot
 			// pre-existing candidate ids per attempt
 			// through the attempting account. When a
@@ -1590,16 +1649,12 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			driveLegStart := time.Now()
 			twinClean = false
 			legAttempts++
-			tr := &touchReader{r: src, touch: progress, chunkSize: uploadChunkBytes}
+			tr = &touchReader{r: src, touch: progress, chunkSize: uploadChunkBytes}
 			legUploaded, uerr := resumeUpload(uploadCtx, svc, gdrive.File{
 				Name:    filename,
 				Parents: []string{uploadFolder},
 			}, tr, mimeType, "id, name, size, webContentLink", progress)
-			tr.Close()
-			close(watchdogDone)
-			uploadCancel()
-			src.Close()
-			unpin()
+			legCleanup()
 			if uerr == nil {
 				uploaded = legUploaded
 				twinClean = true

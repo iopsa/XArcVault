@@ -86,11 +86,16 @@ func benchEnumService(b *testing.B) *gdrive.Service {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/drive/v3/files", func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query().Get("q")
-		parent := strings.Split(strings.TrimPrefix(q, "'"), "'")[0]
-		files := children[parent]
-		if files == nil {
-			files = []map[string]interface{}{}
+		files := []map[string]interface{}{}
+		for _, parent := range parseParentsQuery(r.URL.Query().Get("q")) {
+			for _, c := range children[parent] {
+				entry := make(map[string]interface{}, len(c)+1)
+				for k, v := range c {
+					entry[k] = v
+				}
+				entry["parents"] = []string{parent}
+				files = append(files, entry)
+			}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"files": files})
 	})

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"xarcvault/internal/app/config"
@@ -710,7 +711,13 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// body just for the server to discard it. For
 			// exports the converted size is unknowable
 			// without fetching, so no Content-Length is
-			// promised there.
+			// promised there. Round 35 low: a metadata
+			// size of 0 may mean ABSENT, not empty -- do
+			// not promise Content-Length: 0 for a file
+			// whose GET would stream real bytes.
+			if !present && totalSize == 0 {
+				delete(headers, "Content-Length")
+			}
 			for k, v := range headers {
 				w.Header().Set(k, v)
 			}
@@ -837,31 +844,8 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		peekBufPtr := downloadPeekBufPool.Get().(*[]byte)
 		peekBuf := *peekBufPtr
 		defer downloadPeekBufPool.Put(peekBufPtr)
-		var peekMu sync.Mutex
-		peekDone := false
-		peekTimer := time.AfterFunc(downloadIdleTimeout, func() {
-			peekMu.Lock()
-			defer peekMu.Unlock()
-			if !peekDone {
-				cancel()
-			}
-		})
-		peekN, peekErr := 0, error(nil)
-		// Keep peeking while the promised body is not yet
-		// fully in hand (round 34): a single Read returning
-		// a few bytes of a short body must not commit a 200
-		// header before the EOF proves it short. Bounded
-		// by the 32KiB buffer and the idle timer above.
-		for peekErr == nil && peekN < len(peekBuf) &&
-			(peekN == 0 || (expectedLen > 0 && int64(peekN) < expectedLen)) {
-			var n int
-			n, peekErr = resp.Body.Read(peekBuf[peekN:])
-			peekN += n
-		}
-		peekMu.Lock()
-		peekDone = true
-		peekMu.Unlock()
-		peekTimer.Stop()
+		peekN, peekErr := peekDownloadBody(resp.Body, peekBuf, expectedLen,
+			downloadIdleTimeout, cancel)
 		// Short body proven at peek (round 34 low): EOF
 		// with fewer bytes than promised is an honest 502
 		// now, not a 200 header followed by truncation.
@@ -943,6 +927,53 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 		_ = rc.Flush()
 		_ = rc.SetWriteDeadline(time.Time{})
 	})
+}
+
+// peekDownloadBody reads the first chunk(s) of an
+// upstream body before headers are committed (round 33
+// low, idle semantics round 35 medium): the idle timer
+// resets on every Read that returns bytes, so a slow
+// drip that keeps progressing is not cancelled as
+// stalled merely because the whole peek outlasted one
+// idle window; a genuine stall (no bytes for the full
+// idle timeout) cancels the upstream fetch via cancel,
+// which unblocks the pending Read. Keeps peeking while
+// the promised body is not yet fully in hand, bounded by
+// the buffer.
+func peekDownloadBody(body io.Reader, buf []byte, expectedLen int64, idle time.Duration, cancel context.CancelFunc) (int, error) {
+	var lastProgress atomic.Int64
+	lastProgress.Store(time.Now().UnixNano())
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		timer := time.NewTimer(idle)
+		defer timer.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-timer.C:
+				quiet := time.Since(time.Unix(0, lastProgress.Load()))
+				if quiet >= idle {
+					cancel()
+					return
+				}
+				timer.Reset(idle - quiet)
+			}
+		}
+	}()
+	peekN := 0
+	var peekErr error
+	for peekErr == nil && peekN < len(buf) &&
+		(peekN == 0 || (expectedLen > 0 && int64(peekN) < expectedLen)) {
+		var n int
+		n, peekErr = body.Read(buf[peekN:])
+		if n > 0 {
+			peekN += n
+			lastProgress.Store(time.Now().UnixNano())
+		}
+	}
+	return peekN, peekErr
 }
 
 // isTextPreviewMime reports whether an inline preview of this type is

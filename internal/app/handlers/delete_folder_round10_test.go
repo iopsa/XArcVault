@@ -50,37 +50,117 @@ type fakeDeleteDrive struct {
 	// failGetIDs fails GETs for an id with a status (round
 	// 33: top parents fetch failure).
 	failGetIDs map[string]int
+	// listStatus, when non-zero, fails every list call
+	// with that status + reason (round 35 auth tests).
+	listStatus int
+	listReason string
+	// listFailFirst fails the first N list calls with
+	// 500 (round 35 transient-retry tests).
+	listFailFirst atomic.Int32
+}
+
+// parseParentsQuery extracts every 'id' in parents term
+// from a Drive list query (single or OR batch, round 35).
+func parseParentsQuery(q string) []string {
+	var out []string
+	for {
+		i := strings.Index(q, "'")
+		if i < 0 {
+			return out
+		}
+		q = q[i+1:]
+		j := strings.Index(q, "'")
+		if j < 0 {
+			return out
+		}
+		out = append(out, q[:j])
+		q = q[j+1:]
+		if !strings.HasPrefix(q, " in parents") {
+			return out
+		}
+		q = q[len(" in parents"):]
+	}
 }
 
 func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/drive/v3/files", func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query().Get("q")
-		parent := strings.Split(strings.TrimPrefix(q, "'"), "'")[0]
+		if f.listFailFirst.Load() > 0 && f.listFailFirst.Add(-1) >= 0 {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"error": map[string]interface{}{"code": 500, "message": "boom"},
+			})
+			return
+		}
+		if f.listStatus != 0 {
+			w.WriteHeader(f.listStatus)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"error": map[string]interface{}{
+					"code": f.listStatus, "message": "boom",
+					"errors": []map[string]interface{}{
+						{"reason": f.listReason, "message": "boom"},
+					},
+				},
+			})
+			return
+		}
+		// Round 35: batch OR-parents queries list the
+		// children of every named parent, each child once
+		// with its parents field, like real Drive.
+		parents := parseParentsQuery(r.URL.Query().Get("q"))
 		f.mu.Lock()
 		files := []map[string]interface{}{}
-		for _, c := range f.children[parent] {
-			id, _ := c["id"].(string)
-			if f.gone[id] {
-				continue
-			}
-			if override, ok := f.movedOut[id]; ok {
-				stillHere := false
-				for _, p := range override {
-					if p == parent {
-						stillHere = true
-					}
-				}
-				if !stillHere {
+		byID := map[string]map[string]interface{}{}
+		for _, parent := range parents {
+			for _, c := range f.children[parent] {
+				id, _ := c["id"].(string)
+				if f.gone[id] {
 					continue
 				}
+				actual := []string{parent}
+				if override, ok := f.movedOut[id]; ok {
+					stillHere := false
+					for _, p := range override {
+						if p == parent {
+							stillHere = true
+						}
+					}
+					if !stillHere {
+						continue
+					}
+					actual = override
+				}
+				if entry, ok := byID[id]; ok {
+					merged := entry["parents"].([]string)
+					for _, p := range actual {
+						found := false
+						for _, q := range merged {
+							if q == p {
+								found = true
+							}
+						}
+						if !found {
+							merged = append(merged, p)
+						}
+					}
+					entry["parents"] = merged
+					continue
+				}
+				entry := make(map[string]interface{}, len(c)+1)
+				for k, v := range c {
+					entry[k] = v
+				}
+				entry["parents"] = append([]string(nil), actual...)
+				byID[id] = entry
+				files = append(files, entry)
 			}
-			files = append(files, c)
 		}
 		f.mu.Unlock()
 		if f.listHook != nil {
-			f.listHook(parent)
+			for _, parent := range parents {
+				f.listHook(parent)
+			}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"files": files})
 	})

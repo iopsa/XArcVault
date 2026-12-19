@@ -15,13 +15,24 @@ RUN CGO_ENABLED=0 go build -trimpath \
     -ldflags="-s -w -X xarcvault/internal/app.Version=${VERSION}" \
     -o /xarcvault .
 
+# Minify stage (round 35): the image ships minified static
+# assets, same script and flags as the release tarball and the
+# manual deploy. Bun is pinned by digest like the other bases;
+# it is a build-time tool only, nothing of it reaches the
+# final image. The repo copy of static/ stays readable.
+FROM oven/bun:1.4.4-alpine@sha256:4cf82f5686b196504fe119db3fcd9185b191f82ece82c40680e597228ec6070a AS minify
+WORKDIR /src
+COPY static ./static
+COPY scripts/minify-static.sh ./scripts/minify-static.sh
+RUN sh scripts/minify-static.sh static /static-min
+
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 RUN apk add --no-cache ca-certificates \
  && adduser -D -H -u 10001 xarcvault \
- && mkdir -p /data/credentials \
+ && mkdir -p /data/credentials /data/tmp-uploads \
  && chown -R xarcvault:xarcvault /data
 COPY --from=build --chown=xarcvault:xarcvault /xarcvault /usr/local/bin/xarcvault
-COPY --chown=xarcvault:xarcvault static /app/static
+COPY --from=minify --chown=xarcvault:xarcvault /static-min /app/static
 # COPY preserves build-context modes: a repo checked out under a
 # restrictive umask (660/770) would leave static/ unreadable by the
 # xarcvault user and the panel would 500 on every asset. Normalize
@@ -35,6 +46,7 @@ WORKDIR /app
 ENV BASE_DIR=/app \
     CONFIG_PATH=/data/oauth_config.json \
     CREDENTIALS_DIR=/data/credentials \
+    UPLOAD_TMP_DIR=/data/tmp-uploads \
     BIND_ADDR=0.0.0.0 \
     PORT=3098
 VOLUME ["/data"]

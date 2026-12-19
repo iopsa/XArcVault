@@ -269,14 +269,54 @@ func (p *Pool) applyPendingDeductionsLocked(email string, val AccountQuota) Acco
 // pending intact -- is likewise exact. The generation bump
 // discards any pre-delete probe still in flight so it cannot
 // overwrite the credit.
+// QuotaDeleteSnapshot identifies the cached quota row an
+// account had when a delete started (round 35). Credit
+// after the delete is only exact against that same row:
+// a probe stored while the delete ran may already reflect
+// some or all of the freed bytes in its usage, and
+// crediting it again double-counts them as free.
+type QuotaDeleteSnapshot struct {
+	rowSeq uint64
+	valid  bool
+}
+
+// SnapshotQuotaForDelete captures email's current cached
+// row identity. valid=false means there was no usable row
+// at delete start; a row appearing later was probed
+// mid-delete and likewise must not be credited (the
+// caller invalidates instead, which is exact).
+func (p *Pool) SnapshotQuotaForDelete(email string) QuotaDeleteSnapshot {
+	if email == "" {
+		return QuotaDeleteSnapshot{}
+	}
+	p.quotaMu.Lock()
+	defer p.quotaMu.Unlock()
+	hit, ok := p.quota[email]
+	if !ok || hit.val.Free < 0 || !time.Now().Before(hit.expires) {
+		return QuotaDeleteSnapshot{}
+	}
+	return QuotaDeleteSnapshot{rowSeq: hit.rowSeq, valid: true}
+}
+
 func (p *Pool) CreditQuotaAfterDelete(email string, bytes int64) bool {
-	if bytes <= 0 || email == "" {
+	return p.CreditQuotaAfterDeleteSnapshot(email, bytes,
+		p.SnapshotQuotaForDelete(email))
+}
+
+// CreditQuotaAfterDeleteSnapshot is CreditQuotaAfterDelete
+// bound to the row snapshotted before the delete started
+// (round 35): false when the cached row is not that row
+// (a probe landed mid-delete), so the caller invalidates
+// and the fresh probe is exact instead of double-counting.
+func (p *Pool) CreditQuotaAfterDeleteSnapshot(email string, bytes int64, snap QuotaDeleteSnapshot) bool {
+	if bytes <= 0 || email == "" || !snap.valid {
 		return false
 	}
 	now := time.Now()
 	p.quotaMu.Lock()
 	hit, ok := p.quota[email]
-	if !ok || hit.val.Free < 0 || !now.Before(hit.expires) {
+	if !ok || hit.val.Free < 0 || !now.Before(hit.expires) ||
+		hit.rowSeq != snap.rowSeq {
 		p.quotaMu.Unlock()
 		return false
 	}
@@ -533,8 +573,10 @@ func (p *Pool) storeQuotaGenLocked(email string, val AccountQuota, gen quotaGenS
 	// between a reconnect's generation bump and its quota
 	// invalidation otherwise served the old grant's row, error
 	// rows included, to the new grant.
+	p.quotaRowSeqCounter++
 	p.quota[email] = quotaEntry{val: val, expires: time.Now().Add(quotaCacheTTL(val)),
-		epoch: stamp.epoch, gen: stamp.gen, stamped: stamp.captured}
+		epoch: stamp.epoch, gen: stamp.gen, stamped: stamp.captured,
+		rowSeq: p.quotaRowSeqCounter}
 	return val
 }
 

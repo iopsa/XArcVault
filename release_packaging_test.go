@@ -18,7 +18,10 @@ func TestDockerfileStaticPermissions(t *testing.T) {
 	}
 	dockerfile := string(data)
 	for _, want := range []string{
-		"COPY --chown=xarcvault:xarcvault static /app/static",
+		// Round 35: the image ships the minified stage output,
+		// still chowned + chmodded below.
+		"COPY --from=minify --chown=xarcvault:xarcvault /static-min /app/static",
+		"sh scripts/minify-static.sh static /static-min",
 		"chmod -R a+rX /app",
 		"chmod 755 /usr/local/bin/xarcvault",
 	} {
@@ -43,6 +46,10 @@ func TestReleaseTarballContents(t *testing.T) {
 		"cp deploy/xarcvault.service",
 		"scripts/build.sh",
 		"scripts/build-release.sh",
+		// Round 35: tarball static/ is minified by this script;
+		// it must ship so the process is repeatable/documented.
+		"scripts/minify-static.sh",
+		`./scripts/minify-static.sh static "${stage}/static"`,
 		`"linux/amd64"`,
 		`"linux/arm64"`,
 		`"darwin/arm64"`,

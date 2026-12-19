@@ -246,6 +246,7 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// that has left the archive, or into a folder that has
 		// (TOCTOU).
 		verdict := pool.CheckWithinArchiveRootFresh(ctx, found.Service, fileID, found.Stamp)
+		verdictAt := time.Now()
 		if verdict.Trashed {
 			writeErr(w, http.StatusGone, "File is in the trash. Restore it before renaming or moving.")
 			return
@@ -348,6 +349,31 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 		defer releaseGate()
+		// Round 35 low: re-verdict inside the gate when
+		// the pre-gate verdicts aged queued behind claims
+		// (file ancestry + destination), same rule as
+		// single-file delete.
+		if time.Since(verdictAt) >= deleteVerdictFreshWindow {
+			verdict = pool.CheckWithinArchiveRootFresh(ctx, found.Service, fileID, found.Stamp)
+			if verdict.Trashed {
+				writeErr(w, http.StatusGone, "File is in the trash. Restore it before renaming or moving.")
+				return
+			}
+			if verdict.Uncertain {
+				writeErr(w, http.StatusServiceUnavailable, "Storage is temporarily unavailable. Try again shortly.")
+				return
+			}
+			if !verdict.Allowed {
+				writeErr(w, http.StatusForbidden, "File is outside the archive.")
+				return
+			}
+			if parentID != "" {
+				if status, detail, ok := checkDestFolderFresh(ctx, cfg, pool, found.Service, parentID, found.Stamp); !ok {
+					writeErr(w, status, detail)
+					return
+				}
+			}
+		}
 		patch := &gdrive.File{}
 		if nameChange {
 			patch.Name = name

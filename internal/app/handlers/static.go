@@ -111,7 +111,13 @@ func panelGate(cfg *config.Config, w http.ResponseWriter, r *http.Request) bool 
 // N parallel BestCompression runs of app.js.
 const (
 	gzipCacheMaxEntries = 24
-	gzipCacheMaxBytes   = 2 << 20
+	// Round 35 low: 2MiB total meant a single compressed
+	// asset over 2MiB was served but never retained, so
+	// every request re-paid BestCompression. 16MiB total
+	// retains any asset under the raw cap worth serving
+	// compressed, still bounded well inside the service
+	// memory cap.
+	gzipCacheMaxBytes = 16 << 20
 	// gzipMaxRawBytes caps the asset size worth reading into
 	// memory to compress: panel assets are ~229KB; anything
 	// far larger serves plain via ServeContent streaming.
@@ -122,8 +128,23 @@ const (
 	// M10). Short because a deploy changes size/mtime (a new
 	// key) anyway; this only covers same-key repeats.
 	gzipNegativeTTL = 10 * time.Second
-	gzipNegativeMax = 64
+	// gzipNegativeLongTTL is for PROVEN incompressible
+	// assets (compressed >= raw, round 35 low): the key
+	// embeds size+mtime, so a deploy is a new key and a
+	// long negative entry cannot serve stale decisions.
+	// The old 10s TTL re-ran quality-11 brotli on
+	// incompressible assets (woff2 fonts) every 10s.
+	gzipNegativeLongTTL = 24 * time.Hour
+	gzipNegativeMax     = 64
 )
+
+// compressSem bounds concurrent static compressions
+// globally (round 35 low): singleflight is per asset, so
+// a cold burst across many assets could still fan out
+// into parallel quality-11 brotli runs on unauthenticated
+// routes. Two at a time; waiters serve plain on ctx
+// cancel instead of queueing unboundedly.
+var compressSem = make(chan struct{}, 2)
 
 type gzipCall struct {
 	done chan struct{}
@@ -170,11 +191,12 @@ var gzipCache = &gzipCacheT{
 // gzip-encoding at the origin.
 func compressibleStaticExt(path string) bool {
 	switch strings.ToLower(filepath.Ext(path)) {
-	case ".js", ".css", ".html", ".svg", ".woff2":
-		// woff2 is already brotli-compressed internally;
-		// the outer pass usually gains ~nothing and lands
-		// in the negative cache, but when it does gain,
-		// serving it is free (round 34).
+	case ".js", ".css", ".html", ".svg":
+		// woff2 (and other font formats) are already
+		// compressed internally (round 35 low): skip the
+		// outer pass entirely instead of re-running
+		// quality-11 brotli to rediscover that every
+		// negative-cache expiry.
 		return true
 	}
 	return false
@@ -197,6 +219,15 @@ func gzippedStaticCtx(ctx context.Context, path string, info os.FileInfo) ([]byt
 // encoding ("br" or "gzip", round 34): same bounded
 // singleflight cache, keyed per encoding.
 func compressedStaticCtx(ctx context.Context, path string, info os.FileInfo, encoding string) ([]byte, bool) {
+	// On-demand quality (round 35 low): a cold asset
+	// mid-run compresses at brotli 9 / gzip 6 instead of
+	// max quality, so a first request does not pay the
+	// full quality-11 cost; startup warming uses max
+	// quality. Whichever lands first fills the cache.
+	return compressedStaticCtxQ(ctx, path, info, encoding, 9)
+}
+
+func compressedStaticCtxQ(ctx context.Context, path string, info os.FileInfo, encoding string, quality int) ([]byte, bool) {
 	if !compressibleStaticExt(path) {
 		return nil, false
 	}
@@ -225,14 +256,25 @@ func compressedStaticCtx(ctx context.Context, path string, info os.FileInfo, enc
 	gzipCache.inflight[key] = call
 	gzipCache.mu.Unlock()
 
-	data, ok := compressStaticFile(path, info, encoding)
+	var data []byte
+	var result compressResult
+	select {
+	case compressSem <- struct{}{}:
+		data, result = compressStaticFileQ(path, info, encoding, quality)
+		<-compressSem
+	case <-ctx.Done():
+		result = compressAborted
+	}
+	ok := result == compressOK
 
 	gzipCache.mu.Lock()
 	delete(gzipCache.inflight, key)
 	if ok {
 		gzipCache.storeLocked(key, data)
 		delete(gzipCache.negative, key)
-	} else {
+	} else if result == compressIncompressible {
+		gzipCache.storeNegativeTTLLocked(key, gzipNegativeLongTTL)
+	} else if result != compressAborted {
 		gzipCache.storeNegativeLocked(key)
 	}
 	call.data, call.ok = data, ok
@@ -245,6 +287,10 @@ func compressedStaticCtx(ctx context.Context, path string, info os.FileInfo, enc
 // gzipNegativeTTL, pruning expired entries and bounding the map.
 // Caller holds mu.
 func (c *gzipCacheT) storeNegativeLocked(key gzipCacheKey) {
+	c.storeNegativeTTLLocked(key, gzipNegativeTTL)
+}
+
+func (c *gzipCacheT) storeNegativeTTLLocked(key gzipCacheKey, ttl time.Duration) {
 	if c.negative == nil {
 		c.negative = make(map[gzipCacheKey]time.Time)
 	}
@@ -262,7 +308,7 @@ func (c *gzipCacheT) storeNegativeLocked(key gzipCacheKey) {
 			clear(c.negative)
 		}
 	}
-	c.negative[key] = now.Add(gzipNegativeTTL)
+	c.negative[key] = now.Add(ttl)
 }
 
 // storeLocked inserts data under key, evicting oldest entries
@@ -299,22 +345,36 @@ func (c *gzipCacheT) storeLocked(key gzipCacheKey, data []byte) {
 // ServeContent on its already-open file). One bounded re-read
 // covers a transient mid-deploy flip; a persistent mismatch
 // fails (and is negative-cached briefly by the caller).
+type compressResult int
+
+const (
+	compressOK compressResult = iota
+	compressIncompressible
+	compressFailed
+	compressAborted
+)
+
 func compressStaticFile(path string, want os.FileInfo, encoding string) ([]byte, bool) {
+	data, result := compressStaticFileQ(path, want, encoding, 11)
+	return data, result == compressOK
+}
+
+func compressStaticFileQ(path string, want os.FileInfo, encoding string, quality int) ([]byte, compressResult) {
 	if want.Size() < 0 || want.Size() > gzipMaxRawBytes {
-		return nil, false
+		return nil, compressIncompressible
 	}
 	var data []byte
 	for attempt := 0; attempt < 2; attempt++ {
 		f, err := os.Open(path)
 		if err != nil {
-			return nil, false
+			return nil, compressFailed
 		}
 		before, err := f.Stat()
 		if err != nil || before.IsDir() ||
 			before.Size() != want.Size() ||
 			!before.ModTime().Equal(want.ModTime()) {
 			_ = f.Close()
-			return nil, false
+			return nil, compressFailed
 		}
 		// Bounded: exactly want.Size()+1 at most, so a file
 		// growing under us cannot balloon memory; the +1
@@ -323,7 +383,7 @@ func compressStaticFile(path string, want os.FileInfo, encoding string) ([]byte,
 		after, serr := f.Stat()
 		_ = f.Close()
 		if err != nil || serr != nil {
-			return nil, false
+			return nil, compressFailed
 		}
 		if int64(len(data)) == want.Size() &&
 			after.Size() == before.Size() &&
@@ -331,42 +391,47 @@ func compressStaticFile(path string, want os.FileInfo, encoding string) ([]byte,
 			break
 		}
 		if attempt == 1 {
-			return nil, false // truncated/mismatch: never cache
+			return nil, compressFailed // truncated/mismatch: never cache
 		}
 		data = nil
 	}
 	if int64(len(data)) != want.Size() {
-		return nil, false
+		return nil, compressFailed
 	}
 	var buf bytes.Buffer
 	buf.Grow(len(data) / 3)
 	if encoding == "br" {
-		// Quality 11 (max): one-time cost per asset
-		// version, cached + warmed at startup; panel
-		// assets are a few hundred KB.
-		bw := brotli.NewWriterLevel(&buf, brotli.BestCompression)
+		// Quality 11 when warmed at startup, 9 on
+		// demand (round 35): one-time cost per asset
+		// version, cached; panel assets are a few
+		// hundred KB.
+		bw := brotli.NewWriterLevel(&buf, quality)
 		if _, err := bw.Write(data); err != nil {
-			return nil, false
+			return nil, compressFailed
 		}
 		if err := bw.Close(); err != nil {
-			return nil, false
+			return nil, compressFailed
 		}
 	} else {
-		zw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+		gzLevel := gzip.BestCompression
+		if quality < 11 {
+			gzLevel = gzip.DefaultCompression
+		}
+		zw, err := gzip.NewWriterLevel(&buf, gzLevel)
 		if err != nil {
-			return nil, false
+			return nil, compressFailed
 		}
 		if _, err := zw.Write(data); err != nil {
-			return nil, false
+			return nil, compressFailed
 		}
 		if err := zw.Close(); err != nil {
-			return nil, false
+			return nil, compressFailed
 		}
 	}
 	if buf.Len() >= len(data) {
-		return nil, false
+		return nil, compressIncompressible
 	}
-	return buf.Bytes(), true
+	return buf.Bytes(), compressOK
 }
 
 // acceptEncodingScanBudget bounds how much of Accept-Encoding
@@ -394,7 +459,7 @@ const acceptEncodingScanBudget = 1024
 // plain is always a safe answer. The scan itself is
 // allocation-free (substring views + EqualFold, no Split).
 func acceptsGzip(r *http.Request) bool {
-	_, gzipQ := parseAcceptEncoding(r)
+	_, gzipQ, _ := parseAcceptEncoding(r)
 	return gzipQ > 0
 }
 
@@ -407,10 +472,30 @@ func acceptsGzip(r *http.Request) bool {
 // explicit refusal could hide past the cutoff; explicit
 // verdicts already seen stand, the unseen coding is refused
 // rather than guessed).
-func parseAcceptEncoding(r *http.Request) (brQ, gzipQ float64) {
+// parseAcceptEncoding also reports identityRefused
+// (round 35 low): "identity;q=0", or "*;q=0" with no
+// explicit identity token, means the plain representation
+// is NOT acceptable (RFC 9110) -- serving it anyway (the
+// old behaviour) violates the client's explicit refusal;
+// the caller answers 406 when no compressed variant is
+// acceptable/available either.
+func parseAcceptEncoding(r *http.Request) (brQ, gzipQ float64, identityRefused bool) {
 	budget := acceptEncodingScanBudget
 	wildcardQ := -1.0
-	brSeen, gzipSeen := false, false
+	identityQ := -1.0
+	brSeen, gzipSeen, identitySeen := false, false, false
+	truncatedAny := false
+	defer func() {
+		switch {
+		case identitySeen:
+			identityRefused = identityQ == 0
+		case wildcardQ == 0 && !truncatedAny:
+			// "*;q=0" refuses identity too, unless an
+			// explicit identity token could hide past
+			// the scan budget.
+			identityRefused = true
+		}
+	}()
 	headers := r.Header.Values("Accept-Encoding")
 	for hi, header := range headers {
 		truncated := false
@@ -439,7 +524,8 @@ func parseAcceptEncoding(r *http.Request) (brQ, gzipQ float64) {
 			isBR := strings.EqualFold(token, "br")
 			isGzip := strings.EqualFold(token, "gzip") ||
 				strings.EqualFold(token, "x-gzip")
-			if !isBR && !isGzip && token != "*" {
+			isIdentity := strings.EqualFold(token, "identity")
+			if !isBR && !isGzip && !isIdentity && token != "*" {
 				continue
 			}
 			q := acceptEncodingQ(params)
@@ -452,25 +538,30 @@ func parseAcceptEncoding(r *http.Request) (brQ, gzipQ float64) {
 				if !gzipSeen {
 					gzipSeen, gzipQ = true, q
 				}
+			case isIdentity:
+				if !identitySeen {
+					identitySeen, identityQ = true, q
+				}
 			default:
 				if wildcardQ < 0 {
 					wildcardQ = q
 				}
 			}
-			if brSeen && gzipSeen {
-				return brQ, gzipQ
+			if brSeen && gzipSeen && identitySeen {
+				return brQ, gzipQ, false
 			}
 		}
 		if truncated || (budget <= 0 && hi < len(headers)-1) {
 			// Unexamined header remains: explicit
 			// verdicts stand, unseen codings refuse.
+			truncatedAny = true
 			if !brSeen {
 				brQ = 0
 			}
 			if !gzipSeen {
 				gzipQ = 0
 			}
-			return brQ, gzipQ
+			return brQ, gzipQ, false
 		}
 	}
 	if !brSeen && wildcardQ > 0 {
@@ -479,13 +570,13 @@ func parseAcceptEncoding(r *http.Request) (brQ, gzipQ float64) {
 	if !gzipSeen && wildcardQ > 0 {
 		gzipQ = wildcardQ
 	}
-	return brQ, gzipQ
+	return brQ, gzipQ, false
 }
 
 // preferredEncodings orders the content encodings to try:
 // higher q first, brotli winning ties (round 34).
 func preferredEncodings(r *http.Request) []string {
-	brQ, gzipQ := parseAcceptEncoding(r)
+	brQ, gzipQ, _ := parseAcceptEncoding(r)
 	switch {
 	case brQ > 0 && gzipQ > 0:
 		if gzipQ > brQ {
@@ -712,9 +803,17 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 	// path (ranges over a compressed representation would
 	// need the compressed bytes addressed, which panel
 	// clients never ask for).
+	_, _, identityRefused := parseAcceptEncoding(r)
 	var encodings []string
-	if r.Header.Get("Range") == "" && compressibleStaticExt(path) {
+	if compressibleStaticExt(path) {
 		encodings = preferredEncodings(r)
+	}
+	if r.Header.Get("Range") != "" && !identityRefused {
+		// Range requests keep the plain ServeContent
+		// path -- unless identity is refused, in which
+		// case Range is ignored and a compressed full
+		// body serves instead (round 35 low).
+		encodings = nil
 	}
 	plainETag := fmt.Sprintf("\"%x-%x\"", info.Size(), info.ModTime().UnixNano())
 	etagFor := func(encoding string) string {
@@ -738,13 +837,18 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 	// where ServeContent re-checks If-Match against the
 	// plain ETag in the header.
 	precondETags := []string{plainETag}
-	if r.Header.Get("Range") == "" {
+	if r.Header.Get("Range") == "" || identityRefused {
 		for _, enc := range []string{"br", "gzip"} {
 			precondETags = append(precondETags, etagFor(enc))
 		}
 	}
 	if staticPreconditionFailed(r, info.ModTime(), precondETags...) {
 		w.WriteHeader(http.StatusPreconditionFailed)
+		return
+	}
+	if identityRefused && len(encodings) == 0 {
+		// No acceptable representation (round 35 low).
+		w.WriteHeader(http.StatusNotAcceptable)
 		return
 	}
 	if ifNoneMatch(r, etag) {
@@ -807,6 +911,14 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 		}
 	}
 	if len(encodings) > 0 && compEncoding == "" {
+		if identityRefused {
+			// Compressed variants unavailable and
+			// identity explicitly refused: 406, never
+			// the refused plain body.
+			h.Del("ETag")
+			w.WriteHeader(http.StatusNotAcceptable)
+			return
+		}
 		// Incompressible/unreadable in every accepted
 		// encoding: plain is what ServeContent sends.
 		h.Set("ETag", plainETag)
@@ -984,7 +1096,8 @@ func WarmStaticAssets(cfg *config.Config) {
 	names := []string{
 		"index.html", "app.js", "style.css", "theme-init.js",
 		"passphrase-check.js", "favicon.svg",
-		"fonts/ubuntu-400.woff2", "fonts/ubuntu-500.woff2",
+		// Fonts are woff2 (already compressed): not
+		// warmed, not outer-compressed (round 35 low).
 	}
 	go func() {
 		for _, name := range names {
@@ -994,7 +1107,7 @@ func WarmStaticAssets(cfg *config.Config) {
 				continue
 			}
 			for _, enc := range []string{"br", "gzip"} {
-				compressedStaticCtx(context.Background(), path, info, enc)
+				compressedStaticCtxQ(context.Background(), path, info, enc, 11)
 			}
 		}
 	}()

@@ -10,12 +10,16 @@ set -euo pipefail
 umask 022
 cd "$(dirname "$0")/.."
 
-# Toolchain floor (round 34): go.mod pins go/toolchain 1.26.12 --
-# govulncheck flags reachable stdlib vulnerabilities in older
-# releases. With GOTOOLCHAIN=auto (the default) the go command
-# fetches/uses 1.26.12 itself; fail clearly instead of building
-# vulnerable or erroring obscurely when it cannot (GOTOOLCHAIN=local
-# with an older go, or a pre-toolchain-support go).
+# Toolchain floor (round 34, wording corrected round 35):
+# go.mod's "go 1.26.12" line is a FLOOR, not an exact pin
+# (there is no toolchain line): any Go >= 1.26.12 builds,
+# and with GOTOOLCHAIN=auto (the default) an older local
+# go fetches a toolchain satisfying the floor itself.
+# govulncheck flags reachable stdlib vulnerabilities in
+# older releases, so fail clearly instead of building
+# vulnerable or erroring obscurely when the floor cannot
+# be met (GOTOOLCHAIN=local with an older go, or a
+# pre-toolchain-support go).
 require_go_version() {
   local ver major minor patch rest
   ver="$(go env GOVERSION 2>/dev/null || true)"
@@ -28,7 +32,7 @@ require_go_version() {
       exit 1 ;;
   esac
   if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && { [ "$minor" -lt 26 ] || { [ "$minor" -eq 26 ] && [ "$patch" -lt 12 ]; }; }; }; then
-    echo "error: Go $ver is too old; XArcVault requires Go >= 1.26.12 (go.mod toolchain pin). Install Go 1.26.12+ or unset GOTOOLCHAIN=local so the pinned toolchain is used." >&2
+    echo "error: Go $ver is too old; XArcVault requires Go >= 1.26.12 (the go.mod floor). Install Go 1.26.12+ or unset GOTOOLCHAIN=local so a toolchain satisfying the floor is fetched." >&2
     exit 1
   fi
 }
