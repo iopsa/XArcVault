@@ -199,7 +199,7 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 			pageCancel()
 			if err != nil {
 				if budgetExhausted() {
-					log.Printf("Listing folder %s: budget exhausted after %d page(s), returning %d entries truncated", target, pagesFetched, len(items))
+					log.Printf("Listing folder %s: budget exhausted after %d page(s), returning %d entries truncated", logRef(target), pagesFetched, len(items))
 					truncatedReason = "timeout"
 					break
 				}
@@ -209,13 +209,13 @@ func ListFiles(cfg *config.Config, pool *drive.Pool) http.Handler {
 					// listing instead of discarding thousands
 					// of entries and forcing a full refetch.
 					pool.HandleAuthError(stamp, err)
-					log.Printf("Listing folder %s: error after %d page(s), returning %d entries truncated: %v", target, pagesFetched, len(items), err)
+					log.Printf("Listing folder %s: error after %d page(s), returning %d entries truncated: %s", logRef(target), pagesFetched, len(items), logErrStatus(err))
 					truncatedReason = "error"
 					break
 				}
 				bufs.items = items
 				pool.HandleAuthError(stamp, err)
-				log.Printf("Failed to list folder %s: %v", target, err)
+				log.Printf("Failed to list folder %s: %s", logRef(target), logErrStatus(err))
 				writeErr(w, driveErrorStatus(err), "Failed to load files.")
 				return
 			}

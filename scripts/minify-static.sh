@@ -10,11 +10,20 @@
 # its output back over the readable source.
 #
 # Usage: scripts/minify-static.sh SRC_DIR DST_DIR
-#   DST_DIR is created fresh (it must not exist or be empty),
-#   must not be SRC_DIR or inside it, and is published by
-#   rename from a staging directory next to it: a failed run
-#   leaves DST_DIR absent/empty, never a half-minified tree
-#   that looks deployable (round 36).
+#   DST_DIR is created fresh (it must not exist at all —
+#   round 37: an existing empty DST_DIR used to be rmdir-ed
+#   before the publish rename, leaving a window where the
+#   destination was absent and a crash/race could lose it;
+#   refusing it keeps publish a single atomic rename onto
+#   an absent path. Both automated callers already pass an
+#   absent destination — the Dockerfile's /static-min and
+#   build-release.sh's ${stage}/static — so only a manual
+#   run that pre-created the directory must remove it
+#   first, which the error message says). DST_DIR must not
+#   be SRC_DIR or inside it, and is published by rename
+#   from a staging directory next to it: a failed run
+#   leaves DST_DIR absent, never a half-minified tree that
+#   looks deployable (round 36).
 #
 # Requires Bun 1.4.4 exactly — the version pinned in the
 # Dockerfile minify stage (oven/bun:1.4.4-alpine). A different
@@ -33,9 +42,10 @@
 # static/<dir>/x.js would have shipped readable unnoticed.
 #
 # Fail-closed: a missing/wrong-version Bun, a parse error, a
-# symlink inside SRC_DIR, or an output that is not smaller
-# than its input aborts the build/deploy. There is no silent
-# fallback to shipping unminified assets.
+# symlink or special file (FIFO/device/socket) inside
+# SRC_DIR, an existing DST_DIR, or an output that is not
+# smaller than its input aborts the build/deploy. There is
+# no silent fallback to shipping unminified assets.
 set -eu
 umask 022
 
@@ -53,12 +63,8 @@ if [ -L "$dst" ]; then
   echo "error: destination $dst is a symlink; refusing to publish through it" >&2
   exit 1
 fi
-if [ -e "$dst" ] && [ ! -d "$dst" ]; then
-  echo "error: destination $dst exists and is not a directory" >&2
-  exit 1
-fi
-if [ -d "$dst" ] && [ -n "$(ls -A "$dst" 2>/dev/null)" ]; then
-  echo "error: destination $dst exists and is not empty" >&2
+if [ -e "$dst" ]; then
+  echo "error: destination $dst already exists; remove it first (publish is a single rename onto an absent path, so even an empty directory is refused)" >&2
   exit 1
 fi
 
@@ -162,6 +168,18 @@ if [ -n "$(find "$src_abs" -type l -print | head -n 1)" ]; then
   exit 1
 fi
 
+# Special files are refused too (round 37), alongside the
+# symlink check above: cp -r would hang forever reading a
+# FIFO with no writer, and a device/socket has no business
+# in the panel assets either. find only stats entries here,
+# it never opens them, so the check itself cannot hang.
+# (Symlinks are already refused above, so anything that is
+# neither a regular file nor a directory is special.)
+if [ -n "$(find "$src_abs" ! -type f ! -type d -print | head -n 1)" ]; then
+  echo "error: source $src contains a special file (FIFO/device/socket); refusing to copy it" >&2
+  exit 1
+fi
+
 # Build in a staging directory next to the destination and
 # publish by rename (round 36): the destination only ever
 # appears complete. Staging is a sibling, so the rename stays
@@ -176,9 +194,8 @@ mkdir -p "$dst_parent"
 # source.
 dst_abs=$(canon_path "$dst_abs")
 guard_dst_outside_src
-if [ -L "$dst_abs" ] || { [ -e "$dst_abs" ] && [ ! -d "$dst_abs" ]; } ||
-   { [ -d "$dst_abs" ] && [ -n "$(ls -A "$dst_abs" 2>/dev/null)" ]; }; then
-  echo "error: destination $dst exists and is not an empty directory" >&2
+if [ -L "$dst_abs" ] || [ -e "$dst_abs" ]; then
+  echo "error: destination $dst already exists; remove it first (publish is a single rename onto an absent path, so even an empty directory is refused)" >&2
   exit 1
 fi
 dst_parent=${dst_abs%/*}
@@ -195,9 +212,18 @@ trap 'exit 143' TERM
 
 cp -r "$src_abs"/. "$staging"/
 
+# Minifier temp output goes in a unique mktemp directory in
+# the staging root (round 37), never at a fixed name beside
+# the input: a source file literally named x.js.tmp.js used
+# to be overwritten by x.js's temp output and then minified
+# in its place, silently dropping the real x.js.tmp.js from
+# the output. The temp file keeps a real .js/.css name
+# inside that directory so Bun/Node still recognise it, and
+# the directory is removed before publish.
 minify_js() {
   _f=$1
-  _tmp="$_f.tmp.js"
+  _tmpdir=$(mktemp -d "$staging/.minify-tmp.XXXXXX")
+  _tmp="$_tmpdir/out.js"
   bun build "$_f" --target=browser \
     --minify-whitespace --minify-syntax \
     --outfile "$_tmp" >/dev/null
@@ -214,16 +240,18 @@ minify_js() {
   _after=$(wc -c < "$_tmp")
   if [ "$_after" -ge "$_before" ]; then
     echo "error: minified $_f is not smaller ($_before -> $_after); aborting" >&2
-    rm -f "$_tmp"
+    rm -rf "$_tmpdir"
     exit 1
   fi
   mv "$_tmp" "$_f"
+  rm -rf "$_tmpdir"
   echo "minify-static: ${_f#"$staging"/} $_before -> $_after bytes"
 }
 
 minify_css() {
   _f=$1
-  _tmp="$_f.tmp.css"
+  _tmpdir=$(mktemp -d "$staging/.minify-tmp.XXXXXX")
+  _tmp="$_tmpdir/out.css"
   bun build "$_f" --minify --external "/fonts/*" \
     --outfile "$_tmp" >/dev/null
   # Re-parse the output like the JS path (round 36): a
@@ -235,18 +263,23 @@ minify_css() {
   _after=$(wc -c < "$_tmp")
   if [ "$_after" -ge "$_before" ]; then
     echo "error: minified $_f is not smaller ($_before -> $_after); aborting" >&2
-    rm -f "$_tmp"
+    rm -rf "$_tmpdir"
     exit 1
   fi
   mv "$_tmp" "$_f"
+  rm -rf "$_tmpdir"
   echo "minify-static: ${_f#"$staging"/} $_before -> $_after bytes"
 }
 
 # Recurse into subdirectories (round 36), dot-entries
 # included, so no .js/.css anywhere in the tree ships
-# unminified. The glob list is expanded before the loop
-# body runs, so the *.tmp.* files minify_* creates beside
-# its input are never visited as inputs themselves.
+# unminified. A source file named *.tmp.js/*.tmp.css is an
+# ordinary input here and is minified like any other
+# (round 37: minify_* temp output now lives in a unique
+# mktemp directory in the staging root, created and removed
+# per file, so it can neither clobber such a source file
+# nor be visited as an input — the glob list is expanded
+# before the loop body runs).
 minify_tree() {
   for _entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
     [ -e "$_entry" ] || continue
@@ -269,12 +302,17 @@ minify_tree "$staging"
 # the mktemp staging root from 0700 to a+rX.
 find "$staging" \( -type d -o -type f \) -exec chmod a+rX {} +
 
-# Publish: the destination was verified absent-or-empty
-# above; rmdir fails (aborting, staging cleaned, destination
-# untouched) if something filled it meanwhile. The rename
-# itself is atomic on the shared parent filesystem.
-if [ -d "$dst_abs" ]; then
-  rmdir "$dst_abs"
+# Publish: the destination was verified absent above and
+# is re-checked here (round 37) — if something created it
+# meanwhile, abort with staging cleaned and the destination
+# untouched rather than nesting the staging tree inside it
+# (mv onto an existing directory) or removing it first
+# (the old rmdir-then-mv window where the destination was
+# absent). The rename itself is atomic on the shared
+# parent filesystem.
+if [ -e "$dst_abs" ] || [ -L "$dst_abs" ]; then
+  echo "error: destination $dst appeared during minification; refusing to publish over it" >&2
+  exit 1
 fi
 mv "$staging" "$dst_abs"
 staging=

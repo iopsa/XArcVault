@@ -1553,9 +1553,23 @@ func (p *Pool) checkWithin(ctx context.Context, svc *gdrive.Service, id string, 
 		}
 		call := &ancestryCall{done: make(chan struct{})}
 		walkGen := p.ancestryGeneration()
+		// Round 37 low: cap the detached walk by the
+		// caller's remaining deadline. An in-gate fresh
+		// re-verdict runs on a 10s ctx, but the walk
+		// goroutine previously kept its semaphore slot
+		// for the full 30s ancestryWalkTimeout after
+		// the caller had already returned Uncertain --
+		// gate released, slot pinned, fresh checks
+		// queueing behind dead work.
+		walkTimeout := ancestryWalkTimeout
+		if deadline, ok := ctx.Deadline(); ok {
+			if remaining := time.Until(deadline); remaining < walkTimeout {
+				walkTimeout = remaining
+			}
+		}
 		go func() {
 			defer release()
-			p.runAncestryWalk(ctx, ancestryCallKey{}, call, svc, id, stamp, root, allowTrashed, fresh, walkGen, ancestryWalkTimeout, ancestryMaxNodes)
+			p.runAncestryWalk(ctx, ancestryCallKey{}, call, svc, id, stamp, root, allowTrashed, fresh, walkGen, walkTimeout, ancestryMaxNodes)
 		}()
 		select {
 		case <-call.done:

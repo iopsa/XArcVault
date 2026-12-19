@@ -32,7 +32,7 @@ func (p *Pool) checkAccountQuota(ctx context.Context, stamp HealthStamp, svc *gd
 	about, err := svc.About.Get().Fields("storageQuota").Context(ctx).Do()
 	if err != nil {
 		p.HandleAuthError(stamp, err)
-		log.Printf("Failed to check quota for %s: %v", email, err)
+		log.Printf("Failed to check quota for %s: %s", logRef(email), errStatusForLog(err))
 		q := AccountQuota{Email: email, Limit: 0, Usage: 0, Free: -1, Health: HealthError,
 			HealthMessage: "Failed to check quota: " + err.Error()}
 		if status, _ := p.AccountHealth(email); status == HealthReconnectRequired {
@@ -323,11 +323,21 @@ func (p *Pool) CreditQuotaAfterDeleteSnapshot(email string, bytes int64, snap Qu
 	delete(p.quotaBackoff, email)
 	p.bumpBackoffClearGenLocked(email)
 	p.bumpQuotaAcctGenLocked(email)
-	hit.val.Usage -= bytes
-	if hit.val.Usage < 0 {
-		hit.val.Usage = 0
+	// Round 37 low: clamp the credit to the snapshot
+	// row's Usage. Freed bytes beyond Usage (usage
+	// already reflected part of the delete, or the
+	// freed figure overstates) previously inflated
+	// Free past the true value until TTL, over-admitting
+	// uploads against phantom space.
+	credit := bytes
+	if credit > hit.val.Usage {
+		credit = hit.val.Usage
 	}
-	hit.val.Free += bytes
+	if credit < 0 {
+		credit = 0
+	}
+	hit.val.Usage -= credit
+	hit.val.Free += credit
 	if hit.val.Limit > 0 && hit.val.Free > hit.val.Limit {
 		hit.val.Free = hit.val.Limit
 	}

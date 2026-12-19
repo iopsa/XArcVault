@@ -367,16 +367,21 @@ func TestDuplicateServiceAccountFirstFileWins(t *testing.T) {
 		t.Fatalf("Emails = %v, want exactly [dup@example.com]", emails)
 	}
 	logs := logBuf.String()
-	if !strings.Contains(logs, "Duplicate service account dup@example.com") ||
-		!strings.Contains(logs, `"aaa-sa.json"`) ||
-		!strings.Contains(logs, `"bbb-sa.json"`) ||
+	// Round 37: the log carries hash refs only, never the raw
+	// email or filenames.
+	if !strings.Contains(logs, "Duplicate service account "+logRef("dup@example.com")) ||
 		!strings.Contains(logs, "keeping") {
-		t.Errorf("duplicate warning does not name kept/ignored files:\n%s", logs)
+		t.Errorf("duplicate warning lacks redacted refs:\n%s", logs)
+	}
+	if strings.Contains(logs, "dup@example.com") ||
+		strings.Contains(logs, "aaa-sa.json") ||
+		strings.Contains(logs, "bbb-sa.json") {
+		t.Errorf("duplicate warning leaks raw email/filename:\n%s", logs)
 	}
 	// The kept file is the sorted-first one.
-	if idx := strings.Index(logs, "keeping"); idx < 0 ||
-		!strings.HasPrefix(logs[idx:], `keeping "aaa-sa.json", ignoring "bbb-sa.json"`) {
-		t.Errorf("first file did not win:\n%s", logs)
+	wantKeep := "keeping " + safeKeyForLog("aaa-sa.json") + ", ignoring " + safeKeyForLog("bbb-sa.json")
+	if !strings.Contains(logs, wantKeep) {
+		t.Errorf("first file did not win (want %q):\n%s", wantKeep, logs)
 	}
 }
 

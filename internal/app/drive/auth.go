@@ -331,7 +331,7 @@ func (p *Pool) HandleAuthError(stamp HealthStamp, err error) {
 			return // already handled this window; mark stands
 		}
 	}
-	logErr("OAuth token for account "+stamp.Email+" is invalid/revoked; reconnect required.", err)
+	log.Printf("OAuth token for account %s is invalid/revoked (%s); reconnect required.", logRef(stamp.Email), errStatusForLog(err))
 	p.markHealthStampLocked(stamp, HealthReconnectRequired,
 		"Google rejected the stored grant (revoked or expired). Reconnect this account.")
 	if p.revokedBackoff == nil {
@@ -781,7 +781,7 @@ func (p *Pool) persistRotatedRefreshToken(email, expected, refresh string) (bool
 		last := p.journalRotationLogAt[acct]
 		if time.Since(last) >= journalRotationRetryBackoff {
 			p.journalRotationLogAt[acct] = time.Now()
-			log.Printf("Not persisting rotated refresh token for %s: backup import journal pending recovery; restart the server.", acct)
+			log.Printf("Not persisting rotated refresh token for %s: backup import journal pending recovery; restart the server.", logRef(acct))
 		}
 		p.journalRotationLogMu.Unlock()
 		return false, config.ErrJournalPending

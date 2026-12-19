@@ -352,6 +352,29 @@ func diskAvailSnapshot(dir string) (avail, total int64, gen uint64, err error) {
 	return avail, total, gen, err
 }
 
+// markStaged records that staging is complete and the
+// file on disk is exactly size bytes (round 37 low).
+// Until then promised/checkedTo may exceed the staged
+// bytes (declared Content-Length includes multipart
+// overhead; checkedTo is rounded up), and that
+// promised-but-unwritten span counted against other
+// uploads for the WHOLE Drive leg -- a phantom promise
+// that could 507 a concurrent upload on a nearly-full
+// disk even though the bytes were already on disk and
+// reflected in statfs. After markStaged the unwritten
+// span is zero; the staged file itself stays accounted
+// by statfs until release.
+func (d *diskStagingReservation) markStaged(size int64) {
+	diskStagingMu.Lock()
+	d.staged = size
+	d.lastTarget = size
+	d.promised = size
+	d.checkedTo = size
+	diskStagingGen++
+	d.checkedGen = diskStagingGen
+	diskStagingMu.Unlock()
+}
+
 // promisedBytes reports the current staging promise, so ensure
 // can tell whether growing to a target is pure bookkeeping
 // (within the promise) or needs a statfs.
@@ -693,7 +716,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// promise in ensure() below. Released when the handler
 		// returns (the staged file is gone by then).
 		if err := os.MkdirAll(cfg.UploadTmpDir(), 0o700); err != nil {
-			log.Printf("[Upload] staging dir unavailable: %v", err)
+			log.Printf("[Upload] staging dir unavailable: %s", logErrStatus(err))
 			fail(http.StatusInternalServerError, "Upload staging is unavailable.")
 			return
 		}
@@ -704,13 +727,13 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				if errors.Is(err, errDiskFull) {
 					fail(http.StatusInsufficientStorage, "Not enough local disk space to stage this upload.")
 				} else {
-					log.Printf("[Upload] disk check failed: %v", err)
+					log.Printf("[Upload] disk check failed: %s", logErrStatus(err))
 					fail(http.StatusInternalServerError, "Upload staging is unavailable.")
 				}
 				return
 			}
 		} else if _, _, derr := diskSpaceFn(cfg.UploadTmpDir()); derr != nil {
-			log.Printf("[Upload] disk check failed: %v", derr)
+			log.Printf("[Upload] disk check failed: %s", logErrStatus(derr))
 			fail(http.StatusInternalServerError, "Upload staging is unavailable.")
 			return
 		}
@@ -982,7 +1005,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				if errors.Is(err, errDiskFull) {
 					return errDiskFull
 				}
-				log.Printf("[Upload] disk check failed: %v", err)
+				log.Printf("[Upload] disk check failed: %s", logErrStatus(err))
 				return fmt.Errorf("%w: %w", errStagingWrite, err)
 			}
 			rounded := roundedReservationNeed(targetBytes, limitFor(target.free), declaredBytes > 0)
@@ -1111,7 +1134,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			}
 			if err != nil {
 				if !respondedNow() {
-					log.Printf("[Upload] multipart read failed: %v", err)
+					log.Printf("[Upload] multipart read failed: %s", logErrStatus(err))
 					w.Header().Set("Connection", "close")
 					fail(http.StatusBadRequest, "Failed to read upload.")
 				}
@@ -1135,7 +1158,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				// it unbounded (H4). On success the part is
 				// at EOF and NextPart advances safely.
 				if ferr != nil {
-					log.Printf("[Upload] field read failed: %v", ferr)
+					log.Printf("[Upload] field read failed: %s", logErrStatus(ferr))
 					failPart(part, http.StatusBadRequest, "Failed to read upload.")
 					return
 				}
@@ -1280,7 +1303,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 					ancBlocked, ancErr = folderDeleteBlocks(ctx, pool, checkerSvc, checkerStamp, uploadFolder)
 				})
 				if ancErr != nil {
-					log.Printf("[Upload] pre-staging ancestor check uncertain for %s (falling through): %v", uploadFolder, ancErr)
+					log.Printf("[Upload] pre-staging ancestor check uncertain for %s (falling through): %s", logRef(uploadFolder), logErrStatus(ancErr))
 				} else if ancBlocked {
 					reject(http.StatusConflict, "Destination folder is being deleted. Try again shortly.")
 					return
@@ -1352,7 +1375,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 			tmp, terr := os.CreateTemp(cfg.UploadTmpDir(), "upload_*")
 			if terr != nil {
-				log.Printf("[Upload] temp file failed: %v", terr)
+				log.Printf("[Upload] temp file failed: %s", logErrStatus(terr))
 				if isDiskFullErr(terr) {
 					reject(http.StatusInsufficientStorage, "Not enough local disk space to stage this upload.")
 				} else {
@@ -1365,7 +1388,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			stateMu.Unlock()
 			registerUploadTemp(tmp.Name())
 
-			log.Printf("[Upload] Receiving '%s', staging to disk...", filename)
+			log.Printf("[Upload] Receiving '%s', staging to disk...", logRef(filename))
 			resetReadIdle()
 			// onProgress is throttled to 5s inside copyStaging.
 			// Touch the reservation there too, not only in
@@ -1409,25 +1432,26 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				case errors.Is(cerr, errDiskFull) || isDiskFullErr(cerr):
 					// Staging ran out of local disk (ENOSPC on
 					// write included): 507, not a client 400 (L9).
-					log.Printf("[Upload] staging disk full: %v", cerr)
+					log.Printf("[Upload] staging disk full: %s", logErrStatus(cerr))
 					fail(http.StatusInsufficientStorage,
 						"Not enough local disk space to stage this upload.")
 				case errors.Is(cerr, errStagingWrite):
 					// Other staging write faults (EIO etc.) are
 					// server-side: 500, not 400 (L9).
-					log.Printf("[Upload] staging write failed: %v", cerr)
+					log.Printf("[Upload] staging write failed: %s", logErrStatus(cerr))
 					fail(http.StatusInternalServerError, "Failed to stage the upload.")
 				default:
-					log.Printf("[Upload] receive failed: %v", cerr)
+					log.Printf("[Upload] receive failed: %s", logErrStatus(cerr))
 					fail(http.StatusBadRequest, "Failed to receive the file.")
 				}
 				drainRestFrom(r, rc, mr, part)
 				return
 			}
 			stagedSize = written
+			diskRes.markStaged(stagedSize)
 			if err := tmp.Close(); err != nil {
 				removeTmp()
-				log.Printf("[Upload] temp close failed: %v", err)
+				log.Printf("[Upload] temp close failed: %s", logErrStatus(err))
 				if isDiskFullErr(err) {
 					fail(http.StatusInsufficientStorage, "Not enough local disk space to stage this upload.")
 				} else {
@@ -1574,7 +1598,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 					destRetries < pool.Size() && ctx.Err() == nil {
 					destRetries++
 					legTried[target.email] = true
-					log.Printf("[Upload] destination check uncertain via %s (%d); trying another account", target.email, status)
+					log.Printf("[Upload] destination check uncertain via %s (%d); trying another account", logRef(target.email), status)
 					if pickNextLegAccount() {
 						continue
 					}
@@ -1603,12 +1627,12 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				return
 			}
 			unpin := target.reservation.Pin()
-			log.Printf("[Upload] Sending '%s' to Google Drive (%s)", filename, target.email)
+			log.Printf("[Upload] Sending '%s' to Google Drive (%s)", logRef(filename), logRef(target.email))
 			src, oerr := os.Open(stagedPath)
 			if oerr != nil {
 				unpin()
 				removeTmp()
-				log.Printf("[Upload] staged file open failed: %v", oerr)
+				log.Printf("[Upload] staged file open failed: %s", logErrStatus(oerr))
 				fail(http.StatusInternalServerError, "Failed to stage the upload.")
 				return
 			}
@@ -1701,8 +1725,8 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				if landed := lookupLandedUploadGated(context.WithoutCancel(ctx), svc,
 					uploadFolder, filename, stagedSize,
 					driveLegStart.Add(-landedUploadClockSkew), landedSnap, twin); landed != nil {
-					log.Printf("[Upload] Drive leg errored (%v) but '%s' landed as %s; treating as success",
-						uerr, filename, landed.Id)
+					log.Printf("[Upload] Drive leg errored (%s) but '%s' landed as %s; treating as success",
+						logErrStatus(uerr), logRef(filename), logRef(landed.Id))
 					uploaded = landed
 				}
 			}
@@ -1715,7 +1739,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			if legAttempts >= uploadLegMaxAttempts || ambiguous ||
 				!isDefinitiveQuotaAuthUploadError(uerr) || ctx.Err() != nil {
 				removeTmp()
-				log.Printf("[Upload] Google Drive upload failed: %v", uerr)
+				log.Printf("[Upload] Google Drive upload failed: %s", logErrStatus(uerr))
 				fail(http.StatusBadGateway, "Failed to upload the file to Google Drive.")
 				return
 			}
@@ -1723,10 +1747,10 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// staged bytes on another account and retry
 			// the leg (same twin registration).
 			legTried[target.email] = true
-			log.Printf("[Upload] Drive leg definitively refused on %s (%v); retrying on another account", target.email, uerr)
+			log.Printf("[Upload] Drive leg definitively refused on %s (%s); retrying on another account", logRef(target.email), logErrStatus(uerr))
 			if !pickNextLegAccount() {
 				removeTmp()
-				log.Printf("[Upload] Google Drive upload failed (no other account fits): %v", uerr)
+				log.Printf("[Upload] Google Drive upload failed (no other account fits): %s", logErrStatus(uerr))
 				fail(http.StatusBadGateway, "Failed to upload the file to Google Drive.")
 				return
 			}
@@ -1748,7 +1772,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			blocked, berr := folderDeleteBlocks(recheckCtx, pool, svc, stamp, uploadFolder)
 			recheckCancel()
 			if berr != nil {
-				log.Printf("[Upload] post-leg delete-registry recheck uncertain for %s: %v", uploadFolder, berr)
+				log.Printf("[Upload] post-leg delete-registry recheck uncertain for %s: %s", logRef(uploadFolder), logErrStatus(berr))
 			} else if blocked && waitDeleteClaimRelease(ctx, cfg, pool, svc, stamp, uploadFolder) {
 				// Round 14 M7: the racing delete aborted on
 				// this upload's destination registration
@@ -1757,7 +1781,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				// still in the archive. Keep the landed file
 				// and report success instead of double-
 				// aborting (upload cleanup + delete 409).
-				log.Printf("[Upload] destination %s delete claim released after leg; landed file %s kept", uploadFolder, uploaded.Id)
+				log.Printf("[Upload] destination %s delete claim released after leg; landed file %s kept", logRef(uploadFolder), logRef(uploaded.Id))
 			} else if blocked {
 				// Separate budget: the recheck walk may have
 				// consumed most of its own.
@@ -1768,8 +1792,8 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				removeTmp()
 				if delErr != nil && driveErrorStatus(delErr) != http.StatusNotFound {
 					pool.HandleAuthError(target.stamp, delErr)
-					log.Printf("[Upload] destination %s claimed by delete during leg; cleanup of %s failed: %v",
-						uploadFolder, uploaded.Id, delErr)
+					log.Printf("[Upload] destination %s claimed by delete during leg; cleanup of %s failed: %s",
+						logRef(uploadFolder), logRef(uploaded.Id), logErrStatus(delErr))
 					auditLog(cfg, "upload_delete_conflict_cleanup_failed", filename+" -> "+target.email)
 					fail(http.StatusConflict, "The destination folder started being deleted during the upload, and the uploaded file could not be removed. It may be deleted with the folder.")
 					return
@@ -1777,7 +1801,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 				pool.AncestryDelete(uploaded.Id)
 				pool.MetaDelete(uploaded.Id)
 				drive.FindCacheDelete(uploaded.Id)
-				log.Printf("[Upload] destination %s claimed by delete during leg; removed landed file %s", uploadFolder, uploaded.Id)
+				log.Printf("[Upload] destination %s claimed by delete during leg; removed landed file %s", logRef(uploadFolder), logRef(uploaded.Id))
 				auditLog(cfg, "upload_delete_conflict", filename+" -> "+target.email)
 				fail(http.StatusConflict, "The destination folder started being deleted during the upload, so the uploaded file was removed. Try again shortly.")
 				return
@@ -1799,7 +1823,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 		pool.MarkInArchive(uploaded.Id)
 		auditLog(cfg, "upload", filename+" -> "+target.email)
 		removeTmp()
-		log.Printf("[Upload] Finished '%s' (%d bytes) to %s", filename, stagedSize, target.email)
+		log.Printf("[Upload] Finished '%s' (%d bytes) to %s", logRef(filename), stagedSize, logRef(target.email))
 		succeed(uploadResponse{
 			Status:      "success",
 			AccountUsed: target.email,
@@ -2460,12 +2484,12 @@ func (h *uploadTwinHandle) release() {
 // later list attempt) poisons the claim just the same.
 func lookupLandedUploadGated(ctx context.Context, svc *gdrive.Service, parent, name string, size int64, notBefore time.Time, snap landedSnapshot, twin *uploadTwinHandle) *gdrive.File {
 	if twin != nil && twin.Overlapped() {
-		log.Printf("[Upload] landed claim suppressed: concurrent same-name upload into %s", parent)
+		log.Printf("[Upload] landed claim suppressed: concurrent same-name upload into %s", logRef(parent))
 		return nil
 	}
 	landed := lookupLandedUpload(ctx, svc, parent, name, size, notBefore, snap)
 	if landed != nil && twin != nil && twin.Overlapped() {
-		log.Printf("[Upload] landed claim suppressed: same-name upload into %s started during lookup", parent)
+		log.Printf("[Upload] landed claim suppressed: same-name upload into %s started during lookup", logRef(parent))
 		return nil
 	}
 	return landed
@@ -2480,7 +2504,7 @@ func snapshotLandedCandidates(ctx context.Context, svc *gdrive.Service, parent, 
 	defer cancel()
 	candidates, complete, err := listLandedCandidates(ctx, svc, parent, name, size, true)
 	if err != nil {
-		log.Printf("[Upload] landed-upload snapshot failed (no landed claim possible): %v", err)
+		log.Printf("[Upload] landed-upload snapshot failed (no landed claim possible): %s", logErrStatus(err))
 		return landedSnapshot{}
 	}
 	snap := landedSnapshot{ids: make(map[string]struct{}, len(candidates)), complete: complete}
@@ -2547,7 +2571,7 @@ func lookupLandedUpload(ctx context.Context, svc *gdrive.Service, parent, name s
 		}
 		candidates, complete, err := listLandedCandidates(ctx, svc, parent, name, size, false)
 		if err != nil {
-			log.Printf("[Upload] landed-upload lookup failed: %v", err)
+			log.Printf("[Upload] landed-upload lookup failed: %s", logErrStatus(err))
 			if !isAmbiguousDriveUploadError(err) {
 				return nil // definitive: a second attempt cannot help
 			}

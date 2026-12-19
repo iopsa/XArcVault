@@ -103,14 +103,17 @@ func TestPoolLoadSkipsUnusableTokenKeys(t *testing.T) {
 	if status, _ := p.AccountHealth("not-an-email"); status != HealthOK {
 		t.Errorf("health for skipped key = %s, want pruned (ok)", status)
 	}
-	// Loud, safely-named log: the FEFF key is %q-escaped and the
-	// fix (edit oauth_tokens.json) is spelled out.
+	// Loud log, redacted key (round 37): hash ref + length only,
+	// and the fix (edit oauth_tokens.json) is spelled out.
 	logs := logBuf.String()
 	if !strings.Contains(logs, "Skipping OAuth account with unusable token-store key") {
 		t.Errorf("load log lacks the skip warning:\n%s", logs)
 	}
-	if !strings.Contains(logs, `"a\ufeff@example.com"`) {
-		t.Errorf("load log does not name the FEFF key escaped:\n%s", logs)
+	if !strings.Contains(logs, safeKeyForLog("a\ufeff@example.com")) {
+		t.Errorf("load log does not carry the FEFF key ref:\n%s", logs)
+	}
+	if strings.Contains(logs, "a\ufeff@example.com") {
+		t.Errorf("load log leaks the raw FEFF key:\n%s", logs)
 	}
 	if !strings.Contains(logs, "oauth_tokens.json") {
 		t.Errorf("load log lacks the fix instruction:\n%s", logs)
@@ -189,10 +192,12 @@ func keysOf(m map[string]TokenRecord) []string {
 }
 
 // Round 28: the log rendering of a hostile key cannot forge log
-// lines and is capped.
+// lines and is capped. Round 37: it is hash-only, so the raw
+// key/email never reaches the log at all.
 func TestSafeKeyForLog(t *testing.T) {
-	if got := safeKeyForLog("a\nb@example.com"); strings.Contains(got, "\n") || !strings.Contains(got, `\n`) {
-		t.Errorf("safeKeyForLog(newline key) = %q, want escaped", got)
+	if got := safeKeyForLog("a\nb@example.com"); strings.Contains(got, "\n") ||
+		strings.Contains(got, "example.com") || !strings.HasPrefix(got, "ref:") {
+		t.Errorf("safeKeyForLog(newline key) = %q, want redacted hash", got)
 	}
 	long := strings.Repeat("x", 500) + "@example.com"
 	if got := safeKeyForLog(long); len(got) > 200 || !strings.Contains(got, "chars total") {

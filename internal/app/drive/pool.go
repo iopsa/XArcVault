@@ -1075,7 +1075,7 @@ func (p *Pool) loadLocked(ctx context.Context) error {
 					// silent skip: one of the operator's files
 					// is being ignored and the pooled key may
 					// not be the one they think it is.
-					log.Printf("Duplicate service account %s: keeping %s, ignoring %s (delete or rename one of the files to silence this)", email, safeKeyForLog(kept), safeKeyForLog(name))
+					log.Printf("Duplicate service account %s: keeping %s, ignoring %s (delete or rename one of the files to silence this)", logRef(email), safeKeyForLog(kept), safeKeyForLog(name))
 					partial = append(partial, "duplicate service account "+email+" in "+safeKeyForLog(name)+" shadowed by "+safeKeyForLog(kept))
 					continue
 				}
@@ -1464,7 +1464,7 @@ func normalizedTokenAccountsEx(tokens map[string]TokenRecord) ([]tokenAccountCan
 		// grants; extras stay on disk untouched.
 		const maxTokenVariantsPerAccount = 4
 		if len(variants) > maxTokenVariantsPerAccount {
-			log.Printf("OAuth account %s has %d token-store key variants; trying the first %d and ignoring the rest -- remove stray variants from oauth_tokens.json", email, len(variants), maxTokenVariantsPerAccount)
+			log.Printf("OAuth account %s has %d token-store key variants; trying the first %d and ignoring the rest -- remove stray variants from oauth_tokens.json", logRef(email), len(variants), maxTokenVariantsPerAccount)
 			variants = variants[:maxTokenVariantsPerAccount]
 		}
 		acct := tokenAccountCandidates{email: email, records: make([]TokenRecord, len(variants))}
@@ -1566,7 +1566,7 @@ func (p *Pool) parseServiceAccountCandidate(path string) saCandidate {
 		return saCandidate{failed: true}
 	}
 	if email != creds.ClientEmail {
-		log.Printf("Service account in %s has a non-canonical client_email; using %s (fix the file to silence this and to allow backup export)", safeKeyForLog(filepath.Base(path)), email)
+		log.Printf("Service account in %s has a non-canonical client_email; using %s (fix the file to silence this and to allow backup export)", safeKeyForLog(filepath.Base(path)), logRef(email))
 		data = canonData
 	}
 	// Grant identity: hash of the canonical credential JSON
@@ -1601,7 +1601,7 @@ func (p *Pool) buildServiceAccountClient(ctx context.Context, cand saCandidate) 
 		log.Printf("Failed to build an auth client from the service account: %v", err)
 		return nil
 	}
-	log.Printf("Loaded service account: %s", cand.email)
+	log.Printf("Loaded service account: %s", logRef(cand.email))
 	return svc
 }
 
@@ -1768,7 +1768,7 @@ func isDegenerateTokenRecord(rec TokenRecord) bool {
 // oauth2Client.setCredentials({refresh_token, access_token})).
 func (p *Pool) loadOAuthClient(ctx context.Context, email string, rec TokenRecord) *gdrive.Service {
 	if isDegenerateTokenRecord(rec) {
-		log.Printf("Skipping OAuth account %s: record has no refresh or access token; reconnect it", email)
+		log.Printf("Skipping OAuth account %s: record has no refresh or access token; reconnect it", logRef(email))
 		return nil
 	}
 	clientID := p.oauthClientID(rec)
@@ -1801,9 +1801,9 @@ func (p *Pool) loadOAuthClient(ctx context.Context, email string, rec TokenRecor
 	}
 	svc, err := NewDriveService(ctx, source)
 	if err != nil {
-		log.Printf("Failed to load OAuth2 account %s: %v", email, err)
+		log.Printf("Failed to load OAuth2 account %s: %s", logRef(email), errStatusForLog(err))
 		return nil
 	}
-	log.Printf("Loaded OAuth2 account: %s", email)
+	log.Printf("Loaded OAuth2 account: %s", logRef(email))
 	return svc
 }

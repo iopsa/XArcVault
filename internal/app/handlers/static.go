@@ -237,7 +237,7 @@ func compressedStaticCtx(ctx context.Context, path string, info os.FileInfo, enc
 	// fills the cache, so the on-demand max-quality cost
 	// is the rare cold path.
 	key := compressedCacheKeyFor(path, info, encoding)
-	for attempt := 0; ; attempt++ {
+	for {
 		gzipCache.mu.Lock()
 		if hit, ok := gzipCache.entries[key]; ok {
 			gzipCache.mu.Unlock()
@@ -254,7 +254,7 @@ func compressedStaticCtx(ctx context.Context, path string, info os.FileInfo, enc
 			gzipCache.mu.Unlock()
 			select {
 			case <-call.done:
-				if call.aborted && ctx.Err() == nil && attempt < 4 {
+				if call.aborted && ctx.Err() == nil {
 					// Leader aborted on the
 					// semaphore (its client left):
 					// retry as/for a new leader
@@ -262,6 +262,15 @@ func compressedStaticCtx(ctx context.Context, path string, info os.FileInfo, enc
 					// -- or 406 to an
 					// identity-refusing client --
 					// for someone else's cancel.
+					// Round 37 low: no attempt cap --
+					// five aborted leaders in a row
+					// previously exhausted the waiter
+					// into a spurious 406 for an
+					// identity-refusing client whose
+					// own ctx was fine. The waiter's
+					// ctx bounds the loop; each pass
+					// requires a leader to have
+					// aborted, so it cannot spin.
 					continue
 				}
 				return call.data, call.ok
@@ -353,6 +362,27 @@ func (c *gzipCacheT) storeLocked(key gzipCacheKey, data []byte) {
 			c.bytes -= len(evicted)
 		}
 	}
+}
+
+// evict removes one entry with full accounting (bytes +
+// FIFO order + negative), for tests that must not
+// pollute the global cache accounting (round 37 low:
+// deleting entries[key] directly left bytes/order
+// counting a phantom entry).
+func (c *gzipCacheT) evict(key gzipCacheKey) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if data, ok := c.entries[key]; ok {
+		delete(c.entries, key)
+		c.bytes -= len(data)
+		for i, k := range c.order {
+			if k == key {
+				c.order = append(c.order[:i], c.order[i+1:]...)
+				break
+			}
+		}
+	}
+	delete(c.negative, key)
 }
 
 // compressStaticFile reads and gzips path, validating that the
@@ -619,7 +649,11 @@ func acceptEncodingQ(params string) float64 {
 			continue
 		}
 		parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
-		if err != nil || parsed < 0 || parsed > 1 {
+		// Round 37 low: ParseFloat accepts "NaN", and
+		// every NaN comparison is false, so identity;q=NaN
+		// slipped past the range check as a NaN q-value
+		// (neither refused nor accepted downstream).
+		if err != nil || parsed != parsed || parsed < 0 || parsed > 1 {
 			return 0
 		}
 		q = parsed
@@ -852,8 +886,19 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 			precondETags = append(precondETags, etagFor(enc))
 		}
 	}
-	if staticPreconditionFailed(r, info.ModTime(), precondETags...) {
+	// write412 answers 412 without representation
+	// headers (round 37 low, same rule as write406
+	// below): a 412 carrying the variant ETag and
+	// Cache-Control: immutable could be cached as if
+	// it were the asset.
+	write412 := func() {
+		h.Del("ETag")
+		h.Del("Last-Modified")
+		h.Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusPreconditionFailed)
+	}
+	if staticPreconditionFailed(r, info.ModTime(), precondETags...) {
+		write412()
 		return
 	}
 	// write406 answers 406 without inheriting the
@@ -867,44 +912,61 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 		h.Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNotAcceptable)
 	}
-	// knownCompressedVariant is the encoding that would
-	// serve from cache knowledge alone ("" = undecided
-	// or known-incompressible in every preference).
-	knownCompressedVariant := func() string {
+	// knownServingVariant is the variant that would
+	// serve from cache knowledge alone: (encoding,
+	// true) for a known compressed variant, ("", true)
+	// when every preference is known-incompressible so
+	// plain would serve, ("", false) when undecided.
+	knownServingVariant := func() (string, bool) {
 		for _, enc := range encodings {
 			known, compressed := compressedVariantKnown(path, info, enc)
 			if known && compressed {
-				return enc
+				return enc, true
 			}
 			if !known {
-				return ""
+				return "", false
 			}
 		}
-		return ""
+		return "", true
+	}
+	knownCompressedVariant := func() string {
+		enc, _ := knownServingVariant()
+		return enc
 	}
 	if identityRefused && len(encodings) == 0 {
 		// No acceptable representation (round 35 low).
 		write406()
 		return
 	}
-	// Round 36 low: an identity-refusing client must
-	// not get a 304 claiming a variant that would
-	// actually 406 (compressed unavailable). Only a
-	// cache-known compressed variant may 304 early;
-	// otherwise fall through to compression and let
-	// the post-compression check / 406 decide.
+	// Round 36 low + round 37 low: an early 304 may
+	// only claim the variant that would actually
+	// serve. Previously only the identity-refused
+	// case was guarded: a client presenting the
+	// preferred encoding's ETag got a 304 claiming
+	// that variant even when it would turn out
+	// incompressible and a different variant (or
+	// plain) would serve. Only a cache-known serving
+	// variant may 304 early; otherwise fall through
+	// to compression and let the post-compression
+	// check / 406 decide.
 	inmETag := etag
 	inmAllowed := true
-	if identityRefused {
-		if known := knownCompressedVariant(); known != "" {
-			inmETag = etagFor(known)
+	if len(encodings) > 0 {
+		if known, decided := knownServingVariant(); decided {
+			if known != "" {
+				inmETag = etagFor(known)
+			} else if identityRefused {
+				inmAllowed = false // would 406, never 304
+			} else {
+				inmETag = plainETag
+			}
 		} else {
 			inmAllowed = false
 		}
 	}
 	if inmAllowed && ifNoneMatch(r, inmETag) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.WriteHeader(http.StatusPreconditionFailed)
+			write412()
 			return
 		}
 		w.WriteHeader(http.StatusNotModified)

@@ -3979,7 +3979,7 @@ func removeAndSyncDir(path string) error {
 // a generic 500: filesystem paths and OS error strings are
 // operator diagnostics for the log, not client response content.
 func writeBackup500(w http.ResponseWriter, op string, err error) {
-	log.Printf("backup: %s: %v", op, err)
+	log.Printf("backup: %s: %s", op, logErrStatus(err))
 	writeErr(w, http.StatusInternalServerError, "Backup operation failed. Check the server log for details.")
 }
 
@@ -6575,7 +6575,7 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		removeBakCopies := func() {
 			for _, bak := range bakPaths {
 				if err := removeAndSyncDir(bak); err != nil {
-					log.Printf("backup: removing %s: %v (it contains secrets; remove it manually)", bak, err)
+					log.Printf("backup: removing %s: %s (it contains secrets; remove it manually)", logRef(bak), logErrStatus(err))
 				}
 			}
 		}
@@ -6671,7 +6671,7 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		fail := func(msg string, err error) {
 			// Detail to the server log only; the client gets a
 			// generic 500 (paths/OS errors are not client data).
-			log.Printf("backup: import failed: %s%v", msg, err)
+			log.Printf("backup: import failed: %s%s", msg, logErrStatus(err))
 			if rerr := rollback(); rerr != nil {
 				// Keep journal + .bak copies: startup recovery
 				// retries the rollback from the journal. Block

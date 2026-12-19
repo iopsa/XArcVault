@@ -227,7 +227,7 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 				writeErr(w, http.StatusForbidden, "This file is owned by an account outside the storage pool, so it cannot be changed here.")
 				return
 			}
-			log.Printf("Failed to refresh %s before update: %v", fileID, merr)
+			log.Printf("Failed to refresh %s before update: %s", logRef(fileID), logErrStatus(merr))
 			if driveErrorStatus(merr) == http.StatusNotFound {
 				pool.AncestryDelete(fileID)
 				pool.MetaDelete(fileID)
@@ -285,7 +285,7 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 			if !alreadyParent && (current.MimeType == drive.FolderMimeType || current.MimeType == "") && parentID != cfg.RootFolderID() {
 				descendant, derr := pool.IsDescendantOrSelfFresh(ctx, found.Service, fileID, parentID, found.Stamp)
 				if derr != nil {
-					log.Printf("Failed to verify move destination %s: %v", parentID, derr)
+					log.Printf("Failed to verify move destination %s: %s", logRef(parentID), logErrStatus(derr))
 					writeErr(w, http.StatusBadGateway, "Failed to verify the destination folder.")
 					return
 				}
@@ -407,7 +407,7 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 				writeErr(w, http.StatusForbidden, "This file is owned by an account outside the storage pool, so it cannot be changed here.")
 				return
 			}
-			log.Printf("Failed to update %s: %v", fileID, err)
+			log.Printf("Failed to update %s: %s", logRef(fileID), logErrStatus(err))
 			if driveErrorStatus(err) == http.StatusNotFound || isTransientDriveError(err) {
 				// Ambiguous/gone: the rename/move may
 				// have landed despite the error; cached
@@ -429,7 +429,7 @@ func RenameMoveFile(cfg *config.Config, pool *drive.Pool) http.Handler {
 		pool.AncestryDelete(fileID)
 		pool.MetaDelete(fileID)
 		drive.FindCacheDelete(fileID)
-		log.Printf("Updated %s on account %s", fileID, found.Email)
+		log.Printf("Updated %s on account %s", logRef(fileID), logRef(found.Email))
 		auditLog(cfg, "rename_move", fileID+" via "+found.Email)
 		writeJSON(w, http.StatusOK, filePatchedResponse{
 			Status: "success",

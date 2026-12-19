@@ -29,10 +29,16 @@
          until it runs, so deprioritising it behind the
          stylesheet/font only delays first use; the font
          stays low because font-display: swap makes it
-         non-blocking. -->
+         non-blocking. Re-evaluated round 37: app.js keeps
+         default priority for that reason, but config.js —
+         tiny, no-store, and first in script execution
+         order, so app.js cannot run until it arrives —
+         gets fetchpriority="high" so it is never queued
+         behind the much larger app.js download; its size
+         makes the first-paint cost negligible. -->
     <link rel="preload" href="/fonts/ubuntu-400.woff2?v=1" as="font" type="font/woff2" crossorigin fetchpriority="low">
-    <link rel="preload" href="/config.js" as="script">
-    <link rel="preload" href="/app.js?v=53" as="script">
+    <link rel="preload" href="/config.js" as="script" fetchpriority="high">
+    <link rel="preload" href="/app.js?v=54" as="script">
     <link rel="stylesheet" href="/style.css?v=46">
     <script src="/theme-init.js?v=21"></script>
 </head>
@@ -565,6 +571,6 @@
 
     <div id="toast-container" aria-live="polite" aria-atomic="false"></div>
     <script src="/config.js"></script>
-    <script src="/app.js?v=53"></script>
+    <script src="/app.js?v=54"></script>
 </body>
 </html>

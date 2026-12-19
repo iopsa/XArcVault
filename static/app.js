@@ -2249,6 +2249,20 @@ function checkAuthStatus() {
   // calls (login/logout) re-clear already-null timers.
   try {
     renderAuthStatus();
+  } catch (err) {
+    // Containment (round 37): a renderAuthStatus throw used to
+    // propagate into every caller, so the boot path never
+    // reached loadDirectory and the login path never opened
+    // its modal/success UI. Swallow it here — the finally
+    // below still releases the boot shell — and apply the
+    // minimal visibility fallback so the page matches the
+    // known auth state instead of whichever half rendered.
+    try {
+      document.getElementById("dashboard")?.classList
+        .toggle("hidden", !isAuthenticated);
+      document.getElementById("login-page")?.classList
+        .toggle("hidden", isAuthenticated);
+    } catch (fallbackErr) {}
   } finally {
     window.__xarcvaultAppAlive = true;
     document.documentElement.classList.remove("boot-authed");
@@ -3117,9 +3131,11 @@ async function clearAuditLog() {
         // 36): the clear may already have applied server-side,
         // so never claim plain failure — reload the log so the
         // admin sees what actually remains before retrying.
+        // Wording (round 37): loadAuditLog below is not awaited,
+        // so claim only that a reload is under way, not done.
         toast("Clearing the audit log timed out, so the result is " +
-          "uncertain: it may already be cleared. The log has " +
-          "been reloaded — check it before retrying.",
+          "uncertain: it may already be cleared. The log is " +
+          "being reloaded — check it before retrying.",
           "error", 0, { persist: true });
         loadAuditLog();
       } else if (authEpochCurrent(epoch)) {
@@ -4308,7 +4324,7 @@ function updateFolderLabel(input) {
   }));
   if (label) {
     const top = (input.files[0].webkitRelativePath || input.files[0].name).split("/")[0];
-    label.textContent = `Folder: ${top} (${input.files.length} file)`;
+    label.textContent = `Folder: ${top} (${input.files.length} file${input.files.length === 1 ? "" : "s"})`;
   }
   if (dropzone) dropzone.classList.add("has-files");
   const fileInput = document.getElementById("file-input");
@@ -4378,15 +4394,23 @@ async function collectDroppedEntries(entries, walk) {
   });
   const entryFile = (entry) => Promise.race([
     new Promise((resolve) => {
-      entry.file((file) => resolve(file), () => resolve(null));
+      // Sync-throw guard (round 37): entry.file/readEntries/
+      // createReader can throw synchronously in some browsers
+      // instead of calling the error callback; resolve as a
+      // failed read (null) like the error callback does.
+      try {
+        entry.file((file) => resolve(file), () => resolve(null));
+      } catch (err) { resolve(null); }
     }),
     walkCancelled.then(() => null)
   ]);
   const readBatch = (reader) => Promise.race([
     new Promise((resolve) => {
-      reader.readEntries(
-        (batch) => resolve(batch),
-        () => resolve(null));
+      try {
+        reader.readEntries(
+          (batch) => resolve(batch),
+          () => resolve(null));
+      } catch (err) { resolve(null); }
     }),
     walkCancelled.then(() => null)
   ]);
@@ -4402,7 +4426,14 @@ async function collectDroppedEntries(entries, walk) {
     }
     if (!entry.isDirectory) return;
     const dirPath = prefix + entry.name;
-    const reader = entry.createReader();
+    let reader;
+    try {
+      reader = entry.createReader();
+    } catch (err) {
+      // Unreadable directory: record nothing, exactly like a
+      // readEntries failure below (round 37).
+      return;
+    }
     let sawChild = false;
     let readFailed = false;
     for (;;) {
@@ -4539,6 +4570,20 @@ function initDropzone() {
       syncDropWalkCancelButton(true, seq);
       try {
         await collectDroppedEntries(entries, walk);
+      } catch (err) {
+        // Last-resort containment (round 37): any walk throw
+        // that escapes the per-entry guards must not strand
+        // the "Reading dropped folder…" label or reject the
+        // drop handler unhandled. A superseded walk touches
+        // nothing — the newer selection owns the label.
+        if (seq === dropWalkSeq) {
+          if (epoch === authEpoch && isAuthenticated) {
+            toast("Reading the dropped folder failed. " +
+              "Try dropping it again.", "error");
+          }
+          resetFileLabel();
+        }
+        return;
       } finally {
         syncDropWalkCancelButton(false, seq);
       }

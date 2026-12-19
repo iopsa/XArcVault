@@ -39,11 +39,13 @@ func round29AssertSafeLog(t *testing.T, logs, wantFragment string) {
 	if !strings.Contains(logs, wantFragment) {
 		t.Errorf("log lacks %q:\n%s", wantFragment, logs)
 	}
-	if strings.Contains(logs, "\nFORGED") {
-		t.Errorf("log carries a raw forged line:\n%s", logs)
+	// Round 37: the raw value never reaches the log at all —
+	// only a hash ref — so no forged fragment in any form.
+	if strings.Contains(logs, "FORGED") {
+		t.Errorf("log carries the raw forged value:\n%s", logs)
 	}
-	if !strings.Contains(logs, `\nFORGED`) {
-		t.Errorf("log does not show the newline escaped:\n%s", logs)
+	if !strings.Contains(logs, "ref:") {
+		t.Errorf("log does not carry a redacted ref:\n%s", logs)
 	}
 	for _, line := range strings.Split(strings.TrimRight(logs, "\n"), "\n") {
 		if len(line) > 600 {

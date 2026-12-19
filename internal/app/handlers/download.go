@@ -516,7 +516,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 				metaCancel()
 				if err != nil {
 					pool.HandleAuthError(found.Stamp, err)
-					log.Printf("Failed to resolve shortcut %s: %v", downloadID, err)
+					log.Printf("Failed to resolve shortcut %s: %s", logRef(downloadID), logErrStatus(err))
 					writeErr(w, http.StatusBadGateway, "Failed to download the file.")
 					return
 				}
@@ -540,7 +540,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			metaCancel()
 			if err != nil {
 				pool.HandleAuthError(found.Stamp, err)
-				log.Printf("Failed to resolve shortcut target %s: %v", targetID, err)
+				log.Printf("Failed to resolve shortcut target %s: %s", logRef(targetID), logErrStatus(err))
 				var gerr *googleapi.Error
 				if errors.As(err, &gerr) && gerr.Code == http.StatusNotFound && !poolScanMayBeTransient(pool) {
 					writeErr(w, http.StatusNotFound, "File not found on any connected Google Drive account.")
@@ -786,7 +786,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			pool.HandleAuthError(found.Stamp, err)
 			// Ticket holders are not necessarily the admin: never relay
 			// Google's error text (or anything path-like) verbatim.
-			log.Printf("Failed to download file %s: %v", fileID, err)
+			log.Printf("Failed to download file %s: %s", logRef(fileID), logErrStatus(err))
 			writeErr(w, http.StatusBadGateway, "Failed to download the file.")
 			return
 		}
@@ -803,7 +803,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			if shortcutGen != 0 {
 				shortcutCacheEvict(shortcutKey, shortcutGen)
 			}
-			log.Printf("Download %s: upstream status %d, expected %d", fileID, resp.StatusCode, status)
+			log.Printf("Download %s: upstream status %d, expected %d", logRef(fileID), resp.StatusCode, status)
 			writeErr(w, http.StatusBadGateway, "Failed to download the file.")
 			return
 		}
@@ -833,7 +833,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			if shortcutGen != 0 {
 				shortcutCacheEvict(shortcutKey, shortcutGen)
 			}
-			log.Printf("Download %s: upstream Content-Length %d, expected %d", fileID, resp.ContentLength, expectedLen)
+			log.Printf("Download %s: upstream Content-Length %d, expected %d", logRef(fileID), resp.ContentLength, expectedLen)
 			writeErr(w, http.StatusBadGateway, "Failed to download the file.")
 			return
 		}
@@ -863,7 +863,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 				shortcutCacheEvict(shortcutKey, shortcutGen)
 			}
 			pool.HandleAuthError(found.Stamp, peekErr)
-			log.Printf("Download %s: upstream failed before first byte: %v", fileID, peekErr)
+			log.Printf("Download %s: upstream failed before first byte: %s", logRef(fileID), logErrStatus(peekErr))
 			writeErr(w, http.StatusBadGateway, "Failed to download the file.")
 			return
 		}
@@ -913,7 +913,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// the connection is destroyed instead of the client hanging
 			// on the missing tail or accepting a truncated file.
 			err = errShortBody
-			log.Printf("Download %s: short body %d of %d bytes", fileID, copied, expectedLen)
+			log.Printf("Download %s: short body %d of %d bytes", logRef(fileID), copied, expectedLen)
 		}
 		if err != nil {
 			// Mid-stream error, idle stall, or client disconnect: destroy
@@ -921,7 +921,7 @@ func Download(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// version, and cancel the upstream fetch.
 			cancel()
 			_ = upstreamBody.Close()
-			log.Printf("Download %s interrupted: %v", fileID, err)
+			log.Printf("Download %s interrupted: %s", logRef(fileID), logErrStatus(err))
 			// Flush what was already written first, so the client sees
 			// the headers/partial body and then a truncation error
 			// rather than a bare connection reset.
@@ -963,7 +963,24 @@ func peekDownloadBody(body io.Reader, buf []byte, expectedLen int64, idle time.D
 	// not read the var racily against test restores.
 	totalTimeout := downloadPeekTotalTimeout
 	done := make(chan struct{})
-	defer close(done)
+	// Round 37 low: finishing the peek and cancelling
+	// for stall/total are mutually exclusive under
+	// finishMu. Previously the timer goroutine could
+	// select the total/idle case just as the peek
+	// returned successfully, and cancel the upstream
+	// fetch AFTER the peek succeeded -- killing a
+	// stream that had proven alive.
+	var finishMu sync.Mutex
+	finished := false
+	cancelIfUnfinished := func() bool {
+		finishMu.Lock()
+		defer finishMu.Unlock()
+		if finished {
+			return false
+		}
+		cancel()
+		return true
+	}
 	go func() {
 		timer := time.NewTimer(idle)
 		defer timer.Stop()
@@ -974,12 +991,12 @@ func peekDownloadBody(body io.Reader, buf []byte, expectedLen int64, idle time.D
 			case <-done:
 				return
 			case <-total.C:
-				cancel()
+				cancelIfUnfinished()
 				return
 			case <-timer.C:
 				quiet := time.Since(time.Unix(0, lastProgress.Load()))
 				if quiet >= idle {
-					cancel()
+					cancelIfUnfinished()
 					return
 				}
 				timer.Reset(idle - quiet)
@@ -999,6 +1016,10 @@ func peekDownloadBody(body io.Reader, buf []byte, expectedLen int64, idle time.D
 			lastProgress.Store(time.Now().UnixNano())
 		}
 	}
+	finishMu.Lock()
+	finished = true
+	finishMu.Unlock()
+	close(done)
 	return peekN, peekErr
 }
 

@@ -453,9 +453,11 @@ func TestRound36StaticDeterministicQuality(t *testing.T) {
 			t.Fatalf("%s compression failed", enc)
 		}
 		key := compressedCacheKeyFor(jsPath, info, enc)
-		gzipCache.mu.Lock()
-		delete(gzipCache.entries, key)
-		gzipCache.mu.Unlock()
+		// Round 37 low: evict with full accounting --
+		// deleting entries[key] directly left the
+		// global cache bytes/order counting a phantom.
+		gzipCache.evict(key)
+		defer gzipCache.evict(key)
 		second, ok := compressedStaticCtx(context.Background(), jsPath, info, enc)
 		if !ok || !bytes.Equal(first, second) {
 			t.Fatalf("%s bytes differ across recompression", enc)

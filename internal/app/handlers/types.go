@@ -5,8 +5,10 @@ package handlers
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -18,9 +20,49 @@ import (
 
 	"xarcvault/internal/app/config"
 	"xarcvault/internal/app/middleware"
+
+	"google.golang.org/api/googleapi"
 )
 
 const rootPlaceholder = "YOUR_SHARED_ROOT_FOLDER_ID_HERE"
+
+// logRef renders a Drive id, filename or account email for
+// the application log as a short hash (round 37 low): the
+// log must never carry raw Drive ids, filenames or account
+// emails, but a stable ref still lets an operator correlate
+// lines about the same item/account. The audit log (a
+// separate, access-controlled record) is unaffected.
+func logRef(raw string) string {
+	if raw == "" {
+		return "ref:-"
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return fmt.Sprintf("ref:%x", sum[:4])
+}
+
+// logErrStatus renders an error for the application log as
+// status/reason/type only (round 37 low): upstream error
+// text can embed Drive ids, filenames or account emails.
+func logErrStatus(err error) string {
+	if err == nil {
+		return "-"
+	}
+	var gerr *googleapi.Error
+	if ok := errors.As(err, &gerr); ok && gerr.Code != 0 {
+		reason := ""
+		for _, e := range gerr.Errors {
+			if e.Reason != "" {
+				reason = e.Reason
+				break
+			}
+		}
+		if reason != "" {
+			return fmt.Sprintf("status %d %s", gerr.Code, reason)
+		}
+		return fmt.Sprintf("status %d", gerr.Code)
+	}
+	return fmt.Sprintf("%T", err)
+}
 
 // isValidDriveID implements isValidDriveId (length<=256, URL-safe).
 // A byte scan instead of a regexp: this runs on every file/folder

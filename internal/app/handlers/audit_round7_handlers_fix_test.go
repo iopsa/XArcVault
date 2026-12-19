@@ -180,8 +180,12 @@ func TestGzipCacheBoundedSingleflightAndINM(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// If-None-Match with the gzip ETag: 304, and nothing was
-	// compressed/cached to answer it.
+	// If-None-Match with the gzip ETag: 304. Round 37
+	// low: on a cold cache the serving variant is
+	// undecided, so the asset compresses first and the
+	// 304 claims the variant that actually serves --
+	// an early 304 could claim a variant that turns
+	// out incompressible.
 	etag := fmt.Sprintf("\"%x-%x-gzip\"", info.Size(), info.ModTime().UnixNano())
 	req := httptest.NewRequest("GET", "/app.js", nil)
 	req.Header.Set("Accept-Encoding", "gzip")
@@ -195,9 +199,10 @@ func TestGzipCacheBoundedSingleflightAndINM(t *testing.T) {
 	gzipCache.mu.Lock()
 	_, cached := gzipCache.entries[key]
 	gzipCache.mu.Unlock()
-	if cached {
-		t.Fatal("asset compressed despite If-None-Match hit")
+	if !cached {
+		t.Fatal("cold-cache INM did not compress to decide the serving variant")
 	}
+	defer gzipCache.evict(key)
 
 	// Concurrent cold-cache requests all get the same bytes.
 	var wg sync.WaitGroup

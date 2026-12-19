@@ -239,7 +239,7 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 		matchedSA, scanErr := scanServiceAccountsForDeleteDir(cfg.CredentialsDir(), email)
 		if scanErr != nil {
 			lockCancel()
-			log.Printf("Failed to scan stored account credentials for removal: %v", scanErr)
+			log.Printf("Failed to scan stored account credentials for removal: %s", logErrStatus(scanErr))
 			writeErr(w, http.StatusInternalServerError, "Failed to update stored account credentials.")
 			return
 		}
@@ -285,10 +285,10 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 				// accounts if the scan failed because the
 				// credentials directory is unreadable.)
 				if err := reloadPoolAfterMutation(r.Context(), pool); err != nil {
-					log.Printf("Google Storage pool reload after failed account removal: %v", err)
+					log.Printf("Google Storage pool reload after failed account removal: %s", logErrStatus(err))
 				}
 			}
-			log.Printf("Failed to scan stored account credentials for removal: %v", serr)
+			log.Printf("Failed to scan stored account credentials for removal: %s", logErrStatus(serr))
 			writeErr(w, http.StatusInternalServerError, "Failed to update stored account credentials.")
 			return
 		}
@@ -335,10 +335,10 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 					// may have dropped the restored service
 					// account from the pool snapshot.
 					if lerr := reloadPoolAfterMutation(r.Context(), pool); lerr != nil {
-						log.Printf("Google Storage pool reload after failed account removal: %v", lerr)
+						log.Printf("Google Storage pool reload after failed account removal: %s", logErrStatus(lerr))
 					}
 				}
-				log.Printf("Failed to read OAuth credentials for account removal: %v", err)
+				log.Printf("Failed to read OAuth credentials for account removal: %s", logErrStatus(err))
 				writeErr(w, http.StatusInternalServerError, "Failed to update stored account credentials.")
 				return
 			}
@@ -393,7 +393,7 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// did swap the snapshot (the deleted client is gone;
 			// some other account is broken and reloadDirty stays
 			// set), so it is success-with-warning, logged below.
-			log.Printf("Google Storage pool reload after account removal FAILED: %v", reloadErr)
+			log.Printf("Google Storage pool reload after account removal FAILED: %s", logErrStatus(reloadErr))
 			auditLog(cfg, "account_removed_reload_failed", email)
 			writeErr(w, http.StatusInternalServerError, "Account credentials were removed, but the storage pool failed to reload; restart the panel to finish removal.")
 			return
@@ -411,7 +411,7 @@ func DeleteAccount(cfg *config.Config, pool *drive.Pool) http.Handler {
 		} else {
 			auditLog(cfg, "account_removed", email)
 		}
-		log.Printf("OAuth account removed from storage pool: %q", email)
+		log.Printf("OAuth account removed from storage pool: %s", logRef(email))
 		resp := map[string]interface{}{
 			"message":                 "Account removed from the storage pool.",
 			"email":                   email,
@@ -662,7 +662,7 @@ func revokeOAuthToken(refreshToken, accessToken string) {
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.PostForm("https://oauth2.googleapis.com/revoke", url.Values{"token": {token}})
 	if err != nil {
-		log.Printf("Failed to revoke the Google token: %v", err)
+		log.Printf("Failed to revoke the Google token: %s", logErrStatus(err))
 		return
 	}
 	defer func() {
