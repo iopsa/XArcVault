@@ -12,8 +12,8 @@ import (
 // trustCFConnectingIP gates honouring CF-Connecting-IP. It is
 // OFF by default and enabled only via TRUST_CF_CONNECTING_IP=1
 // (config.TrustCFConnectingIP, wired in New): the header is only
-// trustworthy when Cloudflare itself overwrites it (Cloudflare
-// Tunnel / CF-fronted proxy). A generic loopback reverse proxy
+// trustworthy when Cloudflare itself terminates the
+// connection and overwrites it. A generic loopback reverse proxy
 // (nginx/Caddy) forwards a client-supplied CF-Connecting-IP
 // verbatim unless explicitly configured to strip it, so trusting
 // it by default would let any client rotate the header to mint
@@ -120,8 +120,10 @@ func hostOnlyFor(r *http.Request) string {
 // their identities never diverge.
 //
 // Trust model: forwarded headers are honoured ONLY when the direct TCP
-// peer is loopback (the trusted reverse proxy / Cloudflare Tunnel on
-// the same host). Wrap also strips them from non-loopback peers, but
+// peer is loopback (a trusted same-host reverse proxy; production
+// binds 0.0.0.0 and is reached through Cloudflare, so a
+// non-loopback peer's forwarded headers are never trusted).
+// Wrap also strips them from non-loopback peers, but
 // this resolver re-checks the peer itself so callers outside Wrap are
 // equally safe. From a loopback peer, in order:
 //

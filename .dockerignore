@@ -22,6 +22,16 @@ xarcvault-backup*.json
 **/xarcvault-backup*.json
 xarchive-backup*.json
 **/xarchive-backup*.json
+service_account*.json
+**/service_account*.json
+*.key
+**/*.key
+*.pem
+**/*.pem
+*.crt
+**/*.crt
+*.p12
+**/*.p12
 *.log
 **/*.log
 audit.log*

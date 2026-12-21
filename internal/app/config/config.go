@@ -650,8 +650,8 @@ type Config struct {
 	// proxy (nginx/Caddy) forwards a client-supplied
 	// CF-Connecting-IP verbatim unless told to strip it, so
 	// trusting it by default lets any client mint fresh
-	// rate-limit identities. Enable ONLY behind Cloudflare
-	// Tunnel / a Cloudflare-fronted proxy that overwrites the
+	// rate-limit identities. Enable ONLY when Cloudflare
+	// itself terminates the connection and overwrites the
 	// header. Immutable after load.
 	trustCFConnectingIP bool
 	// journalPending is set (MarkJournalPending) when an import
@@ -1518,7 +1518,7 @@ func (c *Config) cleanStaleBakAtLoad() error {
 		// The removal may not survive a crash; the next
 		// persist must re-confirm (discharge treats an absent
 		// .bak as removed) before reporting success.
-		c.warnf("removed stale oauth_config.json.bak but could not fsync the config directory (%s); durability confirmation retries on the next config write", err)
+		c.warnf("removed stale oauth_config.json.bak but could not fsync the config directory (%s); durability confirmation retries on the next config write", errForLog(err))
 		c.durabilityPending = true
 		c.pendingBakRemoval = true
 	}
@@ -1639,7 +1639,7 @@ func validateEnv() error {
 	}
 	if v := TrimIdentifier(os.Getenv("TRUST_CF_CONNECTING_IP")); v != "" {
 		if _, ok := parseBoolStrict(v); !ok {
-			return fmt.Errorf("TRUST_CF_CONNECTING_IP is invalid: must be a boolean (1/true/yes/on/y/t/enabled or 0/false/no/off/n/f/disabled; set 1 only behind Cloudflare Tunnel)")
+			return fmt.Errorf("TRUST_CF_CONNECTING_IP is invalid: must be a boolean (1/true/yes/on/y/t/enabled or 0/false/no/off/n/f/disabled; set 1 only when Cloudflare itself terminates the connection and overwrites the header)")
 		}
 	}
 	if v := TrimIdentifier(os.Getenv("ACCOUNT_STORAGE_CAP_BYTES")); v != "" {
@@ -2097,9 +2097,9 @@ func (c *Config) loadConfigFile() error {
 	if c.secretKey != "" && c.secretKey != "SUPER_SECRET_SECURITY_KEY_CHANGE_ME" &&
 		len(c.secretKey) < 32 {
 		if !c.recovery {
-			return fmt.Errorf("secret_key in %s is too short (%d characters, minimum 32); refusing to start with a weak session signing key — run `xarcvault set-password` to reset the admin password, which rotates secret_key to a fresh 64-character key (revoking all sessions), or replace secret_key in the config file with a random value of at least 32 characters and restart", c.path, len(c.secretKey))
+			return fmt.Errorf("secret_key in %s is too short (minimum 32 characters); refusing to start with a weak session signing key — run `xarcvault set-password` to reset the admin password, which rotates secret_key to a fresh 64-character key (revoking all sessions), or replace secret_key in the config file with a random value of at least 32 characters and restart", c.path)
 		}
-		c.warnfKey("secret_key", "secret_key is too short (%d characters, minimum 32); set-password will rotate it", len(c.secretKey))
+		c.warnfKey("secret_key", "secret_key is too short (minimum 32 characters); set-password will rotate it")
 	}
 	c.fileTokenKey = c.tokenKey
 	// Sanitize identity/routing fields a legacy config may have left

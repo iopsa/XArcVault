@@ -104,23 +104,72 @@ async function apiFetch(url, options = {}) {
     if (timeoutSignal?.aborted && !callerSignal?.aborted) {
       throw apiTimeoutError(timeoutMs);
     }
+    // Network failure (round 41 L1): normalize the raw
+    // fetch TypeError so mutation callers take the
+    // uncertain path, not plain failure. A caller abort
+    // keeps its AbortError identity above all.
+    if (err instanceof TypeError && !callerSignal?.aborted) {
+      throw apiNetworkError();
+    }
     throw err;
   }
 }
 function isTimeoutError(err) {
   return err?.name === "TimeoutError";
 }
+// Round 41 L1: a non-timeout network failure (fetch
+// TypeError: connection reset/refused/DNS, response
+// body stream dying) is just as ambiguous for a
+// mutation as a timeout -- the request may have
+// reached the server and applied before the connection
+// dropped -- but it used to fall into the plain-failure
+// path claiming the action failed over a stale UI.
+// apiFetch/readJsonOrEmpty normalize it to a named
+// NetworkError, and every uncertain path keys on
+// isUncertainError with connection-lost wording.
+function apiNetworkError() {
+  const err = new Error(
+    "Connection lost. Check your connection and try again.");
+  err.name = "NetworkError";
+  return err;
+}
+function isNetworkError(err) {
+  return err?.name === "NetworkError";
+}
+function isUncertainError(err) {
+  return isTimeoutError(err) || isNetworkError(err);
+}
+// uncertainCause/uncertainLead word the two ambiguous
+// causes honestly: "Renaming timed out, so the result
+// is uncertain" vs "The connection was lost while
+// renaming, so the result is uncertain".
+function uncertainCause(err, subject, whilePhrase) {
+  return isNetworkError(err)
+    ? "The connection was lost while " + whilePhrase
+    : subject + " timed out";
+}
+function uncertainLead(err, subject, whilePhrase) {
+  return uncertainCause(err, subject, whilePhrase) +
+    ", so the result is uncertain";
+}
 // readJsonOrEmpty parses a JSON body, treating a malformed/empty
 // body as {} (the shape every caller already defaults from) but
 // rethrowing aborts: a timeout that fires while the body is
 // still streaming must surface as a timeout, not as a successful
 // empty response that renders an empty listing/settings form.
+// Round 41 L2: a TypeError from the body stream (connection
+// dying mid-body) is forwarded as a NetworkError for the same
+// reason -- it is not a malformed body, and treating it as {}
+// rendered empty state / claimed plain failure for a mutation
+// that may have applied. Only SyntaxError (genuinely malformed
+// or empty JSON) still defaults to {}.
 async function readJsonOrEmpty(res) {
   try {
     return await res.json();
   } catch (err) {
     if (err?.name === "TimeoutError") throw apiTimeoutError(0);
     if (err?.name === "AbortError") throw err;
+    if (err instanceof TypeError) throw apiNetworkError();
     return {};
   }
 }
@@ -318,11 +367,36 @@ function toastIcon(type) {
 // toasts (pool warnings, the deleting indicator) are exempt —
 // they carry state the admin must act on — and are not counted.
 const MAX_NON_PERSISTENT_TOASTS = 5;
+// removeToastEl removes a toast without dropping
+// keyboard focus to <body> (round 41 L6): if focus was
+// inside the toast (its close button), move it to the
+// next toast's close button, else the previous one's,
+// else the toast container (tabindex -1, not in tab
+// order). Every toast removal path goes through here.
+function removeToastEl(el) {
+  if (!el) return;
+  const hadFocus = el.contains(document.activeElement);
+  const container = el.parentElement;
+  let target = null;
+  if (hadFocus && container) {
+    const toasts = Array.from(container.querySelectorAll(".glass-toast"));
+    const idx = toasts.indexOf(el);
+    const next = toasts[idx + 1] || toasts[idx - 1];
+    target = next?.querySelector(".glass-toast-close") || container;
+  }
+  el.remove();
+  if (hadFocus && target) {
+    if (target === container && !container.hasAttribute("tabindex")) {
+      container.setAttribute("tabindex", "-1");
+    }
+    target.focus({ preventScroll: true });
+  }
+}
 function capNonPersistentToasts(container) {
   const timed = Array.from(
     container.querySelectorAll(".glass-toast:not([data-persistent])"));
   while (timed.length >= MAX_NON_PERSISTENT_TOASTS) {
-    timed.shift()?.remove();
+    removeToastEl(timed.shift());
   }
 }
 function toast(message, type = "success", duration = 2800, options = {}) {
@@ -337,7 +411,7 @@ function toast(message, type = "success", duration = 2800, options = {}) {
   // whenever another toast arrives or leaves.
   el.setAttribute("role", "status");
   if (options.id) {
-    document.getElementById(options.id)?.remove();
+    removeToastEl(document.getElementById(options.id));
     el.id = options.id;
     toastSeqById.set(options.id, ++toastSeq);
     if (options.id === "pool-reload-degraded-toast") {
@@ -389,7 +463,7 @@ function toast(message, type = "success", duration = 2800, options = {}) {
     timer = null;
     el.classList.add("hide");
     el.classList.remove("show");
-    setTimeout(() => el.remove(), 220);
+    setTimeout(() => removeToastEl(el), 220);
   };
   const schedule = () => {
     if (persist || removed || hovered || focused) return;
@@ -419,7 +493,7 @@ function toast(message, type = "success", duration = 2800, options = {}) {
 function dismissToastById(id, createdBeforeOrAtSeq = null) {
   if (createdBeforeOrAtSeq !== null &&
       (toastSeqById.get(id) || 0) > createdBeforeOrAtSeq) return;
-  document.getElementById(id)?.remove();
+  removeToastEl(document.getElementById(id));
   toastSeqById.delete(id);
   // A clean dismissal ends the episode (H3): the next degraded/
   // reload-failed state may surface again. Manual close does
@@ -977,6 +1051,7 @@ function resetAuthedUi() {
   archiveUploadDone = 0;
   archiveUploadFailed = 0;
   archiveEmptyDirsCreated = 0;
+    archiveUploadUncertain = 0;
   clearToasts();
   try { sessionStorage.removeItem(POOL_WARNINGS_STORAGE_KEY); } catch (error) {}
   directorySeq++;
@@ -1439,6 +1514,14 @@ async function handleCreateFolder(event) {
   // while a navigation load is still running targets the folder
   // being navigated to, not the one being left.
   const parentId = navigationFolderId();
+  // Parent label for the result toast (round 41 L4):
+  // captured with the parent id, named only when the
+  // breadcrumb/history actually proves it.
+  const parentName = !parentId ? "Root"
+    : parentId === displayedFolderId
+      ? (archiveTitlePath[archiveTitlePath.length - 1]?.name || "Root")
+      : (folderHistory[folderHistory.length - 1]?.name ||
+          "the selected folder");
   const seq = folderModalSeq;
   const epoch = authEpoch;
   const modalCurrent = () => seq === folderModalSeq && epoch === authEpoch;
@@ -1496,15 +1579,21 @@ async function handleCreateFolder(event) {
     }
     if (modalCurrent()) closeFolderModal();
     if (authEpochCurrent(epoch)) {
-      toast("Folder created successfully.");
-      // Reload where the admin is now (or heading to, round 22),
-      // not the captured parent: navigating away during the
-      // create must not be undone, and a pending navigation must
-      // not be superseded by reloading the folder being left.
-      loadDirectory(navigationFolderId());
+      // Name the folder and its parent (round 41 L4):
+      // the admin may have navigated away during a
+      // busy/429 wait, and a generic success over a
+      // different listing said neither what was created
+      // nor where. Reload only when still in (or heading
+      // to) the parent: reloading wherever the admin is
+      // now restarted an unrelated pending navigation
+      // and still did not show the new folder.
+      toast("Folder \"" + name + "\" created in " + parentName + ".");
+      if (navigationFolderId() === parentId) {
+        loadDirectory(parentId);
+      }
     }
   } catch (err) {
-    if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+    if (isUncertainError(err) && authEpochCurrent(epoch)) {
       // Round 40 low: same uncertain pattern as
       // rename/move. Find-or-create is idempotent, but a
       // timed-out attempt may already have created the
@@ -1514,11 +1603,15 @@ async function handleCreateFolder(event) {
       // reload so the admin sees what actually exists.
       invalidateFolderCacheKey(parentId, name);
       if (modalCurrent()) closeFolderModal();
-      toast("Creating the folder timed out, so the result is " +
-        "uncertain: it may already exist. The listing has " +
-        "been refreshed — check before retrying.",
+      const stillThere = navigationFolderId() === parentId;
+      toast(uncertainLead(err,
+          "Creating folder \"" + name + "\" in " + parentName,
+          "creating folder \"" + name + "\" in " + parentName) +
+        ": it may already exist. " + (stillThere
+          ? "The listing has been refreshed — check before retrying."
+          : "Check " + parentName + " before retrying."),
         "error", 0, { persist: true });
-      loadDirectory(navigationFolderId());
+      if (stillThere) loadDirectory(parentId);
     } else if (authEpochCurrent(epoch)) {
       toast(err.message || "Failed to create folder.", "error");
     }
@@ -1769,13 +1862,20 @@ function initThemeToggle() {
       }
     });
   }
-  toggle.addEventListener("change", () => {
-    const theme = toggle.checked ? "dark" : "light";
-    document.documentElement.dataset.theme = theme;
-    document.documentElement.classList.toggle("boot-dark", theme === "dark");
-    applyThemeColor(theme);
-    try { localStorage.setItem("xarcvault-theme", theme); } catch (e) {}
-  });
+  // theme-init.js already wired the toggle at boot
+  // (round 41 L8) so it works before app.js loads;
+  // adding a second change listener would apply the
+  // same theme twice. The OS-scheme listener above
+  // still runs either way.
+  if (!window.__xarcvaultBootThemeWired) {
+    toggle.addEventListener("change", () => {
+      const theme = toggle.checked ? "dark" : "light";
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.classList.toggle("boot-dark", theme === "dark");
+      applyThemeColor(theme);
+      try { localStorage.setItem("xarcvault-theme", theme); } catch (e) {}
+    });
+  }
 }
 
 // All handlers are bound here rather than via inline on* attributes, so the CSP
@@ -2359,10 +2459,25 @@ function checkAuthStatus() {
     // may be what threw in renderAuthStatus), guarded to
     // the session that is still signed in by then.
     if (authed) {
+      const epoch = authEpoch;
       setTimeout(() => {
-        if (!isAuthenticated) return;
+        // Guard the epoch, not just signed-in-ness
+        // (round 41 L3): a logout/login between the
+        // fallback and this tick is a different session,
+        // and re-deriving the dead session's summary /
+        // pill into it would resurrect stale state.
+        if (!authEpochCurrent(epoch)) return;
         try { syncDeletingIndicator(); } catch (stepErr) {}
-        updateRamPill();
+        // Re-derive the pool summary the fallback
+        // cleared, from its cached rows when they belong
+        // to this session; force the health poll so a
+        // pre-change in-flight poll cannot satisfy it.
+        if (lastPoolSummaryRows &&
+            lastPoolSummaryEpoch === epoch) {
+          try { renderPoolSummary(lastPoolSummaryRows); }
+          catch (stepErr) {}
+        }
+        updateRamPill(true);
       }, 0);
     }
   } finally {
@@ -2498,8 +2613,9 @@ async function handleLogin(event) {
     // issued the session cookie, so say so instead of a plain
     // failure that invites a duplicate sign-in attempt.
     if (!loginCancelled()) {
-      showSuccessModal(isTimeoutError(err)
-        ? "Sign-in timed out, so the result is uncertain: you may already be signed in. Reload the page to check."
+      showSuccessModal(isUncertainError(err)
+        ? uncertainLead(err, "Sign-in", "signing in") +
+          ": you may already be signed in. Reload the page to check."
         : err.message, true);
     }
   } finally {
@@ -3090,7 +3206,7 @@ async function handleSaveSettings(event) {
   } catch (err) {
     // No error toast into a signed-out/newer panel; the expiry
     // this save itself detected still reports.
-    if (isTimeoutError(err) && saveCurrent()) {
+    if (isUncertainError(err) && saveCurrent()) {
       // Ambiguous mutation (round 34): the server may have
       // applied the save before the response was lost. Do not
       // claim failure over a stale form: probe auth state (a
@@ -3111,7 +3227,7 @@ async function handleSaveSettings(event) {
         }
       } catch (probeError) { /* form reload below still reconciles */ }
       if (saveCurrent()) {
-        toast("Saving settings timed out, so the result is uncertain: " +
+        toast(uncertainLead(err, "Saving settings", "saving settings") + ": " +
           "the server may already have applied it. The form and listing " +
           "have been reloaded from the server — check them before saving again.",
           "error", 0, { persist: true });
@@ -3263,7 +3379,7 @@ async function clearAuditLog() {
       // log's first row; reload instead of showing an empty list.
       loadAuditLog();
     } catch (err) {
-      if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+      if (isUncertainError(err) && authEpochCurrent(epoch)) {
         // Same uncertain pattern as delete/rename/move (round
         // 36): the clear may already have applied server-side,
         // so never claim plain failure — reload the log so the
@@ -3275,8 +3391,9 @@ async function clearAuditLog() {
         // persistent until the admin closes it, because the
         // uncertainty itself does not expire; if the admin
         // already closed it, it is not resurrected.
-        toast("Clearing the audit log timed out, so the result is " +
-          "uncertain: it may already be cleared. The log is " +
+        toast(uncertainLead(err, "Clearing the audit log",
+            "clearing the audit log") +
+          ": it may already be cleared. The log is " +
           "being reloaded — check it before retrying.",
           "error", 0, { persist: true, id: "clear-audit-uncertain-toast" });
         // Capture this toast's element (round 39): releasing
@@ -3294,8 +3411,9 @@ async function clearAuditLog() {
           const body = uncertainToast
             .querySelector(".glass-toast-body");
           if (body) {
-            body.textContent = "Clearing the audit log timed out, " +
-              "so the result is uncertain: it may already be " +
+            body.textContent = uncertainLead(err,
+                "Clearing the audit log", "clearing the audit log") +
+              ": it may already be " +
               "cleared. " + (reload === "ok"
                 ? "The log has been reloaded — check it before retrying."
                 : reload === "superseded"
@@ -4259,6 +4377,7 @@ let archiveUploading = false;
 let archiveUploadDone = 0;
 let archiveUploadFailed = 0;
 let archiveEmptyDirsCreated = 0;
+let archiveUploadUncertain = 0; // subset of failed: may already be stored
 let activeUploadXhr = null; // in-flight upload, aborted on logout/reset
 let uploadLoopSeq = 0; // invalidates a superseded queue loop's cleanup
 let currentUploadLoopId = 0;
@@ -5192,15 +5311,40 @@ function uploadSingleArchiveFile(file, folderId) {
       }
     });
 
-    xhr.addEventListener("error", () => finish({ ok: false, status: 0, error: "Failed to upload file (connection lost)." }));
-    xhr.addEventListener("timeout", () => finish({ ok: false, status: 0, error: "Upload timed out." }));
+    // Ambiguous endings (round 41 L5): a connection
+    // error/timeout, a stall abort, or a cancel after
+    // the body was fully sent may all land after the
+    // server stored the file. Claiming plain failure /
+    // plain cancel invited a duplicate re-upload; mark
+    // the result uncertain so the queue words it that
+    // way and reloads the listing on every exit path,
+    // cancel included.
+    xhr.addEventListener("error", () => finish({
+      ok: false, status: 0, uncertain: true,
+      error: "The connection was lost while uploading, so the " +
+        "result is uncertain: the file may already be stored. " +
+        "Check the listing before re-uploading."
+    }));
+    xhr.addEventListener("timeout", () => finish({
+      ok: false, status: 0, uncertain: true,
+      error: "Uploading timed out, so the result is uncertain: " +
+        "the file may already be stored. Check the listing " +
+        "before re-uploading."
+    }));
     xhr.addEventListener("abort", () => finish({
       ok: false,
       status: 0,
       aborted: true,
+      uncertain: stalled || bodySent,
       error: stalled
-        ? "Upload stalled (no progress) and was canceled."
-        : "Upload canceled."
+        ? "Upload stalled (no progress) and was canceled, so " +
+          "the result is uncertain: the file may already be " +
+          "stored. Check the listing before re-uploading."
+        : bodySent
+          ? "Upload canceled after the file was sent, so the " +
+            "result is uncertain: it may already be stored. " +
+            "Check the listing before re-uploading."
+          : "Upload canceled."
     }));
 
     xhr.open("POST", BACKEND_URL + "/api/upload");
@@ -5285,6 +5429,7 @@ async function processArchiveUploadQueue() {
         if (!await sleepUnlessSignedOut(waitMs, epoch, () => uploadCancelAllRequested(loopId))) break;
         updateArchiveQueueStatus(item.file.name);
       }
+      if (result?.uncertain) archiveUploadUncertain += 1;
       if (uploadCancelAllRequested(loopId)) break;
       if (epoch !== authEpoch || !isAuthenticated) break;
       // 401 / must-change (round 9): every remaining file would
@@ -5336,9 +5481,11 @@ async function processArchiveUploadQueue() {
     if (currentUploadLoopId === loopId) currentUploadLoopId = 0;
     syncUploadCancelButtons(false);
     const done = archiveUploadDone;
+    const uncertainDone = archiveUploadUncertain;
     archiveUploadDone = 0;
     archiveUploadFailed = 0;
     archiveEmptyDirsCreated = 0;
+    archiveUploadUncertain = 0;
     document.getElementById("upload-progress-container")?.classList.add("hidden");
     const queueStatus = document.getElementById("upload-queue-status");
     if (queueStatus) queueStatus.textContent = "";
@@ -5353,7 +5500,7 @@ async function processArchiveUploadQueue() {
           (remaining === 1 ? "" : "s") + " stopped." : ""), "error");
       promptMustChangePassword();
     }
-    if (done > 0 && stopReason !== "expired") {
+    if ((done > 0 || uncertainDone > 0) && stopReason !== "expired") {
       loadDirectory(navigationFolderId());
     }
     return;
@@ -5368,12 +5515,18 @@ async function processArchiveUploadQueue() {
     // canceled loop already stored still need surfacing, or the
     // counts reset below would lose them until the new loop ends.
     const doneBeforeCancel = cancelled ? archiveUploadDone : 0;
+    const uncertainBeforeCancel = cancelled ? archiveUploadUncertain : 0;
     archiveUploadDone = 0;
     archiveUploadFailed = 0;
     archiveEmptyDirsCreated = 0;
-    if (doneBeforeCancel > 0) {
+    archiveUploadUncertain = 0;
+    if (doneBeforeCancel > 0 || uncertainBeforeCancel > 0) {
       toast("Upload canceled. " + doneBeforeCancel + " file" +
-        (doneBeforeCancel === 1 ? "" : "s") + " uploaded before cancel.", "info");
+        (doneBeforeCancel === 1 ? "" : "s") + " uploaded before cancel" +
+        (uncertainBeforeCancel
+          ? "; " + uncertainBeforeCancel + " uncertain — the file " +
+            "may already be stored, check the listing before " +
+            "re-uploading" : "") + ".", "info");
       loadDirectory(navigationFolderId());
     }
     processArchiveUploadQueue();
@@ -5382,18 +5535,24 @@ async function processArchiveUploadQueue() {
   if (cancelled && epoch === authEpoch) {
     const doneBeforeCancel = archiveUploadDone;
     const failedBeforeCancel = archiveUploadFailed;
+    const uncertainBeforeCancel = archiveUploadUncertain;
     archiveUploadDone = 0;
     archiveUploadFailed = 0;
     archiveEmptyDirsCreated = 0;
+    archiveUploadUncertain = 0;
     document.getElementById("upload-progress-container")?.classList.add("hidden");
     const queueStatus = document.getElementById("upload-queue-status");
     if (queueStatus) queueStatus.textContent = "";
     // Files stored before the cancel must appear without a manual
     // refresh, with a count, or the admin may re-upload duplicates.
-    if (doneBeforeCancel > 0) {
+    if (doneBeforeCancel > 0 || uncertainBeforeCancel > 0) {
       toast("Upload canceled. " + doneBeforeCancel + " file" +
         (doneBeforeCancel === 1 ? "" : "s") + " uploaded before cancel" +
-        (failedBeforeCancel ? ", " + failedBeforeCancel + " failed" : "") + ".", "info");
+        (failedBeforeCancel ? ", " + failedBeforeCancel + " failed" : "") +
+        (uncertainBeforeCancel
+          ? "; " + uncertainBeforeCancel + " uncertain — the file " +
+            "may already be stored, check the listing before " +
+            "re-uploading" : "") + ".", "info");
       if (isAuthenticated) loadDirectory(navigationFolderId());
     }
     return;
@@ -5402,6 +5561,7 @@ async function processArchiveUploadQueue() {
     archiveUploadDone = 0;
     archiveUploadFailed = 0;
     archiveEmptyDirsCreated = 0;
+    archiveUploadUncertain = 0;
     document.getElementById("upload-progress-container")?.classList.add("hidden");
     const queueStatus = document.getElementById("upload-queue-status");
     if (queueStatus) queueStatus.textContent = "";
@@ -5409,10 +5569,12 @@ async function processArchiveUploadQueue() {
   }
   const done = archiveUploadDone;
   const failed = archiveUploadFailed;
+  const uncertainCount = archiveUploadUncertain;
   const foldersCreated = archiveEmptyDirsCreated;
   archiveUploadDone = 0;
   archiveUploadFailed = 0;
   archiveEmptyDirsCreated = 0;
+    archiveUploadUncertain = 0;
 
   loadDirectory(navigationFolderId());
 
@@ -5426,6 +5588,9 @@ async function processArchiveUploadQueue() {
       : "Created " + foldersNote + " successfully");
   } else {
     showSuccessModal("Done: " + done + " succeeded, " + failed + " failed" +
+      (uncertainCount
+        ? " (" + uncertainCount + " uncertain — may already be " +
+          "stored; check the listing before re-uploading)" : "") +
       (foldersNote ? ", " + foldersNote + " created" : ""), true);
   }
 
@@ -5561,7 +5726,7 @@ async function deleteItem(fileId, filename, isFolder = false) {
     invalidateFolderCacheForId(fileId);
     toast("Deleted permanently: " + filename);
   } catch (err) {
-    if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+    if (isUncertainError(err) && authEpochCurrent(epoch)) {
       // Ambiguous: the delete may have finished, may still be
       // running server-side, or may have stopped partway (a
       // folder tree can be partially deleted). Never claim
@@ -5570,8 +5735,9 @@ async function deleteItem(fileId, filename, isFolder = false) {
       uncertain = true;
       invalidateFolderCacheForId(fileId);
       showSuccessModal(
-        "Deleting '" + filename + "' timed out, so the result is " +
-        "uncertain: it may already be deleted" +
+        uncertainLead(err, "Deleting '" + filename + "'",
+          "deleting '" + filename + "'") +
+        ": it may already be deleted" +
         (isFolder ? ", still be deleting, or be partially deleted" : "") +
         ". The listing has been refreshed — check what remains " +
         "before retrying.", true);
@@ -5682,13 +5848,13 @@ async function handleRenameSubmit(event) {
       loadDirectory(navigationFolderId());
     }
   } catch (err) {
-    if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+    if (isUncertainError(err) && authEpochCurrent(epoch)) {
       // Ambiguous: the rename may already be applied. Close
       // the modal (its old name is stale either way) and reload
       // the listing instead of reporting plain failure.
       invalidateFolderCacheForId(targetId);
       if (modalCurrent()) closeRenameModal();
-      toast("Renaming timed out, so the result is uncertain: the " +
+      toast(uncertainLead(err, "Renaming", "renaming") + ": the " +
         "item may already have the new name. The listing has " +
         "been refreshed.", "error", 0, { persist: true });
       loadDirectory(navigationFolderId());
@@ -6097,14 +6263,14 @@ async function handleMoveHere() {
       loadDirectory(navigationFolderId());
     }
   } catch (err) {
-    if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+    if (isUncertainError(err) && authEpochCurrent(epoch)) {
       // Ambiguous: the move may already be applied. Close the
       // picker and reload the listing instead of reporting
       // plain failure over a stale destination.
       invalidateFolderCacheForId(targetId);
       if (targetName) invalidateFolderCacheKey(destinationId, targetName);
       if (modalCurrent()) closeMoveModal();
-      toast("Moving timed out, so the result is uncertain: the " +
+      toast(uncertainLead(err, "Moving", "moving") + ": the " +
         "item may already be in the destination folder. The " +
         "listing has been refreshed.", "error", 0, { persist: true });
       loadDirectory(navigationFolderId());
@@ -6622,14 +6788,15 @@ async function saveWizardCredentials() {
     // No toast into a closed/reopened wizard or a newer session;
     // the expiry this save itself detected still reports. The
     // snapshot survives a failed save so it can be retried as-is.
-    if (isTimeoutError(err) && seq === wizardSeq) {
+    if (isUncertainError(err) && seq === wizardSeq) {
       // Ambiguous mutation (round 35): the server may already
       // have stored the credentials and reloaded the pool.
       // Reconcile from the server (storage/health refresh)
       // instead of claiming failure; the wizard stays on this
       // step with its snapshot, so verify before saving again.
-      toast("Saving credentials timed out, so the result is " +
-        "uncertain: the server may already have saved them. " +
+      toast(uncertainLead(err, "Saving credentials",
+          "saving credentials") +
+        ": the server may already have saved them. " +
         "Storage status has been refreshed — verify the " +
         "accounts and Settings before saving again.",
         "error", 0, { persist: true });
@@ -6735,13 +6902,14 @@ async function removeStorageAccount(email, button) {
     }
     loadStoragePoolQuota(true);
   } catch (err) {
-    if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+    if (isUncertainError(err) && authEpochCurrent(epoch)) {
       // Ambiguous mutation (round 35): the account may already
       // be removed. Reconcile the quota cards from the server
       // instead of claiming failure over a stale card.
       archiveFolderCache.clear();
-      toast("Removing the account timed out, so the result is " +
-        "uncertain: it may already be removed. The storage " +
+      toast(uncertainLead(err, "Removing the account",
+          "removing the account") +
+        ": it may already be removed. The storage " +
         "pool has been refreshed — check it before trying again.",
         "error", 0, { persist: true });
       loadStoragePoolQuota(true);
@@ -7039,10 +7207,19 @@ function refreshAccountHealthOrQuota(refresh = false) {
   }
 }
 
+// Last rendered pool-summary rows + owning epoch
+// (round 41 L3): the render-auth fallback clears the
+// summary DOM, and re-deriving it needed the rows --
+// they lived only in the quota load's local scope, so
+// the summary stayed gone until the next Storage load.
+let lastPoolSummaryRows = null;
+let lastPoolSummaryEpoch = -1;
 function renderPoolSummary(data) {
   const summary = document.getElementById("pool-summary");
   if (!summary) return;
   const rows = Array.isArray(data) ? data : [];
+  lastPoolSummaryRows = rows.length ? rows : null;
+  lastPoolSummaryEpoch = rows.length ? authEpoch : -1;
   if (rows.length === 0) {
     summary.classList.add("hidden");
     summary.replaceChildren();
@@ -7379,7 +7556,7 @@ function toastWithAction(message, actionLabel, onAction, duration = 8000) {
   const remove = () => {
     el.classList.add("hide");
     el.classList.remove("show");
-    setTimeout(() => el.remove(), 220);
+    setTimeout(() => removeToastEl(el), 220);
   };
   const timer = duration > 0 ? setTimeout(remove, duration) : null;
   close.addEventListener("click", () => { clearTimeout(timer); remove(); });
@@ -7764,7 +7941,7 @@ async function handleRevokeSessions() {
     toast("All sessions revoked. Sign in again.");
     loadDirectory(null);
   } catch (err) {
-    if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+    if (isUncertainError(err) && authEpochCurrent(epoch)) {
       // Ambiguous mutation (round 35): revocation includes this
       // session, so probe auth state instead of claiming
       // failure — a dead session means it almost certainly
@@ -7781,13 +7958,15 @@ async function handleRevokeSessions() {
       if (!authEpochCurrent(epoch)) return;
       if (sessionGone) {
         resetAuthedUi();
-        toast("Revoking sessions timed out, and this session " +
+        toast(uncertainCause(err, "Revoking sessions",
+            "revoking sessions") + ", and this session " +
           "has ended, so the revocation likely completed. " +
           "Sign in again.", "error", 0, { persist: true });
         loadDirectory(null);
       } else {
-        toast("Revoking sessions timed out, so the result is " +
-          "uncertain: other sessions may or may not have been " +
+        toast(uncertainLead(err, "Revoking sessions",
+            "revoking sessions") +
+          ": other sessions may or may not have been " +
           "revoked" + (sessionAlive
             ? " (this session is still active)" : "") +
           ". Try again if you still want every session signed out.",
@@ -7841,13 +8020,27 @@ async function handleTOTPSetup() {
     // pending secret or its DOM text into the signed-out panel.
     if (!authEpochCurrent(epoch)) return;
     if (!res.ok) throw new Error(data.detail || "Failed to start two-factor setup.");
+    // Validate the secret shape before showing/storing
+    // it (round 41 L2): a malformed/empty body used to
+    // render "undefined" as the secret and stash it as
+    // the pending secret, so enable could only fail
+    // confusingly. A pending secret may already exist
+    // server-side, so this takes the uncertain path
+    // (clear + reconcile + start again), not plain
+    // failure over a stale secret display.
+    if (typeof data.secret !== "string" ||
+        !/^[A-Z2-7]{16,}={0,6}$/.test(data.secret) ||
+        typeof data.otpauth_uri !== "string" ||
+        !data.otpauth_uri.startsWith("otpauth://")) {
+      throw apiNetworkError();
+    }
     pendingTOTPSecret = data.secret;
     document.getElementById("totp-secret-value").textContent = data.secret;
     document.getElementById("totp-uri-value").textContent = data.otpauth_uri;
     document.getElementById("totp-setup-area")?.classList.remove("hidden");
     document.getElementById("totp-enable-code")?.focus();
   } catch (err) {
-    if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+    if (isUncertainError(err) && authEpochCurrent(epoch)) {
       // Ambiguous (round 35): a new pending secret may already
       // exist server-side, but it never reached this page, and
       // any earlier secret is presumed overwritten. Clear the
@@ -7856,8 +8049,9 @@ async function handleTOTPSetup() {
       clearTOTPSecretDom();
       await reconcileTOTPEnabled(epoch);
       if (authEpochCurrent(epoch)) {
-        toast("Starting two-factor setup timed out, so the " +
-          "result is uncertain and any secret shown before may " +
+        toast(uncertainLead(err, "Starting two-factor setup",
+            "starting two-factor setup") +
+          " and any secret shown before may " +
           "no longer be valid. Start the setup again to get a " +
           "fresh secret.", "error", 0, { persist: true });
       }
@@ -7886,7 +8080,7 @@ async function handleTOTPEnable() {
     renderTOTPSettings(true);
     toast("Two-factor authentication enabled.");
   } catch (err) {
-    if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+    if (isUncertainError(err) && authEpochCurrent(epoch)) {
       // Ambiguous mutation (round 35): reconcile the on/off
       // state from the server instead of claiming failure. If
       // it is on, the pending secret is spent — clear it. If
@@ -7894,8 +8088,10 @@ async function handleTOTPEnable() {
       const enabled = await reconcileTOTPEnabled(epoch);
       if (!authEpochCurrent(epoch)) return;
       if (enabled === true) clearTOTPSecretDom();
-      toast("Enabling two-factor authentication timed out, so " +
-        "the result is uncertain: " + (enabled === true
+      toast(uncertainLead(err,
+          "Enabling two-factor authentication",
+          "enabling two-factor authentication") + ": " +
+        (enabled === true
           ? "the reloaded status shows it is ON, so login now " +
             "requires an authenticator code."
           : enabled === false
@@ -7934,7 +8130,7 @@ async function handleTOTPDisable() {
     renderTOTPSettings(false);
     toast("Two-factor authentication disabled.");
   } catch (err) {
-    if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+    if (isUncertainError(err) && authEpochCurrent(epoch)) {
       // Ambiguous mutation (round 35): reconcile the on/off
       // state from the server instead of claiming failure. If
       // it is off, the proof fields are spent — clear them. If
@@ -7945,8 +8141,10 @@ async function handleTOTPDisable() {
         clearFieldValue("totp-disable-password");
         clearFieldValue("totp-disable-code");
       }
-      toast("Disabling two-factor authentication timed out, so " +
-        "the result is uncertain: " + (enabled === false
+      toast(uncertainLead(err,
+          "Disabling two-factor authentication",
+          "disabling two-factor authentication") + ": " +
+        (enabled === false
           ? "the reloaded status shows it is off."
           : enabled === true
             ? "the reloaded status shows it is still ON. " +
@@ -8477,7 +8675,7 @@ async function handleBackupImport() {
       backupWarningsFrom(data, res.headers));
     loadDirectory(null);
   } catch (err) {
-    if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+    if (isUncertainError(err) && authEpochCurrent(epoch)) {
       // Ambiguous: the import may already have replaced the
       // config and revoked this session. Probe auth state
       // instead of claiming failure over a possibly-restored
@@ -8493,14 +8691,16 @@ async function handleBackupImport() {
       if (!authEpochCurrent(epoch)) return;
       if (sessionGone) {
         resetAuthedUi();
-        toast("Importing the backup timed out, and this session " +
+        toast(uncertainCause(err, "Importing the backup",
+            "importing the backup") + ", and this session " +
           "has ended, so the restore likely completed. Sign in " +
           "again and verify the settings and accounts.",
           "error", 0, { persist: true });
         loadDirectory(null);
       } else {
-        toast("Importing the backup timed out, so the result is " +
-          "uncertain: it may or may not have been applied. " +
+        toast(uncertainLead(err, "Importing the backup",
+            "importing the backup") +
+          ": it may or may not have been applied. " +
           "Verify the settings and accounts before importing again.",
           "error", 0, { persist: true });
       }

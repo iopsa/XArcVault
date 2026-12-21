@@ -140,12 +140,12 @@ func TestRound40VerdictAgeSeedNotDoubleCounted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "deletePhaseEstimateForDensityCross(keptFiles, keptFolders, pool.Size(), len(unionSvcs), keptDepth, density, 0, 0, enumElapsed)"
+	// Round 41 supersedes the seed spelling: actual
+	// elapsed minus model-paid passes (still no
+	// double-count, now also no model-time assumption).
+	want := "actualVerdictAgeSeed(time.Since(enumStart), phaseEst.verifyFirst/2+phaseEst.proofCalls+phaseEst.crossFirst)"
 	if !strings.Contains(string(src), want) {
-		t.Fatal("second estimate does not seed with enumElapsed (M3 double-count)")
-	}
-	if strings.Contains(string(src), "time.Since(enumStart))") {
-		t.Fatal("second estimate still seeds with elapsed since enum start")
+		t.Fatal("second estimate does not seed from actual elapsed minus model-paid (M3 double-count)")
 	}
 }
 

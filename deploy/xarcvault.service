@@ -51,7 +51,7 @@ StateDirectoryMode=0700
 MemoryMax=512M
 CPUQuota=150%
 TasksMax=256
-LimitNOFILE=4096
+LimitNOFILE=8192
 
 # Sandboxing. ProtectSystem=strict makes the whole filesystem read-only
 # except the API dirs and ReadWritePaths below; upload staging uses the

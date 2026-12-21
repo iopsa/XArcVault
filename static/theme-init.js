@@ -60,3 +60,60 @@ try {
     }, 60000);
   }
 } catch (e) {}
+
+// Boot controls (round 41 L8): the theme toggle and the
+// login form render before app.js loads, and on a slow
+// link they sat dead -- the toggle flipped without
+// applying a theme, and submitting login reloaded the
+// page (form-action none blocks the navigation, so it
+// just did nothing visible). Wire both at
+// DOMContentLoaded, before app.js necessarily runs:
+// the toggle applies + persists the theme exactly like
+// app.js does (which then skips adding a second change
+// listener, see __xarcvaultBootThemeWired), and the
+// login submit is held with a loading hint until
+// app.js marks itself alive and its own handler takes
+// over (both handlers preventDefault; the boot one
+// only speaks while the app is not alive yet).
+document.addEventListener("DOMContentLoaded", function () {
+  try {
+    var toggle = document.getElementById("themeToggle");
+    if (toggle && !window.__xarcvaultBootThemeWired) {
+      window.__xarcvaultBootThemeWired = true;
+      toggle.checked =
+        document.documentElement.classList.contains("boot-dark");
+      toggle.addEventListener("change", function () {
+        var theme = toggle.checked ? "dark" : "light";
+        document.documentElement.dataset.theme = theme;
+        document.documentElement.classList.toggle(
+          "boot-dark", theme === "dark");
+        var metas = document.querySelectorAll(
+          "meta[name=\"theme-color\"]");
+        for (var i = 0; i < metas.length; i++) {
+          metas[i].setAttribute("content",
+            theme === "dark" ? "#16140f" : "#f4f1ea");
+        }
+        try { localStorage.setItem("xarcvault-theme", theme); }
+        catch (e) {}
+      });
+    }
+    var form = document.getElementById("auth-form");
+    if (form && !window.__xarcvaultBootLoginWired) {
+      window.__xarcvaultBootLoginWired = true;
+      form.addEventListener("submit", function (event) {
+        event.preventDefault();
+        if (window.__xarcvaultAppAlive) return;
+        var hint = document.getElementById("boot-login-hint");
+        if (!hint) {
+          hint = document.createElement("p");
+          hint.id = "boot-login-hint";
+          hint.className = "field-hint";
+          hint.setAttribute("role", "status");
+          form.appendChild(hint);
+        }
+        hint.textContent =
+          "Still loading — wait a moment, then sign in again.";
+      });
+    }
+  } catch (e) {}
+});

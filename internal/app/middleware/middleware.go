@@ -16,7 +16,8 @@
 //     other peer are stripped before routing, so they cannot spoof
 //     client IPs (rate limiting, audit) or the Secure-cookie decision.
 //     CF-Connecting-IP is additionally honoured only with
-//     TRUST_CF_CONNECTING_IP=1 (Cloudflare Tunnel deployments):
+//     TRUST_CF_CONNECTING_IP=1 (only when Cloudflare itself
+//     terminates the connection and overwrites the header):
 //     a generic loopback proxy forwards a client-supplied value
 //     verbatim, so by default it is stripped even from loopback
 //     and the rightmost X-Forwarded-For entry is the identity.

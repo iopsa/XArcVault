@@ -71,7 +71,7 @@ func TestLoginCancelledCompletionDiscardedFrontendWiring(t *testing.T) {
 		// failure does not toast.
 		"closeAuthModal(false);",
 		"if (!loginCancelled()) {",
-		"showSuccessModal(isTimeoutError(err)",
+		"showSuccessModal(isUncertainError(err)",
 	)
 
 	// The epoch is captured after claiming the single-flight flag

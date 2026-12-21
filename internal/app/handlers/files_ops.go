@@ -906,6 +906,13 @@ type deletePhaseEstimate struct {
 	// GETs priced as non-listing work.
 	crossUnprobed int
 	proofCalls    int
+	// Round 41 M1/M2: union accounts only partially
+	// probed by enumeration (fraction sum), priced at
+	// density 1 in verifyFirst; pre-folder expiry extra
+	// when verdicts cross cannotSeeCacheTTL before the
+	// pre-folder reverify-all + cross-check.
+	verifyUnprobed       float64
+	preFolderExpiryCalls int
 }
 
 // deleteModelCallLatency is the estimator's per-call
@@ -1005,6 +1012,20 @@ func reprobeSubBatchSize(accounts int) int {
 	return size
 }
 
+// shrinkBatchForAged shrinks a folder sub-batch while
+// final-cross-check re-probe is active (round 39 M5,
+// re-checked round 41 M3): batchSize is the current
+// size, ids the folders about to be final-checked.
+func shrinkBatchForAged(cache *cannotSeeCache, ids []string, batchSize, accounts int) int {
+	if batchSize <= 1 || !cache.hasAgedVerdict(ids) {
+		return batchSize
+	}
+	if shrunk := reprobeSubBatchSize(accounts); batchSize > shrunk {
+		return shrunk
+	}
+	return batchSize
+}
+
 func deletePhaseEstimateFor(files, folders, accounts, union int) deletePhaseEstimate {
 	return deletePhaseEstimateForDepth(files, folders, accounts, union, 0)
 }
@@ -1055,6 +1076,25 @@ func deletePhaseEstimateForDensity(files, folders, accounts, union, depth int, d
 //     verify and cross-check. The second estimate passes
 //     0 (already paid); remainingWork never includes it.
 func deletePhaseEstimateForDensityCross(files, folders, accounts, union, depth int, density float64, crossUnprobed, proofCalls int, verdictAgeSeed time.Duration) deletePhaseEstimate {
+	return deletePhaseEstimateForDensityCrossVerify(files, folders, accounts, union, depth, density, crossUnprobed, proofCalls, 0, verdictAgeSeed)
+}
+
+// deletePhaseEstimateForDensityCrossVerify adds the
+// round-41 M1 input: verifyUnprobed is the sum over
+// union accounts of the fraction of folders enumeration
+// never probed that account on. Enumeration lists a
+// subfolder through top+owner only, so a union account
+// that owns few folders was probed on few folders, yet
+// verifyFirst lists EVERY folder through EVERY union
+// account: pricing that at the global measured density
+// (a top+owner biased sample, mostly seeable pairs)
+// underpriced the first gate exactly like the round-40
+// non-union crossFirst bias, one pass earlier. The
+// unprobed fraction of each union account prices at
+// density 1; the probed remainder keeps the measured
+// density. After verify every union account is probed,
+// so later estimates pass 0.
+func deletePhaseEstimateForDensityCrossVerify(files, folders, accounts, union, depth int, density float64, crossUnprobed, proofCalls int, verifyUnprobed float64, verdictAgeSeed time.Duration) deletePhaseEstimate {
 	if accounts < 1 {
 		accounts = 1
 	}
@@ -1082,9 +1122,18 @@ func deletePhaseEstimateForDensityCross(files, folders, accounts, union, depth i
 	if proofCalls < 0 {
 		proofCalls = 0
 	}
+	if verifyUnprobed < 0 {
+		verifyUnprobed = 0
+	}
+	if verifyUnprobed > float64(union) {
+		verifyUnprobed = float64(union)
+	}
 	pages := ceilDiv(files+folders, 1000)
 	base := files*2 + folders*5
-	verifyFirst := union * (chunkFallbackCalls(folders, enumChunkFolders, density) + pages)
+	verifyFirst := int(math.Round((float64(union)-verifyUnprobed)*
+		float64(chunkFallbackCalls(folders, enumChunkFolders, density))+
+		verifyUnprobed*float64(chunkFallbackCalls(folders, enumChunkFolders, 1)))) +
+		union*pages
 	probedNonUnion := accounts - union - crossUnprobed
 	crossFirst := crossUnprobed*(chunkFallbackCalls(folders, crossCheckChunkFolders, 1)+pages) +
 		probedNonUnion*(chunkFallbackCalls(folders, crossCheckChunkFolders, density)+pages) +
@@ -1123,7 +1172,10 @@ func deletePhaseEstimateForDensityCross(files, folders, accounts, union, depth i
 	reprobeCalls := 0
 	elapsedFolder := time.Duration(0)
 	reprobeDensityAccounts := float64(accounts-crossUnprobed)*density +
-		float64(crossUnprobed)
+		float64(crossUnprobed) + verifyUnprobed*(1-density)
+	if reprobeDensityAccounts > float64(accounts) {
+		reprobeDensityAccounts = float64(accounts)
+	}
 	for remaining := folders; remaining > 0; {
 		aged := cannotSeeFinalTTL <= 0 || verdictAge+elapsedFolder >= cannotSeeFinalTTL
 		batchSize := deleteSubBatchSize
@@ -1185,7 +1237,60 @@ func deletePhaseEstimateForDensityCross(files, folders, accounts, union, depth i
 	// crosses during the remaining work, needed ancestors
 	// scale with depth-1, and iteration runs to a fixed
 	// point (bounded).
-	expiryCalls := 0
+	// Round 41 M2: the pre-folder passes themselves
+	// (reverify-all through the union accounts, then the
+	// all-account cross-check, both only when files were
+	// deleted first) filter cannot-see verdicts only
+	// while younger than cannotSeeCacheTTL. When the
+	// projected verdict age crosses that TTL before the
+	// pre-folder phase -- a long verify/cross-first/file
+	// phase -- expired verdicts re-enter those batch
+	// queries, chunks are refused whole, and both passes
+	// re-pay per-folder fallback at the measured density
+	// (density 1 for the still-unprobed fractions). The
+	// old expiry term charged only needed-ancestor
+	// reverify during the folder phase (and nothing at
+	// depth 1), so a wide tree crossing the TTL during
+	// its file phase underpriced both pre-folder passes
+	// by up to accounts x folders. Folder-only trees
+	// skip both passes and pay nothing here. Verdicts
+	// re-proven by the pre-folder passes are fresh at
+	// folder-phase start, so the folder-phase window
+	// count below restarts from the cross-check's own
+	// model duration instead of double-charging the
+	// same expiry.
+	preFolderExpiryCalls := 0
+	ageBase := verdictAge
+	if cannotSeeCacheTTL > 0 && folders > 0 && files > 0 && density > 0 {
+		preFolderAge := verdictAgeSeed + time.Duration(
+			verifyFirst/2+proofCalls+crossFirst+files*2)*
+			deleteModelCallLatency/time.Duration(deleteParallelism)
+		if preFolderAge >= cannotSeeCacheTTL {
+			crossExtra := func(d float64) float64 {
+				return float64(chunkFallbackCalls(folders, crossCheckChunkFolders, d) -
+					ceilDiv(folders, crossCheckChunkFolders))
+			}
+			verifyExtra := func(d float64) float64 {
+				return float64(chunkFallbackCalls(folders, enumChunkFolders, d) -
+					ceilDiv(folders, enumChunkFolders))
+			}
+			expiredAtDensity := float64(accounts-crossUnprobed) - verifyUnprobed
+			if expiredAtDensity < 0 {
+				expiredAtDensity = 0
+			}
+			expiredAtOne := float64(crossUnprobed) + verifyUnprobed
+			preFolderExpiryCalls = int(math.Round(
+				expiredAtDensity*crossExtra(density) +
+					expiredAtOne*crossExtra(1) +
+					(float64(union)-verifyUnprobed)*verifyExtra(density) +
+					verifyUnprobed*verifyExtra(1)))
+			if preFolderExpiryCalls > 0 {
+				ageBase = time.Duration(crossRepeat) *
+					deleteModelCallLatency / time.Duration(deleteParallelism)
+			}
+		}
+	}
+	expiryCalls := preFolderExpiryCalls
 	serial := time.Duration(depth) * deleteSerialCallsPerLevel *
 		deleteModelCallLatency
 	if deleteParallelism > 1 {
@@ -1206,7 +1311,7 @@ func deletePhaseEstimateForDensityCross(files, folders, accounts, union, depth i
 		est = listing + nonListing + serial
 		return est, listing, nonListing, calls, repeat
 	}
-	est, listingEst, nonListingEst, calls, repeat := estFor(0)
+	est, listingEst, nonListingEst, calls, repeat := estFor(expiryCalls)
 	if cannotSeeCacheTTL > 0 && folders > 0 && density > 0 && depth > 1 {
 		needed := (depth - 1) * deleteSubBatchSize
 		if needed > folders {
@@ -1224,19 +1329,19 @@ func deletePhaseEstimateForDensityCross(files, folders, accounts, union, depth i
 					deleteModelCallLatency/time.Duration(deleteParallelism) + finalWall +
 					time.Duration(base-folders*2)*deleteModelCallLatency/time.Duration(deleteParallelism) +
 					serial
-				windows := int((verdictAge+remainingEst)/cannotSeeCacheTTL) -
-					int(verdictAge/cannotSeeCacheTTL)
+				windows := int((ageBase+remainingEst)/cannotSeeCacheTTL) -
+					int(ageBase/cannotSeeCacheTTL)
 				// Verdicts already past TTL at folder-phase
 				// start re-pay on the first folder-phase
 				// reverify even if no further boundary is
 				// crossed inside the remaining span.
-				if verdictAge >= cannotSeeCacheTTL && windows < 1 {
+				if ageBase >= cannotSeeCacheTTL && windows < 1 {
 					windows = 1
 				}
 				if windows <= 0 {
 					break
 				}
-				next := windows * union * extra
+				next := preFolderExpiryCalls + windows*union*extra
 				if next == expiryCalls {
 					break
 				}
@@ -1257,30 +1362,54 @@ func deletePhaseEstimateForDensityCross(files, folders, accounts, union, depth i
 		deleteModelCallLatency/time.Duration(deleteParallelism) + finalWall
 	remainingNonList := time.Duration(base-folders*2) * deleteModelCallLatency / time.Duration(deleteParallelism)
 	return deletePhaseEstimate{
-		calls:              calls,
-		baseCalls:          base,
-		crossFirst:         crossFirst,
-		verifyFirst:        verifyFirst,
-		repeatCalls:        repeat,
-		depth:              depth,
-		serialEst:          serial,
-		est:                est,
-		deadline:           d,
-		remainingCalls:     remaining,
-		remainingEst:       remainingListing + remainingNonList + serial,
-		listingEst:         listingEst,
-		nonListingEst:      nonListingEst,
-		remainingListing:   remainingListing,
-		remainingNonList:   remainingNonList,
-		finalCrossEst:      finalWall,
-		finalCrossCalls:    finalCalls,
-		reprobeCalls:       reprobeCalls,
-		expiryCalls:        expiryCalls,
-		density:            density,
-		verdictAgeAtFolder: verdictAge,
-		crossUnprobed:      crossUnprobed,
-		proofCalls:         proofCalls,
+		calls:                calls,
+		baseCalls:            base,
+		crossFirst:           crossFirst,
+		verifyFirst:          verifyFirst,
+		repeatCalls:          repeat,
+		depth:                depth,
+		serialEst:            serial,
+		est:                  est,
+		deadline:             d,
+		remainingCalls:       remaining,
+		remainingEst:         remainingListing + remainingNonList + serial,
+		listingEst:           listingEst,
+		nonListingEst:        nonListingEst,
+		remainingListing:     remainingListing,
+		remainingNonList:     remainingNonList,
+		finalCrossEst:        finalWall,
+		finalCrossCalls:      finalCalls,
+		reprobeCalls:         reprobeCalls,
+		expiryCalls:          expiryCalls,
+		density:              density,
+		verdictAgeAtFolder:   verdictAge,
+		crossUnprobed:        crossUnprobed,
+		proofCalls:           proofCalls,
+		verifyUnprobed:       verifyUnprobed,
+		preFolderExpiryCalls: preFolderExpiryCalls,
 	}
+}
+
+// actualVerdictAgeSeed converts ACTUAL elapsed time
+// since enumeration start into the estimator's seed
+// (round 41 low): the estimator adds model time for
+// the pre-folder passes to the seed, so seeding a
+// later estimate with enumElapsed alone assumed those
+// passes took exactly model time -- a verify/cross-
+// check that actually ran slower aged verdicts past
+// the re-probe/expiry pricing, and a faster one
+// overpriced it. Subtracting the model time of the
+// passes already paid leaves a seed whose projected
+// verdict age is actual-elapsed + model-remaining,
+// neither double-counting (round 40 M3) nor assuming
+// the model was the reality.
+func actualVerdictAgeSeed(sinceEnumStart time.Duration, modelPaidCalls int) time.Duration {
+	seed := sinceEnumStart - time.Duration(modelPaidCalls)*
+		deleteModelCallLatency/time.Duration(deleteParallelism)
+	if seed < 0 {
+		return 0
+	}
+	return seed
 }
 
 // scaleDown adjusts the LISTING component of the
@@ -2356,6 +2485,19 @@ func (c *deleteListCallCounter) measuredLatency() time.Duration {
 	return time.Duration(c.okNanos.Load() / c.okN.Load())
 }
 
+// okSnapshot returns the successful-call count and
+// total duration, for per-level latency deltas
+// (round 41 low: depth pace from the LAST level's
+// latency, not the whole enumeration's mean -- a wide
+// early level at one latency and a deep chain at
+// another averaged into a pace neither level had).
+func (c *deleteListCallCounter) okSnapshot() (int64, int64) {
+	if c == nil {
+		return 0, 0
+	}
+	return c.okN.Load(), c.okNanos.Load()
+}
+
 // parentsOrQuery builds a batch children query for a chunk
 // of folders (round 35 H1/H3): one list call returns the
 // children of up to enumChunkFolders parents (each child
@@ -2578,6 +2720,8 @@ func enumerateDescendantsSvcCache(ctx context.Context, svc *gdrive.Service, fold
 	// chain never aborted at all and expired as 502.
 	var lastLevelDur time.Duration
 	var lastLevelWaves int
+	var lastLevelLatency time.Duration
+	listCounter, _ := ctx.Value(deleteListCallCounterKey{}).(*deleteListCallCounter)
 	// Round 38 low: svcForFolder depends only on the
 	// folder owner (top level aside); cache per owner
 	// instead of allocating a service slice per folder.
@@ -2599,17 +2743,19 @@ func enumerateDescendantsSvcCache(ctx context.Context, svc *gdrive.Service, fold
 		// floor (64) keeps shallow trees -- whose serial
 		// term is small in absolute terms -- out.
 		if level[0].depth >= 64 && lastLevelDur > 0 {
-			// Round 40 M2: pace latency from the measured
-			// per-call listing latency when the sample is
-			// real -- it already accounts for the actual
-			// job count, fallback serial calls and real
-			// concurrency, none of which level wall /
-			// assumed waves could see. The waves fallback
-			// below now also uses the ACTUAL job count.
+			// Round 40 M2 + round 41 low: pace latency
+			// from the LAST level's measured per-call
+			// listing latency -- it accounts for the
+			// actual job count, fallback serial calls
+			// and real concurrency, none of which level
+			// wall / assumed waves could see, and unlike
+			// the whole-enumeration mean it is the pace
+			// the deep levels are actually running at
+			// now. The waves fallback uses the ACTUAL
+			// job count.
 			paceDur, paceWaves := lastLevelDur, lastLevelWaves
-			if counter, ok := ctx.Value(deleteListCallCounterKey{}).(*deleteListCallCounter); ok &&
-				counter != nil && counter.okSample() >= 8 {
-				paceDur, paceWaves = counter.measuredLatency(), 1
+			if lastLevelLatency > 0 {
+				paceDur, paceWaves = lastLevelLatency, 1
 			}
 			if deadline, ok := ctx.Deadline(); ok &&
 				deletePaceTooDeep(level[0].depth, paceDur, paceWaves, time.Until(deadline)) {
@@ -2617,6 +2763,7 @@ func enumerateDescendantsSvcCache(ctx context.Context, svc *gdrive.Service, fold
 			}
 		}
 		levelStart := time.Now()
+		levelOkN, levelOkNanos := listCounter.okSnapshot()
 		levelCtx, cancelLevel := context.WithCancel(ctx)
 		// Chunk the level for batch OR-parents listings
 		// (round 35 H3): a 10000-folder level is ~500 list
@@ -3027,6 +3174,20 @@ func enumerateDescendantsSvcCache(ctx context.Context, svc *gdrive.Service, fold
 		lastLevelWaves = ceilDiv(int(levelJobs.Load()), deleteParallelism)
 		if lastLevelWaves < 1 {
 			lastLevelWaves = 1
+		}
+		// This level's own per-call latency (round 41
+		// low), from the successful-call delta across
+		// the level -- but only from a level that did
+		// not saturate the worker pool: a wide level's
+		// per-call latency is contention-inflated and
+		// says nothing about the serial per-level pace
+		// the depth check prices, so a saturated level
+		// keeps the previous narrow level's latency
+		// instead of false-aborting a fitting tree.
+		if okN, okNanos := listCounter.okSnapshot(); okN > levelOkN &&
+			levelJobs.Load() <= int64(deleteParallelism) {
+			lastLevelLatency = time.Duration(
+				(okNanos - levelOkNanos) / (okN - levelOkN))
 		}
 		level = next
 	}
@@ -4725,6 +4886,23 @@ func deleteFolderTreeDeadline(cfg *config.Config, pool *drive.Pool, w http.Respo
 	// listed the subfolders already keeps the measured
 	// density in the estimator.
 	crossUnprobed := 0
+	// Round 41 M1: the same biased sample inside the
+	// union. Enumeration lists a subfolder through
+	// top+owner only, so a union account owning few
+	// folders was probed on few folders, but verifyFirst
+	// lists every folder through every union account.
+	// Sum each union account's unprobed folder fraction;
+	// the estimator prices that fraction at density 1.
+	verifyUnprobed := 0.0
+	if folderCount > 1 {
+		for _, es := range unionSvcs {
+			probed := cache.probedCount(es.svc)
+			if probed > folderCount {
+				probed = folderCount
+			}
+			verifyUnprobed += 1 - float64(probed)/float64(folderCount)
+		}
+	}
 	if folderCount > 1 {
 		unionSvcSet := make(map[*gdrive.Service]bool, len(unionSvcs))
 		for _, es := range unionSvcs {
@@ -4757,17 +4935,28 @@ func deleteFolderTreeDeadline(cfg *config.Config, pool *drive.Pool, w http.Respo
 	// crossFirst at density 1 (biased-sample fix) and
 	// unknown-owner proof GETs are priced work; the
 	// scaleDown sample is successful listings only.
-	phaseEst := deletePhaseEstimateForDensityCross(fileCount, folderCount, pool.Size(), len(unionSvcs), maxDepth, density, crossUnprobed, unknownOwners, enumElapsed)
+	phaseEst := deletePhaseEstimateForDensityCrossVerify(fileCount, folderCount, pool.Size(), len(unionSvcs), maxDepth, density, crossUnprobed, unknownOwners, verifyUnprobed, enumElapsed)
 	if listCounter.okSample() >= deleteEstimateMinListSample {
 		phaseEst.scaleDown(listCounter.measuredLatency())
 	}
 	// The gate also fires on the unprobed worst case
-	// (M1): pricing crossFirst at density 1 but still
-	// proceeding whenever enumeration itself saw no
-	// fallback would burn the cross-check first and
-	// refuse at the second gate, identically per retry.
-	if (cache.fallbackTriggered() || phaseEst.tooDeep() || crossUnprobed > 0) &&
-		phaseEst.est > time.Until(overallDeadline) {
+	// (round 40 M1, union fraction round 41 M1): pricing
+	// at density 1 but still proceeding whenever
+	// enumeration itself saw no fallback would burn the
+	// verify/cross-check first and refuse at the second
+	// gate, identically per retry. The unknown-owner
+	// proof term is excluded from THIS gate (round 41
+	// low): it is priced over every enumerated node, but
+	// proof only runs for kept nodes, which verify has
+	// not determined yet -- a moved-out unknown-owner
+	// subtree must not refuse the delete up front. The
+	// post-verify gate below re-prices proof from the
+	// kept set and refuses there if it still overflows.
+	proofModel := time.Duration(unknownOwners) * deleteModelCallLatency /
+		time.Duration(deleteParallelism)
+	if (cache.fallbackTriggered() || phaseEst.tooDeep() || crossUnprobed > 0 ||
+		verifyUnprobed > 0) &&
+		phaseEst.est-proofModel > time.Until(overallDeadline) {
 		log.Printf("Folder delete: %d descendants depth %d, projected %v exceeds remaining overall budget; too large for one delete", enumTotal, maxDepth, phaseEst.est)
 		writeErr(w, http.StatusRequestEntityTooLarge, tooLargeMessage(phaseEst))
 		return
@@ -4880,6 +5069,77 @@ func deleteFolderTreeDeadline(cfg *config.Config, pool *drive.Pool, w http.Respo
 			writeErr(w, http.StatusForbidden, "This folder contains files owned by an account outside the storage pool, so it cannot be deleted here.")
 			return
 		}
+	}
+	// Round 41 low: re-price from the KEPT set before
+	// proof + cross-first burn anything. The first
+	// estimate priced unknown-owner proof over every
+	// enumerated node (kept was unknowable then, and
+	// its gate excluded the proof term for exactly
+	// that reason); now proof is len(unknownOwnerIDs),
+	// verify is paid (verifyUnprobed 0), density
+	// includes verify probes, and the seed carries
+	// actual elapsed time. If the work still ahead
+	// (estimate minus the paid verify pass) cannot fit
+	// the remaining budget and the cost driver is
+	// proven/unprobed/deep, refuse before deleting
+	// anything instead of expiring in cross-first.
+	{
+		keptFiles, keptFolders, keptDepth := 0, 0, 0
+		for _, n := range nodes {
+			if n.isFolder {
+				keptFolders++
+			} else {
+				keptFiles++
+			}
+			if n.depth > keptDepth {
+				keptDepth = n.depth
+			}
+		}
+		if d, ok := cache.density(); ok {
+			density = d
+		}
+		crossUnprobedKept := 0
+		if keptFolders > 1 {
+			unionSvcSet := make(map[*gdrive.Service]bool, len(unionSvcs))
+			for _, es := range unionSvcs {
+				unionSvcSet[es.svc] = true
+			}
+			for _, email := range pool.Emails() {
+				svc, _ := pool.ClientByEmailStamped(email)
+				if svc == nil || unionSvcSet[svc] {
+					continue
+				}
+				if cache.probedCount(svc) < keptFolders {
+					crossUnprobedKept++
+				}
+			}
+		}
+		keptEst := deletePhaseEstimateForDensityCross(keptFiles, keptFolders,
+			pool.Size(), len(unionSvcs), keptDepth, density,
+			crossUnprobedKept, len(unknownOwnerIDs),
+			actualVerdictAgeSeed(time.Since(enumStart), phaseEst.verifyFirst/2))
+		ratio := 1.0
+		if listCounter.okSample() >= deleteEstimateMinListSample {
+			if m := listCounter.measuredLatency(); m > 0 &&
+				m < deleteModelCallLatency {
+				ratio = float64(m) / float64(deleteModelCallLatency)
+				if ratio < 0.25 {
+					ratio = 0.25
+				}
+			}
+			keptEst.scaleDown(listCounter.measuredLatency())
+		}
+		verifyPaid := time.Duration(float64(time.Duration(keptEst.verifyFirst)*
+			deleteModelCallLatency/time.Duration(deleteParallelism)) * ratio)
+		if (cache.fallbackTriggered() || keptEst.tooDeep() ||
+			crossUnprobedKept > 0) &&
+			keptEst.est-verifyPaid > time.Until(overallDeadline) {
+			log.Printf("Folder delete: kept-set projection %v ahead exceeds remaining overall budget; too large for one delete, nothing deleted", keptEst.est-verifyPaid)
+			writeErr(w, http.StatusRequestEntityTooLarge, tooLargeMessage(keptEst))
+			return
+		}
+		phaseEst = keptEst
+		crossUnprobed = crossUnprobedKept
 	}
 	if len(unknownOwnerIDs) > 0 {
 		allowed, proofErr := verifyCanDeleteMany(ctx, topSvc, unknownOwnerIDs)
@@ -4995,16 +5255,18 @@ func deleteFolderTreeDeadline(cfg *config.Config, pool *drive.Pool, w http.Respo
 		if d, ok := cache.density(); ok {
 			density = d
 		}
-		// Round 40 M3: seed is enumElapsed, NOT elapsed
-		// since enumeration start. The estimator already
-		// adds verify/2 + crossFirst + file deletes +
-		// pre-folder cross-check model time to the seed;
-		// seeding with time.Since(enumStart) counted the
-		// verify+cross-check elapsed twice and overpriced
-		// the second estimate by 20-35s -- a false 413 in
-		// the budget gap. Every account is probed by now
-		// (crossUnprobed 0) and the proof is paid (0).
-		phaseEst = deletePhaseEstimateForDensityCross(keptFiles, keptFolders, pool.Size(), len(unionSvcs), keptDepth, density, 0, 0, enumElapsed)
+		// Round 40 M3 + round 41 low: the seed must not
+		// double-count the verify/cross-check elapsed
+		// (the estimator adds their model time), but it
+		// also must not assume they took exactly model
+		// time. actualVerdictAgeSeed subtracts the model
+		// time of the paid passes (verify/2 + kept proof
+		// + crossFirst, from the kept-set estimate) from
+		// the actual elapsed since enumeration start, so
+		// projected verdict age is actual + model-ahead.
+		// Every account is probed by now (crossUnprobed
+		// 0) and the proof is paid (0).
+		phaseEst = deletePhaseEstimateForDensityCross(keptFiles, keptFolders, pool.Size(), len(unionSvcs), keptDepth, density, 0, 0, actualVerdictAgeSeed(time.Since(enumStart), phaseEst.verifyFirst/2+phaseEst.proofCalls+phaseEst.crossFirst))
 		if listCounter.okSample() >= deleteEstimateMinListSample {
 			phaseEst.scaleDown(listCounter.measuredLatency())
 		}
@@ -5538,11 +5800,7 @@ func deleteFolderTreeDeadline(cfg *config.Config, pool *drive.Pool, w http.Respo
 			for _, n := range remainingFolders[:j] {
 				batchIDs = append(batchIDs, n.id)
 			}
-			if cache.hasAgedVerdict(batchIDs) {
-				if shrunk := reprobeSubBatchSize(pool.Size()); j > shrunk {
-					j = shrunk
-				}
-			}
+			j = shrinkBatchForAged(cache, batchIDs, j, pool.Size())
 		}
 		// Round 37 M3: cross-check THIS sub-batch
 		// through every pooled account immediately
@@ -5579,6 +5837,30 @@ func deleteFolderTreeDeadline(cfg *config.Config, pool *drive.Pool, w http.Respo
 						break
 					}
 				}
+			}
+			// Round 41 M3: verdicts can age past
+			// cannotSeeFinalTTL DURING fetchFolderParents
+			// (a slow parentage pass), after the shrink
+			// check above already passed at full size.
+			// Re-check now, at the point the final
+			// cross-check is about to re-probe them, and
+			// split the sub-batch: only the shrunk head
+			// is checked + deleted this round, the tail
+			// stays for the next sub-batch (whose own
+			// shrink check now sees the aged verdicts).
+			if shrunk := shrinkBatchForAged(cache, folderIDs, j, pool.Size()); shrunk < j {
+				j = shrunk
+				head := make(map[string]bool, j)
+				for _, n := range remainingFolders[:j] {
+					head[n.id] = true
+				}
+				keptIDs := folderIDs[:0]
+				for _, id := range folderIDs {
+					if head[id] {
+						keptIDs = append(keptIDs, id)
+					}
+				}
+				folderIDs = keptIDs
 			}
 			allowed := enumeratedIDs // round 40 low: no copy
 			// Final cross-check (round 38 M3): aged

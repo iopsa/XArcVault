@@ -106,12 +106,76 @@ var (
 	emailLike = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	// absPathLike matches an absolute unix path with at
 	// least two segments (a lone "/word" in prose or a
-	// "a / b" separator is not a path leak).
-	absPathLike = regexp.MustCompile(`/(?:[A-Za-z0-9._~+\-]+/)+[A-Za-z0-9._~+\-]*`)
+	// "a / b" separator is not a path leak). Segments
+	// may carry unicode letters (round 41 low: a path
+	// under a non-ASCII directory previously leaked
+	// everything past the first non-ASCII byte).
+	absPathLike = regexp.MustCompile(`/(?:[\p{L}\p{N}._~+\-]+/)+[\p{L}\p{N}._~+\-]*`)
+	// absSpacePathLike matches an absolute path whose
+	// segments contain spaces, ending in a file-like
+	// segment (round 41 low): "/srv/my folder/config
+	// .json" style leaks. The file-extension ending
+	// keeps ordinary prose with slashes intact.
+	absSpacePathLike = regexp.MustCompile(
+		`/(?:[^/\s]+(?: [^/\s]+)*/)+[^/\s]*\.[A-Za-z0-9]{1,10}`)
+	// relPathLike matches a relative path with at least
+	// one directory segment ending in a file-like
+	// segment, or an explicit ./ ../ prefix (round 41
+	// low: "credentials/oauth_tokens.json" leaked
+	// verbatim). The extension requirement keeps prose
+	// like "login/logout" or "and/or" readable, and a
+	// bare fixed filename ("oauth_config.json") is not
+	// a path and survives.
+	relPathLike = regexp.MustCompile(
+		`(?:\.{1,2}/)?(?:[\p{L}\p{N}._~+\-]+/)+[\p{L}\p{N}._~+\-]*\.[A-Za-z0-9]{1,10}`)
+	// winPathLike matches a Windows drive path or UNC
+	// share (round 41 low), segments possibly spaced
+	// when a backslash follows.
+	winPathLike = regexp.MustCompile(
+		`[A-Za-z]:\\(?:[^\\\s]+(?: [^\\\s]+)*\\)*[^\\\s]*` +
+			`|\\\\[^\\\s]+(?:\\[^\\\s]+)+`)
 	// urlLike matches a URL with an authority, whose host
 	// may be the private panel domain.
 	urlLike = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s/]+(?:/[^\s]*)?`)
+	// bareHostLike matches a dotted host candidate with
+	// no scheme (round 41 low: the panel domain named
+	// bare in guidance leaked). scrubBareHost decides:
+	// a candidate whose last label is a known file
+	// extension, or not alphabetic, is prose/filename,
+	// not a host.
+	bareHostLike = regexp.MustCompile(
+		`[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(?::[0-9]+)?(?:/[^\s]*)?`)
 )
+
+// fileExtLabels are last labels that make a dotted
+// candidate a filename, not a bare host.
+var fileExtLabels = map[string]bool{
+	"json": true, "js": true, "css": true, "html": true,
+	"htm": true, "md": true, "txt": true, "log": true,
+	"bak": true, "svg": true, "jpg": true, "jpeg": true,
+	"png": true, "gif": true, "webp": true, "tar": true,
+	"gz": true, "zip": true, "key": true, "pem": true,
+	"crt": true, "p12": true, "go": true, "sh": true,
+	"service": true, "woff2": true, "ico": true,
+}
+
+func scrubBareHost(candidate string) string {
+	host := candidate
+	if i := strings.IndexAny(host, ":/"); i >= 0 {
+		host = host[:i]
+	}
+	last := host[strings.LastIndex(host, ".")+1:]
+	if len(last) < 2 || fileExtLabels[strings.ToLower(last)] {
+		return candidate
+	}
+	for i := 0; i < len(last); i++ {
+		c := last[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+			return candidate
+		}
+	}
+	return LogRef(candidate)
+}
 
 // SafeText renders free-form error/message text for the
 // log (round 40 low, the startup %v surface): config and
@@ -126,7 +190,11 @@ var (
 func SafeText(s string) string {
 	s = urlLike.ReplaceAllStringFunc(s, LogRef)
 	s = emailLike.ReplaceAllStringFunc(s, LogRef)
+	s = winPathLike.ReplaceAllStringFunc(s, LogRef)
+	s = absSpacePathLike.ReplaceAllStringFunc(s, LogRef)
 	s = absPathLike.ReplaceAllStringFunc(s, LogRef)
+	s = relPathLike.ReplaceAllStringFunc(s, LogRef)
+	s = bareHostLike.ReplaceAllStringFunc(s, scrubBareHost)
 	if runes := []rune(s); len(runes) > 512 {
 		s = string(runes[:512]) + "…"
 	}

@@ -23,9 +23,7 @@ Only you can open it — every page needs your admin password.
 | **Login** | **File manager** |
 | :---: | :---: |
 | ![Login](docs/screenshot-login.jpg) | ![File manager](docs/screenshot-files.jpg) |
-
 | **Dashboard** | **Storage pool** |
-| :---: | :---: |
 | ![Dashboard](docs/screenshot.jpg) | ![Storage pool](docs/screenshot-storage.jpg) |
 
 ## Features
@@ -141,7 +139,7 @@ Useful environment variables (all optional):
 | `CREDENTIALS_DIR` | `credentials/` | Connected-account data |
 | `MAX_UPLOAD_BYTES` | 16 GiB | Per-file upload limit |
 | `ACCOUNT_STORAGE_CAP_BYTES` | 13 GiB | Per-account cap for upload routing (`0` = unlimited) |
-| `TRUST_CF_CONNECTING_IP` | off | Set `1` **only** behind Cloudflare Tunnel |
+| `TRUST_CF_CONNECTING_IP` | off | Set `1` **only** when Cloudflare itself terminates the connection and overwrites the header |
 
 Commands: `./xarcvault` (run), `./xarcvault set-password`,
 `./xarcvault --version`, `./xarcvault --help`.

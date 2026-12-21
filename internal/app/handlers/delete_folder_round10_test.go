@@ -19,6 +19,13 @@ import (
 
 // fakeDeleteDrive records DELETE calls and serves children listings
 // from a static tree: parentID -> child file JSON objects.
+// fakeGoneMu guards every fake's gone map (round 41
+// race gate): the map is shared across fakes (same
+// tree, different owner services) but each fake has
+// its own mu, so parallel deletes through two fakes
+// raced on the shared map.
+var fakeGoneMu sync.Mutex
+
 type fakeDeleteDrive struct {
 	mu       sync.Mutex
 	deleted  []string
@@ -146,6 +153,7 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 			return
 		}
 		f.mu.Lock()
+		fakeGoneMu.Lock()
 		files := []map[string]interface{}{}
 		byID := map[string]map[string]interface{}{}
 		for _, parent := range parents {
@@ -192,6 +200,7 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 				files = append(files, entry)
 			}
 		}
+		fakeGoneMu.Unlock()
 		f.mu.Unlock()
 		if f.listHook != nil {
 			for _, parent := range parents {
@@ -228,7 +237,9 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 			f.mu.Lock()
 			f.deleted = append(f.deleted, id)
 			if f.gone != nil {
+				fakeGoneMu.Lock()
 				f.gone[id] = true
+				fakeGoneMu.Unlock()
 			}
 			f.mu.Unlock()
 			if f.deleteHook != nil {
@@ -254,6 +265,7 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 		}
 		// GET: parentage + capabilities probes (round 12).
 		f.mu.Lock()
+		fakeGoneMu.Lock()
 		parents := []string{}
 		for parent, children := range f.children {
 			for _, c := range children {
@@ -264,6 +276,7 @@ func (f *fakeDeleteDrive) service(t *testing.T) *gdrive.Service {
 		}
 		gone := f.gone[id]
 		override, hasOverride := f.movedOut[id]
+		fakeGoneMu.Unlock()
 		f.mu.Unlock()
 		if gone {
 			http.NotFound(w, r)

@@ -239,8 +239,10 @@ func Run() {
 
 	server := &http.Server{
 		Addr: net.JoinHostPort(cfg.BindAddr(), cfg.Port()),
-		// Mirrors app.listen(PORT, '127.0.0.1') — admin backend is
-		// loopback-only and always sits behind nginx.
+		// BIND_ADDR decides the listen address: loopback
+		// by default (same-host reverse proxy), 0.0.0.0 in
+		// production, where the panel domain is reached
+		// through Cloudflare on a non-loopback address.
 		Handler: NewRouter(cfg, pool),
 		// Large uploads/downloads are long-lived streams, so there is no
 		// whole-request ReadTimeout/WriteTimeout: either would kill a
@@ -402,7 +404,7 @@ func cleanupStaleUploadTemps(dir string, maxAge time.Duration) {
 		}
 	}
 	if removed > 0 {
-		log.Printf("Removed %d stale upload temp file(s) from %s", removed, dir)
+		log.Printf("Removed %d stale upload temp file(s) from %s", removed, logsafe.LogRef(dir))
 	}
 }
 
@@ -565,7 +567,7 @@ func parseSetPasswordArgs(args []string) (setPasswordArgs, error) {
 				return out, nil
 			}
 			if strings.HasPrefix(arg, "-") {
-				return out, fmt.Errorf("Unknown flag %q (put -- before a password that starts with -)", arg)
+				return out, errors.New("Unknown flag (put -- before a password that starts with -; the argument is not echoed, it may be a mistyped password)")
 			}
 		}
 		if arg == "" {

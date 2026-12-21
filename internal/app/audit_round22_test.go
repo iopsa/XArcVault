@@ -77,7 +77,7 @@ func TestNavigationPendingTargetFrontendWiring(t *testing.T) {
 	create := jsFunctionSlice(t, js, "async function handleCreateFolder(event) {")
 	wantAll22(t, "handleCreateFolder", create,
 		"const parentId = navigationFolderId();",
-		"loadDirectory(navigationFolderId());",
+		"loadDirectory(parentId);",
 	)
 	upload := jsFunctionSlice(t, js, "function handleUpload(event) {")
 	wantAll22(t, "handleUpload", upload,

@@ -33,7 +33,7 @@ func TestCreateFolderCapturesParentFrontendWiring(t *testing.T) {
 		`if (parentId) formData.append("parent_id", parentId);`,
 		"seedFolderCache(parentId, name, created.folder.id);",
 		"invalidateFolderCacheKey(parentId, name);",
-		"loadDirectory(navigationFolderId());",
+		"loadDirectory(parentId);",
 	)
 	// navigationFolderId is read exactly three times: the
 	// submit-time capture, the success reload of wherever

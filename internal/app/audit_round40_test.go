@@ -20,7 +20,7 @@ func TestRound40FrontendLows(t *testing.T) {
 		"if (authed) {",
 		"setTimeout(() => {",
 		"syncDeletingIndicator();",
-		"updateRamPill();",
+		"updateRamPill(true);",
 	} {
 		if !strings.Contains(auth, want) {
 			t.Errorf("checkAuthStatus fallback missing %q", want)
@@ -43,11 +43,11 @@ func TestRound40FrontendLows(t *testing.T) {
 	// like rename/move.
 	create := jsFunctionSlice(t, js, "async function handleCreateFolder(event) {")
 	for _, want := range []string{
-		"isTimeoutError(err)",
+		"isUncertainError(err)",
 		"invalidateFolderCacheKey(parentId, name);",
 		"closeFolderModal();",
-		"loadDirectory(navigationFolderId());",
-		"uncertain: it may already exist.",
+		"loadDirectory(parentId);",
+		": it may already exist. ",
 	} {
 		if !strings.Contains(create, want) {
 			t.Errorf("handleCreateFolder timeout path missing %q", want)
@@ -59,9 +59,9 @@ func TestRound40FrontendLows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), "app.js?v=57") ||
-		strings.Contains(string(raw), "app.js?v=56") {
-		t.Error("index.html app.js version not bumped to v57")
+	if !strings.Contains(string(raw), "app.js?v=58") ||
+		strings.Contains(string(raw), "app.js?v=57") {
+		t.Error("index.html app.js version not bumped to v58")
 	}
 
 	// Security low: repo unit values/comments agree with

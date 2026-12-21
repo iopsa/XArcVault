@@ -38,9 +38,9 @@
          makes the first-paint cost negligible. -->
     <link rel="preload" href="/fonts/ubuntu-400.woff2?v=1" as="font" type="font/woff2" crossorigin fetchpriority="low">
     <link rel="preload" href="/config.js" as="script" fetchpriority="high">
-    <link rel="preload" href="/app.js?v=57" as="script">
-    <link rel="stylesheet" href="/style.css?v=46">
-    <script src="/theme-init.js?v=21"></script>
+    <link rel="preload" href="/app.js?v=58" as="script">
+    <link rel="stylesheet" href="/style.css?v=47">
+    <script src="/theme-init.js?v=22"></script>
 </head>
 <body class="admin-page">
     <!-- Neutral boot shell: shown only if auth state has not
@@ -122,7 +122,7 @@
                                 <svg class="line-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
                                     <path d="M12 16V3m0 0L7 8m5-5 5 5M4 15v5h16v-5"/>
                                 </svg>
-                                <span id="file-input-label">Drop files here or choose from disk</span>
+                                <span id="file-input-label" aria-live="polite">Drop files here or choose from disk</span>
                                 <small>MULTIPLE FILES SUPPORTED</small>
                                 <input type="file" id="file-input" accept="*/*" multiple>
                             </label>
@@ -571,6 +571,6 @@
 
     <div id="toast-container" aria-live="polite" aria-atomic="false"></div>
     <script src="/config.js"></script>
-    <script src="/app.js?v=57"></script>
+    <script src="/app.js?v=58"></script>
 </body>
 </html>
