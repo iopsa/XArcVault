@@ -2,7 +2,27 @@
 
 ## Unreleased
 
+## v1.5.5 — 2026-12-21
+
 ### Fixed
+- Audit rounds 34–41: folder-delete estimate, pacing
+  and sharing-change windows priced from measured
+  cannot-see density, unprobed-account fractions,
+  verdict expiry and actual elapsed time, so trees
+  that cannot finish are refused up front honestly
+  instead of expiring mid-delete on every retry;
+  final cross-check re-probes run as parallel jobs;
+  log redaction covers emails, paths (relative,
+  Windows, spaced, unicode), bare hosts and URLs;
+  frontend mutations treat a lost connection as
+  uncertain (like a timeout) with reload/reconcile,
+  upload ambiguity is reported honestly, pool summary
+  and RAM pill re-derive after auth-render fallback,
+  create-folder names its parent, accessibility
+  (reflow below 320px, live drop label, toast focus)
+  and boot theme/login controls work before the app
+  script loads; README screenshots are one aligned
+  2×2 table.
 - Audit round 33 (total): folder delete re-verifies the tree
   between batches so items moved out mid-delete are kept, and
   aborts instead of guessing when parentage cannot be proven;
