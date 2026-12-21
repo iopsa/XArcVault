@@ -59,13 +59,20 @@ func (p *Pool) checkAccountQuota(ctx context.Context, stamp HealthStamp, svc *gd
 	// buggy/hostile upstream -- a negative usage inflated
 	// free past the limit and a negative limit poisoned
 	// ActualLimit/cap math downstream.
-	if limit < 0 {
+	// Round 40 low: a NEGATIVE limit is a buggy/hostile
+	// upstream answer, not an unlimited account -- it
+	// used to clamp to 0 and then fall into the limit==0
+	// "10 TB" estimate below, advertising ~10TB free on
+	// garbage data. Keep it at 0 (no free space claimed);
+	// only a genuine 0 (unlimited) gets the estimate.
+	limitNegative := limit < 0
+	if limitNegative {
 		limit = 0
 	}
 	if usage < 0 {
 		usage = 0
 	}
-	if limit == 0 {
+	if limit == 0 && !limitNegative {
 		limit = 10 * 1024 * 1024 * 1024 * 1024 // "10 TB" estimate by design
 	}
 	cap := p.cfg.AccountStorageCapBytes()

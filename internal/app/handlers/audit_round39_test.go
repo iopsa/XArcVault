@@ -45,7 +45,7 @@ func TestRound39EstimateReprobeAgeJobWallExpiryUnmark(t *testing.T) {
 	}
 	// Expiry: a projection past cannotSeeCacheTTL pays
 	// the general-pass fallback extra again.
-	big := deletePhaseEstimateForDensity(0, 5000, 12, 12, 1, 1, 0)
+	big := deletePhaseEstimateForDensity(0, 5000, 12, 12, 2, 1, 0) // round 40: depth-1 has no needed ancestors, no expiry term
 	if big.est <= cannotSeeCacheTTL {
 		t.Fatalf("big est=%v, scenario does not cross cache TTL", big.est)
 	}
@@ -117,6 +117,10 @@ func TestRound39EstimateSparseDensityAndMeasuredLatency(t *testing.T) {
 	counter := &deleteListCallCounter{}
 	counter.n.Store(100)
 	counter.totalNanos.Store(int64(100 * 50 * time.Millisecond))
+	// Round 40: measured latency is the successful-call
+	// sample; seed it too.
+	counter.okN.Store(100)
+	counter.okNanos.Store(int64(100 * 50 * time.Millisecond))
 	if got := counter.measuredLatency(); got != 50*time.Millisecond {
 		t.Fatalf("measuredLatency=%v, want 50ms", got)
 	}

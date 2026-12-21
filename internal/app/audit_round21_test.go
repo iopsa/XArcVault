@@ -35,13 +35,15 @@ func TestCreateFolderCapturesParentFrontendWiring(t *testing.T) {
 		"invalidateFolderCacheKey(parentId, name);",
 		"loadDirectory(navigationFolderId());",
 	)
-	// navigationFolderId is read exactly twice: the submit-time
-	// capture and the reload of wherever the admin is now. Any
-	// third read is a retry/seed retargeting the creation, and
-	// currentFolderId is never read directly (round 22: it lags
-	// a pending navigation).
-	if n := strings.Count(create, "navigationFolderId()"); n != 2 {
-		t.Errorf("handleCreateFolder reads navigationFolderId() %d times, want 2 (capture + reload)", n)
+	// navigationFolderId is read exactly three times: the
+	// submit-time capture, the success reload of wherever
+	// the admin is now, and (round 40) the timeout
+	// uncertain reload. Any further read is a retry/seed
+	// retargeting the creation, and currentFolderId is
+	// never read directly (round 22: it lags a pending
+	// navigation).
+	if n := strings.Count(create, "navigationFolderId()"); n != 3 {
+		t.Errorf("handleCreateFolder reads navigationFolderId() %d times, want 3 (capture + reload + timeout reload)", n)
 	}
 	if strings.Contains(create, "= currentFolderId") || strings.Contains(create, "(currentFolderId)") {
 		t.Error("handleCreateFolder reads currentFolderId directly, want navigationFolderId()")

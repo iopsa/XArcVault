@@ -75,9 +75,12 @@ func Login(cfg *config.Config) http.Handler {
 		}
 		credentialsOk := crypto.CompareHashPassword(snap.AdminPasswordHash, password)
 		// XARCHIVE_DEBUG is the pre-rename spelling, still honoured.
+		// Round 40 low: never log the password length, even
+		// in debug -- it narrows guessing and the log does
+		// not need it to show the compare ran.
 		if config.TrimIdentifier(os.Getenv("XARCVAULT_DEBUG")) == "1" || config.TrimIdentifier(os.Getenv("XARCHIVE_DEBUG")) == "1" {
-			log.Printf("[debug] login pwLen=%d hashSet=%v ok=%v",
-				len(password), snap.AdminPasswordHash != "", credentialsOk)
+			log.Printf("[debug] login hashSet=%v ok=%v",
+				snap.AdminPasswordHash != "", credentialsOk)
 		}
 
 		// Audit under the stored admin name (kept in config for

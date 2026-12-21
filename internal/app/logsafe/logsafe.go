@@ -16,6 +16,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 
 	"google.golang.org/api/googleapi"
 )
@@ -82,7 +84,12 @@ func ErrStatus(err error) string {
 }
 
 func isAlphaReason(s string) bool {
-	if s == "" {
+	// Round 40 low: cap the length too -- every real
+	// Drive reason is a short camelCase token, and an
+	// unbounded alphabetic reason from a buggy/hostile
+	// upstream could smuggle a long identifying string
+	// (or just flood the log) past the alpha whitelist.
+	if s == "" || len(s) > 64 {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
@@ -92,4 +99,36 @@ func isAlphaReason(s string) bool {
 		}
 	}
 	return true
+}
+
+var (
+	// emailLike matches an email-shaped substring.
+	emailLike = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	// absPathLike matches an absolute unix path with at
+	// least two segments (a lone "/word" in prose or a
+	// "a / b" separator is not a path leak).
+	absPathLike = regexp.MustCompile(`/(?:[A-Za-z0-9._~+\-]+/)+[A-Za-z0-9._~+\-]*`)
+	// urlLike matches a URL with an authority, whose host
+	// may be the private panel domain.
+	urlLike = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s/]+(?:/[^\s]*)?`)
+)
+
+// SafeText renders free-form error/message text for the
+// log (round 40 low, the startup %v surface): config and
+// journal errors embed filesystem paths, account emails
+// and URLs in their operator guidance, and printing them
+// raw at startup leaked all three into the journal. The
+// guidance survives; each email/path/URL substring is
+// replaced by its keyed LogRef so lines still correlate,
+// and the result is length-capped. It is a scrubber for
+// text that must stay readable, not a substitute for
+// ErrStatus where status/type alone suffices.
+func SafeText(s string) string {
+	s = urlLike.ReplaceAllStringFunc(s, LogRef)
+	s = emailLike.ReplaceAllStringFunc(s, LogRef)
+	s = absPathLike.ReplaceAllStringFunc(s, LogRef)
+	if runes := []rune(s); len(runes) > 512 {
+		s = string(runes[:512]) + "…"
+	}
+	return strings.TrimSpace(s)
 }

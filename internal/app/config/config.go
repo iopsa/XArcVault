@@ -1484,7 +1484,7 @@ func (c *Config) cleanStaleBakAtLoad() error {
 		if os.IsNotExist(err) {
 			return nil
 		}
-		c.warnf("could not check for a stale oauth_config.json.bak (%v); it may contain secrets — remove it manually if present", err)
+		c.warnf("could not check for a stale oauth_config.json.bak (%s); it may contain secrets — remove it manually if present", errForLog(err))
 		c.pendingBakRemoval = true
 		return nil
 	}
@@ -1509,7 +1509,7 @@ func (c *Config) cleanStaleBakAtLoad() error {
 	}
 	_ = os.Chmod(bakPath, 0o600)
 	if err := os.Remove(bakPath); err != nil {
-		c.warnf("could not remove stale oauth_config.json.bak (%v); it contains secrets and removal retries on the next config write", err)
+		c.warnf("could not remove stale oauth_config.json.bak (%s); it contains secrets and removal retries on the next config write", errForLog(err))
 		c.pendingBakRemoval = true
 		return nil
 	}
@@ -1518,7 +1518,7 @@ func (c *Config) cleanStaleBakAtLoad() error {
 		// The removal may not survive a crash; the next
 		// persist must re-confirm (discharge treats an absent
 		// .bak as removed) before reporting success.
-		c.warnf("removed stale oauth_config.json.bak but could not fsync the config directory (%v); durability confirmation retries on the next config write", err)
+		c.warnf("removed stale oauth_config.json.bak but could not fsync the config directory (%s); durability confirmation retries on the next config write", err)
 		c.durabilityPending = true
 		c.pendingBakRemoval = true
 	}
@@ -2169,7 +2169,7 @@ func (c *Config) loadConfigFile() error {
 		}
 		canon, err := CanonicalOriginURL(*field.dst)
 		if err != nil {
-			c.warnfKey(field.name, "%s is not a valid http(s) URL (%v); clearing it", field.name, err)
+			c.warnfKey(field.name, "%s is not a valid http(s) URL (%s); clearing it", field.name, errForLog(err))
 			*field.dst = ""
 		} else {
 			*field.dst = canon
@@ -2178,7 +2178,7 @@ func (c *Config) loadConfigFile() error {
 	if TrimIdentifier(c.redirectURI) == "" {
 		c.redirectURI = ""
 	} else if canon, err := CanonicalRedirectURL(c.redirectURI); err != nil {
-		c.warnfKey("redirect_uri", "redirect_uri is not a valid redirect URI (%v); clearing it", err)
+		c.warnfKey("redirect_uri", "redirect_uri is not a valid redirect URI (%s); clearing it", errForLog(err))
 		c.redirectURI = ""
 	} else if c.appDomainSet && !RedirectURIHostMatchesAppDomain(canon, c.appDomain) {
 		// APP_DOMAIN is explicitly configured, so a redirect URI

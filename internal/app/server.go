@@ -25,11 +25,25 @@ import (
 	"xarcvault/internal/app/crypto"
 	"xarcvault/internal/app/drive"
 	"xarcvault/internal/app/handlers"
+	"xarcvault/internal/app/logsafe"
 	"xarcvault/internal/app/middleware"
 )
 
 // Version is stamped by release builds via -ldflags -X.
 var Version = "dev"
+
+// startupErr renders a startup/CLI error for the log
+// (round 40 low): config, journal and lock errors embed
+// filesystem paths (and occasionally emails/URLs) in
+// their operator guidance, and the old %v Fatalf surface
+// printed them raw into the journal. SafeText keeps the
+// guidance, refs the sensitive substrings.
+func startupErr(err error) string {
+	if err == nil {
+		return "-"
+	}
+	return logsafe.SafeText(err.Error())
+}
 
 // configPathFromEnv resolves CONFIG_PATH like the other path envs
 // (BASE_DIR/CREDENTIALS_DIR/UPLOAD_TMP_DIR in config): surrounding
@@ -140,20 +154,20 @@ func Run() {
 	// server concurrently is on the operator.
 	instanceLock, lockErr := config.AcquireInstanceLock(cfgPath)
 	if lockErr != nil && !errors.Is(lockErr, config.ErrInstanceLockUnavailable) {
-		log.Fatalf("Failed to acquire the instance lock: %v", lockErr)
+		log.Fatalf("Failed to acquire the instance lock: %s", startupErr(lockErr))
 	}
 	defer instanceLock.Release()
 
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		if lockErr != nil {
-			log.Fatalf("Failed to load configuration: %v (instance lock also unavailable: %v)", err, lockErr)
+			log.Fatalf("Failed to load configuration: %s (instance lock also unavailable: %s)", startupErr(err), startupErr(lockErr))
 		}
-		log.Fatalf("Failed to load configuration: %v", err)
+		log.Fatalf("Failed to load configuration: %s", startupErr(err))
 	}
 	if lockErr != nil {
 		if !cfg.CompleteForReadOnly() {
-			log.Fatalf("Instance lock unavailable (%v) and the configuration is incomplete (missing keys or admin password); make the config directory writable for first-run setup", lockErr)
+			log.Fatalf("Instance lock unavailable (%s) and the configuration is incomplete (missing keys or admin password); make the config directory writable for first-run setup", startupErr(lockErr))
 		}
 		log.Printf("WARNING: %s; continuing WITHOUT the instance lock because the configuration is complete. Do not run set-password or a second server against this config while this process runs.", drive.ErrStatusForLog(lockErr))
 	}
@@ -179,7 +193,7 @@ func Run() {
 		var collideErr error
 		locksCollide, collideErr = config.InstanceAndCredentialsLocksCollide(cfgPath, cfg.CredentialsDir())
 		if collideErr != nil {
-			log.Fatalf("Failed to check the credentials lock path: %v", collideErr)
+			log.Fatalf("Failed to check the credentials lock path: %s", startupErr(collideErr))
 		}
 	}
 	if locksCollide {
@@ -188,12 +202,12 @@ func Run() {
 		credLock, credErr = config.AcquireCredentialsLock(cfg.CredentialsDir())
 	}
 	if credErr != nil && !errors.Is(credErr, config.ErrInstanceLockUnavailable) {
-		log.Fatalf("Failed to acquire the credentials lock: %v", credErr)
+		log.Fatalf("Failed to acquire the credentials lock: %s", startupErr(credErr))
 	}
 	defer credLock.Release()
 	if credErr != nil {
 		if !cfg.CompleteForReadOnly() {
-			log.Fatalf("Credentials lock unavailable (%v) and the configuration is incomplete; make the credentials directory writable for first-run setup", credErr)
+			log.Fatalf("Credentials lock unavailable (%s) and the configuration is incomplete; make the credentials directory writable for first-run setup", startupErr(credErr))
 		}
 		log.Printf("WARNING: %s; continuing WITHOUT the credentials lock. Do not run a second server sharing this credentials directory.", drive.ErrStatusForLog(credErr))
 	}
@@ -288,13 +302,13 @@ func Run() {
 
 	listener, err := net.Listen("tcp", server.Addr)
 	if err != nil {
-		log.Fatalf("Failed to listen on %s: %v", server.Addr, err)
+		log.Fatalf("Failed to listen on %s: %s", server.Addr, startupErr(err))
 	}
 	log.Printf("XArcVault (Go) %s running on %s (admin-only)", Version, net.JoinHostPort(cfg.BindAddr(), cfg.Port()))
 	err = serveGracefully(server, listener, ctx, 30*time.Second)
 	serveDone.Store(true)
 	if err != nil {
-		log.Fatalf("Server stopped: %v", err)
+		log.Fatalf("Server stopped: %s", startupErr(err))
 	}
 	log.Printf("Server stopped cleanly.")
 }
@@ -578,7 +592,7 @@ func parseSetPasswordArgs(args []string) (setPasswordArgs, error) {
 func runSetPassword(cfgPath string, args []string) {
 	parsed, err := parseSetPasswordArgs(args)
 	if err != nil {
-		log.Fatalf("%v. %s", err, setPasswordUsage)
+		log.Fatalf("%s. %s", startupErr(err), setPasswordUsage)
 	}
 	if parsed.help {
 		fmt.Println(setPasswordUsage)
@@ -595,7 +609,7 @@ func runSetPassword(cfgPath string, args []string) {
 	// asked for a password that cannot be saved.
 	instanceLock, err := config.AcquireInstanceLock(cfgPath)
 	if err != nil {
-		log.Fatalf("Cannot set the password: %v", err)
+		log.Fatalf("Cannot set the password: %s", startupErr(err))
 	}
 	defer instanceLock.Release()
 	if !parsed.hasPassword {
@@ -603,7 +617,7 @@ func runSetPassword(cfgPath string, args []string) {
 		reader := bufio.NewReader(os.Stdin)
 		line, err := reader.ReadString('\n')
 		if err != nil && line == "" {
-			log.Fatalf("Failed to read the password: %v", err)
+			log.Fatalf("Failed to read the password: %s", startupErr(err))
 		}
 		password = strings.TrimRight(line, "\r\n")
 	}
@@ -618,7 +632,7 @@ func runSetPassword(cfgPath string, args []string) {
 
 	cfg, err := config.LoadRecovery(cfgPath)
 	if err != nil {
-		log.Fatalf("Failed to load configuration: %v", err)
+		log.Fatalf("Failed to load configuration: %s", startupErr(err))
 	}
 	for _, warning := range cfg.Warnings() {
 		fmt.Fprintf(os.Stderr, "WARNING: %s\n", warning)
@@ -639,11 +653,11 @@ func runSetPassword(cfgPath string, args []string) {
 		var herr error
 		hash, herr = crypto.HashPassword(password)
 		if herr != nil {
-			log.Fatalf("Failed to hash the password: %v", herr)
+			log.Fatalf("Failed to hash the password: %s", startupErr(herr))
 		}
 	}
 	if _, err := cfg.SetAdminPassword(hash, clearTOTP, clearClientSecret); err != nil {
-		log.Fatalf("Failed to write the configuration: %v", err)
+		log.Fatalf("Failed to write the configuration: %s", startupErr(err))
 	}
 	fmt.Printf("Admin password saved to %s\n", cfg.ConfigPath())
 	fmt.Println("All existing sessions have been revoked.")

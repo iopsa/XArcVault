@@ -1504,7 +1504,22 @@ async function handleCreateFolder(event) {
       loadDirectory(navigationFolderId());
     }
   } catch (err) {
-    if (authEpochCurrent(epoch)) {
+    if (isTimeoutError(err) && authEpochCurrent(epoch)) {
+      // Round 40 low: same uncertain pattern as
+      // rename/move. Find-or-create is idempotent, but a
+      // timed-out attempt may already have created the
+      // folder server-side; claiming plain failure over a
+      // stale listing invited a duplicate-name retry.
+      // Close the modal, drop the cache seed guess, and
+      // reload so the admin sees what actually exists.
+      invalidateFolderCacheKey(parentId, name);
+      if (modalCurrent()) closeFolderModal();
+      toast("Creating the folder timed out, so the result is " +
+        "uncertain: it may already exist. The listing has " +
+        "been refreshed — check before retrying.",
+        "error", 0, { persist: true });
+      loadDirectory(navigationFolderId());
+    } else if (authEpochCurrent(epoch)) {
       toast(err.message || "Failed to create folder.", "error");
     }
     if (btn && modalCurrent()) {
@@ -2270,9 +2285,9 @@ function checkAuthStatus() {
     // previous session's banner/summary over the login page.
     // The cleanup is DOM/state only, deliberately NOT a retry
     // of syncDeletingIndicator/updateRamPill: either may be
-    // what threw, and both re-derive themselves (the 30s
-    // health poll re-renders banner and pill; the next delete
-    // start/settle or login re-syncs the indicator). Banner,
+    // what threw; round 40 schedules that re-derive on the
+    // next tick for the signed-in branch instead of
+    // waiting out the 30s health poll. Banner,
     // summary and pill are cleared in both branches rather
     // than shown stale; a deleting indicator for deletes
     // still running while signed in is left as-is, never
@@ -2337,6 +2352,19 @@ function checkAuthStatus() {
       if (storageTab) storageTab.tabIndex = -1;
     });
     step(() => setAuthedHint(authed));
+    // Round 40 low: signed-in fallback cleared the banner,
+    // summary and pill above but scheduled no re-derive,
+    // so they stayed gone until the 30s health poll.
+    // Re-derive on the next tick (not inline: either call
+    // may be what threw in renderAuthStatus), guarded to
+    // the session that is still signed in by then.
+    if (authed) {
+      setTimeout(() => {
+        if (!isAuthenticated) return;
+        try { syncDeletingIndicator(); } catch (stepErr) {}
+        updateRamPill();
+      }, 0);
+    }
   } finally {
     window.__xarcvaultAppAlive = true;
     document.documentElement.classList.remove("boot-authed");
@@ -3224,6 +3252,13 @@ async function clearAuditLog() {
         throw new Error(data.detail || "Failed to clear the audit log.");
       }
       toast("Audit log cleared.");
+      // Round 40 low: a retry that succeeds while an
+      // earlier timeout's reload is still running resolves
+      // that uncertainty -- dismiss its persistent toast
+      // instead of leaving it (reworded) beside the success.
+      // The earlier invocation rewords only a still-connected
+      // element, so dismissal also stops the reword.
+      dismissToastById("clear-audit-uncertain-toast");
       // The backend leaves an audit_cleared entry as the fresh
       // log's first row; reload instead of showing an empty list.
       loadAuditLog();
@@ -4746,7 +4781,12 @@ function initDropzone() {
         isCurrent: () => seq === dropWalkSeq,
         onProgress: () => {
           if (label && seq === dropWalkSeq && items.length % 100 === 0) {
-            label.textContent = "Reading dropped folder\u2026 (" +
+            // Round 40 low: match the initial label -- a
+            // file-only drop of >=100 files used to flip
+            // to "Reading dropped folder…" mid-walk.
+            label.textContent = (sawDirectory
+              ? "Reading dropped folder\u2026 ("
+              : "Reading dropped files\u2026 (") +
               items.length + " files found)";
           }
         }

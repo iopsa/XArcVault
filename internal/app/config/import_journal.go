@@ -339,7 +339,7 @@ func WriteImportJournal(j *ImportJournal) error {
 		// and its journal is already gone; removing the marker is
 		// the cleanup its Clear did not finish.
 		if err := RemoveAndSyncDir(markerPath); err != nil {
-			return fmt.Errorf("removing stale committed import marker %s: %w", markerPath, err)
+			return fmt.Errorf("removing stale committed import marker %s: %w", pathForLog(markerPath), err)
 		}
 	} else if !os.IsNotExist(err) {
 		return err
@@ -639,7 +639,7 @@ func (j *ImportJournal) createCommittedMarker() error {
 				return fmt.Errorf("%w: committed marker already exists but checking it failed (%v)", ErrImportJournalCommitAmbiguous, serr)
 			}
 			if !info.Mode().IsRegular() {
-				return fmt.Errorf("%w: committed import marker %s exists and is not a regular file (%s); refusing to guess the import state", ErrImportJournalCommitAmbiguous, markerPath, info.Mode().Type())
+				return fmt.Errorf("%w: committed import marker %s exists and is not a regular file (%s); refusing to guess the import state", ErrImportJournalCommitAmbiguous, pathForLog(markerPath), info.Mode().Type())
 			}
 			// Already committed; make sure the marker's
 			// existence is durable before relying on it.
@@ -882,13 +882,13 @@ func readJournalFile(path string) ([]byte, error) {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("backup import journal %s exists and is not a regular file (%s); refusing to follow it", path, info.Mode().Type())
+		return nil, fmt.Errorf("backup import journal %s exists and is not a regular file (%s); refusing to follow it", pathForLog(path), info.Mode().Type())
 	}
 	if perm := info.Mode().Perm(); perm&0o077 != 0 {
-		return nil, fmt.Errorf("backup import journal %s has permissions %04o, want 0600 (it contains secrets); refusing to trust it — inspect it, restore from the .bak copies if present, then remove the journal and restart", path, perm)
+		return nil, fmt.Errorf("backup import journal %s has permissions %04o, want 0600 (it contains secrets); refusing to trust it — inspect it, restore from the .bak copies if present, then remove the journal and restart", pathForLog(path), perm)
 	}
 	if info.Size() > maxImportJournalBytes {
-		return nil, fmt.Errorf("backup import journal %s is %d bytes, over the %d-byte cap; refusing to read it", path, info.Size(), maxImportJournalBytes)
+		return nil, fmt.Errorf("backup import journal %s is %d bytes, over the %d-byte cap; refusing to read it", pathForLog(path), info.Size(), maxImportJournalBytes)
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -900,7 +900,7 @@ func readJournalFile(path string) ([]byte, error) {
 		return nil, err
 	}
 	if len(data) > maxImportJournalBytes {
-		return nil, fmt.Errorf("backup import journal %s grew past the %d-byte cap while reading; refusing it", path, maxImportJournalBytes)
+		return nil, fmt.Errorf("backup import journal %s grew past the %d-byte cap while reading; refusing it", pathForLog(path), maxImportJournalBytes)
 	}
 	return data, nil
 }
@@ -1020,7 +1020,7 @@ func recoverPendingImport(configPath, expectedCredDir string) (journalRecoverySt
 	if err != nil {
 		if os.IsNotExist(err) {
 			if _, merr := os.Lstat(markerPath); merr == nil {
-				log.Printf("WARNING: removing stale committed backup import marker %s (its journal is already gone)", markerPath)
+				log.Printf("WARNING: removing stale committed backup import marker %s (its journal is already gone)", pathForLog(markerPath))
 				if rerr := RemoveAndSyncDir(markerPath); rerr != nil {
 					log.Printf("WARNING: could not durably remove stale committed import marker %s (%s); it will be cleaned before the next import", pathForLog(markerPath), errForLog(rerr))
 					return journalRecoveryState{cleanupPending: true}, nil
@@ -1028,40 +1028,40 @@ func recoverPendingImport(configPath, expectedCredDir string) (journalRecoverySt
 			}
 			return journalRecoveryState{}, nil
 		}
-		return journalRecoveryState{}, fmt.Errorf("reading backup import journal %s: %w", path, err)
+		return journalRecoveryState{}, fmt.Errorf("reading backup import journal %s: %w", pathForLog(path), err)
 	}
 	var j ImportJournal
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&j); err != nil {
-		return journalRecoveryState{}, fmt.Errorf("backup import journal %s is corrupt (%v); a backup import was interrupted and the previous configuration could not be restored automatically — inspect %s, restore oauth_config.json / oauth_tokens.json from their .bak copies if present, then remove the journal and restart", path, err, path)
+		return journalRecoveryState{}, fmt.Errorf("backup import journal %s is corrupt (%v); a backup import was interrupted and the previous configuration could not be restored automatically — inspect %s, restore oauth_config.json / oauth_tokens.json from their .bak copies if present, then remove the journal and restart", pathForLog(path), err, pathForLog(path))
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return journalRecoveryState{}, fmt.Errorf("backup import journal %s has trailing data; refusing to guess — inspect it, restore from the .bak copies if present, then remove the journal and restart", path)
+		return journalRecoveryState{}, fmt.Errorf("backup import journal %s has trailing data; refusing to guess — inspect it, restore from the .bak copies if present, then remove the journal and restart", pathForLog(path))
 	}
 	if j.Version != 1 {
-		return journalRecoveryState{}, fmt.Errorf("backup import journal %s is not a recognized journal; refusing to guess — inspect it, restore from the .bak copies if present, then remove the journal and restart", path)
+		return journalRecoveryState{}, fmt.Errorf("backup import journal %s is not a recognized journal; refusing to guess — inspect it, restore from the .bak copies if present, then remove the journal and restart", pathForLog(path))
 	}
 	if j.Phase != ImportJournalPrepared && j.Phase != ImportJournalCommitted {
-		return journalRecoveryState{}, fmt.Errorf("backup import journal %s has unknown phase %q; refusing to guess — inspect it, restore from the .bak copies if present, then remove the journal and restart", path, j.Phase)
+		return journalRecoveryState{}, fmt.Errorf("backup import journal %s has unknown phase %q; refusing to guess — inspect it, restore from the .bak copies if present, then remove the journal and restart", pathForLog(path), j.Phase)
 	}
 	// Validate BEFORE any deletion or restore: a journal that
 	// does not belong to this config/credentials directory, or
 	// whose snapshot names are unsafe, must not touch anything.
 	if err := j.validateAgainst(configPath, expectedCredDir); err != nil {
-		return journalRecoveryState{}, fmt.Errorf("backup import journal %s is invalid (%v); refusing to restore or delete anything — inspect it, restore oauth_config.json / oauth_tokens.json from their .bak copies if present, then remove the journal (and its .committed marker if present) and restart", path, err)
+		return journalRecoveryState{}, fmt.Errorf("backup import journal %s is invalid (%v); refusing to restore or delete anything — inspect it, restore oauth_config.json / oauth_tokens.json from their .bak copies if present, then remove the journal (and its .committed marker if present) and restart", pathForLog(path), err)
 	}
 	markerPresent := false
 	if info, merr := os.Lstat(markerPath); merr == nil {
 		if !info.Mode().IsRegular() {
-			return journalRecoveryState{}, fmt.Errorf("committed import marker %s exists and is not a regular file (%s); refusing to guess the import state — inspect it, then remove the journal and marker and restart", markerPath, info.Mode().Type())
+			return journalRecoveryState{}, fmt.Errorf("committed import marker %s exists and is not a regular file (%s); refusing to guess the import state — inspect it, then remove the journal and marker and restart", pathForLog(markerPath), info.Mode().Type())
 		}
 		markerPresent = true
 	} else if !os.IsNotExist(merr) {
-		return journalRecoveryState{}, fmt.Errorf("checking committed import marker %s: %w", markerPath, merr)
+		return journalRecoveryState{}, fmt.Errorf("checking committed import marker %s: %w", pathForLog(markerPath), merr)
 	}
 	if markerPresent || j.Phase == ImportJournalCommitted {
-		log.Printf("WARNING: cleaning up committed backup import journal %s (import had completed before shutdown)", path)
+		log.Printf("WARNING: cleaning up committed backup import journal %s (import had completed before shutdown)", pathForLog(path))
 		bakFailed := j.removeBakCopies()
 		if markerDurable, cerr := j.clear(); cerr != nil {
 			// The import is committed; a cleanup failure must
@@ -1084,17 +1084,17 @@ func recoverPendingImport(configPath, expectedCredDir string) (journalRecoverySt
 		}
 		return journalRecoveryState{}, nil
 	}
-	log.Printf("WARNING: interrupted backup import detected (%s); restoring the pre-import configuration, token store and service accounts", path)
+	log.Printf("WARNING: interrupted backup import detected (%s); restoring the pre-import configuration, token store and service accounts", pathForLog(path))
 	// Preflight the service-account restore (name collisions
 	// with non-SA files) before mutating config/tokens, so an
 	// unrestorable SA set cannot leave a half-restored state.
 	if j.ServiceAccountsManaged {
 		if err := checkServiceAccountRestore(j.CredentialsDir, j.ServiceAccounts); err != nil {
-			return journalRecoveryState{}, fmt.Errorf("restoring pre-import state from %s failed (%w); journal kept for manual recovery — fix the cause and restart, or restore oauth_config.json / oauth_tokens.json from their .bak copies, remove the journal, and restart", path, err)
+			return journalRecoveryState{}, fmt.Errorf("restoring pre-import state from %s failed (%w); journal kept for manual recovery — fix the cause and restart, or restore oauth_config.json / oauth_tokens.json from their .bak copies, remove the journal, and restart", pathForLog(path), err)
 		}
 	}
 	if err := j.restore(); err != nil {
-		return journalRecoveryState{}, fmt.Errorf("restoring pre-import state from %s failed (%w); journal kept for manual recovery — fix the cause and restart, or restore oauth_config.json / oauth_tokens.json from their .bak copies, remove the journal, and restart", path, err)
+		return journalRecoveryState{}, fmt.Errorf("restoring pre-import state from %s failed (%w); journal kept for manual recovery — fix the cause and restart, or restore oauth_config.json / oauth_tokens.json from their .bak copies, remove the journal, and restart", pathForLog(path), err)
 	}
 	bakFailed := j.removeBakCopies()
 	if markerPresent, cerr := j.clear(); cerr != nil {
@@ -1105,7 +1105,7 @@ func recoverPendingImport(configPath, expectedCredDir string) (journalRecoverySt
 			log.Printf("WARNING: pre-import state restored but cleaning journal %s failed (%s); it contains secrets — remove it and its .committed marker manually", pathForLog(path), errForLog(cerr))
 			return journalRecoveryState{cleanupPending: true}, nil
 		} else {
-			return journalRecoveryState{}, fmt.Errorf("pre-import state restored but removing journal %s failed and no committed marker could be made durable (%w); refusing to start because a resurrected prepared journal would roll back later changes — fix the cause and restart", path, cerr)
+			return journalRecoveryState{}, fmt.Errorf("pre-import state restored but removing journal %s failed and no committed marker could be made durable (%w); refusing to start because a resurrected prepared journal would roll back later changes — fix the cause and restart", pathForLog(path), cerr)
 		}
 	}
 	log.Printf("WARNING: pre-import configuration restored; the interrupted backup import was rolled back — import again if still wanted")
@@ -1194,7 +1194,7 @@ func probeServiceAccountFile(path string) (bool, error) {
 	data, err := readFileCapped(path, 4<<20)
 	if err != nil {
 		if errors.Is(err, errConfigTooLarge) {
-			return false, fmt.Errorf("%s is too large to be a service account file", path)
+			return false, fmt.Errorf("%s is too large to be a service account file", pathForLog(path))
 		}
 		return false, err
 	}
