@@ -1,6 +1,10 @@
-# XArcVault
+<p align="center">
+  <img src="static/favicon.svg" width="120" alt="XArcVault logo">
+</p>
 
-**Many Google Drive accounts, one storage pool, one simple web panel.**
+<h1 align="center">XArcVault</h1>
+
+<p align="center"><strong>Many Google Drive accounts, one storage pool, one simple web panel.</strong></p>
 
 Connect several Google Drive accounts and XArcVault treats them as a
 single big storage. Upload a file and it automatically goes to the
@@ -10,15 +14,19 @@ move, and delete everything from one page.
 It is a single small program (Go binary, ~10–20 MB RAM). No database.
 Only you can open it — every page needs your admin password.
 
-## Screenshots
-
-![Login](docs/screenshot-login.jpg)
-
 ![Dashboard](docs/screenshot.jpg)
 
-![File manager](docs/screenshot-files.jpg)
+*The XArcVault dashboard — pool overview and connected Drive accounts at a glance.*
 
-![Storage pool](docs/screenshot-storage.jpg)
+## Screenshots
+
+| **Login** | **File manager** |
+| :---: | :---: |
+| ![Login](docs/screenshot-login.jpg) | ![File manager](docs/screenshot-files.jpg) |
+
+| **Dashboard** | **Storage pool** |
+| :---: | :---: |
+| ![Dashboard](docs/screenshot.jpg) | ![Storage pool](docs/screenshot-storage.jpg) |
 
 ## Features
 
