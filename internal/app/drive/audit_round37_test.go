@@ -35,12 +35,12 @@ func TestRound37CreditQuotaClampToUsage(t *testing.T) {
 }
 
 // Round 37 low: safeKeyForLog never carries the raw
-// email/filename, only hash + length.
+// email/filename, only a keyed ref (round 39: no length).
 func TestRound37SafeKeyForLogRedacted(t *testing.T) {
 	for _, raw := range []string{"user@example.com", "secret name.pdf", "a\nb@example.com"} {
 		got := safeKeyForLog(raw)
 		if strings.Contains(got, raw) || strings.Contains(got, "\n") ||
-			!strings.HasPrefix(got, "ref:") || !strings.Contains(got, "chars total") {
+			!strings.HasPrefix(got, "ref:") || strings.Contains(got, "chars total") {
 			t.Fatalf("safeKeyForLog(%q)=%q leaks or malformed", raw, got)
 		}
 	}

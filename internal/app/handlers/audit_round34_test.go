@@ -32,13 +32,18 @@ func TestRound34ReverifyScheduler(t *testing.T) {
 	// H3; batch verification made the cost itself ~0.4s, so
 	// the interval normally stays at the 2s floor).
 	sch.record(7800*time.Millisecond, time.Now())
-	if got := sch.interval(); got != 15600*time.Millisecond {
-		t.Fatalf("scaled interval %v, want 15.6s", got)
+	// Round 39: interval + reverify cost stays within
+	// the move-out cap, so a 7.8s cost leaves a 12.2s
+	// interval (not the old 2x-cost 15.6s, whose window
+	// was interval+cost=23.4s).
+	if got := sch.interval(); got != deleteReverifyMaxInterval-7800*time.Millisecond {
+		t.Fatalf("scaled interval %v, want %v", got, deleteReverifyMaxInterval-7800*time.Millisecond)
 	}
-	// Cap: move-out window stays bounded.
+	// Cost alone past the cap: interval shrinks to the
+	// floor; the window is then cost-dominated.
 	sch.record(time.Minute, time.Now())
-	if got := sch.interval(); got != deleteReverifyMaxInterval {
-		t.Fatalf("capped interval %v, want %v", got, deleteReverifyMaxInterval)
+	if got := sch.interval(); got != deleteReverifyInterval {
+		t.Fatalf("cost-dominated interval %v, want floor %v", got, deleteReverifyInterval)
 	}
 	// Item trigger: due after N items even inside interval.
 	sch2 := &deleteReverifyScheduler{lastVerify: time.Now(), itemsSince: deleteReverifyItemTrigger}

@@ -155,7 +155,7 @@ func Run() {
 		if !cfg.CompleteForReadOnly() {
 			log.Fatalf("Instance lock unavailable (%v) and the configuration is incomplete (missing keys or admin password); make the config directory writable for first-run setup", lockErr)
 		}
-		log.Printf("WARNING: %v; continuing WITHOUT the instance lock because the configuration is complete. Do not run set-password or a second server against this config while this process runs.", lockErr)
+		log.Printf("WARNING: %s; continuing WITHOUT the instance lock because the configuration is complete. Do not run set-password or a second server against this config while this process runs.", drive.ErrStatusForLog(lockErr))
 	}
 
 	// Shared-credentials guard: a second server with a different
@@ -195,7 +195,7 @@ func Run() {
 		if !cfg.CompleteForReadOnly() {
 			log.Fatalf("Credentials lock unavailable (%v) and the configuration is incomplete; make the credentials directory writable for first-run setup", credErr)
 		}
-		log.Printf("WARNING: %v; continuing WITHOUT the credentials lock. Do not run a second server sharing this credentials directory.", credErr)
+		log.Printf("WARNING: %s; continuing WITHOUT the credentials lock. Do not run a second server sharing this credentials directory.", drive.ErrStatusForLog(credErr))
 	}
 
 	// Ensure the staging dir exists with 0700 at startup
@@ -207,7 +207,7 @@ func Run() {
 	// answers 500 -- so a read-only staging config does not
 	// block panel login/recovery.
 	if err := os.MkdirAll(cfg.UploadTmpDir(), 0o700); err != nil {
-		log.Printf("WARNING: upload staging dir %s unavailable: %v", cfg.UploadTmpDir(), err)
+		log.Printf("WARNING: upload staging dir %s unavailable: %s", drive.LogRef(cfg.UploadTmpDir()), drive.ErrStatusForLog(err))
 	}
 	cleanupStaleUploadTemps(cfg.UploadTmpDir(), 24*time.Hour)
 	// With the instance lock held, no other xarcvault process can be
@@ -220,7 +220,7 @@ func Run() {
 	if err := pool.Load(context.Background()); err != nil {
 		// Non-fatal: the admin can still log in and connect accounts (parity
 		// with the original Node version, which only logs init failures).
-		log.Printf("Pool init FAILED: %v", err)
+		log.Printf("Pool init FAILED: %s", drive.ErrStatusForLog(err))
 	}
 
 	server := &http.Server{

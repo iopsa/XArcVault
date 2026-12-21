@@ -71,8 +71,8 @@ func TestUndecryptableTokenKeyLoggedSafely(t *testing.T) {
 	// ReadTokens path (readTokensLocked).
 	logs := round29CaptureLog(t, func() { p.ReadTokens() })
 	round29AssertSafeLog(t, logs, "Skipping account")
-	if !strings.Contains(logs, "chars total") {
-		t.Errorf("long key not capped with its length:\n%s", logs)
+	if strings.Contains(logs, "chars total") || !strings.Contains(logs, "ref:") {
+		t.Errorf("long key not rendered as ref without length:\n%s", logs)
 	}
 
 	// MutateTokens path (mutateTokensLockedEx) logs the same
@@ -86,8 +86,8 @@ func TestUndecryptableTokenKeyLoggedSafely(t *testing.T) {
 		}
 	})
 	round29AssertSafeLog(t, logs, "Skipping account")
-	if !strings.Contains(logs, "chars total") {
-		t.Errorf("long key not capped with its length:\n%s", logs)
+	if strings.Contains(logs, "chars total") || !strings.Contains(logs, "ref:") {
+		t.Errorf("long key not rendered as ref without length:\n%s", logs)
 	}
 }
 
@@ -119,8 +119,8 @@ func TestServiceAccountEmailAndFilenameLoggedSafely(t *testing.T) {
 		}
 	})
 	round29AssertSafeLog(t, logs, "Skipping template/empty service account")
-	if !strings.Contains(logs, "chars total") {
-		t.Errorf("long client_email not capped with its length:\n%s", logs)
+	if strings.Contains(logs, "chars total") || !strings.Contains(logs, "ref:") {
+		t.Errorf("long client_email not rendered as ref without length:\n%s", logs)
 	}
 
 	// Unusable client_email: was logged with uncapped %q, and
@@ -136,7 +136,7 @@ func TestServiceAccountEmailAndFilenameLoggedSafely(t *testing.T) {
 		}
 	})
 	round29AssertSafeLog(t, logs, "is not a usable email address")
-	if !strings.Contains(logs, "chars total") {
-		t.Errorf("long client_email not capped with its length:\n%s", logs)
+	if strings.Contains(logs, "chars total") || !strings.Contains(logs, "ref:") {
+		t.Errorf("long client_email not rendered as ref without length:\n%s", logs)
 	}
 }

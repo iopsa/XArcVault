@@ -409,8 +409,11 @@ func TestRound33DiskReservationGenerationGuard(t *testing.T) {
 	}
 }
 
-// Round 33 low: twin registry prune evicts oldest tombstones
-// in one pass, keeping the newest.
+// Round 33 low, updated round 39: twin registry prune
+// removes only EXPIRED tombstones; young tombstones are
+// never evicted for size (a successor inside the
+// tombstone window must stay poisoned), so the registry
+// may exceed its cap until they expire.
 func TestRound33TwinPruneOldestFirst(t *testing.T) {
 	oldMax := uploadTwinRegistryMax
 	uploadTwinRegistryMax = 4
@@ -418,8 +421,12 @@ func TestRound33TwinPruneOldestFirst(t *testing.T) {
 	now := time.Now()
 	uploadTwinRegistry.Lock()
 	for i := 0; i < 6; i++ {
+		age := time.Duration(6-i) * time.Second
+		if i < 3 {
+			age += uploadTwinTombstoneTTL // expired
+		}
 		uploadTwinRegistry.byKey[uploadTwinKey{"round33", fmt.Sprint(i)}] =
-			&uploadTwinEntry{count: 0, releasedAt: now.Add(-time.Duration(6-i) * time.Second)}
+			&uploadTwinEntry{count: 0, releasedAt: now.Add(-age)}
 	}
 	pruneUploadTwinRegistryLocked(now)
 	_, oldestKept := uploadTwinRegistry.byKey[uploadTwinKey{"round33", "0"}]
@@ -433,13 +440,13 @@ func TestRound33TwinPruneOldestFirst(t *testing.T) {
 	}
 	uploadTwinRegistry.Unlock()
 	if oldestKept {
-		t.Fatal("oldest tombstone kept")
+		t.Fatal("expired tombstone kept")
 	}
 	if !newestKept {
-		t.Fatal("newest tombstone evicted")
+		t.Fatal("young tombstone evicted")
 	}
-	if n >= 4 {
-		t.Fatalf("round33 tombstones = %d, want < cap 4", n)
+	if n != 3 {
+		t.Fatalf("round33 tombstones = %d, want 3 young kept", n)
 	}
 }
 

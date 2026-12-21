@@ -55,6 +55,16 @@ func (p *Pool) checkAccountQuota(ctx context.Context, stamp HealthStamp, svc *gd
 		limit = q.Limit
 		usage = q.Usage
 	}
+	// Round 39 low: clamp a negative limit/usage from a
+	// buggy/hostile upstream -- a negative usage inflated
+	// free past the limit and a negative limit poisoned
+	// ActualLimit/cap math downstream.
+	if limit < 0 {
+		limit = 0
+	}
+	if usage < 0 {
+		usage = 0
+	}
 	if limit == 0 {
 		limit = 10 * 1024 * 1024 * 1024 * 1024 // "10 TB" estimate by design
 	}

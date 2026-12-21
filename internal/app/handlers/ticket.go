@@ -53,7 +53,7 @@ func DownloadTicket(cfg *config.Config) http.Handler {
 		sessionJTI := claims.JTI
 		ticket, err := signDownloadTicket(snap.SecretKey, fileID, snap.SessionVersion, sessionJTI, 60*time.Second)
 		if err != nil {
-			log.Printf("Failed to sign download ticket: %v", err)
+			log.Printf("Failed to sign download ticket: %s", logErrStatus(err))
 			writeErr(w, http.StatusInternalServerError, "Failed to create the download ticket.")
 			return
 		}

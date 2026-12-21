@@ -183,7 +183,7 @@ func TOTPEnable(cfg *config.Config) http.Handler {
 		}
 		sv, err := cfg.EnableTOTPLocked(secret, counter)
 		if config.IsConfigWriteLanded(err) {
-			log.Printf("TOTP change landed, durability unconfirmed: %v", err)
+			log.Printf("TOTP change landed, durability unconfirmed: %s", logErrStatus(err))
 			err = nil
 		}
 		if errors.Is(err, config.ErrTOTPAlreadyEnabled) {
@@ -191,7 +191,7 @@ func TOTPEnable(cfg *config.Config) http.Handler {
 			return
 		}
 		if err != nil {
-			log.Printf("storing TOTP secret: %v", err)
+			log.Printf("storing TOTP secret: %s", logErrStatus(err))
 			writeErr(w, http.StatusInternalServerError, "Failed to store the TOTP secret.")
 			return
 		}
@@ -203,7 +203,7 @@ func TOTPEnable(cfg *config.Config) http.Handler {
 			if token, err := crypto.SignAdmin(snap.SecretKey, 120*time.Minute, sv); err == nil {
 				setSessionCookie(cfg, w, r, token, 120*60)
 			} else {
-				log.Printf("reissuing session cookie after TOTP change: %v", err)
+				log.Printf("reissuing session cookie after TOTP change: %s", logErrStatus(err))
 			}
 		} else {
 			log.Printf("session version moved during TOTP change; caller must sign in again")
@@ -266,7 +266,7 @@ func TOTPDisable(cfg *config.Config) http.Handler {
 		// persist, not consumed in a separate rewrite first.
 		sv, err := cfg.DisableTOTPWithTOTPLocked(proof.counter, proof.consume, proof.secretHash)
 		if config.IsConfigWriteLanded(err) {
-			log.Printf("TOTP change landed, durability unconfirmed: %v", err)
+			log.Printf("TOTP change landed, durability unconfirmed: %s", logErrStatus(err))
 			err = nil
 		}
 		if writeCombinedTOTPError(cfg, w, r, err) {
@@ -277,7 +277,7 @@ func TOTPDisable(cfg *config.Config) http.Handler {
 			return
 		}
 		if err != nil {
-			log.Printf("disabling TOTP: %v", err)
+			log.Printf("disabling TOTP: %s", logErrStatus(err))
 			writeErr(w, http.StatusInternalServerError, "Failed to disable two-factor authentication.")
 			return
 		}
@@ -286,7 +286,7 @@ func TOTPDisable(cfg *config.Config) http.Handler {
 			if token, err := crypto.SignAdmin(snap.SecretKey, 120*time.Minute, sv); err == nil {
 				setSessionCookie(cfg, w, r, token, 120*60)
 			} else {
-				log.Printf("reissuing session cookie after TOTP change: %v", err)
+				log.Printf("reissuing session cookie after TOTP change: %s", logErrStatus(err))
 			}
 		} else {
 			log.Printf("session version moved during TOTP change; caller must sign in again")

@@ -602,7 +602,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		sv, err := cfg.ApplySettingsCASVersionedLockedTrustedPassword(prev, next, credentialChange, version, totpCounter, consumeTOTP, totpSecretHash)
 		if config.IsConfigWriteLanded(err) {
 			// Live in memory+disk; durability unconfirmed.
-			log.Printf("writing config file: %v", err)
+			log.Printf("writing config file: %s", logErrStatus(err))
 			err = nil
 		}
 		if errors.Is(err, config.ErrSettingsConflict) {
@@ -626,7 +626,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		if err != nil {
 			unlockWrites()
-			log.Printf("writing config file: %v", err)
+			log.Printf("writing config file: %s", logErrStatus(err))
 			writeErr(w, http.StatusInternalServerError, "Failed to write the config file.")
 			return
 		}
@@ -649,7 +649,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 				if token, err := crypto.SignAdmin(snap.SecretKey, 120*time.Minute, sv); err == nil {
 					setSessionCookie(cfg, w, r, token, 120*60)
 				} else {
-					log.Printf("reissuing session cookie after credential change: %v", err)
+					log.Printf("reissuing session cookie after credential change: %s", logErrStatus(err))
 				}
 			} else {
 				log.Printf("session version moved during credential change; caller must sign in again")
@@ -693,7 +693,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 				// see poolReloadOutcome.
 				err := reloadPoolAfterMutation(r.Context(), pool)
 				if err != nil {
-					log.Printf("pool reload after settings credential change: %v", err)
+					log.Printf("pool reload after settings credential change: %s", logErrStatus(err))
 				}
 				poolReloadFailed, poolReloadDegraded = poolReloadOutcome(err, pool)
 			}
@@ -705,7 +705,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 				if list, err := pool.ReconnectRequiredAccounts(); err != nil {
 					// Surface it: an empty list here reads as "no
 					// account needs reconnect" — false assurance.
-					log.Printf("listing reconnect-required accounts: %v", err)
+					log.Printf("listing reconnect-required accounts: %s", logErrStatus(err))
 					reconnectUnknown = true
 				} else {
 					reconnect = list

@@ -401,7 +401,7 @@ func writeFileAtomicSyncNoReplace(path string, data []byte) error {
 		} else if !os.IsNotExist(serr) {
 			return serr
 		}
-		log.Printf("WARNING: hard link unavailable for %s (%v); falling back to check-then-rename", path, err)
+		log.Printf("WARNING: hard link unavailable for %s (%s); falling back to check-then-rename", pathForLog(path), errForLog(err))
 		if err := os.Rename(tmp, path); err != nil {
 			return err
 		}
@@ -422,9 +422,9 @@ func writeFileAtomicSyncNoReplace(path string, data []byte) error {
 	// an import failure — the journal is durable — so warn and
 	// let stale-temp cleanup finish it.
 	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
-		log.Printf("WARNING: could not remove import journal temp %s (%v); it contains secrets and will be cleaned at next startup", tmp, err)
+		log.Printf("WARNING: could not remove import journal temp %s (%s); it contains secrets and will be cleaned at next startup", pathForLog(tmp), errForLog(err))
 	} else if err := syncDir(dir); err != nil {
-		log.Printf("WARNING: fsyncing directory %s after removing import journal temp failed (%v); the temp may reappear after a crash and will be cleaned at next startup", dir, err)
+		log.Printf("WARNING: fsyncing directory %s after removing import journal temp failed (%s); the temp may reappear after a crash and will be cleaned at next startup", pathForLog(dir), errForLog(err))
 	}
 	return nil
 }
@@ -471,12 +471,12 @@ func cleanupStaleImportJournalTemps(configPath string) {
 		if err := os.Remove(filepath.Join(dir, name)); err == nil {
 			removed++
 		} else {
-			log.Printf("WARNING: could not remove stale import journal temp %s (%v); it contains secrets — remove it manually", name, err)
+			log.Printf("WARNING: could not remove stale import journal temp %s (%s); it contains secrets — remove it manually", pathForLog(name), errForLog(err))
 		}
 	}
 	if removed > 0 {
 		if err := syncDir(dir); err != nil {
-			log.Printf("WARNING: removed %d stale import journal temp(s) but fsyncing %s failed (%v); they may reappear after a crash", removed, dir, err)
+			log.Printf("WARNING: removed %d stale import journal temp(s) but fsyncing %s failed (%s); they may reappear after a crash", removed, pathForLog(dir), errForLog(err))
 		} else {
 			log.Printf("WARNING: removed %d stale import journal temp file(s) (interrupted backup import write)", removed)
 		}
@@ -754,7 +754,7 @@ func (j *ImportJournal) MarkCommitted() error {
 	// recovery sees marker+prepared or marker+committed and
 	// cleans up either way.
 	if err := j.write(); err != nil {
-		log.Printf("WARNING: rewriting committed import journal phase failed (%v); the committed marker still applies", err)
+		log.Printf("WARNING: rewriting committed import journal phase failed (%s); the committed marker still applies", errForLog(err))
 	}
 	return nil
 }
@@ -985,7 +985,7 @@ func recoverPendingImportUnderCredentialsLock(configPath, credDir string) (journ
 	lock, err := AcquireCredentialsLock(credDir)
 	if err != nil {
 		if errors.Is(err, ErrInstanceLockUnavailable) {
-			log.Printf("WARNING: %v; running backup import journal recovery WITHOUT the credentials lock. Do not run a second server sharing this credentials directory.", err)
+			log.Printf("WARNING: %s; running backup import journal recovery WITHOUT the credentials lock. Do not run a second server sharing this credentials directory.", errForLog(err))
 			return recoverPendingImport(configPath, credDir)
 		}
 		return journalRecoveryState{}, fmt.Errorf("refusing backup import journal recovery without the credentials lock: %w", err)
@@ -1022,7 +1022,7 @@ func recoverPendingImport(configPath, expectedCredDir string) (journalRecoverySt
 			if _, merr := os.Lstat(markerPath); merr == nil {
 				log.Printf("WARNING: removing stale committed backup import marker %s (its journal is already gone)", markerPath)
 				if rerr := RemoveAndSyncDir(markerPath); rerr != nil {
-					log.Printf("WARNING: could not durably remove stale committed import marker %s (%v); it will be cleaned before the next import", markerPath, rerr)
+					log.Printf("WARNING: could not durably remove stale committed import marker %s (%s); it will be cleaned before the next import", pathForLog(markerPath), errForLog(rerr))
 					return journalRecoveryState{cleanupPending: true}, nil
 				}
 			}
@@ -1073,7 +1073,7 @@ func recoverPendingImport(configPath, expectedCredDir string) (journalRecoverySt
 			// secrets. If the marker is not durable, a crash
 			// could resurrect the prepared journal over later
 			// changes, so that state blocks mutations instead.
-			log.Printf("WARNING: could not fully clean committed backup import journal %s (%v); it contains secrets — remove it and its .committed marker manually", path, cerr)
+			log.Printf("WARNING: could not fully clean committed backup import journal %s (%s); it contains secrets — remove it and its .committed marker manually", pathForLog(path), errForLog(cerr))
 			if markerDurable || j.Phase == ImportJournalCommitted && markerPresent {
 				return journalRecoveryState{cleanupPending: true}, nil
 			}
@@ -1102,7 +1102,7 @@ func recoverPendingImport(configPath, expectedCredDir string) (journalRecoverySt
 			// Clear made the committed marker durable before
 			// failing, so no later startup can re-roll-back
 			// over state changed from now on; serving is safe.
-			log.Printf("WARNING: pre-import state restored but cleaning journal %s failed (%v); it contains secrets — remove it and its .committed marker manually", path, cerr)
+			log.Printf("WARNING: pre-import state restored but cleaning journal %s failed (%s); it contains secrets — remove it and its .committed marker manually", pathForLog(path), errForLog(cerr))
 			return journalRecoveryState{cleanupPending: true}, nil
 		} else {
 			return journalRecoveryState{}, fmt.Errorf("pre-import state restored but removing journal %s failed and no committed marker could be made durable (%w); refusing to start because a resurrected prepared journal would roll back later changes — fix the cause and restart", path, cerr)
@@ -1132,7 +1132,7 @@ func (j *ImportJournal) removeBakCopies() (failed bool) {
 	for _, p := range paths {
 		dirs[filepath.Dir(p)] = true
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-			log.Printf("WARNING: could not remove %s (%v); it contains secrets — remove it manually", p, err)
+			log.Printf("WARNING: could not remove %s (%s); it contains secrets — remove it manually", pathForLog(p), errForLog(err))
 			failed = true
 		}
 	}

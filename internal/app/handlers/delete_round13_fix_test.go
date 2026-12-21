@@ -471,15 +471,19 @@ func TestUploadTwinRegistrySizeBounded(t *testing.T) {
 		uploadTwinRegistry.byKey = saved
 		uploadTwinRegistry.Unlock()
 	}()
+	// Round 39: young tombstones are not evicted for
+	// size, so 20 fresh tombstones are all retained past
+	// the cap of 4 (successors stay poisoned); the bound
+	// reasserts itself as they expire.
 	for i := 0; i < 20; i++ {
 		h := acquireUploadTwin("foldSize", fmt.Sprintf("f%d.txt", i))
 		h.Release()
-		uploadTwinRegistry.Lock()
-		n := len(uploadTwinRegistry.byKey)
-		uploadTwinRegistry.Unlock()
-		if n > uploadTwinRegistryMax {
-			t.Fatalf("registry holds %d entries, bound %d", n, uploadTwinRegistryMax)
-		}
+	}
+	uploadTwinRegistry.Lock()
+	n := len(uploadTwinRegistry.byKey)
+	uploadTwinRegistry.Unlock()
+	if n != 20 {
+		t.Fatalf("registry holds %d young tombstones, want all 20 retained", n)
 	}
 }
 

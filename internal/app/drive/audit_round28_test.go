@@ -200,7 +200,7 @@ func TestSafeKeyForLog(t *testing.T) {
 		t.Errorf("safeKeyForLog(newline key) = %q, want redacted hash", got)
 	}
 	long := strings.Repeat("x", 500) + "@example.com"
-	if got := safeKeyForLog(long); len(got) > 200 || !strings.Contains(got, "chars total") {
-		t.Errorf("safeKeyForLog(long key) = %q..., want capped with length", got[:min(len(got), 60)])
+	if got := safeKeyForLog(long); len(got) > 200 || strings.Contains(got, "chars total") {
+		t.Errorf("safeKeyForLog(long key) = %q..., want capped ref without length", got[:min(len(got), 60)])
 	}
 }

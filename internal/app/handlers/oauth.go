@@ -202,13 +202,13 @@ func OAuthLogin(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		state, err := randomHex(24)
 		if err != nil {
-			log.Printf("generating OAuth state: %v", err)
+			log.Printf("generating OAuth state: %s", logErrStatus(err))
 			writeErr(w, http.StatusInternalServerError, "Failed to start Google sign-in.")
 			return
 		}
 		verifier, err := randomOAuthVerifier()
 		if err != nil {
-			log.Printf("generating PKCE verifier: %v", err)
+			log.Printf("generating PKCE verifier: %s", logErrStatus(err))
 			writeErr(w, http.StatusInternalServerError, "Failed to start Google sign-in.")
 			return
 		}

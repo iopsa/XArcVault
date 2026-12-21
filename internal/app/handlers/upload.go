@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2412,28 +2411,15 @@ func pruneUploadTwinRegistryLocked(now time.Time) {
 			delete(uploadTwinRegistry.byKey, key)
 		}
 	}
-	// Evict oldest tombstones in one sorted pass (round 33
-	// low: rescanning for the oldest per eviction was
-	// O(n^2) at the 1024 cap).
-	if len(uploadTwinRegistry.byKey) >= uploadTwinRegistryMax {
-		type tombstone struct {
-			key uploadTwinKey
-			at  time.Time
-		}
-		var tombs []tombstone
-		for key, entry := range uploadTwinRegistry.byKey {
-			if entry.count == 0 {
-				tombs = append(tombs, tombstone{key, entry.releasedAt})
-			}
-		}
-		sort.Slice(tombs, func(i, j int) bool { return tombs[i].at.Before(tombs[j].at) })
-		for _, tb := range tombs {
-			if len(uploadTwinRegistry.byKey) < uploadTwinRegistryMax {
-				break
-			}
-			delete(uploadTwinRegistry.byKey, tb.key)
-		}
-	}
+	// Round 39 low: young tombstones are NEVER evicted
+	// to make room, however full the registry is -- the
+	// old oldest-first eviction dropped a tombstone
+	// inside its TTL window, so a same-name successor
+	// could make a landed claim on the predecessor's
+	// not-yet-visible file. Like active entries, young
+	// tombstones let the registry grow past the cap
+	// until they expire (bounded in practice by upload
+	// concurrency x TTL); only expired ones prune above.
 }
 
 // Overlapped reports whether any concurrent (or

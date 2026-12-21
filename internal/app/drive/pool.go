@@ -260,7 +260,7 @@ func checkTokenRecordKeys(data []byte) error {
 			return fmt.Errorf("token record key is not a string")
 		}
 		if seen[key] {
-			return fmt.Errorf("token record has a duplicate key %q; remove the duplicate in oauth_tokens.json", key)
+			return fmt.Errorf("token record has a duplicate key %s; remove the duplicate in oauth_tokens.json", safeKeyForLog(key))
 		}
 		seen[key] = true
 		if !tokenRecordKnownFields[key] {

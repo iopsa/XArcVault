@@ -4215,7 +4215,7 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 			if bakMode == persistBakRequired {
 				return fmt.Errorf("writing oauth_config.json.bak: %w", berr)
 			}
-			log.Printf("WARNING: could not write oauth_config.json.bak (%v); continuing so TOTP state still persists", berr)
+			log.Printf("WARNING: could not write oauth_config.json.bak (%s); continuing so TOTP state still persists", errForLog(berr))
 		} else {
 			bakWritten = true
 		}
@@ -4280,14 +4280,14 @@ func (c *Config) persistLockedMode(bakMode persistBakMode) error {
 		// This persist's .bak supersedes any pending one.
 		c.pendingBakRemoval = true
 		if err := c.dischargeDurabilityLocked(); err != nil {
-			log.Printf("WARNING: %v; keeping oauth_config.json.bak for the next persist to clear", err)
+			log.Printf("WARNING: %s; keeping oauth_config.json.bak for the next persist to clear", errForLog(err))
 		}
 	} else if c.pendingBakRemoval {
 		// An earlier landed persist's .bak (this persist
 		// wrote none, e.g. the TOTP no-bak path): clear it
 		// now that durability is confirmed above.
 		if err := c.dischargeDurabilityLocked(); err != nil {
-			log.Printf("WARNING: %v; keeping oauth_config.json.bak for the next persist to clear", err)
+			log.Printf("WARNING: %s; keeping oauth_config.json.bak for the next persist to clear", errForLog(err))
 		}
 	}
 	return nil

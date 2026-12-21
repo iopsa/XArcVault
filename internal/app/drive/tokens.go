@@ -360,7 +360,7 @@ func checkTokenStoreTopLevelKeys(data []byte) error {
 			return nil
 		}
 		if seen[key] {
-			return fmt.Errorf("oauth_tokens.json has a duplicate account key %q; remove the duplicate record and try again", key)
+			return fmt.Errorf("oauth_tokens.json has a duplicate account key %s; remove the duplicate record and try again", logRef(key))
 		}
 		seen[key] = true
 		// Skip the record value.

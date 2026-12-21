@@ -1030,7 +1030,15 @@ func peekDownloadBody(body io.Reader, buf []byte, expectedLen int64, idle time.D
 	// successful peek; report the failure here (honest
 	// 502 before headers) instead of committing a 200
 	// whose stream truncates immediately.
-	if wasCancelled && (peekErr == nil || peekErr == io.EOF) {
+	// Round 39 low: a COMPLETE body (EOF reached, or the
+	// promised length already buffered) is not rejected
+	// by the timer race -- there is no remaining stream
+	// for the cancel to truncate, and the caller judges
+	// short-body from peekN/expectedLen itself.
+	complete := peekErr == io.EOF ||
+		(expectedLen > 0 && int64(peekN) >= expectedLen) ||
+		(expectedLen == 0 && peekN == 0 && peekErr == nil)
+	if wasCancelled && peekErr == nil && !complete {
 		peekErr = context.Canceled
 	}
 	return peekN, peekErr

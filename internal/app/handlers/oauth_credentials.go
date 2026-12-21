@@ -82,7 +82,7 @@ func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 		// persist instead of a separate consume rewrite.
 		applyErr := cfg.ApplyOAuthCredentialsWithTOTPLocked(clientID, clientSecret, redirectURI, proof.counter, proof.consume, proof.secretHash)
 		if config.IsConfigWriteLanded(applyErr) {
-			log.Printf("writing OAuth credentials: %v", applyErr)
+			log.Printf("writing OAuth credentials: %s", logErrStatus(applyErr))
 			applyErr = nil
 		}
 		if applyErr != nil {
@@ -93,7 +93,7 @@ func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 			if writeCombinedTOTPError(cfg, w, r, applyErr) {
 				return
 			}
-			log.Printf("writing OAuth credentials: %v", applyErr)
+			log.Printf("writing OAuth credentials: %s", logErrStatus(applyErr))
 			writeErr(w, http.StatusInternalServerError, "Failed to write the config file.")
 			return
 		}
@@ -137,7 +137,7 @@ func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 			// (old snapshot still pooled): poolReloadOutcome.
 			err := reloadPoolAfterMutation(r.Context(), pool)
 			if err != nil {
-				log.Printf("pool reload after OAuth credential change: %v", err)
+				log.Printf("pool reload after OAuth credential change: %s", logErrStatus(err))
 			}
 			reloadFailed, reloadDegraded = poolReloadOutcome(err, pool)
 		}
@@ -152,7 +152,7 @@ func UpdateOAuthCredentials(cfg *config.Config, pool *drive.Pool) http.Handler {
 			if list, err := pool.ReconnectRequiredAccounts(); err != nil {
 				// Surface it: an empty list here reads as "no
 				// account needs reconnect" — false assurance.
-				log.Printf("listing reconnect-required accounts: %v", err)
+				log.Printf("listing reconnect-required accounts: %s", logErrStatus(err))
 				reconnectUnknown = true
 			} else {
 				reconnect = list

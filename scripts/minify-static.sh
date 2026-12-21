@@ -345,9 +345,19 @@ if [ -e "$dst_abs" ] || [ -L "$dst_abs" ]; then
 fi
 if ! mv -T -n "$staging" "$dst_abs" 2>/dev/null &&
    [ -d "$staging" ] && [ ! -e "$dst_abs" ] && [ ! -L "$dst_abs" ]; then
-  MINIFY_PUBLISH_SRC=$staging MINIFY_PUBLISH_DST=$dst_abs bun -e \
-    'require("fs").renameSync(process.env.MINIFY_PUBLISH_SRC, process.env.MINIFY_PUBLISH_DST)' ||
-    true
+  # Round 39: the fallback rename's failure used to be
+  # swallowed by "|| true", leaving only the generic abort
+  # below. Capture Bun's output and print it to stderr first,
+  # so the real rename error (permission, cross-device, ...)
+  # is what the operator sees. Still no-nest/no-overwrite:
+  # the rename only runs while the destination is absent,
+  # and the staging-still-exists check below still aborts.
+  if ! _publish_err=$(MINIFY_PUBLISH_SRC=$staging \
+      MINIFY_PUBLISH_DST=$dst_abs bun -e \
+      'require("fs").renameSync(process.env.MINIFY_PUBLISH_SRC, process.env.MINIFY_PUBLISH_DST)' 2>&1); then
+    [ -z "$_publish_err" ] || printf '%s\n' "$_publish_err" >&2
+    echo "error: fallback publish rename via Bun failed (see above)" >&2
+  fi
 fi
 if [ -d "$staging" ]; then
   echo "error: destination $dst appeared during minification or the publish rename failed; refusing to publish over it" >&2

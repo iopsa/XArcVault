@@ -235,6 +235,19 @@ func gzippedStaticCtx(ctx context.Context, path string, info os.FileInfo) ([]byt
 // encoding ("br" or "gzip", round 34): same bounded
 // singleflight cache, keyed per encoding.
 func compressedStaticCtx(ctx context.Context, path string, info os.FileInfo, encoding string) ([]byte, bool) {
+	return compressedStaticCtxDeadline(ctx, path, info, encoding,
+		time.Now().Add(compressWaitTimeout))
+}
+
+// compressedStaticCtxDeadline is compressedStaticCtx with
+// a caller-owned wait deadline (round 39 low): one
+// request trying br then gzip previously got a fresh
+// compressWaitTimeout per encoding, so the per-request
+// waiter bound was really 2x the documented bound.
+// serveStaticFile creates ONE deadline for the request
+// and shares it across encodings; cache hits still serve
+// after it (they do not wait).
+func compressedStaticCtxDeadline(ctx context.Context, path string, info os.FileInfo, encoding string, waitDeadline time.Time) ([]byte, bool) {
 	if !compressibleStaticExt(path) {
 		return nil, false
 	}
@@ -248,7 +261,6 @@ func compressedStaticCtx(ctx context.Context, path string, info os.FileInfo, enc
 	// fills the cache, so the on-demand max-quality cost
 	// is the rare cold path.
 	key := compressedCacheKeyFor(path, info, encoding)
-	waitDeadline := time.Now().Add(compressWaitTimeout)
 	for {
 		gzipCache.mu.Lock()
 		if hit, ok := gzipCache.entries[key]; ok {
@@ -256,6 +268,13 @@ func compressedStaticCtx(ctx context.Context, path string, info os.FileInfo, enc
 			return hit, true
 		}
 		if exp, ok := gzipCache.negative[key]; ok && time.Now().Before(exp) {
+			gzipCache.mu.Unlock()
+			return nil, false
+		}
+		if !time.Now().Before(waitDeadline) {
+			// Per-request wait budget spent on an earlier
+			// encoding (round 39 low): serve plain/406
+			// instead of starting a second full wait.
 			gzipCache.mu.Unlock()
 			return nil, false
 		}
@@ -1052,8 +1071,11 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 	}
 	var compData []byte
 	compEncoding := ""
+	// One compression-wait deadline for the whole request
+	// (round 39 low), shared across br/gzip attempts.
+	compressDeadline := time.Now().Add(compressWaitTimeout)
 	for _, enc := range encodings {
-		if data, ok := compressedStaticCtx(r.Context(), path, info, enc); ok {
+		if data, ok := compressedStaticCtxDeadline(r.Context(), path, info, enc, compressDeadline); ok {
 			compData, compEncoding = data, enc
 			break
 		}
@@ -1117,14 +1139,18 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 	// Round 38 low: a 416 (unsatisfiable Range) from
 	// ServeContent must not carry the representation
 	// ETag / immutable Cache-Control set above -- same
-	// rule as 406/412. Wrap the writer to strip them
-	// on exactly that status.
+	// rule as 406/412. Round 39 low: the plain-fallback
+	// 412 from ServeContent too (If-Match proved against
+	// a compressed variant ETag, or If-None-Match on a
+	// non-GET/HEAD request, re-judged by ServeContent
+	// against the plain ETag after compression failed).
+	// Wrap the writer to strip them on those statuses.
 	http.ServeContent(&staticRangeWriter{ResponseWriter: w}, r,
 		filepath.Base(path), info.ModTime(), f)
 }
 
 // staticRangeWriter strips representation headers on a
-// 416 response (round 38 low).
+// 412/416 response (round 38 low, 412 round 39).
 type staticRangeWriter struct {
 	http.ResponseWriter
 	wroteHeader bool
@@ -1135,7 +1161,8 @@ func (w *staticRangeWriter) WriteHeader(status int) {
 		return
 	}
 	w.wroteHeader = true
-	if status == http.StatusRequestedRangeNotSatisfiable {
+	if status == http.StatusRequestedRangeNotSatisfiable ||
+		status == http.StatusPreconditionFailed {
 		h := w.Header()
 		h.Del("ETag")
 		h.Del("Last-Modified")

@@ -6583,7 +6583,7 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			if err := writeFileAtomic(path+".bak", data); err != nil {
 				removeBakCopies()
 				if markerPresent, cerr := journal.ClearState(); cerr != nil {
-					log.Printf("backup: clearing import journal after .bak failure: %v", cerr)
+					log.Printf("backup: clearing import journal after .bak failure: %s", logErrStatus(cerr))
 					if markerPresent {
 						cfg.MarkJournalCleanupPending()
 						writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
@@ -6679,7 +6679,7 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 				// would be rolled back (or resurrected) at
 				// that restart.
 				cfg.MarkJournalPending()
-				log.Printf("backup: import rollback failed: %v (journal and .bak copies kept for startup recovery)", rerr)
+				log.Printf("backup: import rollback failed: %s (journal and .bak copies kept for startup recovery)", logErrStatus(rerr))
 				writeErr(w, http.StatusInternalServerError,
 					"Backup import failed and rollback did not complete. Restart the server to run journal recovery, or restore the .bak copies manually. Check the server log for details.")
 				return
@@ -6687,11 +6687,11 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 			removeBakCopies()
 			if consumeTOTP {
 				if rerr := cfg.RaiseTOTPCounterLocked(totpCounter, totpSecretHash); rerr != nil {
-					log.Printf("backup: preserving consumed TOTP counter after rollback: %v", rerr)
+					log.Printf("backup: preserving consumed TOTP counter after rollback: %s", logErrStatus(rerr))
 				}
 			}
 			if markerPresent, cerr := journal.ClearState(); cerr != nil {
-				log.Printf("backup: clearing import journal after rollback: %v", cerr)
+				log.Printf("backup: clearing import journal after rollback: %s", logErrStatus(cerr))
 				if markerPresent {
 					cfg.MarkJournalCleanupPending()
 					writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
@@ -6775,11 +6775,11 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 				// could be rolled back at that restart.
 				if importJournalMarkerPresent(cfg) {
 					cfg.MarkJournalCleanupPending()
-					log.Printf("backup: import journal commit ambiguous: %v (import verified, committed marker durable; startup recovery will clean up)", err)
+					log.Printf("backup: import journal commit ambiguous: %s (import verified, committed marker durable; startup recovery will clean up)", logErrStatus(err))
 					warnings = append(warnings, "the import completed and verified, but its recovery journal could not be finalized; restart the server to finish cleanup before importing again")
 				} else {
 					cfg.MarkJournalPending()
-					log.Printf("backup: import journal commit ambiguous and committed marker not durable: %v (import verified but journal may roll back at restart; mutations blocked until then)", err)
+					log.Printf("backup: import journal commit ambiguous and committed marker not durable: %s (import verified but journal may roll back at restart; mutations blocked until then)", logErrStatus(err))
 					warnings = append(warnings, "the import completed and verified, but its recovery journal could not be finalized and may roll back at the next restart; WARNING: restart the server to run journal recovery before making any configuration changes — changes are blocked until then")
 				}
 			} else {
@@ -6789,7 +6789,7 @@ func ImportBackup(cfg *config.Config, pool *drive.Pool) http.Handler {
 		}
 		removeBakCopies()
 		if markerPresent, err := journal.ClearState(); err != nil {
-			log.Printf("backup: clearing committed import journal: %v", err)
+			log.Printf("backup: clearing committed import journal: %s", logErrStatus(err))
 			if markerPresent {
 				cfg.MarkJournalCleanupPending()
 				warnings = append(warnings, "the import completed, but its recovery journal cleanup is pending; restart the server to finish cleanup before importing again")

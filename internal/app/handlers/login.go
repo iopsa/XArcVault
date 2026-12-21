@@ -162,7 +162,7 @@ func Login(cfg *config.Config) http.Handler {
 			if cost, ok := crypto.BcryptCost(snap.AdminPasswordHash); ok && cost > 12 {
 				if nh, herr := crypto.HashPassword(password); herr == nil {
 					if rerr := cfg.RehashAdminPassword(snap.AdminPasswordHash, nh); rerr != nil {
-						log.Printf("rehashing admin password to cost 10: %v", rerr)
+						log.Printf("rehashing admin password to cost 10: %s", logErrStatus(rerr))
 					}
 				}
 			}
@@ -192,11 +192,11 @@ func Login(cfg *config.Config) http.Handler {
 						// crash durability is unconfirmed.
 						// That is success for this login
 						// (the gate is up), not a refusal.
-						log.Printf("persisting must_change_password: %v", err)
+						log.Printf("persisting must_change_password: %s", logErrStatus(err))
 					} else if err != nil {
 						mustChangeOverride.Store(true)
 						globalAuthBudget.release(slot)
-						log.Printf("persisting must_change_password: %v", err)
+						log.Printf("persisting must_change_password: %s", logErrStatus(err))
 						auditLogReq(cfg, r, "login_must_change_persist_failed", auditUser)
 						writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
 							"detail":               mustChangePersistDetail(cfg),
@@ -216,7 +216,7 @@ func Login(cfg *config.Config) http.Handler {
 			globalAuthBudget.release(slot)
 			token, err := crypto.SignAdmin(snap.SecretKey, 120*time.Minute, snap.SessionVersion)
 			if err != nil {
-				log.Printf("signing admin session: %v", err)
+				log.Printf("signing admin session: %s", logErrStatus(err))
 				writeErr(w, http.StatusInternalServerError, "Failed to sign in.")
 				return
 			}
@@ -446,7 +446,7 @@ func Logout(cfg *config.Config) http.Handler {
 				// Revocation landed in memory+disk; only
 				// crash durability is unconfirmed. The
 				// token is dead now — report success.
-				log.Printf("revoking session on logout: %v", err)
+				log.Printf("revoking session on logout: %s", logErrStatus(err))
 				revoked = true
 			} else if err != nil {
 				revokeErr = err
@@ -458,7 +458,7 @@ func Logout(cfg *config.Config) http.Handler {
 		// revocation failed.
 		setSessionCookie(cfg, w, r, "", -1)
 		if revokeErr != nil {
-			log.Printf("revoking session on logout: %v", revokeErr)
+			log.Printf("revoking session on logout: %s", logErrStatus(revokeErr))
 			writeErr(w, http.StatusInternalServerError, "Failed to revoke the session.")
 			return
 		}
@@ -519,14 +519,14 @@ func RevokeSessions(cfg *config.Config) http.Handler {
 		if config.IsConfigWriteLanded(err) {
 			// Applied in memory+disk; only crash durability
 			// unconfirmed (round 9 M2). Not a failure.
-			log.Printf("revoking sessions: %v", err)
+			log.Printf("revoking sessions: %s", logErrStatus(err))
 			err = nil
 		}
 		if writeCombinedTOTPError(cfg, w, r, err) {
 			return
 		}
 		if err != nil {
-			log.Printf("revoking sessions: %v", err)
+			log.Printf("revoking sessions: %s", logErrStatus(err))
 			writeErr(w, http.StatusInternalServerError, "Failed to revoke sessions.")
 			return
 		}

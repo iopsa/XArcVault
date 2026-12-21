@@ -53,8 +53,11 @@ func TestRound37DeleteEstimateFallbackScenario(t *testing.T) {
 	}
 	// Remaining work after pre-checks fits, including
 	// the round-38 final-cross-check re-probe of aged
-	// cannot-see verdicts (M3).
-	if est.remainingWork() > 13*time.Minute {
+	// cannot-see verdicts (M3), priced at job
+	// granularity since round 39 (M1: barrier waves of
+	// chunk x account jobs, ~16min here, not the old
+	// calls/workers ~13min).
+	if est.remainingWork() > 17*time.Minute {
 		t.Fatalf("remainingWork %v unexpectedly large", est.remainingWork())
 	}
 	t.Logf("5000 folders/12 accounts/union12: calls=%d est=%v deadline=%v remaining=%v",

@@ -107,7 +107,7 @@ func closeAuditFileLocked() {
 		return
 	}
 	if err := auditFile.Close(); err != nil {
-		log.Printf("audit log close failed: %v", err)
+		log.Printf("audit log close failed: %s", logErrStatus(err))
 		auditSizeKnown = false
 		auditNeedsNewline = true
 	}
@@ -241,7 +241,7 @@ func auditLogEntryLocked(cfg *config.Config, event, detail, ip string) error {
 	dir := cfg.CredentialsDir()
 	if dir != auditDirEnsured {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
-			log.Printf("audit log mkdir failed: %v", err)
+			log.Printf("audit log mkdir failed: %s", logErrStatus(err))
 			return err
 		}
 		auditDirEnsured = dir
@@ -260,7 +260,7 @@ func auditLogEntryLocked(cfg *config.Config, event, detail, ip string) error {
 	}
 	if auditFile == nil || auditFilePath != path {
 		if err := openAuditFileLocked(cfg, path); err != nil {
-			log.Printf("audit log open failed: %v", err)
+			log.Printf("audit log open failed: %s", logErrStatus(err))
 			return err
 		}
 	}
@@ -273,7 +273,7 @@ func auditLogEntryLocked(cfg *config.Config, event, detail, ip string) error {
 		// reopen so the entry lands in the file at the path,
 		// not in an unlinked/replaced inode.
 		if oerr := openAuditFileLocked(cfg, path); oerr != nil {
-			log.Printf("audit log open failed: %v", oerr)
+			log.Printf("audit log open failed: %s", logErrStatus(oerr))
 			return oerr
 		}
 		info = auditFileInfo
@@ -299,7 +299,7 @@ func auditLogEntryLocked(cfg *config.Config, event, detail, ip string) error {
 	}
 	if auditFile == nil {
 		if err := openAuditFileLocked(cfg, path); err != nil {
-			log.Printf("audit log open failed: %v", err)
+			log.Printf("audit log open failed: %s", logErrStatus(err))
 			return err
 		}
 	}
@@ -308,7 +308,7 @@ func auditLogEntryLocked(cfg *config.Config, event, detail, ip string) error {
 		werr = io.ErrShortWrite
 	}
 	if werr != nil {
-		log.Printf("audit log write failed: %v", werr)
+		log.Printf("audit log write failed: %s", logErrStatus(werr))
 		// Partial write: the true size is unknown, re-stat
 		// on the next entry. The entry is lost either way;
 		// what must not happen is the NEXT entry fusing onto
@@ -379,9 +379,9 @@ func rotateAuditIfNeeded(cfg *config.Config, nextBytes int64) bool {
 	if err := os.Rename(path, rotated); err != nil {
 		// Rotation failed: truncate in place so the size cap
 		// still holds instead of growing without bound.
-		log.Printf("audit log rotation failed (%v); truncating", err)
+		log.Printf("audit log rotation failed (%s); truncating", logErrStatus(err))
 		if terr := os.Truncate(path, 0); terr != nil {
-			log.Printf("audit log truncate failed: %v", terr)
+			log.Printf("audit log truncate failed: %s", logErrStatus(terr))
 			auditSizeKnown = false
 			return false
 		}
@@ -550,7 +550,7 @@ func ClearAuditTrail(cfg *config.Config) http.Handler {
 		auditMu.Unlock()
 		releaseWrites()
 		if clearErr != nil {
-			log.Printf("clearing audit log: %v (record err: %v)", clearErr, recordErr)
+			log.Printf("clearing audit log: %s (record err: %s)", logErrStatus(clearErr), logErrStatus(recordErr))
 			writeErr(w, http.StatusInternalServerError, "Failed to clear the audit log.")
 			return
 		}
@@ -560,7 +560,7 @@ func ClearAuditTrail(cfg *config.Config) http.Handler {
 			// recorded clear that never happened. The clear
 			// itself is idempotent, so a retry after fixing
 			// the disk re-clears and records then.
-			log.Printf("recording audit clear: %v", recordErr)
+			log.Printf("recording audit clear: %s", logErrStatus(recordErr))
 			writeErr(w, http.StatusInternalServerError,
 				"The audit log was cleared, but recording the clear in the fresh log failed. Check the server log and disk, then clear again.")
 			return

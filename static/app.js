@@ -2261,42 +2261,82 @@ function checkAuthStatus() {
     // renderAuthStatus owns — admin panel/tabs, settings/auth
     // buttons, panes, tab state, paint hint — not just
     // dashboard/login, so a throw midway cannot leave e.g.
-    // the admin tabs visible over the login page. It stays
-    // DOM toggles only: syncDeletingIndicator/updateRamPill
-    // and the banner/summary clearing are deliberately not
-    // retried here, as they may be what threw.
+    // the admin tabs visible over the login page.
+    // Round 39: every step gets its own try, so one element
+    // throwing cannot strand the rest half-applied, and the
+    // account-health banner, pool summary, ram pill and
+    // deleting indicator are cleaned up too — a throw before
+    // the signed-out branch cleared them used to leave the
+    // previous session's banner/summary over the login page.
+    // The cleanup is DOM/state only, deliberately NOT a retry
+    // of syncDeletingIndicator/updateRamPill: either may be
+    // what threw, and both re-derive themselves (the 30s
+    // health poll re-renders banner and pill; the next delete
+    // start/settle or login re-syncs the indicator). Banner,
+    // summary and pill are cleared in both branches rather
+    // than shown stale; a deleting indicator for deletes
+    // still running while signed in is left as-is, never
+    // recreated or reworded here.
     console.error("renderAuthStatus failed; applying fallback " +
       "auth visibility.", err);
-    try {
-      const authed = isAuthenticated;
-      document.getElementById("settings-btn")?.classList
-        .toggle("hidden", !authed);
+    const authed = isAuthenticated;
+    const step = (fn) => { try { fn(); } catch (stepErr) {} };
+    step(() => document.getElementById("settings-btn")?.classList
+      .toggle("hidden", !authed));
+    step(() => {
       const authBtn = document.getElementById("auth-btn");
       authBtn?.classList.toggle("hidden", !authed);
       if (authed && authBtn) authBtn.textContent = "Logout";
-      document.getElementById("admin-panel")?.classList
-        .toggle("hidden", !authed);
-      document.getElementById("admin-tabs")?.classList
-        .toggle("hidden", !authed);
-      document.getElementById("dashboard")?.classList
-        .toggle("hidden", !authed);
-      document.getElementById("login-page")?.classList
-        .toggle("hidden", authed);
-      if (!authed) {
-        document.getElementById("ram-pill")?.classList.add("hidden");
+    });
+    step(() => document.getElementById("admin-panel")?.classList
+      .toggle("hidden", !authed));
+    step(() => document.getElementById("admin-tabs")?.classList
+      .toggle("hidden", !authed));
+    step(() => document.getElementById("dashboard")?.classList
+      .toggle("hidden", !authed));
+    step(() => document.getElementById("login-page")?.classList
+      .toggle("hidden", authed));
+    step(() => {
+      accountHealthBannerCount = null;
+      accountHealthBannerDetailed = false;
+      accountHealthBannerDetailedKey = null;
+      accountHealthBannerDetailedAt = 0;
+      if (accountHealthBannerTrustTimer !== null) {
+        clearTimeout(accountHealthBannerTrustTimer);
+        accountHealthBannerTrustTimer = null;
       }
-      document.getElementById("storage-pool-pane")?.classList.add("hidden");
-      document.getElementById("file-manager-pane")?.classList.remove("hidden");
+    });
+    step(() => {
+      const banner = document.getElementById("account-health-banner");
+      if (banner) { banner.replaceChildren(); banner.classList.add("hidden"); }
+    });
+    step(() => {
+      const summary = document.getElementById("pool-summary");
+      if (summary) { summary.replaceChildren(); summary.classList.add("hidden"); }
+    });
+    step(() => document.getElementById("ram-pill")?.classList.add("hidden"));
+    step(() => {
+      if (!authed || !deletingFolders.size) {
+        dismissToastById("deleting-indicator");
+      }
+    });
+    step(() => document.getElementById("storage-pool-pane")
+      ?.classList.add("hidden"));
+    step(() => document.getElementById("file-manager-pane")
+      ?.classList.remove("hidden"));
+    step(() => {
       const filesTab = document.getElementById("tab-btn-files");
-      const storageTab = document.getElementById("tab-btn-storage");
       filesTab?.classList.add("is-active");
-      storageTab?.classList.remove("is-active");
       filesTab?.setAttribute("aria-selected", "true");
-      storageTab?.setAttribute("aria-selected", "false");
       if (filesTab) filesTab.tabIndex = 0;
+    });
+    step(() => {
+      const storageTab = document.getElementById("tab-btn-storage");
+      storageTab?.classList.remove("is-active");
+      storageTab?.setAttribute("aria-selected", "false");
       if (storageTab) storageTab.tabIndex = -1;
-      setAuthedHint(authed);
-    } catch (fallbackErr) {}
+    });
+    step(() => setAuthedHint(authed));
   } finally {
     window.__xarcvaultAppAlive = true;
     document.documentElement.classList.remove("boot-authed");
@@ -3128,6 +3168,34 @@ async function clearAuditLog() {
   const keyboardFocus = document.activeElement === clearBtn;
   let parkedFocus = null;
   const epoch = authEpoch;
+  // Release (round 39): idempotent, so the timeout path below
+  // can free the in-flight guard, the disabled button and the
+  // parked focus BEFORE awaiting the audit reload (up to
+  // loadAuditLog's 30s timeout) instead of holding all three
+  // hostage to it; the finally then no-ops. The uncertain
+  // toast is still reworded after the reload, epoch-guarded.
+  let clearAuditReleased = false;
+  const releaseClearAudit = () => {
+    if (clearAuditReleased) return;
+    clearAuditReleased = true;
+    clearAuditInFlight = false;
+    if (clearBtn) {
+      clearBtn.disabled = false;
+      clearBtn.removeAttribute("aria-disabled");
+      // Restore focus to the invoker unless the user deliberately
+      // moved it elsewhere meanwhile — and only while this
+      // session is still live and Settings is actually visible
+      // (round 13): a reset/new session must not have focus
+      // stolen into a hidden modal.
+      if (keyboardFocus && parkedFocus && authEpochCurrent(epoch) &&
+          !document.getElementById("settings-modal")
+            ?.classList.contains("hidden") &&
+          (document.activeElement === parkedFocus ||
+           document.activeElement === document.body)) {
+        clearBtn.focus({ preventScroll: true });
+      }
+    }
+  };
   try {
     const ok = await showConfirmDialog({
       title: "Clear audit log",
@@ -3176,11 +3244,20 @@ async function clearAuditLog() {
           "uncertain: it may already be cleared. The log is " +
           "being reloaded — check it before retrying.",
           "error", 0, { persist: true, id: "clear-audit-uncertain-toast" });
+        // Capture this toast's element (round 39): releasing
+        // the guard before the reload lets a second clear run
+        // meanwhile, and its toast reuses the id — the reword
+        // below must land only on THIS toast, and never
+        // resurrect it if the admin already closed it.
+        const uncertainToast = document
+          .getElementById("clear-audit-uncertain-toast");
+        releaseClearAudit();
         const reload = await loadAuditLog();
-        if (authEpochCurrent(epoch)) {
-          const body = document
-            .getElementById("clear-audit-uncertain-toast")
-            ?.querySelector(".glass-toast-body");
+        if (authEpochCurrent(epoch) && uncertainToast?.isConnected &&
+            document.getElementById("clear-audit-uncertain-toast") ===
+              uncertainToast) {
+          const body = uncertainToast
+            .querySelector(".glass-toast-body");
           if (body) {
             body.textContent = "Clearing the audit log timed out, " +
               "so the result is uncertain: it may already be " +
@@ -3197,23 +3274,7 @@ async function clearAuditLog() {
       }
     }
   } finally {
-    clearAuditInFlight = false;
-    if (clearBtn) {
-      clearBtn.disabled = false;
-      clearBtn.removeAttribute("aria-disabled");
-      // Restore focus to the invoker unless the user deliberately
-      // moved it elsewhere meanwhile — and only while this
-      // session is still live and Settings is actually visible
-      // (round 13): a reset/new session must not have focus
-      // stolen into a hidden modal.
-      if (keyboardFocus && parkedFocus && authEpochCurrent(epoch) &&
-          !document.getElementById("settings-modal")
-            ?.classList.contains("hidden") &&
-          (document.activeElement === parkedFocus ||
-           document.activeElement === document.body)) {
-        clearBtn.focus({ preventScroll: true });
-      }
-    }
+    releaseClearAudit();
   }
 }
 
@@ -4288,6 +4349,16 @@ function bumpDropWalkSeq() {
 // refused with a message — never silently truncated, which
 // would upload a partial tree the admin thinks is complete.
 const MAX_DROP_ENTRIES = 20000;
+// Per-callback timeout for the drop walk (round 39): an
+// entry.file/readEntries callback that never returns used to
+// strand its worker until the admin hit Cancel. 60s per
+// callback is deliberately generous — a local entry normally
+// answers in milliseconds and even a slow removable or
+// network-backed folder answers a batch in seconds — so only
+// a callback that is never coming back hits it. A timeout
+// fails the whole walk with an honest message and selects
+// nothing; it never presents a partial walk as complete.
+const DROP_WALK_CALLBACK_TIMEOUT_MS = 60000;
 // One refusal for every selection source (round 35): the file/
 // folder pickers used to accept unbounded selections the drop
 // path refused. Same cap, nothing selected — but the wording
@@ -4454,38 +4525,57 @@ async function collectDroppedEntries(entries, walk) {
   // never returns must not strand its worker. Cancellation —
   // supersession/cancel via bumpDropWalkSeq, or the entry cap
   // below — resolves the race as a failed read; the seq/tooLarge
-  // checks then drop the partial walk untouched.
+  // checks then drop the partial walk untouched. Round 39 adds
+  // the per-callback timeout (DROP_WALK_CALLBACK_TIMEOUT_MS):
+  // it resolves as the CALLBACK_TIMEOUT sentinel, which the
+  // caller turns into a thrown failure — the worker catch then
+  // stops the pool via cancelWalk/allSettled exactly like any
+  // other walk failure, and the drop handler reports the
+  // timeout and selects nothing. A callback that answers late,
+  // after cancel or timeout settled the race, resolves a
+  // settled promise and changes nothing.
   let cancelWalk;
   const walkCancelled = new Promise((resolve) => {
     cancelWalk = resolve;
     dropWalkCancelWaiters.push(resolve);
   });
-  const entryFile = (entry) => Promise.race([
-    new Promise((resolve) => {
-      // Sync-throw guard (round 37): entry.file/readEntries/
-      // createReader can throw synchronously in some browsers
-      // instead of calling the error callback; resolve as a
-      // failed read (null) like the error callback does.
-      try {
-        entry.file((file) => resolve(file), () => resolve(null));
-      } catch (err) { resolve(null); }
-    }),
-    walkCancelled.then(() => null)
-  ]);
-  const readBatch = (reader) => Promise.race([
-    new Promise((resolve) => {
-      try {
-        reader.readEntries(
-          (batch) => resolve(batch),
-          () => resolve(null));
-      } catch (err) { resolve(null); }
-    }),
-    walkCancelled.then(() => null)
-  ]);
+  const CALLBACK_TIMEOUT = Symbol("drop-walk-callback-timeout");
+  const raceCallback = (invoke) => {
+    let timer = null;
+    const timedOut = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(CALLBACK_TIMEOUT),
+        DROP_WALK_CALLBACK_TIMEOUT_MS);
+    });
+    return Promise.race([
+      new Promise((resolve) => {
+        // Sync-throw guard (round 37): entry.file/readEntries/
+        // createReader can throw synchronously in some browsers
+        // instead of calling the error callback; resolve as a
+        // failed read (null) like the error callback does.
+        try { invoke(resolve); } catch (err) { resolve(null); }
+      }),
+      walkCancelled.then(() => null),
+      timedOut
+    ]).finally(() => clearTimeout(timer));
+  };
+  const entryFile = (entry) => raceCallback((resolve) => {
+    entry.file((file) => resolve(file), () => resolve(null));
+  });
+  const readBatch = (reader) => raceCallback((resolve) => {
+    reader.readEntries(
+      (batch) => resolve(batch),
+      () => resolve(null));
+  });
+  const callbackTimeoutError = () => {
+    const err = new Error("drop walk callback timed out");
+    err.dropWalkTimeout = true;
+    return err;
+  };
   const process = async ({ entry, prefix }) => {
     if (!entry || !walkAlive()) return;
     if (entry.isFile) {
       const file = await entryFile(entry);
+      if (file === CALLBACK_TIMEOUT) throw callbackTimeoutError();
       if (file && walkAlive()) {
         walk.items.push({ file, relativePath: prefix + file.name });
         walk.onProgress();
@@ -4507,6 +4597,7 @@ async function collectDroppedEntries(entries, walk) {
     for (;;) {
       if (!walkAlive()) return;
       const batch = await readBatch(reader);
+      if (batch === CALLBACK_TIMEOUT) throw callbackTimeoutError();
       if (batch === null) { readFailed = true; break; }
       if (!batch.length) break;
       sawChild = true;
@@ -4627,8 +4718,14 @@ function initDropzone() {
     pendingEmptyDirs = [];
     syncUploadSubmitButton();
     const label = document.getElementById("file-input-label");
-    if (label && sawDirectory) {
-      label.textContent = "Reading dropped folder\u2026";
+    if (label && entries.length) {
+      // Status for the whole walk (round 39), file-only drops
+      // included: with the per-callback timeout a stuck walk
+      // can sit here up to a minute, and the label plus the
+      // cancel button are what say it is still reading.
+      label.textContent = sawDirectory
+        ? "Reading dropped folder\u2026"
+        : "Reading dropped files\u2026";
     }
     let items = looseFiles.map((file) => ({ file, relativePath: file.name }));
     const emptyDirs = [];
@@ -4665,8 +4762,13 @@ function initDropzone() {
         // nothing — the newer selection owns the label.
         if (seq === dropWalkSeq) {
           if (epoch === authEpoch && isAuthenticated) {
-            toast("Reading the dropped folder failed. " +
-              "Try dropping it again.", "error");
+            toast(err?.dropWalkTimeout
+              ? "Reading the drop timed out — the browser stopped " +
+                "responding for one entry, so nothing was selected. " +
+                "Try dropping it again, in smaller batches if it " +
+                "keeps happening."
+              : "Reading the dropped folder failed. " +
+                "Try dropping it again.", "error");
           }
           resetFileLabel();
         }
