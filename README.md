@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="static/logo.png" width="120" alt="DriveStash logo">
+  <img src="static/logo.png" width="220" alt="DriveStash logo">
 </p>
 
 <h1 align="center">DriveStash</h1>
