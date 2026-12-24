@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/crypto"
-	"xarcvault/internal/app/drive"
-	"xarcvault/internal/app/middleware"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/crypto"
+	"drivestash/internal/app/drive"
+	"drivestash/internal/app/middleware"
 )
 
 func BenchmarkAuditLogEntry(b *testing.B) {

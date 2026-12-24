@@ -36,7 +36,13 @@ const EncPrefixV2 = "enc:v2:"
 
 // secretAADPrefix domain-separates the v2 AAD; the caller's field
 // binding (possibly empty) is appended after it.
-const secretAADPrefix = "xarcvault:secret:v2:"
+const secretAADPrefix = "drivestash:secret:v2:"
+
+// legacySecretAADPrefix is the pre-rename (XArcVault) AAD prefix.
+// Existing production secrets were sealed with it, so decryption
+// accepts it as a fallback; new writes always use secretAADPrefix
+// and SecretNeedsReseal reports legacy-sealed values for re-seal.
+const legacySecretAADPrefix = "xarcvault:secret:v2:"
 
 func secretAAD(binding string) []byte {
 	return []byte(secretAADPrefix + binding)
@@ -668,8 +674,9 @@ func SecretNeedsReseal(aead cipher.AEAD, stored, binding string) bool {
 		return true
 	}
 	// v2: current only if it opens under exactly this binding
-	// (DecryptSecretAAD is strict — no unbound fallback).
-	_, err := DecryptSecretAAD(aead, stored, binding)
+	// with the current AAD prefix (a legacy-prefix seal opens via
+	// DecryptSecretAAD's fallback but still needs re-sealing).
+	_, err := decryptSecretAADPrefix(aead, stored, binding, secretAADPrefix)
 	return err != nil
 }
 
@@ -683,6 +690,18 @@ func SecretNeedsReseal(aead cipher.AEAD, stored, binding string) bool {
 // visible in the logs, not silent. Unknown enc:vN: versions are
 // an explicit error, never plaintext.
 func DecryptSecretAAD(aead cipher.AEAD, stored, binding string) (string, error) {
+	plain, err := decryptSecretAADPrefix(aead, stored, binding, secretAADPrefix)
+	if err == nil {
+		return plain, nil
+	}
+	// Pre-rename production secrets carry the legacy AAD prefix.
+	if legacy, lerr := decryptSecretAADPrefix(aead, stored, binding, legacySecretAADPrefix); lerr == nil {
+		return legacy, nil
+	}
+	return "", err
+}
+
+func decryptSecretAADPrefix(aead cipher.AEAD, stored, binding, aadPrefix string) (string, error) {
 	if stored == "" {
 		return "", nil
 	}
@@ -698,7 +717,7 @@ func DecryptSecretAAD(aead cipher.AEAD, stored, binding string) (string, error) 
 	case 1:
 		aad = nil
 	case 2:
-		aad = secretAAD(binding)
+		aad = []byte(aadPrefix + binding)
 	default:
 		return "", fmt.Errorf("versi rahasia terenkripsi tidak didukung: enc:v%d", version)
 	}

@@ -75,6 +75,17 @@ func TestRejectionGuardExemptsLoginPost(t *testing.T) {
 	if guardExempt(httptest.NewRequest("POST", "/api/admin/settings", nil)) {
 		t.Error("POST /api/admin/settings guard-exempt, want not")
 	}
+	// Static assets are exempt like the shell: the lazy
+	// passphrase checker must not 429 behind a burned
+	// rejection bucket either (fail-safe consistency with
+	// the flood limiter's exemption list, not a bypass --
+	// it is a public static GET).
+	if !guardExempt(httptest.NewRequest("GET", "/passphrase-check.js", nil)) {
+		t.Error("GET /passphrase-check.js not guard-exempt")
+	}
+	if guardExempt(httptest.NewRequest("POST", "/passphrase-check.js", nil)) {
+		t.Error("POST /passphrase-check.js guard-exempt, want GET/HEAD only")
+	}
 }
 
 // Placeholder BACKEND_URL/AUTH_URL origins earn no trust.

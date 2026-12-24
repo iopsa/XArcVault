@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/crypto"
-	"xarcvault/internal/app/drive"
-	"xarcvault/internal/app/middleware"
+	"drivestash/internal/app/crypto"
+	"drivestash/internal/app/drive"
+	"drivestash/internal/app/middleware"
 )
 
 // M3: clear-log is confirm-only, so the session is the whole

@@ -16,8 +16,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/middleware"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/middleware"
 )
 
 // Audit log: append-only JSON lines next to the credentials, recording who

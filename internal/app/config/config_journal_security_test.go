@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"xarcvault/internal/app/crypto"
+	"drivestash/internal/app/crypto"
 )
 
 func mustHash(t *testing.T, password string) string {

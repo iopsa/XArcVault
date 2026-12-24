@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/drive"
 )
 
 // Round 40 M1: non-union accounts enumeration never
@@ -27,12 +27,12 @@ func TestRound40UnprobedCrossFirstAndProofPricing(t *testing.T) {
 			unprobed.crossFirst, biased.crossFirst)
 	}
 	if unprobed.crossUnprobed != 10 {
-		t.Fatalf("crossUnprobed=%d, want 10", unprobed.crossUnprobed)
+		t.Fatalf("crossUnprobed=%v, want 10", unprobed.crossUnprobed)
 	}
 	// Clamped to the non-union count.
 	clamped := deletePhaseEstimateForDensityCross(0, 100, 12, 2, 1, 0.001, 99, 0, 0)
 	if clamped.crossUnprobed != 10 {
-		t.Fatalf("clamped crossUnprobed=%d, want 10", clamped.crossUnprobed)
+		t.Fatalf("clamped crossUnprobed=%v, want 10", clamped.crossUnprobed)
 	}
 	// Proof pricing: calls and est grow, remaining work
 	// (proof already paid by the second gate) does not.

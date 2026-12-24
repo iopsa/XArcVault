@@ -39,7 +39,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"xarcvault/internal/app/config"
+	"drivestash/internal/app/config"
 )
 
 // M holds middleware state derived from config.
@@ -181,7 +181,7 @@ func guardExempt(r *http.Request) bool {
 	}
 	switch r.URL.Path {
 	case "/", "/api/health", "/app.js", "/config.js", "/style.css",
-		"/favicon.svg", "/theme-init.js":
+		"/logo.png", "/theme-init.js", "/passphrase-check.js":
 		return true
 	}
 	return strings.HasPrefix(r.URL.Path, "/fonts/")

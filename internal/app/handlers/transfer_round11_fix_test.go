@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/drive"
 
 	gdrive "google.golang.org/api/drive/v3"
 	"google.golang.org/api/option"
@@ -185,7 +185,7 @@ func TestUploadDestDeleteInProgress409NoQuota(t *testing.T) {
 	pool := drive.NewPool(cfg)
 	pool.SetClient("a@example.com", newRound10FakeDrive(t, fake))
 	deleteToken := nextDeleteToken()
-	if claimFolderDelete("abc", deleteToken, nil) != claimOK {
+	if claimFolderDeleteForTest("abc", deleteToken, nil) != claimOK {
 		t.Fatal("could not register delete-in-progress")
 	}
 	defer releaseFolderDeleteToken(deleteToken, []string{"abc"})

@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/crypto"
+	"drivestash/internal/app/crypto"
 )
 
 // Round 14: OAuth probe 2xx handling and the TOTP secret cap on

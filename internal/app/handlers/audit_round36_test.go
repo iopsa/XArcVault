@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/drive"
 
 	gdrive "google.golang.org/api/drive/v3"
 	"google.golang.org/api/googleapi"
@@ -361,11 +361,10 @@ func TestRound36Static406And304Variant(t *testing.T) {
 	if err := os.WriteFile(rndPath, data, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Stat(rndPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	brETag := fmt.Sprintf("\"%x-%x-br\"", info.Size(), info.ModTime().UnixNano())
+	// Content-hash ETag: derive the br form from the
+	// plain response's ETag.
+	plainRec := serve(rndPath, "", nil)
+	brETag := strings.TrimSuffix(plainRec.Header().Get("ETag"), `"`) + `-br"`
 	rec = serve(rndPath, "identity;q=0, br", map[string]string{"If-None-Match": brETag})
 	if rec.Code != http.StatusNotAcceptable {
 		t.Fatalf("INM on 406 variant: code %d, want 406", rec.Code)

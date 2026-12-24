@@ -4,7 +4,7 @@ import (
 	"crypto/cipher"
 	"strings"
 
-	"xarcvault/internal/app/crypto"
+	"drivestash/internal/app/crypto"
 )
 
 // New writes use the v2 sealed-secret format, so "is this stored

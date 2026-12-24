@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/drive"
 
 	gdrive "google.golang.org/api/drive/v3"
 	"google.golang.org/api/googleapi"
@@ -125,7 +125,7 @@ func TestRound33LockMutationGateBounded(t *testing.T) {
 			}
 			token := nextDeleteToken()
 			id := fmt.Sprintf("churn%d", i%8)
-			if claimFolderDelete(id, token, nil) == claimOK {
+			if claimFolderDeleteForTest(id, token, nil) == claimOK {
 				releaseFolderDeleteToken(token, []string{id})
 			}
 			time.Sleep(time.Millisecond)
@@ -304,7 +304,7 @@ func TestRound33CreateFolderExistingBeingDeleted409(t *testing.T) {
 	pool := drive.NewPool(cfg)
 	pool.SetClient("a@example.com", svc)
 	token := nextDeleteToken()
-	if claimFolderDelete("ex1", token, nil) != claimOK {
+	if claimFolderDeleteForTest("ex1", token, nil) != claimOK {
 		t.Fatal("claim ex1 failed")
 	}
 	defer releaseFolderDeleteToken(token, []string{"ex1"})

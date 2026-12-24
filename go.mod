@@ -1,4 +1,4 @@
-module xarcvault
+module drivestash
 
 go 1.26.12
 

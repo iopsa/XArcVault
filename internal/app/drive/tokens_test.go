@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"xarcvault/internal/app/config"
+	"drivestash/internal/app/config"
 
 	"golang.org/x/oauth2"
 )

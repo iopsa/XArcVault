@@ -16,9 +16,9 @@ import (
 	"strings"
 	"time"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/drive"
-	"xarcvault/internal/app/middleware"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/drive"
+	"drivestash/internal/app/middleware"
 )
 
 const rootPlaceholder = "YOUR_SHARED_ROOT_FOLDER_ID_HERE"

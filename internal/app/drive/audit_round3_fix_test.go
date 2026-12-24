@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/crypto"
+	"drivestash/internal/app/crypto"
 )
 
 // M4: legacy unbound v2 tokens are resealed bound proactively by

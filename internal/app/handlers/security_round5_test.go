@@ -15,7 +15,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"xarcvault/internal/app/config"
+	"drivestash/internal/app/config"
 )
 
 // Round 5 M9: reversed/homoglyph/fullwidth/keyboard-column/

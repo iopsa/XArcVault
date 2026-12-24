@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/drive"
 )
 
 // Round-3 M1/M2: a no-change OAuth credential re-save after a

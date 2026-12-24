@@ -1,8 +1,8 @@
 # State
 *.log
 audit.log*
-xarcvault
-xarcvault.bak-*
+drivestash
+drivestash.bak-*
 # Pre-rename (XArchive) binary/backups
 xarchive
 xarchive.bak-*
@@ -19,7 +19,7 @@ credentials/
 oauth_config.json
 oauth_tokens.json
 *backup*.json
-xarcvault-backup*.json
+drivestash-backup*.json
 xarchive-backup*.json
 .env
 .env.*
@@ -27,6 +27,10 @@ xarchive-backup*.json
 # Release artifacts
 dist/
 .dist-staging.*
+# Manual-deploy staging from scripts/build.sh (binary +
+# minified static/; never commit the minified output)
+dist-manual/
+.dist-manual-staging.*
 
 # CI is deliberately not used; keep local CI drafts out of VCS
 .forgejo/

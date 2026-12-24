@@ -10,8 +10,8 @@ import (
 	"net/http"
 	"time"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/crypto"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/crypto"
 )
 
 // DownloadTicket mirrors POST /api/download/:file_id/ticket:

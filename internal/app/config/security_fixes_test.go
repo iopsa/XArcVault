@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"xarcvault/internal/app/crypto"
+	"drivestash/internal/app/crypto"
 )
 
 // #16: a short stored secret_key fails load loudly with the

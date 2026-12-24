@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/drive"
 
 	"google.golang.org/api/googleapi"
 )
@@ -84,12 +84,12 @@ func TestDeleteFolderTreeTopMovedOutAborts(t *testing.T) {
 // and reports the claimed prefix on conflict.
 func TestClaimFolderDeleteBatch(t *testing.T) {
 	other := nextDeleteToken()
-	if claimFolderDelete("batchTaken", other, nil) != claimOK {
+	if claimFolderDeleteForTest("batchTaken", other, nil) != claimOK {
 		t.Fatal("pre-claim failed")
 	}
 	defer releaseFolderDeleteToken(other, []string{"batchTaken"})
 	token := nextDeleteToken()
-	claimed, result := claimFolderDeleteBatch(
+	claimed, result := claimFolderDeleteBatchForTest(
 		[]string{"batchA", "batchB", "batchTaken", "batchC"}, token, nil)
 	defer releaseFolderDeleteToken(token, claimed)
 	if result != claimConflictDelete {
@@ -225,7 +225,7 @@ func TestWaitDeleteClaimReleaseHeld(t *testing.T) {
 	svc := fake.service(t)
 	pool.SetClient("a@example.com", svc)
 	token := nextDeleteToken()
-	if _, result := claimFolderDeleteTop("fold1", token); result != claimOK {
+	if _, result := claimFolderDeleteTopForTest("fold1", token); result != claimOK {
 		t.Fatal("claim failed")
 	}
 	defer releaseFolderDeleteToken(token, []string{"fold1"})

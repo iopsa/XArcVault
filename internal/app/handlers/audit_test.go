@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"xarcvault/internal/app/config"
+	"drivestash/internal/app/config"
 )
 
 func TestAuditRotation(t *testing.T) {

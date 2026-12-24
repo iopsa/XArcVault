@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/crypto"
+	"drivestash/internal/app/crypto"
 )
 
 // H1: ciphertext reuse must never preserve a legacy stored form.

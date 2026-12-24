@@ -1,6 +1,6 @@
 package config
 
-import "xarcvault/internal/app/logsafe"
+import "drivestash/internal/app/logsafe"
 
 // errForLog / pathForLog render errors and filesystem
 // paths for the application log without leaking raw

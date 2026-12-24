@@ -1,4 +1,4 @@
-// Package app owns the XArcVault server: configuration, the Drive pool, the
+// Package app owns the DriveStash server: configuration, the Drive pool, the
 // full-admin HTTP panel and the small CLI helper. The root main.go is only a
 // thin entry point that calls Run.
 package app
@@ -21,12 +21,12 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/crypto"
-	"xarcvault/internal/app/drive"
-	"xarcvault/internal/app/handlers"
-	"xarcvault/internal/app/logsafe"
-	"xarcvault/internal/app/middleware"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/crypto"
+	"drivestash/internal/app/drive"
+	"drivestash/internal/app/handlers"
+	"drivestash/internal/app/logsafe"
+	"drivestash/internal/app/middleware"
 )
 
 // Version is stamped by release builds via -ldflags -X.
@@ -60,7 +60,7 @@ func configPathFromEnv() string {
 
 // usageText is the top-level CLI usage, printed for --help/-h (stdout,
 // exit 0) and after an unknown-argument error (stderr, exit 2).
-const usageText = `Usage: xarcvault [command]
+const usageText = `Usage: drivestash [command]
 
 With no arguments, runs the server.
 
@@ -87,36 +87,43 @@ const (
 // remaining arguments, and --help/-h/--version stand alone. Anything
 // else — a typo'd subcommand, an unknown flag, extra arguments after
 // --help/--version — is a usage error, never a silent server start:
-// `xarcvault set-passwrod` must not boot the panel (and take the
+// `drivestash set-passwrod` must not boot the panel (and take the
 // instance lock) while the operator thinks a password was set.
 func parseCLI(args []string) (cliAction, []string, error) {
 	if len(args) == 0 {
 		return cliServe, nil, nil
 	}
+	// Round 42 low: unknown arguments are never echoed
+	// to stderr -- an operator who pasted a password (or
+	// a token) as the first argument would otherwise
+	// find it in the terminal scrollback / journal,
+	// the same rule parseSetPasswordArgs already
+	// follows for unknown flags. The usage text below
+	// the error shows the valid shapes.
 	switch args[0] {
 	case "set-password":
 		return cliSetPassword, args[1:], nil
 	case "--help", "-h":
 		if len(args) > 1 {
-			return cliServe, nil, fmt.Errorf("unexpected argument %q after %s", args[1], args[0])
+			return cliServe, nil, fmt.Errorf("unexpected argument after %s (not echoed; it may be a mistyped password)", args[0])
 		}
 		return cliHelp, nil, nil
 	case "--version":
 		if len(args) > 1 {
-			return cliServe, nil, fmt.Errorf("unexpected argument %q after --version", args[1])
+			return cliServe, nil, errors.New("unexpected argument after --version (not echoed; it may be a mistyped password)")
 		}
 		return cliVersion, nil, nil
 	default:
-		return cliServe, nil, fmt.Errorf("unknown argument %q", args[0])
+		return cliServe, nil, errors.New("unknown argument (not echoed; it may be a mistyped password)")
 	}
 }
 
 // Run loads configuration, initialises the storage pool and serves the panel.
-// It also handles `xarcvault set-password` before starting the server.
+// It also handles `drivestash set-password` before starting the server.
 func Run() {
 	action, rest, err := parseCLI(os.Args[1:])
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "xarcvault: %v\n\n%s", err, usageText)
+		fmt.Fprintf(os.Stderr, "drivestash: %v\n\n%s", err, usageText)
 		os.Exit(2)
 	}
 	switch action {
@@ -124,7 +131,7 @@ func Run() {
 		fmt.Print(usageText)
 		return
 	case cliVersion:
-		fmt.Printf("xarcvault %s\n", Version)
+		fmt.Printf("drivestash %s\n", Version)
 		return
 	case cliSetPassword:
 		// CLI helper for fresh installs (see README): set the admin
@@ -177,7 +184,7 @@ func Run() {
 	// token/service-account writes with this one. Same read-only
 	// warn-continue rule as the config lock.
 	//
-	// Collision case: a config named ".xarcvault" inside the
+	// Collision case: a config named ".drivestash" inside the
 	// credentials directory has the SAME lock file for both
 	// guards; acquiring it twice would self-contend (flock
 	// conflicts within one process) and refuse to start. The
@@ -197,7 +204,7 @@ func Run() {
 		}
 	}
 	if locksCollide {
-		log.Printf("Config file is named .xarcvault inside the credentials directory, so the instance lock and credentials lock are the same file; holding it once for both.")
+		log.Printf("Config file is named .drivestash inside the credentials directory, so the instance lock and credentials lock are the same file; holding it once for both.")
 	} else {
 		credLock, credErr = config.AcquireCredentialsLock(cfg.CredentialsDir())
 	}
@@ -224,7 +231,7 @@ func Run() {
 		log.Printf("WARNING: upload staging dir %s unavailable: %s", drive.LogRef(cfg.UploadTmpDir()), drive.ErrStatusForLog(err))
 	}
 	cleanupStaleUploadTemps(cfg.UploadTmpDir(), 24*time.Hour)
-	// With the instance lock held, no other xarcvault process can be
+	// With the instance lock held, no other drivestash process can be
 	// mid-write, so any atomic-write temp left in the config /
 	// credentials dirs is crash debris holding secrets — remove it
 	// regardless of age.
@@ -306,7 +313,7 @@ func Run() {
 	if err != nil {
 		log.Fatalf("Failed to listen on %s: %s", server.Addr, startupErr(err))
 	}
-	log.Printf("XArcVault (Go) %s running on %s (admin-only)", Version, net.JoinHostPort(cfg.BindAddr(), cfg.Port()))
+	log.Printf("DriveStash (Go) %s running on %s (admin-only)", Version, net.JoinHostPort(cfg.BindAddr(), cfg.Port()))
 	err = serveGracefully(server, listener, ctx, 30*time.Second)
 	serveDone.Store(true)
 	if err != nil {
@@ -428,7 +435,7 @@ func isUploadTempName(name string) bool {
 // secrets, so a crash mid-write must not leave them lying around
 // indefinitely. The caller must hold the instance lock (server
 // startup does, or has explicitly warned it could not), which
-// guarantees no live xarcvault process owns them.
+// guarantees no live drivestash process owns them.
 //
 // The match is deliberately narrow — only the exact temp shapes
 // this program creates for KNOWN base names: the config file (and
@@ -523,7 +530,7 @@ func isStaleSecretTempName(name string, bases []string, saJSON bool) bool {
 	return false
 }
 
-const setPasswordUsage = "Usage: xarcvault set-password [--clear-totp] [--clear-client-secret] [--] [password]"
+const setPasswordUsage = "Usage: drivestash set-password [--clear-totp] [--clear-client-secret] [--] [password]"
 
 // setPasswordArgs is the parsed `set-password` argument list.
 // hasPassword distinguishes an explicit password argument from no
@@ -583,7 +590,7 @@ func parseSetPasswordArgs(args []string) (setPasswordArgs, error) {
 }
 
 // runSetPassword implements
-// `xarcvault set-password [--clear-totp] [--clear-client-secret] [--] [password]`
+// `drivestash set-password [--clear-totp] [--clear-client-secret] [--] [password]`
 // — the bootstrap / recovery step: bcrypt-hashes the password into
 // oauth_config.json (atomically, every other key preserved), bumps
 // the session version so every existing session is revoked, and
@@ -626,7 +633,7 @@ func runSetPassword(cfgPath string, args []string) {
 	// Min 12 counts runes, not bytes (round 34, matching
 	// Settings/forced-change); max 72 stays bytes (bcrypt).
 	if utf8.RuneCountInString(password) < 12 || len(password) > 72 {
-		log.Fatalf("Password must be 12-72 characters.")
+		log.Fatalf("Password must be at least 12 characters and at most 72 bytes.")
 	}
 	if password == config.DefaultAdminPassword {
 		log.Fatalf("Password must not be the public default %q; choose a different password.", config.DefaultAdminPassword)
@@ -749,7 +756,7 @@ func NewRouter(cfg *config.Config, pool *drive.Pool) http.Handler {
 
 	// Shared static assets.
 	mux.Handle("GET /style.css", handlers.StaticFile(cfg, "style.css"))
-	mux.Handle("GET /favicon.svg", handlers.StaticFile(cfg, "favicon.svg"))
+	mux.Handle("GET /logo.png", handlers.StaticFile(cfg, "logo.png"))
 	mux.Handle("GET /theme-init.js", handlers.StaticFile(cfg, "theme-init.js"))
 	mux.Handle("GET /passphrase-check.js", handlers.StaticFile(cfg, "passphrase-check.js"))
 	mux.Handle("GET /fonts/ubuntu-400.woff2", handlers.StaticFile(cfg, "fonts/ubuntu-400.woff2"))
@@ -902,7 +909,7 @@ func floodExempt(r *http.Request) bool {
 	// GETs, health GET and login POST are the cheap/own-limited
 	// routes the exemption exists for.
 	switch r.URL.Path {
-	case "/", "/app.js", "/style.css", "/favicon.svg", "/theme-init.js",
+	case "/", "/app.js", "/style.css", "/logo.png", "/theme-init.js",
 		"/passphrase-check.js",
 		"/config.js", "/fonts/ubuntu-400.woff2", "/fonts/ubuntu-500.woff2",
 		"/api/health":

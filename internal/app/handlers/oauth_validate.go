@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"xarcvault/internal/app/config"
+	"drivestash/internal/app/config"
 )
 
 // googleTokenURL is a var so tests can point the probe at a local
@@ -150,7 +150,7 @@ func probeGoogleCredentials(ctx context.Context, clientID, clientSecret, redirec
 	// and sorts keys for five fixed fields.
 	var form strings.Builder
 	form.Grow(128 + len(clientID) + len(clientSecret) + len(redirectURI))
-	form.WriteString("grant_type=authorization_code&code=xarcvault-setup-validation&redirect_uri=")
+	form.WriteString("grant_type=authorization_code&code=drivestash-setup-validation&redirect_uri=")
 	form.WriteString(url.QueryEscape(redirectURI))
 	form.WriteString("&client_id=")
 	form.WriteString(url.QueryEscape(clientID))

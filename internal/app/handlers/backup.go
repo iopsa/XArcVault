@@ -33,10 +33,10 @@ import (
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/text/unicode/norm"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/crypto"
-	"xarcvault/internal/app/drive"
-	"xarcvault/internal/app/middleware"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/crypto"
+	"drivestash/internal/app/drive"
+	"drivestash/internal/app/middleware"
 )
 
 // Backup export/import. The backup contains oauth_config.json,
@@ -106,7 +106,7 @@ const backupWarning = "SENSITIVE: this file contains the keys that decrypt every
 //
 // Wire format (JSON, versioned):
 //
-//	{"format":"xarcvault-backup-encrypted","version":1,
+//	{"format":"drivestash-backup-encrypted","version":1,
 //	 "kdf":{"name":"argon2id","time":3,"memory_kib":65536,
 //	        "parallelism":4,"salt":"<base64 16 bytes>"},
 //	 "cipher":{"name":"aes-256-gcm","nonce":"<base64 12 bytes>"},
@@ -120,8 +120,12 @@ const backupWarning = "SENSITIVE: this file contains the keys that decrypt every
 // with format/version/kdf/cipher parameters fails decryption
 // exactly like a wrong passphrase: one clean 400, no state change.
 const (
-	backupEnvelopeFormat  = "xarcvault-backup-encrypted"
-	backupEnvelopeVersion = 1
+	backupEnvelopeFormat = "drivestash-backup-encrypted"
+	// legacyBackupEnvelopeFormat is the pre-rename (XArcVault)
+	// envelope marker; imports/probes accept it, exports write
+	// backupEnvelopeFormat.
+	legacyBackupEnvelopeFormat = "xarcvault-backup-encrypted"
+	backupEnvelopeVersion      = 1
 	// minBackupPassphraseRunes is the export-side floor, counted in
 	// runes after NFC normalization (bytes would let a 6-rune CJK
 	// passphrase pass on byte length alone). Import
@@ -195,7 +199,7 @@ func (e *backupEnvelope) aad() []byte {
 // while the expensive argon2 derivation itself only runs after
 // step-up proof (see ImportBackup).
 func (e *backupEnvelope) validateHeader() (salt, nonce []byte, err error) {
-	if e.Format != backupEnvelopeFormat || e.Version != backupEnvelopeVersion {
+	if (e.Format != backupEnvelopeFormat && e.Format != legacyBackupEnvelopeFormat) || e.Version != backupEnvelopeVersion {
 		return nil, nil, fmt.Errorf("unsupported encrypted backup format/version")
 	}
 	if e.KDF.Name != "argon2id" || e.Cipher.Name != "aes-256-gcm" {
@@ -624,7 +628,7 @@ func backupPassphraseTooLong(passphrase string) bool {
 // mirror: copy this list exactly, in order.
 var commonPassphraseWords = []string{
 	"password", "passwd", "qwerty", "letmein", "welcome",
-	"admin", "changeme", "xarcvault", "xarchive",
+	"admin", "changeme", "drivestash", "xarcvault", "xarchive",
 	"123456", "654321", "123456789", "987654321", "abc123",
 	"iloveyou", "monkey", "dragon", "football", "sunshine",
 	"master", "shadow", "hello", "jakarta", "bismillah",
@@ -2591,7 +2595,7 @@ func isEncryptedBackupEnvelope(data []byte) bool {
 	var probe struct {
 		Format string `json:"format"`
 	}
-	return json.Unmarshal(data, &probe) == nil && probe.Format == backupEnvelopeFormat
+	return json.Unmarshal(data, &probe) == nil && (probe.Format == backupEnvelopeFormat || probe.Format == legacyBackupEnvelopeFormat)
 }
 
 // backupPassphraseFromHeader reads the passphrase proof header:
@@ -5024,9 +5028,9 @@ func ExportBackup(cfg *config.Config) http.Handler {
 			return
 		}
 		auditLog(cfg, "backup_exported", fmt.Sprintf("%d account(s), %d service account(s), encrypted=%v", accountCount, saCount, encrypted))
-		filename := "xarcvault-backup-" + time.Now().Format("20060102") + ".json"
+		filename := "drivestash-backup-" + time.Now().Format("20060102") + ".json"
 		if encrypted {
-			filename = "xarcvault-backup-" + time.Now().Format("20060102") + ".encrypted.json"
+			filename = "drivestash-backup-" + time.Now().Format("20060102") + ".encrypted.json"
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Content-Disposition", contentDisposition(filename))

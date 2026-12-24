@@ -17,9 +17,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/drive"
-	"xarcvault/internal/app/middleware"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/drive"
+	"drivestash/internal/app/middleware"
 
 	gdrive "google.golang.org/api/drive/v3"
 	"google.golang.org/api/googleapi"
@@ -240,6 +240,26 @@ func declaredReservationNeed(declared, free int64) int64 {
 	}
 	if need > free {
 		need = free
+	}
+	return need
+}
+
+// declaredStagingNeed is the up-front staging-disk
+// promise for a declared Content-Length (round 42
+// low): the declared total includes multipart overhead
+// that never reaches the staging file, so promising it
+// verbatim false-507'd a file that exactly fits the
+// free disk (file == avail-headroom, declared ==
+// file+overhead). Promise declared-minus-overhead
+// instead, like the quota reservation; ensure()'s
+// grow() extends the promise to the true staged size
+// if the estimate was short, under the same shared
+// accounting, so the disk still cannot overcommit by
+// more than the bounded allowance per upload.
+func declaredStagingNeed(declared int64) int64 {
+	need := declared - multipartOverheadAllowance
+	if need < 0 {
+		return 0
 	}
 	return need
 }
@@ -707,6 +727,19 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 
+		// Per-file limit BEFORE the disk reservation
+		// (round 42 low): an over-limit declared upload
+		// on a nearly-full staging disk previously
+		// answered 507 (disk) instead of the honest 413
+		// (file too large), and promised disk space for
+		// a file that could never be accepted.
+		if perFileLimit > 0 && declaredBytes > middleware.SaturatingAdd(perFileLimit, multipartOverheadAllowance) {
+			w.Header().Set("Connection", "close")
+			fail(http.StatusRequestEntityTooLarge,
+				fmt.Sprintf("File exceeds the %s limit.", formatBytes(perFileLimit)))
+			return
+		}
+
 		// Disk check always, before receiving the body. The check is
 		// a reservation, not a bare statfs snapshot: concurrent
 		// uploads each seeing the same free bytes would all pass
@@ -722,7 +755,7 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 		diskRes := newDiskStagingReservation(cfg.UploadTmpDir())
 		defer diskRes.release()
 		if declaredBytes > 0 {
-			if err := diskRes.reserveInitial(declaredBytes); err != nil {
+			if err := diskRes.reserveInitial(declaredStagingNeed(declaredBytes)); err != nil {
 				if errors.Is(err, errDiskFull) {
 					fail(http.StatusInsufficientStorage, "Not enough local disk space to stage this upload.")
 				} else {
@@ -734,11 +767,6 @@ func Upload(cfg *config.Config, pool *drive.Pool) http.Handler {
 		} else if _, _, derr := diskSpaceFn(cfg.UploadTmpDir()); derr != nil {
 			log.Printf("[Upload] disk check failed: %s", logErrStatus(derr))
 			fail(http.StatusInternalServerError, "Upload staging is unavailable.")
-			return
-		}
-		if perFileLimit > 0 && declaredBytes > middleware.SaturatingAdd(perFileLimit, multipartOverheadAllowance) {
-			fail(http.StatusRequestEntityTooLarge,
-				fmt.Sprintf("File exceeds the %s limit.", formatBytes(perFileLimit)))
 			return
 		}
 
@@ -2319,16 +2347,36 @@ type landedSnapshot struct {
 // snapshot yet (list-visibility lag), so it could surface
 // during the new leg and be claimed as the new upload's.
 // Tombstones make the registry size-aware (low): entries are
-// capped, expired tombstones pruned on acquire, oldest
-// tombstones evicted past the cap; active entries are never
-// evicted. The key is a struct (no string-concat allocation)
-// and the handle is one small allocation instead of two
-// closures (performance pass).
+// capped, expired tombstones pruned on acquire; active
+// entries and young tombstones are never evicted (round
+// 39). Round 42 low: the cap is HARD -- past it a new key
+// gets a detached, already-overlapped handle instead of
+// growing the registry without bound for the whole TTL
+// window (sequential distinct-name uploads each left a
+// tombstone, so "bounded by concurrency x TTL" was false),
+// and the prune scan is throttled instead of running O(n)
+// on every new key while full. A detached leg poisons
+// landed claims globally while it runs and for one TTL
+// after it releases, because its same-name successor
+// cannot be told apart from any other new key -- the
+// claim suppression is the safe direction, and it only
+// ever engages past 1024 distinct parent+name legs inside
+// one TTL window. The key is a struct (no string-concat
+// allocation) and the handle is one small allocation
+// instead of two closures (performance pass).
 type uploadTwinKey struct{ parent, name string }
 
 var uploadTwinRegistry = struct {
 	sync.Mutex
 	byKey map[uploadTwinKey]*uploadTwinEntry
+	// lastPrune throttles the O(n) expired-tombstone
+	// scan while the registry is full (round 42 low).
+	lastPrune time.Time
+	// detachedActive counts legs running past the hard
+	// cap; poisonUntil is when the last detached leg's
+	// tombstone window ends (round 42 low).
+	detachedActive int
+	poisonUntil    time.Time
 }{byKey: map[uploadTwinKey]*uploadTwinEntry{}}
 
 type uploadTwinEntry struct {
@@ -2359,29 +2407,56 @@ type uploadTwinEntry struct {
 var uploadTwinTombstoneTTL = landedUploadClockSkew + landedUploadLookupTimeout + 5*time.Second
 
 // uploadTwinRegistryMax caps retained entries (active +
-// tombstones). A var so tests can shrink it.
+// tombstones), hard (round 42 low). A var so tests can
+// shrink it.
 var uploadTwinRegistryMax = 1024
+
+// uploadTwinPruneInterval throttles the expired-
+// tombstone scan while the registry is full (round 42
+// low): previously every new key at the cap paid an
+// O(n) scan that deleted nothing while all tombstones
+// were young, O(n^2) over a TTL window of distinct
+// names. A var so tests can shrink it.
+var uploadTwinPruneInterval = time.Second
 
 type uploadTwinHandle struct {
 	key   uploadTwinKey
 	entry *uploadTwinEntry
 	once  sync.Once
+	// detached: past the hard cap, not retained in the
+	// registry (round 42 low); overlapped from birth.
+	detached bool
 }
 
 // acquireUploadTwin registers a Drive leg for parent+name.
 func acquireUploadTwin(parent, name string) *uploadTwinHandle {
 	key := uploadTwinKey{parent: parent, name: name}
+	now := time.Now()
 	uploadTwinRegistry.Lock()
 	entry, ok := uploadTwinRegistry.byKey[key]
 	if !ok {
+		if len(uploadTwinRegistry.byKey) >= uploadTwinRegistryMax &&
+			now.Sub(uploadTwinRegistry.lastPrune) >= uploadTwinPruneInterval {
+			uploadTwinRegistry.lastPrune = now
+			pruneUploadTwinRegistryLocked(now)
+		}
 		if len(uploadTwinRegistry.byKey) >= uploadTwinRegistryMax {
-			pruneUploadTwinRegistryLocked(time.Now())
+			// Hard cap (round 42 low): retain nothing,
+			// poison this leg's landed claim, and
+			// poison every leg acquired while it runs
+			// or within one TTL of its release (its
+			// same-name successor is indistinguishable
+			// from any other key once detached).
+			uploadTwinRegistry.detachedActive++
+			entry = &uploadTwinEntry{count: 1, overlapped: true, poisoned: true}
+			uploadTwinRegistry.Unlock()
+			return &uploadTwinHandle{key: key, entry: entry, detached: true}
 		}
 		entry = &uploadTwinEntry{}
 		uploadTwinRegistry.byKey[key] = entry
 	} else if entry.count == 0 {
 		if entry.poisoned &&
-			time.Since(entry.releasedAt) < uploadTwinTombstoneTTL {
+			now.Sub(entry.releasedAt) < uploadTwinTombstoneTTL {
 			// Successor inside a poisoned tombstone window:
 			// the predecessor's file may surface mid-leg.
 			entry.overlapped = true
@@ -2394,17 +2469,18 @@ func acquireUploadTwin(parent, name string) *uploadTwinHandle {
 	if entry.count > 1 {
 		entry.overlapped = true
 	}
+	if uploadTwinRegistry.detachedActive > 0 ||
+		now.Before(uploadTwinRegistry.poisonUntil) {
+		entry.overlapped = true
+	}
 	uploadTwinRegistry.Unlock()
 	return &uploadTwinHandle{key: key, entry: entry}
 }
 
-// pruneUploadTwinRegistryLocked bounds the registry: expired
-// tombstones go first, then oldest tombstones until there is
-// room for one more entry. Active entries are never evicted
-// (if everything is active the registry grows past the cap —
-// bounded in practice by upload concurrency). Caller holds
-// the registry lock; runs only when at the cap, so the scan
-// is amortized away from the fast path.
+// pruneUploadTwinRegistryLocked removes expired
+// tombstones. Caller holds the registry lock; the
+// caller throttles it (uploadTwinPruneInterval) so a
+// full registry does not pay the scan per new key.
 func pruneUploadTwinRegistryLocked(now time.Time) {
 	for key, entry := range uploadTwinRegistry.byKey {
 		if entry.count == 0 && now.Sub(entry.releasedAt) >= uploadTwinTombstoneTTL {
@@ -2416,10 +2492,9 @@ func pruneUploadTwinRegistryLocked(now time.Time) {
 	// old oldest-first eviction dropped a tombstone
 	// inside its TTL window, so a same-name successor
 	// could make a landed claim on the predecessor's
-	// not-yet-visible file. Like active entries, young
-	// tombstones let the registry grow past the cap
-	// until they expire (bounded in practice by upload
-	// concurrency x TTL); only expired ones prune above.
+	// not-yet-visible file. Round 42 low: instead of
+	// growing past the cap, new keys go detached (see
+	// acquireUploadTwin); only expired ones prune above.
 }
 
 // Overlapped reports whether any concurrent (or
@@ -2457,6 +2532,15 @@ func (h *uploadTwinHandle) release() {
 		if h.entry.count == 0 {
 			h.entry.releasedAt = time.Now()
 			h.entry.overlapped = true
+		}
+		if h.detached {
+			// Round 42 low: the detached leg leaves no
+			// tombstone entry, so its successor window
+			// is the global poison horizon instead.
+			uploadTwinRegistry.detachedActive--
+			if until := time.Now().Add(uploadTwinTombstoneTTL); until.After(uploadTwinRegistry.poisonUntil) {
+				uploadTwinRegistry.poisonUntil = until
+			}
 		}
 		uploadTwinRegistry.Unlock()
 	})

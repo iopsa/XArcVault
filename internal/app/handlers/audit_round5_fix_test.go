@@ -18,7 +18,7 @@ import (
 func TestServeStaticFileGzip(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "app.js")
-	body := strings.Repeat("console.log('xarcvault');\n", 4000)
+	body := strings.Repeat("console.log('drivestash');\n", 4000)
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}

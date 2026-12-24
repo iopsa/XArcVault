@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/drive"
 
 	gdrive "google.golang.org/api/drive/v3"
 )
@@ -324,22 +324,54 @@ func TestRound37StaticLows(t *testing.T) {
 		t.Fatalf("412 headers ETag=%q CC=%q, want stripped/no-store",
 			rec.Header().Get("ETag"), rec.Header().Get("Cache-Control"))
 	}
-	// Early INM with the br ETag on a cold cache: the
-	// variant is undecided, so no early 304 claim; the
-	// post-compression check still 304s against the
-	// variant that actually serves (br here), with the
-	// br ETag.
-	brETag := fmt.Sprintf("\"%x-%x-br\"", info.Size(), info.ModTime().UnixNano())
+	// INM with the br ETag on a cold cache: no early 304
+	// claim for an undecided variant, and cold brotli no
+	// longer blocks the request when gzip is accepted --
+	// gzip serves (200, its own ETag; the br validator
+	// does not match it) while brotli compresses in the
+	// background. Once warm, the same INM 304s with the
+	// br ETag. ETags are content-hash based, so derive
+	// the br form from a plain response's ETag.
+	req = httptest.NewRequest("GET", "/app.js", nil)
+	rec = httptest.NewRecorder()
+	serveStaticFile(rec, req, path, "public, max-age=3600")
+	plainETag := rec.Header().Get("ETag")
+	brETag := strings.TrimSuffix(plainETag, `"`) + `-br"`
+	gzipETag := strings.TrimSuffix(plainETag, `"`) + `-gzip"`
 	key := compressedCacheKeyFor(path, info, "br")
+	gzipKey := compressedCacheKeyFor(path, info, "gzip")
 	gzipCache.evict(key)
+	gzipCache.evict(gzipKey)
 	defer gzipCache.evict(key)
+	defer gzipCache.evict(gzipKey)
+	req = httptest.NewRequest("GET", "/app.js", nil)
+	req.Header.Set("Accept-Encoding", "br, gzip")
+	req.Header.Set("If-None-Match", brETag)
+	rec = httptest.NewRecorder()
+	serveStaticFile(rec, req, path, "public, max-age=3600")
+	if rec.Code != http.StatusOK || rec.Header().Get("ETag") != gzipETag ||
+		rec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("cold INM br code=%d etag=%q enc=%q, want 200 gzip %q",
+			rec.Code, rec.Header().Get("ETag"),
+			rec.Header().Get("Content-Encoding"), gzipETag)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, ok := compressedVariantCached(path, info, "br"); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("background brotli never landed in cache")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	req = httptest.NewRequest("GET", "/app.js", nil)
 	req.Header.Set("Accept-Encoding", "br, gzip")
 	req.Header.Set("If-None-Match", brETag)
 	rec = httptest.NewRecorder()
 	serveStaticFile(rec, req, path, "public, max-age=3600")
 	if rec.Code != http.StatusNotModified || rec.Header().Get("ETag") != brETag {
-		t.Fatalf("INM br code=%d etag=%q, want 304 with br ETag",
+		t.Fatalf("warm INM br code=%d etag=%q, want 304 with br ETag",
 			rec.Code, rec.Header().Get("ETag"))
 	}
 }

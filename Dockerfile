@@ -13,9 +13,22 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 ARG VERSION=dev
+# VERSION must be "dev" (the default) or a vX.Y.Z semver
+# (optional -prerelease/+build), same rule as
+# scripts/build.sh and scripts/build-release.sh: an
+# unvalidated value would be stamped into the binary
+# verbatim. The charset case runs first so the grep below
+# can never match one line of a multi-line value.
+RUN case "$VERSION" in \
+      dev) ;; \
+      *[!0-9A-Za-z.+-]*|'') \
+        echo "error: VERSION '$VERSION' is invalid; use dev or vX.Y.Z (e.g. --build-arg VERSION=v1.5.5)" >&2; exit 1 ;; \
+      *) printf '%s' "$VERSION" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$' \
+        || { echo "error: VERSION '$VERSION' is invalid; use dev or vX.Y.Z (e.g. --build-arg VERSION=v1.5.5)" >&2; exit 1; } ;; \
+    esac
 RUN CGO_ENABLED=0 go build -trimpath \
-    -ldflags="-s -w -X xarcvault/internal/app.Version=${VERSION}" \
-    -o /xarcvault .
+    -ldflags="-s -w -X drivestash/internal/app.Version=${VERSION}" \
+    -o /drivestash .
 
 # Minify stage (round 35): the image ships minified static
 # assets, same script and flags as the release tarball and the
@@ -36,20 +49,29 @@ FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c
 # branch repo, so when this pin ages out the build fails
 # loudly instead — bump it deliberately then.
 RUN apk add --no-cache ca-certificates=20261020-r0 \
- && adduser -D -H -u 10001 xarcvault \
+ && adduser -D -H -u 10001 drivestash \
  && mkdir -p /data/credentials /data/tmp-uploads \
- && chown -R xarcvault:xarcvault /data
-COPY --from=build --chown=xarcvault:xarcvault /xarcvault /usr/local/bin/xarcvault
-COPY --from=minify --chown=xarcvault:xarcvault /static-min /app/static
+ && chown -R drivestash:drivestash /data
+# The binary and static/ are root-owned and read-only for
+# the service user: a compromised panel process must not be
+# able to rewrite its own binary or assets for persistence.
+# The only writable tree is /data above (config,
+# credentials, upload staging); the app never writes under
+# /app. COPY without --chown lands as root:root; the chown
+# below pins that explicitly instead of relying on it.
+COPY --from=build /drivestash /usr/local/bin/drivestash
+COPY --from=minify /static-min /app/static
 # COPY preserves build-context modes: a repo checked out under a
 # restrictive umask (660/770) would leave static/ unreadable by the
-# xarcvault user and the panel would 500 on every asset. Normalize
+# drivestash user and the panel would 500 on every asset. Normalize
 # permissions explicitly so the image works regardless of the
 # builder's umask: everything world-readable, directories and the
-# binary executable.
-RUN chmod -R a+rX /app \
- && chmod 755 /usr/local/bin/xarcvault
-USER xarcvault
+# binary executable, and nothing writable by anyone (a-w after
+# a+rX, so a source file that arrived writable loses the bit).
+RUN chown -R root:root /app /usr/local/bin/drivestash \
+ && chmod -R a+rX,a-w /app \
+ && chmod 755 /usr/local/bin/drivestash
+USER drivestash
 WORKDIR /app
 ENV BASE_DIR=/app \
     CONFIG_PATH=/data/oauth_config.json \
@@ -158,4 +180,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
       *) if [ -n "$wild" ]; then h=$wild; else h=$b; fi;; \
     esac; \
     exec wget -Y off -qO- --header="Host: 127.0.0.1:$p" "http://$h:$p/api/health"
-ENTRYPOINT ["/usr/local/bin/xarcvault"]
+ENTRYPOINT ["/usr/local/bin/drivestash"]

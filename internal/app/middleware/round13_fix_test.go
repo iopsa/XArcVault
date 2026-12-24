@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/crypto"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/crypto"
 )
 
 // Round 13 tests: slow-body guard (M1), download must-change

@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/drive"
 
 	"google.golang.org/api/googleapi"
 )
@@ -390,9 +390,14 @@ func TestRound38StaticLows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plainETag := fmt.Sprintf("\"%x-%x\"", info.Size(), info.ModTime().UnixNano())
-	brETag := fmt.Sprintf("\"%x-%x-br\"", info.Size(), info.ModTime().UnixNano())
-	gzipETag := fmt.Sprintf("\"%x-%x-gzip\"", info.Size(), info.ModTime().UnixNano())
+	// Content-hash ETags: derive variant forms from the
+	// plain response's ETag.
+	plainReq := httptest.NewRequest("GET", "/app.js", nil)
+	plainRec := httptest.NewRecorder()
+	serveStaticFile(plainRec, plainReq, path, "public, max-age=3600")
+	plainETag := plainRec.Header().Get("ETag")
+	brETag := strings.TrimSuffix(plainETag, `"`) + `-br"`
+	gzipETag := strings.TrimSuffix(plainETag, `"`) + `-gzip"`
 
 	// br known-incompressible, gzip cached: gzip serves.
 	brKey := compressedCacheKeyFor(path, info, "br")

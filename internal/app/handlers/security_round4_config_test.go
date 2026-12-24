@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/crypto"
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/crypto"
+	"drivestash/internal/app/drive"
 )
 
 // Round 4 M6: passphrase rules hold at every length, fold
@@ -134,7 +134,7 @@ func TestBackupArgon2PerSessionCapAndIdempotentRelease(t *testing.T) {
 	// Same session, cookie presentation + dummy session cookie:
 	// still the same verified jti, still capped.
 	cookieReq := httptest.NewRequest("GET", "/api/admin/backup", nil)
-	cookieReq.AddCookie(&http.Cookie{Name: "__Host-xarcvault_session", Value: tokenA})
+	cookieReq.AddCookie(&http.Cookie{Name: "__Host-drivestash_session", Value: tokenA})
 	cookieReq.AddCookie(&http.Cookie{Name: "dummy_session", Value: "attacker-controlled"})
 	if _, ok := acquireBackupArgon2Wait(cfg, cookieReq, 64<<10, 0); ok {
 		t.Fatal("same session (cookie presentation) acquired a second slot")

@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"xarcvault/internal/app/crypto"
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/crypto"
+	"drivestash/internal/app/drive"
 )
 
 // Round 27 (Low) #1: settings accepted any non-empty client_id

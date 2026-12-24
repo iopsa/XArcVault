@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/drive"
-	"xarcvault/internal/app/middleware"
+	"drivestash/internal/app/drive"
+	"drivestash/internal/app/middleware"
 
 	gdrive "google.golang.org/api/drive/v3"
 	"google.golang.org/api/option"

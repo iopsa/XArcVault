@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/crypto"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/crypto"
 )
 
 // M1: an ancestry walk that cannot prove membership (node budget,

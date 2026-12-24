@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/drive"
 )
 
 func TestParseRangeZeroByteFile(t *testing.T) {

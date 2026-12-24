@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,9 +21,9 @@ import (
 
 	"github.com/andybalholm/brotli"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/drive"
-	"xarcvault/internal/app/middleware"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/drive"
+	"drivestash/internal/app/middleware"
 )
 
 // ConfigJS serves GET /config.js: runtime config for the admin frontend,
@@ -196,6 +198,11 @@ type gzipCacheT struct {
 	// expiry time (see gzipNegativeTTL). Lazily initialized:
 	// tests construct gzipCacheT without it.
 	negative map[gzipCacheKey]time.Time
+	// warming marks keys with a background compression
+	// already kicked (kickBackgroundCompression), so a cold
+	// burst spawns one goroutine per asset version, not one
+	// per request. Lazily initialized like negative.
+	warming map[gzipCacheKey]bool
 }
 
 var gzipCache = &gzipCacheT{
@@ -258,8 +265,10 @@ func compressedStaticCtxDeadline(ctx context.Context, path string, info os.FileI
 	// ETag -- a client revalidating q9 bytes could 304
 	// against q11 bytes after a cache eviction, which a
 	// strong ETag must never allow. Warming normally
-	// fills the cache, so the on-demand max-quality cost
-	// is the rare cold path.
+	// fills the cache; a cold brotli request with a gzip
+	// or identity alternative defers this cost to the
+	// background instead of blocking on it
+	// (serveStaticFile).
 	key := compressedCacheKeyFor(path, info, encoding)
 	for {
 		gzipCache.mu.Lock()
@@ -428,8 +437,9 @@ func (c *gzipCacheT) evict(key gzipCacheKey) {
 
 // compressStaticFile reads and gzips path, validating that the
 // bytes read are exactly the file version want describes (size +
-// mtime, i.e. the cache key / ETag the caller will serve them
-// under) — round 9 M10. Stat before and after a bounded read;
+// mtime, i.e. the cache key, and the version whose content hash
+// is the ETag the caller will serve them under) — round 9 M10.
+// Stat before and after a bounded read;
 // a truncated, grown, or replaced-mid-read file is never cached
 // or served under the old ETag (the caller falls back to plain
 // ServeContent on its already-open file). One bounded re-read
@@ -854,6 +864,118 @@ func compressedVariantKnown(path string, info os.FileInfo, encoding string) (kno
 	return false, false
 }
 
+// compressedVariantCached peeks at cached compressed bytes
+// without compressing or waiting: the cold-load path serves
+// a cached variant (or computes gzip / serves plain)
+// instead of blocking on quality-11 brotli.
+func compressedVariantCached(path string, info os.FileInfo, encoding string) ([]byte, bool) {
+	key := compressedCacheKeyFor(path, info, encoding)
+	gzipCache.mu.Lock()
+	defer gzipCache.mu.Unlock()
+	data, ok := gzipCache.entries[key]
+	return data, ok
+}
+
+// kickBackgroundCompression starts compressing one variant
+// in the background if it is not already cached, known
+// incompressible, in flight, or warming. Singleflight in
+// compressedStaticCtx dedupes the work itself; the warming
+// mark dedupes the goroutines, so an unauthenticated cold
+// burst cannot fan out into a waiter per request. The
+// background call is bounded by compressWaitTimeout like
+// any other, and a later request re-kicks if it aborted.
+func kickBackgroundCompression(path string, info os.FileInfo, encoding string) {
+	if !compressibleStaticExt(path) {
+		return
+	}
+	key := compressedCacheKeyFor(path, info, encoding)
+	gzipCache.mu.Lock()
+	if gzipCache.warming == nil {
+		gzipCache.warming = make(map[gzipCacheKey]bool)
+	}
+	if _, ok := gzipCache.entries[key]; ok || gzipCache.warming[key] {
+		gzipCache.mu.Unlock()
+		return
+	}
+	if _, ok := gzipCache.inflight[key]; ok {
+		gzipCache.mu.Unlock()
+		return
+	}
+	if exp, ok := gzipCache.negative[key]; ok && time.Now().Before(exp) {
+		gzipCache.mu.Unlock()
+		return
+	}
+	gzipCache.warming[key] = true
+	gzipCache.mu.Unlock()
+	go func() {
+		defer func() {
+			gzipCache.mu.Lock()
+			delete(gzipCache.warming, key)
+			gzipCache.mu.Unlock()
+		}()
+		compressedStaticCtx(context.Background(), path, info, encoding)
+	}()
+}
+
+// etagCache holds content-hash ETag bases keyed by
+// path+size+mtime, like the compression cache. A strong
+// ETag must name the bytes, not the clock: size+mtime
+// collides across a redeploy that preserves timestamps
+// (tar extraction) with a same-size edit, and under
+// Cache-Control: immutable a year that collision is never
+// revalidated. Hashing is once per asset version (panel
+// assets are a few hundred KB; WarmStaticAssets pre-fills
+// it), then a map hit per request. Bounded by clearing at
+// gzipCacheMaxEntries: keys only multiply across deploys.
+var etagCache = struct {
+	mu      sync.Mutex
+	entries map[gzipCacheKey]string
+}{entries: make(map[gzipCacheKey]string)}
+
+// staticETagBase returns the strong-ETag base for one asset
+// version: the first 128 bits of its SHA-256, hex. It reads
+// the already-open f (validating size+mtime afterwards, so
+// a mid-read replace is never labelled with the old
+// version's hash) and seeks back for ServeContent. Assets
+// over the compression size cap, and any read/validation
+// failure, fall back to the old size+mtime base -- still a
+// usable validator, just not content-derived.
+func staticETagBase(path string, info os.FileInfo, f *os.File) string {
+	fallback := fmt.Sprintf("%x-%x", info.Size(), info.ModTime().UnixNano())
+	if info.Size() < 0 || info.Size() > gzipMaxRawBytes {
+		return fallback
+	}
+	key := compressedCacheKeyFor(path, info, "")
+	etagCache.mu.Lock()
+	if base, ok := etagCache.entries[key]; ok {
+		etagCache.mu.Unlock()
+		return base
+	}
+	etagCache.mu.Unlock()
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return fallback
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, info.Size()+1))
+	_, _ = f.Seek(0, io.SeekStart)
+	if err != nil || n != info.Size() {
+		return fallback
+	}
+	after, err := f.Stat()
+	if err != nil || after.Size() != info.Size() ||
+		!after.ModTime().Equal(info.ModTime()) {
+		return fallback
+	}
+	base := hex.EncodeToString(h.Sum(nil))[:32]
+	etagCache.mu.Lock()
+	if len(etagCache.entries) >= gzipCacheMaxEntries {
+		clear(etagCache.entries)
+	}
+	etagCache.entries[key] = base
+	etagCache.mu.Unlock()
+	return base
+}
+
 // serveStaticFile serves one file from the static directory with an ETag
 // and the given Cache-Control, honouring If-None-Match / If-Modified-Since
 // (via http.ServeContent) so repeat panel loads revalidate cheaply instead
@@ -900,9 +1022,10 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 		// body serves instead (round 35 low).
 		encodings = nil
 	}
-	plainETag := fmt.Sprintf("\"%x-%x\"", info.Size(), info.ModTime().UnixNano())
+	etagBase := staticETagBase(path, info, f)
+	plainETag := fmt.Sprintf("\"%s\"", etagBase)
 	etagFor := func(encoding string) string {
-		return fmt.Sprintf("\"%x-%x-%s\"", info.Size(), info.ModTime().UnixNano(), encoding)
+		return fmt.Sprintf("\"%s-%s\"", etagBase, encoding)
 	}
 	etag := plainETag
 	if len(encodings) > 0 {
@@ -1074,10 +1197,51 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, path, cacheControl 
 	// One compression-wait deadline for the whole request
 	// (round 39 low), shared across br/gzip attempts.
 	compressDeadline := time.Now().Add(compressWaitTimeout)
+	// Cached variants serve in preference order (warm
+	// brotli still wins). A COLD brotli variant, though,
+	// must not block the request on quality-11 compression
+	// when the client also accepts gzip or identity: serve
+	// gzip (computed now -- far cheaper) or plain
+	// immediately and let brotli finish in the background
+	// for the next request. Brotli is only computed
+	// synchronously when it is the sole acceptable
+	// representation (identity refused and no gzip), or as
+	// the last resort when identity is refused and gzip
+	// turned out incompressible/unavailable.
 	for _, enc := range encodings {
-		if data, ok := compressedStaticCtxDeadline(r.Context(), path, info, enc, compressDeadline); ok {
+		if data, ok := compressedVariantCached(path, info, enc); ok {
 			compData, compEncoding = data, enc
 			break
+		}
+	}
+	if compEncoding == "" && len(encodings) > 0 {
+		hasBrotli, hasGzip := false, false
+		for _, enc := range encodings {
+			hasBrotli = hasBrotli || enc == "br"
+			hasGzip = hasGzip || enc == "gzip"
+		}
+		deferBrotli := hasBrotli && (!identityRefused || hasGzip)
+		if deferBrotli {
+			kickBackgroundCompression(path, info, "br")
+		}
+		for _, enc := range encodings {
+			if enc == "br" && deferBrotli {
+				continue
+			}
+			if data, ok := compressedStaticCtxDeadline(r.Context(), path, info, enc, compressDeadline); ok {
+				compData, compEncoding = data, enc
+				break
+			}
+		}
+		if compEncoding == "" && deferBrotli && identityRefused {
+			// Identity refused and the synchronous gzip
+			// attempt failed: brotli is the only
+			// acceptable representation left, so wait
+			// for it (joining the background call's
+			// singleflight) instead of answering 406.
+			if data, ok := compressedStaticCtxDeadline(r.Context(), path, info, "br", compressDeadline); ok {
+				compData, compEncoding = data, "br"
+			}
 		}
 	}
 	if compEncoding != "" &&
@@ -1307,7 +1471,7 @@ func safePath(r *http.Request) string {
 	return p
 }
 
-// StaticFile serves the shared static assets (style.css, favicon.svg,
+// StaticFile serves the shared static assets (style.css, logo.png,
 // theme-init.js, fonts) with ETag revalidation; style.css and
 // theme-init.js are referenced with a ?v= cache-buster and get
 // immutable caching when versioned (assetCacheControl). The HTML
@@ -1319,32 +1483,49 @@ func StaticFile(cfg *config.Config, name string) http.Handler {
 	})
 }
 
-// WarmStaticAssets pre-compresses the known panel assets
-// (brotli + gzip) in the background at startup (round 34),
-// so the first panel load does not pay cold BestCompression
-// of app.js. Generic over the file contents: it reads
-// whatever static/ currently holds, keyed by size+mtime, so
-// a deploy that changes an asset simply re-warms the new
-// version on the next start (and a mid-run change misses
-// the cache and compresses on demand as before). Missing
-// files are skipped.
+// WarmStaticAssets pre-compresses the critical panel
+// assets (brotli + gzip) in the background at startup, so
+// the first panel load does not pay cold compression of
+// app.js, and pre-fills their content-hash ETags. Only the
+// four assets every load needs are warmed:
+// passphrase-check.js is lazy-loaded by app.js for the
+// backup flow and logo.png is a few hundred bytes, so
+// warming them (6 assets x 2 encodings of quality-11 /
+// BestCompression CPU at every start) bought nothing; a
+// cold request for either serves gzip/plain immediately
+// and brotli follows in the background. The warmed jobs
+// run in parallel, bounded by compressSem (2 at a time),
+// instead of serially. Generic over the file contents:
+// keyed by size+mtime, so a deploy that changes an asset
+// simply re-warms the new version on the next start (and
+// a mid-run change misses the cache and compresses on
+// demand as before). Missing files are skipped. Fonts are
+// woff2 (already compressed): not warmed, not
+// outer-compressed.
 func WarmStaticAssets(cfg *config.Config) {
 	names := []string{
 		"index.html", "app.js", "style.css", "theme-init.js",
-		"passphrase-check.js", "favicon.svg",
-		// Fonts are woff2 (already compressed): not
-		// warmed, not outer-compressed (round 35 low).
 	}
 	go func() {
+		var wg sync.WaitGroup
 		for _, name := range names {
 			path := filepath.Join(cfg.StaticDir(), name)
 			info, err := os.Stat(path)
 			if err != nil || info.IsDir() {
 				continue
 			}
+			if f, err := os.Open(path); err == nil {
+				staticETagBase(path, info, f)
+				_ = f.Close()
+			}
 			for _, enc := range []string{"br", "gzip"} {
-				compressedStaticCtx(context.Background(), path, info, enc)
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					compressedStaticCtx(context.Background(), path, info, enc)
+				}()
 			}
 		}
+		wg.Wait()
 	}()
 }

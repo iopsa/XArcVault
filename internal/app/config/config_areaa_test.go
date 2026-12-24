@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/crypto"
+	"drivestash/internal/app/crypto"
 )
 
 func writeTokenStore(t *testing.T, cfgPath, content string) string {

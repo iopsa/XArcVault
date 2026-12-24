@@ -7,9 +7,10 @@ Type=simple
 # Dedicated unprivileged user. Create it once:
 #   useradd --system --home /opt/xarcvault --shell /usr/sbin/nologin xarcvault
 # The install dir (/opt/xarcvault: binary + static/) stays READ-ONLY for
-# the service. All writable state — oauth_config.json and credentials/ —
-# lives in the systemd state directory /var/lib/xarcvault, which is the
-# only path in ReadWritePaths.
+# the service. All writable state — oauth_config.json, credentials/ and
+# the upload staging dir tmp-uploads/ — lives in the systemd state
+# directory /var/lib/xarcvault, which is the only path in
+# ReadWritePaths.
 #
 # MIGRATING an existing install that kept state in /opt/xarcvault: run
 # these steps by hand BEFORE enabling this unit, and STOP at the first
@@ -40,7 +41,13 @@ WorkingDirectory=/opt/xarcvault
 ExecStart=/opt/xarcvault/xarcvault
 Restart=on-failure
 RestartSec=3
-StateDirectory=xarcvault
+# Both the state dir and the upload staging subdir are
+# created by systemd, owned by User=/Group= above, mode
+# 0700, before the service starts (nested StateDirectory
+# entries are supported; listing the parent too keeps the
+# parent itself service-owned, not just the leaf). The app
+# also MkdirAlls UPLOAD_TMP_DIR at startup as a backstop.
+StateDirectory=xarcvault xarcvault/tmp-uploads
 StateDirectoryMode=0700
 
 # Resource limits for minimum-spec VPS hosts. These are
@@ -54,8 +61,14 @@ TasksMax=256
 LimitNOFILE=8192
 
 # Sandboxing. ProtectSystem=strict makes the whole filesystem read-only
-# except the API dirs and ReadWritePaths below; upload staging uses the
-# private /tmp.
+# except the API dirs and ReadWritePaths below. Upload staging does
+# NOT use the private /tmp: PrivateTmp mounts a tmpfs, whose pages
+# count against MemoryMax=512M above, so a large upload staged
+# there would eat the memory budget and get the service
+# OOM-killed. UPLOAD_TMP_DIR below points at the disk-backed
+# state directory instead (inside ReadWritePaths, so the
+# sandbox still permits it); PrivateTmp remains for any other
+# temp files.
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
@@ -75,11 +88,17 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
 # PORT: listen port. BIND_ADDR (unset here) chooses the
 # bind address: the app default is loopback, which suits
-# a same-host reverse proxy (the proxy must connect from
-# loopback for X-Forwarded-For/Proto to be trusted).
-# Set Environment=BIND_ADDR=0.0.0.0 only when the panel
-# is reached directly on a non-loopback address, as
-# production does; do not assume a tunnel in front.
+# a same-host reverse proxy or cloudflared (the proxy must
+# connect from loopback for X-Forwarded-For/Proto — and,
+# with the gate below, CF-Connecting-IP — to be trusted;
+# forwarded headers from any non-loopback peer are ignored
+# and stripped). Production is reached through a Cloudflare
+# Tunnel whose cloudflared connects from loopback. Set
+# Environment=BIND_ADDR=0.0.0.0 only when the panel must be
+# reached directly on a non-loopback address — and then
+# firewall the port so only the intended proxy/tunnel can
+# reach the origin; a publicly reachable origin can be hit
+# directly, bypassing Cloudflare/the proxy entirely.
 # APP_DOMAIN: parent domain — the panel/API may be served from the apex
 # or any subdomain, but credentialed CORS trusts only the exact origins
 # https://<APP_DOMAIN>, the configured BACKEND_URL/AUTH_URL origins
@@ -102,18 +121,28 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 # restarting with this unit.
 # BACKEND_URL/AUTH_URL: optional exact origins for upload/download and
 # login/API (empty = the page origin; single-origin is recommended).
-# TRUST_CF_CONNECTING_IP is deliberately NOT set: CF-Connecting-IP is
-# ignored unless it is 1, which is safe ONLY when Cloudflare
-# itself terminates the connection (it overwrites the
-# header). Behind nginx/Caddy leave it off
-# (they forward a client-supplied value verbatim) and the rightmost
-# X-Forwarded-For entry is the client identity instead.
+# TRUST_CF_CONNECTING_IP is deliberately NOT set in this
+# base unit: CF-Connecting-IP is ignored unless it is 1,
+# which is safe ONLY in the Cloudflare Tunnel topology —
+# cloudflared on THIS host connecting from loopback, so
+# the header value is the one Cloudflare's edge set before
+# the tunnel (production enables it in a drop-in for
+# exactly that setup; keep that drop-in). It is not for
+# Cloudflare proxying directly to a public origin: that
+# peer is non-loopback, so the header is ignored/stripped
+# even with the gate on and the edge address becomes the
+# client identity. Behind nginx/Caddy leave it off (they
+# forward a client-supplied value verbatim) and the
+# rightmost X-Forwarded-For entry is the identity instead.
 #Environment=TRUST_CF_CONNECTING_IP=1
 Environment=PORT=3098
 Environment=APP_DOMAIN=example.com
 Environment=BASE_DIR=/opt/xarcvault
 Environment=CONFIG_PATH=/var/lib/xarcvault/oauth_config.json
 Environment=CREDENTIALS_DIR=/var/lib/xarcvault/credentials
+# Upload staging on disk under the state directory (see
+# StateDirectory above), never the PrivateTmp tmpfs.
+Environment=UPLOAD_TMP_DIR=/var/lib/xarcvault/tmp-uploads
 
 [Install]
 WantedBy=multi-user.target

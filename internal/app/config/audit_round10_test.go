@@ -43,7 +43,7 @@ func TestMaxUploadBytesHugeClamped(t *testing.T) {
 	}
 }
 
-// Round 10 #4: a config named ".xarcvault" (any case) inside the
+// Round 10 #4: a config named ".drivestash" (any case) inside the
 // credentials directory maps both instance locks to the same file.
 // The collision is detected so the server acquires it once; that
 // single held lock still excludes a second credentials-lock or
@@ -53,7 +53,7 @@ func TestInstanceCredentialsLockCollision(t *testing.T) {
 	if err := os.MkdirAll(credDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{".xarcvault", ".XARCVAULT", ".Xarcvault"} {
+	for _, name := range []string{".drivestash", ".DRIVESTASH", ".Drivestash"} {
 		collide, err := InstanceAndCredentialsLocksCollide(filepath.Join(credDir, name), credDir)
 		if err != nil || !collide {
 			t.Fatalf("config %q in credentials dir: collide=%v err=%v, want true", name, collide, err)
@@ -62,8 +62,8 @@ func TestInstanceCredentialsLockCollision(t *testing.T) {
 	// Ordinary layouts do not collide.
 	for _, tc := range [][2]string{
 		{filepath.Join(credDir, "oauth_config.json"), credDir},
-		{filepath.Join(filepath.Dir(credDir), ".xarcvault"), credDir},
-		{filepath.Join(credDir, ".xarcvault.json"), credDir},
+		{filepath.Join(filepath.Dir(credDir), ".drivestash"), credDir},
+		{filepath.Join(credDir, ".drivestash.json"), credDir},
 	} {
 		collide, err := InstanceAndCredentialsLocksCollide(tc[0], tc[1])
 		if err != nil || collide {
@@ -75,7 +75,7 @@ func TestInstanceCredentialsLockCollision(t *testing.T) {
 	// config; the credentials lock (same file) is already held by
 	// it, so any other acquisition — either spelling — is refused,
 	// and after release the credentials lock can be taken.
-	cfgPath := filepath.Join(credDir, ".xarcvault")
+	cfgPath := filepath.Join(credDir, ".drivestash")
 	lock, err := AcquireInstanceLock(cfgPath)
 	if err != nil {
 		t.Fatal(err)

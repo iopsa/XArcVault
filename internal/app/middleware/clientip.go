@@ -11,17 +11,35 @@ import (
 
 // trustCFConnectingIP gates honouring CF-Connecting-IP. It is
 // OFF by default and enabled only via TRUST_CF_CONNECTING_IP=1
-// (config.TrustCFConnectingIP, wired in New): the header is only
-// trustworthy when Cloudflare itself terminates the
-// connection and overwrites it. A generic loopback reverse proxy
-// (nginx/Caddy) forwards a client-supplied CF-Connecting-IP
-// verbatim unless explicitly configured to strip it, so trusting
-// it by default would let any client rotate the header to mint
-// fresh rate-limit buckets and forge audit identities. The gate
-// is per-router: Wrap stamps it on each request context, since
-// ClientIP's callers (handlers, limiters) do not all carry the
-// config. The atomic below is only the fallback for requests
-// that never passed through Wrap.
+// (config.TrustCFConnectingIP, wired in New). The one topology
+// it is for: Cloudflare Tunnel with cloudflared on the SAME
+// host as the panel, so the direct TCP peer is loopback and
+// the CF-Connecting-IP value arriving over the tunnel is the
+// one Cloudflare's edge set (overwriting any client-supplied
+// value) before handing the request to cloudflared.
+// Production runs exactly that (loopback peer + the env in a
+// systemd drop-in).
+//
+// It is NOT for Cloudflare proxying directly to a public
+// origin: there the direct peer is a Cloudflare edge address
+// (non-loopback), and forwarded headers from a non-loopback
+// peer are never honoured, TRUST_CF_CONNECTING_IP=1 or not —
+// the peer itself is the identity. Enabling the gate only
+// makes sense when the origin accepts connections solely
+// from the local tunnel/proxy (bind loopback, or firewall
+// the port to loopback): a publicly reachable origin can be
+// hit directly, bypassing Cloudflare, and any local process
+// able to connect from loopback can assert forwarded
+// headers. A generic loopback reverse proxy (nginx/Caddy)
+// likewise forwards a client-supplied CF-Connecting-IP
+// verbatim unless explicitly configured to strip it, so
+// trusting it by default would let any client rotate the
+// header to mint fresh rate-limit buckets and forge audit
+// identities. The gate is per-router: Wrap stamps it on
+// each request context, since ClientIP's callers (handlers,
+// limiters) do not all carry the config. The atomic below
+// is only the fallback for requests that never passed
+// through Wrap.
 var trustCFConnectingIP atomic.Bool
 
 // SetTrustCFConnectingIP sets the fallback CF-Connecting-IP trust
@@ -120,19 +138,26 @@ func hostOnlyFor(r *http.Request) string {
 // their identities never diverge.
 //
 // Trust model: forwarded headers are honoured ONLY when the direct TCP
-// peer is loopback (a trusted same-host reverse proxy; production
-// binds 0.0.0.0 and is reached through Cloudflare, so a
-// non-loopback peer's forwarded headers are never trusted).
-// Wrap also strips them from non-loopback peers, but
-// this resolver re-checks the peer itself so callers outside Wrap are
-// equally safe. From a loopback peer, in order:
+// peer is loopback (a trusted same-host reverse proxy or
+// cloudflared; production is reached through a Cloudflare
+// Tunnel whose cloudflared connects from loopback). A
+// non-loopback peer — a direct client, a LAN proxy, or a
+// Cloudflare edge address proxying straight to a public
+// origin — gets no forwarded-header trust at all: the peer
+// address itself is the identity, whatever CF-Connecting-IP
+// or X-Forwarded-For it sends, and even with
+// TRUST_CF_CONNECTING_IP=1. Wrap also strips those headers
+// from non-loopback peers, but this resolver re-checks the
+// peer itself so callers outside Wrap are equally safe.
+// From a loopback peer, in order:
 //
 //  1. CF-Connecting-IP — ONLY when TRUST_CF_CONNECTING_IP=1
-//     (SetTrustCFConnectingIP): set by Cloudflare, single value,
-//     used when it parses as a non-loopback, non-unspecified IP.
-//     Off by default: a non-Cloudflare loopback proxy forwards a
-//     client-supplied value verbatim, which would be a spoofable
-//     rate-limit/audit identity.
+//     (SetTrustCFConnectingIP): the value Cloudflare's edge
+//     set before the tunnel, single value, used when it
+//     parses as a non-loopback, non-unspecified IP. Off by
+//     default: a non-Cloudflare loopback proxy forwards a
+//     client-supplied value verbatim, which would be a
+//     spoofable rate-limit/audit identity.
 //  2. Exactly the RIGHTMOST X-Forwarded-For entry — the one appended
 //     by the trusted loopback hop. Earlier entries are whatever the
 //     client sent the proxy and are never scanned: if the rightmost

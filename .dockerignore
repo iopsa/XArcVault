@@ -18,8 +18,8 @@ credentials/
 **/*.bak
 *backup*.json
 **/*backup*.json
-xarcvault-backup*.json
-**/xarcvault-backup*.json
+drivestash-backup*.json
+**/drivestash-backup*.json
 xarchive-backup*.json
 **/xarchive-backup*.json
 service_account*.json
@@ -44,9 +44,11 @@ upload_*
 **/upload_*
 
 # Build outputs and local artifacts
-xarcvault
+drivestash
 xarchive
 dist/
+dist-manual/
+.dist-manual-staging.*
 *.tar.gz
 docs/
 *.md

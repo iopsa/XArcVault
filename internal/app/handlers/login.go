@@ -16,9 +16,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/crypto"
-	"xarcvault/internal/app/middleware"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/crypto"
+	"drivestash/internal/app/middleware"
 )
 
 // Login mirrors POST /api/auth/login: host gate,
@@ -78,7 +78,7 @@ func Login(cfg *config.Config) http.Handler {
 		// Round 40 low: never log the password length, even
 		// in debug -- it narrows guessing and the log does
 		// not need it to show the compare ran.
-		if config.TrimIdentifier(os.Getenv("XARCVAULT_DEBUG")) == "1" || config.TrimIdentifier(os.Getenv("XARCHIVE_DEBUG")) == "1" {
+		if config.TrimIdentifier(os.Getenv("DRIVESTASH_DEBUG")) == "1" || config.TrimIdentifier(os.Getenv("XARCVAULT_DEBUG")) == "1" || config.TrimIdentifier(os.Getenv("XARCHIVE_DEBUG")) == "1" {
 			log.Printf("[debug] login hashSet=%v ok=%v",
 				snap.AdminPasswordHash != "", credentialsOk)
 		}

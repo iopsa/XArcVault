@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/drive"
 
 	gdrive "google.golang.org/api/drive/v3"
 	"google.golang.org/api/option"
@@ -405,7 +405,10 @@ func TestRound39Lows(t *testing.T) {
 		gzipCache.evict(compressedCacheKeyFor(path, info, enc))
 		defer gzipCache.evict(compressedCacheKeyFor(path, info, enc))
 	}
-	plainETag := fmt.Sprintf("\"%x-%x\"", info.Size(), info.ModTime().UnixNano())
+	plainReq := httptest.NewRequest("GET", "/app.js", nil)
+	plainRec := httptest.NewRecorder()
+	serveStaticFile(plainRec, plainReq, path, "public, max-age=3600")
+	plainETag := plainRec.Header().Get("ETag")
 	req := httptest.NewRequest("POST", "/app.js?v=1", nil)
 	req.Header.Set("Accept-Encoding", "br, gzip")
 	req.Header.Set("If-None-Match", plainETag)
@@ -462,6 +465,7 @@ func TestRound39Lows(t *testing.T) {
 		uploadTwinRegistry.Lock()
 		uploadTwinRegistry.byKey = saved
 		uploadTwinRegistry.Unlock()
+		resetUploadTwinOverflowForTest()
 	}()
 	h1 := acquireUploadTwin("foldT39", "a.txt")
 	h1.Release()

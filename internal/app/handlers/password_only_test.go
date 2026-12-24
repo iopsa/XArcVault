@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/drive"
 )
 
 // Login is password-only: a missing or wrong username field (older

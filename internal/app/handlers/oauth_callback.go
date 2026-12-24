@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/drive"
-	"xarcvault/internal/app/middleware"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/drive"
+	"drivestash/internal/app/middleware"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -129,7 +129,7 @@ func OAuthCallback(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 		if tokens.RefreshToken == "" {
-			renderOauthPage(w, false, escapeHTML("Google did not return a refresh token. Remove XArcVault from your Google account permissions and connect again."))
+			renderOauthPage(w, false, escapeHTML("Google did not return a refresh token. Remove DriveStash from your Google account permissions and connect again."))
 			return
 		}
 		email := ""
@@ -385,7 +385,7 @@ func grantedScopesError(scopes []string) string {
 	}
 	for _, scope := range scopes {
 		if scope != driveScope {
-			return "Google granted scopes beyond Drive access. Nothing was saved; remove XArcVault from your Google account permissions and connect again."
+			return "Google granted scopes beyond Drive access. Nothing was saved; remove DriveStash from your Google account permissions and connect again."
 		}
 	}
 	return ""

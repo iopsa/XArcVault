@@ -12,7 +12,7 @@ import (
 // argument — typo'd subcommand, unknown flag, trailing junk after
 // --help/--version — is a usage error instead of a silent server
 // start. Run maps the error to stderr + exit 2, help to stdout +
-// exit 0, and version to "xarcvault <Version>".
+// exit 0, and version to "drivestash <Version>".
 func TestParseCLI(t *testing.T) {
 	for _, tc := range []struct {
 		args       []string
@@ -56,7 +56,7 @@ func TestParseCLI(t *testing.T) {
 			t.Errorf("parseCLI(%q) rest = %q, want %q", tc.args, rest, tc.wantRest)
 		}
 	}
-	for _, want := range []string{"Usage: xarcvault", "set-password", "--help", "--version"} {
+	for _, want := range []string{"Usage: drivestash", "set-password", "--help", "--version"} {
 		if !strings.Contains(usageText, want) {
 			t.Errorf("usageText missing %q", want)
 		}

@@ -4,7 +4,7 @@ import (
 	"errors"
 	"log"
 
-	"xarcvault/internal/app/logsafe"
+	"drivestash/internal/app/logsafe"
 )
 
 // logErr renders err via errStatusForLog (round 38 low):

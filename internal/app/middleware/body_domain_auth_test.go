@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/crypto"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/crypto"
 )
 
 // domainOnlyConfig is testConfig with admin_domain_only set as given.

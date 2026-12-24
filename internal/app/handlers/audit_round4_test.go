@@ -11,9 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/crypto"
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/crypto"
+	"drivestash/internal/app/drive"
 )
 
 // Round 4 #4: export refuses a backup larger than the import limit

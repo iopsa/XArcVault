@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/crypto"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/crypto"
 )
 
 // Round 12 #1: service-account filenames that differ only in

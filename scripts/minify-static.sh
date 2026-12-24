@@ -39,16 +39,34 @@
 # (theme-init, app, passphrase-check), and mangling saves only
 # a few KB more while risking cross-file collisions and
 # unreadable stack traces. CSS uses full --minify with the
-# font URLs external (they are served, not bundled). JS/CSS
-# in subdirectories are minified too, recursively (round 36);
-# before that only the top level was, so a future
-# static/<dir>/x.js would have shipped readable unnoticed.
+# font URLs external (they are served, not bundled). HTML
+# is minified conservatively with Bun's HTMLRewriter (a
+# real HTML parser, not regex): comments are removed and
+# whitespace-only text between tags collapses to a single
+# space -- never removed outright, so inline spacing is
+# preserved -- while tags, attributes, entities and
+# non-whitespace text pass through byte-identical. It
+# refuses (fail-closed, below) HTML whose whitespace is
+# significant or executable: <pre>, <textarea>, <style>,
+# inline <script> content, conditional comments. JS/CSS/
+# HTML in subdirectories are minified too, recursively
+# (round 36); before that only the top level was, so a
+# future static/<dir>/x.js would have shipped readable
+# unnoticed.
 #
 # Fail-closed: a missing/wrong-version Bun, a parse error, a
-# symlink or special file (FIFO/device/socket) inside
-# SRC_DIR, an existing DST_DIR, or an output that is not
-# smaller than its input aborts the build/deploy. There is
-# no silent fallback to shipping unminified assets.
+# symlink, special file (FIFO/device/socket) or dot-entry
+# (.env, .DS_Store, .git/..., .hidden.js) inside SRC_DIR, an
+# existing DST_DIR, or an output that is not smaller than
+# its input aborts the build/deploy. Dot-entries are refused
+# rather than silently dropped or copied: the panel assets
+# have no legitimate dotfile, so one appearing is an
+# accident (editor/OS droppings, a stray secret file) that
+# must not ride into the tarball/image unnoticed — remove it
+# from SRC_DIR and re-run. There is no silent fallback to
+# shipping unminified assets. JS/CSS extensions match
+# case-insensitively and include .mjs/.cjs, so no script or
+# stylesheet ships readable merely for its spelling.
 set -eu
 umask 022
 
@@ -183,6 +201,21 @@ if [ -n "$(find "$src_abs" ! -type f ! -type d -print | head -n 1)" ]; then
   exit 1
 fi
 
+# Dot-entries are refused (infra audit low): "cp -r src/."
+# below copies dotfiles/dot-directories too, so a stray
+# .env, .DS_Store or .git inside static/ used to ride into
+# the release tarball / Docker image. The panel has no
+# legitimate dotfile asset, so fail closed and name the
+# offender instead of silently dropping (or shipping) it.
+# -mindepth 1 keeps a source directory that is itself a
+# dot-name (e.g. ".static-src") legal; only entries inside
+# it are refused.
+dot_entry=$(find "$src_abs" -mindepth 1 -name '.*' -print | head -n 1)
+if [ -n "$dot_entry" ]; then
+  echo "error: source $src contains dot-entry $dot_entry; refusing to ship dotfiles (remove it from the source tree and re-run)" >&2
+  exit 1
+fi
+
 # Build in a staging directory next to the destination and
 # publish by rename (round 36): the destination only ever
 # appears complete. Staging is a sibling, so the rename stays
@@ -274,15 +307,84 @@ minify_css() {
   echo "minify-static: ${_f#"$staging"/} $_before -> $_after bytes"
 }
 
-# Recurse into subdirectories (round 36), dot-entries
-# included, so no .js/.css anywhere in the tree ships
-# unminified. A source file named *.tmp.js/*.tmp.css is an
-# ordinary input here and is minified like any other
-# (round 37: minify_* temp output now lives in a unique
-# mktemp directory in the staging root, created and removed
-# per file, so it can neither clobber such a source file
-# nor be visited as an input — the glob list is expanded
-# before the loop body runs).
+minify_html() {
+  _f=$1
+  _tmpdir=$(mktemp -d "$staging/.minify-tmp.XXXXXX")
+  _tmp="$_tmpdir/out.html"
+  # Conservative HTML minify via the pinned Bun runtime
+  # (HTMLRewriter is a parser: attribute values containing
+  # "> <" or comment-like text cannot be mangled the way a
+  # regex pass could). Paths travel via the environment,
+  # like the publish fallback below, never interpolated
+  # into the code. Fail closed on whitespace-significant
+  # or executable content the transform is not proven
+  # for, and verify the id/src/href sequences survive
+  # byte-identical -- a minifier surprise must abort the
+  # deploy, not ship a broken shell.
+  if ! MINIFY_HTML_IN=$_f MINIFY_HTML_OUT=$_tmp bun -e '
+const fs = require("fs");
+const html = fs.readFileSync(process.env.MINIFY_HTML_IN, "utf8");
+const refuse = (why) => {
+  console.error("error: refusing to minify HTML with " + why);
+  process.exit(1);
+};
+if (/<(pre|textarea|style)[\s>]/i.test(html)) {
+  refuse("<pre>/<textarea>/<style> (whitespace-significant)");
+}
+if (/<!--\[if/i.test(html)) refuse("conditional comments");
+for (const m of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)) {
+  if (m[1].trim() !== "") refuse("inline <script> content");
+}
+const grab = (s, re) => [...s.matchAll(re)].map((m) => m[1]);
+const before = ["id", "src", "href"].map((a) =>
+  grab(html, new RegExp("\\b" + a + "=\"([^\"]*)\"", "g")));
+const rewriter = new HTMLRewriter().onDocument({
+  comments(c) { c.remove(); },
+  text(t) { if (/^\s+$/.test(t.text)) t.replace(" "); },
+});
+rewriter.transform(new Response(html)).text().then((text) => {
+  const out = text.trim() + "\n";
+  const after = ["id", "src", "href"].map((a) =>
+    grab(out, new RegExp("\\b" + a + "=\"([^\"]*)\"", "g")));
+  if (JSON.stringify(before) !== JSON.stringify(after)) {
+    refuse("id/src/href changed by minification");
+  }
+  if (/^<!DOCTYPE/i.test(html) && !/^<!DOCTYPE/i.test(out)) {
+    refuse("doctype lost by minification");
+  }
+  fs.writeFileSync(process.env.MINIFY_HTML_OUT, out);
+}).catch((err) => { console.error(err); process.exit(1); });
+'; then
+    rm -rf "$_tmpdir"
+    echo "error: HTML minification failed for $_f; aborting" >&2
+    exit 1
+  fi
+  _before=$(wc -c < "$_f")
+  _after=$(wc -c < "$_tmp")
+  if [ "$_after" -ge "$_before" ]; then
+    echo "error: minified $_f is not smaller ($_before -> $_after); aborting" >&2
+    rm -rf "$_tmpdir"
+    exit 1
+  fi
+  mv "$_tmp" "$_f"
+  rm -rf "$_tmpdir"
+  echo "minify-static: ${_f#"$staging"/} $_before -> $_after bytes"
+}
+
+# Recurse into subdirectories (round 36) so no script,
+# stylesheet or HTML page anywhere in the tree ships
+# unminified.
+# Extensions match case-insensitively and cover .mjs/.cjs
+# as well as .js (infra audit low: "app.JS" and "mod.mjs"
+# used to ship readable). Dot-entries cannot occur here —
+# they are refused in the source checks above — but the
+# dot globs stay so the staging root's own .minify-tmp.*
+# directories (created and removed per file by minify_*,
+# round 37) are never mistaken for inputs if one is ever
+# present at expansion time; the glob list is expanded
+# before the loop body runs. A source file named
+# *.tmp.js/*.tmp.css is an ordinary input and is minified
+# like any other.
 minify_tree() {
   for _entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
     [ -e "$_entry" ] || continue
@@ -290,8 +392,9 @@ minify_tree() {
       minify_tree "$_entry"
     else
       case $_entry in
-        *.js) minify_js "$_entry" ;;
-        *.css) minify_css "$_entry" ;;
+        *.[jJ][sS]|*.[mM][jJ][sS]|*.[cC][jJ][sS]) minify_js "$_entry" ;;
+        *.[cC][sS][sS]) minify_css "$_entry" ;;
+        *.[hH][tT][mM][lL]|*.[hH][tT][mM]) minify_html "$_entry" ;;
       esac
     fi
   done

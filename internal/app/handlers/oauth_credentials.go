@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"strings"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/drive"
 )
 
 // UpdateOAuthCredentials mirrors POST /api/admin/oauth/credentials: validates

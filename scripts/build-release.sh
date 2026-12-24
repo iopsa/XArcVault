@@ -36,17 +36,38 @@ require_go_version() {
   minor="${rest%%.*}"; patch="${rest#*.}"; patch="${patch%%[!0-9]*}"
   case "$major$minor$patch" in
     ""|*[!0-9]*)
-      echo "error: could not determine Go version; XArcVault requires Go >= 1.26.12" >&2
+      echo "error: could not determine Go version; DriveStash requires Go >= 1.26.12" >&2
       exit 1 ;;
   esac
   if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && { [ "$minor" -lt 26 ] || { [ "$minor" -eq 26 ] && [ "$patch" -lt 12 ]; }; }; }; then
-    echo "error: Go $ver is too old; XArcVault requires Go >= 1.26.12 (the go.mod floor). Install Go 1.26.12+ or unset GOTOOLCHAIN=local so a toolchain satisfying the floor is fetched." >&2
+    echo "error: Go $ver is too old; DriveStash requires Go >= 1.26.12 (the go.mod floor). Install Go 1.26.12+ or unset GOTOOLCHAIN=local so a toolchain satisfying the floor is fetched." >&2
     exit 1
   fi
 }
 require_go_version
 
 VERSION="${VERSION:-$(git describe --tags --always 2>/dev/null || echo dev)}"
+
+# VERSION validation (infra audit low), before any test or
+# build work: a release version must be a vX.Y.Z semver
+# (optional -prerelease/+build; a git-describe derivation
+# like v1.3.2-3-g<hash> qualifies as a prerelease). "dev", a
+# bare commit hash, a bare 1.3.2, a path or shell
+# metacharacters fail here instead of being stamped into
+# the binaries and tarball names verbatim. Same rule as
+# scripts/build.sh and the Dockerfile, except those also
+# accept "dev" for local builds — a release tarball never
+# ships as dev. The charset case runs first so the regex
+# anchors can never match one line of a multi-line value.
+case "$VERSION" in
+  ''|*[!0-9A-Za-z.+-]*)
+    echo "error: VERSION '$VERSION' is invalid; a release needs vX.Y.Z semver (e.g. VERSION=v1.3.2)" >&2
+    exit 1 ;;
+esac
+if ! [[ $VERSION =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+  echo "error: VERSION '$VERSION' is invalid; a release needs vX.Y.Z semver (e.g. VERSION=v1.3.2, or tag the release first)" >&2
+  exit 1
+fi
 DIST="dist"
 
 # Clean stale staging dirs from crashed/interrupted previous runs.
@@ -87,14 +108,14 @@ ARTIFACTS=()
 for target in "${TARGETS[@]}"; do
   os="${target%/*}"
   arch="${target#*/}"
-  name="xarcvault-${VERSION}-${os}-${arch}"
+  name="drivestash-${VERSION}-${os}-${arch}"
   stage="$(mktemp -d)"
   STAGES+=("$stage")
-  bin="xarcvault"
+  bin="drivestash"
 
   echo "Building ${name}..."
   CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath \
-    -ldflags "-s -w -X xarcvault/internal/app.Version=${VERSION}" \
+    -ldflags "-s -w -X drivestash/internal/app.Version=${VERSION}" \
     -o "${stage}/${bin}" .
 
   # The binary serves static/ from next to itself (or $BASE_DIR).
@@ -103,18 +124,18 @@ for target in "${TARGETS[@]}"; do
   cp README.md LICENSE CHANGELOG.md oauth_config.example.json "${stage}/"
   # Ship the systemd unit and the build scripts so a tarball install
   # is complete without a source checkout (README's systemd install
-  # copies deploy/xarcvault.service out of the extracted tarball).
+  # copies deploy/drivestash.service out of the extracted tarball).
   # Scripts are named explicitly, not globbed: a stray local script
   # in scripts/ must never leak into a release tarball.
   mkdir -p "${stage}/deploy" "${stage}/scripts"
-  cp deploy/xarcvault.service "${stage}/deploy/"
+  cp deploy/drivestash.service "${stage}/deploy/"
   cp scripts/build.sh scripts/build-release.sh scripts/minify-static.sh "${stage}/scripts/"
 
   # mktemp -d stages are 0700 and cp -r preserves source modes
   # (the repo may be 660/770): normalize the whole stage so the
   # tarball extracts world-readable with the binary executable.
   chmod -R a+rX "$stage"
-  chmod 755 "${stage}/xarcvault" "${stage}/scripts/"*.sh
+  chmod 755 "${stage}/drivestash" "${stage}/scripts/"*.sh
   chmod 755 "$stage"
   tar -czf "${OUT_STAGE}/${name}.tar.gz" -C "$stage" .
   ARTIFACTS+=("${name}.tar.gz")

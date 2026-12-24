@@ -11,9 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/crypto"
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/crypto"
+	"drivestash/internal/app/drive"
 )
 
 // Round 8 #4: an env-locked ACCOUNT_STORAGE_CAP_BYTES over the

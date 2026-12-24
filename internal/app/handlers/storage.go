@@ -17,8 +17,8 @@ import (
 	"sync"
 	"time"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/drive"
 )
 
 // StorageStatus mirrors GET /api/storage/status: quota

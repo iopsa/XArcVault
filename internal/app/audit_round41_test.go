@@ -59,6 +59,7 @@ func TestRound41FrontendLows(t *testing.T) {
 		"authEpochCurrent(epoch)",
 		"renderPoolSummary(lastPoolSummaryRows)",
 		"updateRamPill(true);",
+		`document.getElementById("boot-login-hint")?.remove();`,
 	} {
 		if !strings.Contains(auth, want) {
 			t.Errorf("checkAuthStatus fallback missing L3 %q", want)
@@ -104,27 +105,35 @@ func TestRound41FrontendLows(t *testing.T) {
 	}
 
 	for _, want := range []string{
-		"__xarcvaultBootThemeWired",
-		"__xarcvaultBootLoginWired",
+		"__drivestashBootThemeWired",
+		"__drivestashBootLoginWired",
+		"__drivestashAppLoginWired",
+		"MutationObserver",
 		"boot-login-hint",
 	} {
 		if !strings.Contains(themeInit, want) {
 			t.Errorf("theme-init.js missing L8 %q", want)
 		}
 	}
-	if !strings.Contains(js, "if (!window.__xarcvaultBootThemeWired)") {
+	if !strings.Contains(js, "if (!window.__drivestashBootThemeWired)") {
 		t.Error("app.js does not guard boot-wired theme toggle (L8)")
+	}
+	if strings.Contains(index, `rel="preload" href="/fonts/ubuntu-400.woff2`) {
+		t.Error("index.html preloads Ubuntu 400 for the anonymous login page")
+	}
+	if !strings.Contains(themeInit, "/fonts/ubuntu-400.woff2?v=1") {
+		t.Error("theme-init.js does not preload Ubuntu 400 for boot-authed loads")
 	}
 
 	for _, want := range []string{
-		"app.js?v=58", "style.css?v=47", "theme-init.js?v=22",
+		"app.js?v=60", "style.css?v=48", "theme-init.js?v=24",
 	} {
 		if !strings.Contains(index, want) {
 			t.Errorf("index.html missing %q", want)
 		}
 	}
 
-	unit := read("deploy/xarcvault.service")
+	unit := read("deploy/drivestash.service")
 	if !strings.Contains(unit, "LimitNOFILE=8192") {
 		t.Error("deploy unit LimitNOFILE not 8192")
 	}

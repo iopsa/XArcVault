@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/crypto"
-	"xarcvault/internal/app/drive"
-	"xarcvault/internal/app/middleware"
+	"drivestash/internal/app/crypto"
+	"drivestash/internal/app/drive"
+	"drivestash/internal/app/middleware"
 )
 
 // Round 13 M4: a predictable journal-validation failure

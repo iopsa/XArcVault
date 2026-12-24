@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/drive"
 
 	gdrive "google.golang.org/api/drive/v3"
 	"google.golang.org/api/option"
@@ -67,17 +67,17 @@ func TestDeleteClaimSnapshotConflictsFinishedUpload(t *testing.T) {
 	// enumeration claim even if the leg already finished.
 	release := registerUploadDest("subSnap")
 	token := nextDeleteToken()
-	snapshot, result := claimFolderDeleteTop("foldSnap", token)
+	snapshot, result := claimFolderDeleteTopForTest("foldSnap", token)
 	if result != claimOK {
 		t.Fatalf("top claim = %v, want claimOK", result)
 	}
 	defer releaseFolderDeleteToken(token, []string{"foldSnap"})
 	release() // leg finished during enumeration
-	if got := claimFolderDelete("subSnap", token, snapshot); got != claimConflictUpload {
+	if got := claimFolderDeleteForTest("subSnap", token, snapshot); got != claimConflictUpload {
 		t.Fatalf("descendant claim = %v, want claimConflictUpload", got)
 	}
 	// Unrelated destination in the snapshot does not conflict.
-	if got := claimFolderDelete("otherSnap", token, snapshot); got != claimOK {
+	if got := claimFolderDeleteForTest("otherSnap", token, snapshot); got != claimOK {
 		t.Fatalf("unrelated claim = %v, want claimOK", got)
 	}
 	releaseFolderDeleteToken(token, []string{"otherSnap"})
@@ -89,7 +89,7 @@ func TestMutationGateClaimWaitsForMutation(t *testing.T) {
 	mutationGate.RLock()
 	done := make(chan deleteClaimResult, 1)
 	token := nextDeleteToken()
-	go func() { done <- claimFolderDelete("gateFold", token, nil) }()
+	go func() { done <- claimFolderDeleteForTest("gateFold", token, nil) }()
 	select {
 	case result := <-done:
 		mutationGate.RUnlock()
@@ -222,7 +222,7 @@ func TestUploadPostLegDeleteClaimCleanup(t *testing.T) {
 		// Claim the ancestor mid-leg. The destination fold1 is
 		// registered upload-in-flight, but abc is not, so this
 		// claim succeeds — exactly the missed-enumeration case.
-		if _, result := claimFolderDeleteTop("abc", token); result != claimOK {
+		if _, result := claimFolderDeleteTopForTest("abc", token); result != claimOK {
 			t.Errorf("mid-leg ancestor claim = %v, want claimOK", result)
 		}
 	}
@@ -258,7 +258,7 @@ func TestUploadAncestorUncertainFallThrough(t *testing.T) {
 	// A delete claim somewhere unrelated forces the ancestor
 	// walk (fast path would skip it); its first GET fails.
 	token := nextDeleteToken()
-	if claimFolderDelete("ghost1", token, nil) != claimOK {
+	if claimFolderDeleteForTest("ghost1", token, nil) != claimOK {
 		t.Fatal("claim ghost1 failed")
 	}
 	defer releaseFolderDeleteToken(token, []string{"ghost1"})
@@ -470,20 +470,35 @@ func TestUploadTwinRegistrySizeBounded(t *testing.T) {
 		uploadTwinRegistry.Lock()
 		uploadTwinRegistry.byKey = saved
 		uploadTwinRegistry.Unlock()
+		resetUploadTwinOverflowForTest()
 	}()
 	// Round 39: young tombstones are not evicted for
-	// size, so 20 fresh tombstones are all retained past
-	// the cap of 4 (successors stay poisoned); the bound
-	// reasserts itself as they expire.
+	// size. Round 42: the cap is hard instead -- past
+	// it new keys go detached (overlapped, unretained)
+	// rather than growing the registry for the whole
+	// TTL window, so 20 fresh legs retain exactly the
+	// cap of 4 and the detached legs' successor window
+	// is the global poison horizon.
+	var detached *uploadTwinHandle
 	for i := 0; i < 20; i++ {
 		h := acquireUploadTwin("foldSize", fmt.Sprintf("f%d.txt", i))
+		if i >= 4 && !h.Overlapped() {
+			t.Fatalf("leg %d past hard cap not overlapped", i)
+		}
+		detached = h
 		h.Release()
 	}
+	_ = detached
 	uploadTwinRegistry.Lock()
 	n := len(uploadTwinRegistry.byKey)
 	uploadTwinRegistry.Unlock()
-	if n != 20 {
-		t.Fatalf("registry holds %d young tombstones, want all 20 retained", n)
+	if n != 4 {
+		t.Fatalf("registry holds %d entries, want hard cap 4", n)
+	}
+	succ := acquireUploadTwin("foldSize", "f19.txt")
+	defer succ.Release()
+	if !succ.Overlapped() {
+		t.Fatal("successor of detached leg not poisoned")
 	}
 }
 

@@ -13,10 +13,10 @@ import (
 	"strings"
 	"time"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/crypto"
-	"xarcvault/internal/app/drive"
-	"xarcvault/internal/app/middleware"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/crypto"
+	"drivestash/internal/app/drive"
+	"drivestash/internal/app/middleware"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -91,7 +91,7 @@ func oauthCookieMAC(cfg *config.Config, sessionToken, kind, value, other string,
 	mac := hmac.New(sha256.New, []byte(cfg.SecretKey()))
 	// Piecewise writes: identical MAC input, no concatenated
 	// intermediate strings.
-	_, _ = mac.Write([]byte("xarcvault-oauth-v2\x00"))
+	_, _ = mac.Write([]byte("drivestash-oauth-v2\x00"))
 	_, _ = mac.Write([]byte(kind))
 	_, _ = mac.Write([]byte{0})
 	_, _ = mac.Write(sessHash[:])

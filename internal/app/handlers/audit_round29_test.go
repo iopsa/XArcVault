@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/drive"
 )
 
 // Round 29 (Low) #2: email validity was not single-sourced.

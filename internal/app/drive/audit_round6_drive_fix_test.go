@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/config"
+	"drivestash/internal/app/config"
 
 	"golang.org/x/oauth2"
 	gdrive "google.golang.org/api/drive/v3"

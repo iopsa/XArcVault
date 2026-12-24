@@ -5,42 +5,43 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f1ea">
     <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#16140f">
-    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-    <link rel="alternate icon" href="/favicon.svg">
-    <meta name="description" content="Administrative control surface for XArcVault.">
-    <title>XArcVault</title>
+    <link rel="icon" href="/logo.png" type="image/png">
+    <link rel="alternate icon" href="/logo.png">
+    <meta name="description" content="Administrative control surface for DriveStash.">
+    <title>DriveStash</title>
     <!-- Versioned assets are served immutable by the backend:
-         bump ?v= on every app.js/style.css change. The font
-         URL carries ?v= too: the backend route is the fixed
-         /fonts/ubuntu-400.woff2 path and its cache policy
-         treats any numeric ?v= as immutable, so no rename
-         (which would need a backend route change) is needed.
-         Only Ubuntu 400 is preloaded: it is the file/folder
-         name weight on first paint; 500 (quota emails, strong
-         labels) loads on demand with font-display: swap.
+         bump ?v= on every app.js/style.css/theme-init.js
+         change. Ubuntu 400 (~35 KB, the file/folder-name
+         weight) is deliberately NOT preloaded here: the
+         anonymous login page never renders it, and it was
+         41% of first-load bytes. theme-init.js preloads it
+         only for a last-known-authenticated load (dashboard
+         shell about to paint), app.js loads it after a fresh
+         sign-in, and 500 (quota emails, strong labels) loads
+         on demand; font-display: swap covers the gap. The
+         font URL carries ?v= too: the backend route is the
+         fixed /fonts/ubuntu-400.woff2 path and its cache
+         policy treats any numeric ?v= as immutable, so no
+         rename (which would need a backend route change) is
+         needed.
          config.js/app.js preloads start those downloads in
          parallel with the stylesheet instead of discovering
          them at the end of <body> (config.js itself stays a
          separate no-store script; inlining it would need a
          backend/CSP change). app.js deliberately has no
-         fetchpriority="low" (round 36): at ~36 KB brotli
-         minified it is the largest critical-path asset and
-         nothing interactive (auth probe, dashboard) works
-         until it runs, so deprioritising it behind the
-         stylesheet/font only delays first use; the font
-         stays low because font-display: swap makes it
-         non-blocking. Re-evaluated round 37: app.js keeps
-         default priority for that reason, but config.js —
-         tiny, no-store, and first in script execution
-         order, so app.js cannot run until it arrives —
-         gets fetchpriority="high" so it is never queued
-         behind the much larger app.js download; its size
-         makes the first-paint cost negligible. -->
-    <link rel="preload" href="/fonts/ubuntu-400.woff2?v=1" as="font" type="font/woff2" crossorigin fetchpriority="low">
+         fetchpriority="low": it is the largest critical-path
+         asset and nothing interactive (auth probe,
+         dashboard) works until it runs, so deprioritising it
+         behind the stylesheet only delays first use.
+         config.js -- tiny, no-store, and first in script
+         execution order, so app.js cannot run until it
+         arrives -- gets fetchpriority="high" so it is never
+         queued behind the much larger app.js download; its
+         size makes the first-paint cost negligible. -->
     <link rel="preload" href="/config.js" as="script" fetchpriority="high">
-    <link rel="preload" href="/app.js?v=58" as="script">
-    <link rel="stylesheet" href="/style.css?v=47">
-    <script src="/theme-init.js?v=22"></script>
+    <link rel="preload" href="/app.js?v=60" as="script">
+    <link rel="stylesheet" href="/style.css?v=48">
+    <script src="/theme-init.js?v=24"></script>
 </head>
 <body class="admin-page">
     <!-- Neutral boot shell: shown only if auth state has not
@@ -226,8 +227,8 @@
             </div>
         </main>
 
-        <div class="foot">XArcVault</div>
-        <div class="ram-pill hidden" id="ram-pill" title="Server RAM used by XArcVault">RAM —</div>
+        <div class="foot">DriveStash</div>
+        <div class="ram-pill hidden" id="ram-pill" title="Server RAM used by DriveStash">RAM —</div>
     </div>
 
     <div id="preview-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="preview-title">
@@ -571,6 +572,6 @@
 
     <div id="toast-container" aria-live="polite" aria-atomic="false"></div>
     <script src="/config.js"></script>
-    <script src="/app.js?v=58"></script>
+    <script src="/app.js?v=60"></script>
 </body>
 </html>

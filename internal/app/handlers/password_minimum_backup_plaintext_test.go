@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/drive"
 )
 
 // New admin passwords must be at least 12 characters, on the

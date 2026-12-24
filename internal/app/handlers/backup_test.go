@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/crypto"
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/crypto"
+	"drivestash/internal/app/drive"
 )
 
 const testAdminPassword = "correct-horse-battery"
@@ -126,7 +126,7 @@ func TestBackupExportImportRoundTrip(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("export: got %d (%s)", rec.Code, rec.Body.String())
 	}
-	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, "xarcvault-backup-") {
+	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, "drivestash-backup-") {
 		t.Fatalf("export filename missing: %q", cd)
 	}
 	var backup backupFile

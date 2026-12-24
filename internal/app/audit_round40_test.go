@@ -59,14 +59,14 @@ func TestRound40FrontendLows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), "app.js?v=58") ||
-		strings.Contains(string(raw), "app.js?v=57") {
-		t.Error("index.html app.js version not bumped to v58")
+	if !strings.Contains(string(raw), "app.js?v=60") ||
+		strings.Contains(string(raw), "app.js?v=58") {
+		t.Error("index.html app.js version not bumped to v59")
 	}
 
 	// Security low: repo unit values/comments agree with
 	// production (512M / 150%, no stale tunnel claim).
-	unit, err := os.ReadFile(filepath.Join("..", "..", "deploy", "xarcvault.service"))
+	unit, err := os.ReadFile(filepath.Join("..", "..", "deploy", "drivestash.service"))
 	if err != nil {
 		t.Fatal(err)
 	}

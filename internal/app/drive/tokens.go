@@ -19,7 +19,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"xarcvault/internal/app/config"
+	"drivestash/internal/app/config"
 )
 
 // ReadTokens parses oauth_tokens.json and decrypts every stored secret (empty

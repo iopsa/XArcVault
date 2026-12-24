@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/drive"
 )
 
 // Round 6: ListFiles retries a dirty empty pool (like
@@ -292,7 +292,7 @@ func TestBackupPassphraseTooLongCap(t *testing.T) {
 	}
 
 	req = httptest.NewRequest("POST", "/api/admin/backup/import",
-		strings.NewReader(`{"format":"xarcvault-backup-encrypted"}`))
+		strings.NewReader(`{"format":"drivestash-backup-encrypted"}`))
 	req.Header.Set(backupPassphraseHeader, header)
 	rec = httptest.NewRecorder()
 	ImportBackup(cfg, pool).ServeHTTP(rec, req)

@@ -1830,8 +1830,8 @@ function applyThemeColor(theme) {
 // is always re-verified.
 function setAuthedHint(authed) {
   try {
-    if (authed) localStorage.setItem("xarcvault-authed", "1");
-    else localStorage.removeItem("xarcvault-authed");
+    if (authed) localStorage.setItem("drivestash-authed", "1");
+    else localStorage.removeItem("drivestash-authed");
   } catch (e) {}
   if (!authed) document.documentElement.classList.remove("boot-authed");
 }
@@ -1862,18 +1862,21 @@ function initThemeToggle() {
       }
     });
   }
-  // theme-init.js already wired the toggle at boot
-  // (round 41 L8) so it works before app.js loads;
-  // adding a second change listener would apply the
-  // same theme twice. The OS-scheme listener above
-  // still runs either way.
-  if (!window.__xarcvaultBootThemeWired) {
+  // theme-init.js wires the toggle as soon as it is parsed
+  // (MutationObserver), so it works before app.js loads on a
+  // slow link; adding a second change listener would apply
+  // the same theme twice. Only wire it here when the boot
+  // handler is absent, and flag it so a late boot sweep
+  // cannot add the duplicate either. The OS-scheme listener
+  // above still runs either way.
+  if (!window.__drivestashBootThemeWired) {
+    window.__drivestashAppThemeWired = true;
     toggle.addEventListener("change", () => {
       const theme = toggle.checked ? "dark" : "light";
       document.documentElement.dataset.theme = theme;
       document.documentElement.classList.toggle("boot-dark", theme === "dark");
       applyThemeColor(theme);
-      try { localStorage.setItem("xarcvault-theme", theme); } catch (e) {}
+      try { localStorage.setItem("drivestash-theme", theme); } catch (e) {}
     });
   }
 }
@@ -1884,7 +1887,16 @@ function bindUiHandlers() {
   document.getElementById("auth-btn")?.addEventListener("click", () => {
     if (isAuthenticated) handleLogout();
   });
-  document.getElementById("auth-form")?.addEventListener("submit", handleLogin);
+  const authForm = document.getElementById("auth-form");
+  if (authForm) {
+    authForm.addEventListener("submit", handleLogin);
+    // Flag the real handler for theme-init.js's boot submit
+    // handler: from here on it removes itself (and its
+    // "Still loading" hint) instead of speaking over a
+    // working sign-in while the auth probe is still in
+    // flight.
+    window.__drivestashAppLoginWired = true;
+  }
   document.getElementById("archive-title")?.addEventListener("click", handleBreadcrumbClick);
 
   document.getElementById("folder-form")?.addEventListener("submit", handleCreateFolder);
@@ -2036,7 +2048,7 @@ initThemeToggle();
 // top level — the DOMContentLoaded handler below can still
 // throw before checkAuthStatus resolves auth state, which used
 // to lock the shell (boot-authed on, fallback timer already
-// canceled). So __xarcvaultAppAlive is set and the timers are
+// canceled). So __drivestashAppAlive is set and the timers are
 // cleared at the END of checkAuthStatus instead; until then
 // the 30s timer may show the neutral "Loading…" shell and the
 // 60s timer releases boot-authed to the login page.
@@ -2150,7 +2162,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 });
 
-// RAM pill (bottom-left, mirroring the XArcVault label bottom-right):
+// RAM pill (bottom-left, mirroring the DriveStash label bottom-right):
 // the server process RSS from the authenticated health endpoint,
 // refreshed every 30s while signed in and the tab is visible. The
 // same poll carries accounts_needing_reconnect, which drives the
@@ -2353,6 +2365,21 @@ function renderAuthStatus() {
   }
 }
 
+// Ubuntu 400 (~35 KB, the file/folder-name weight) is not
+// preloaded for the anonymous login page, which never
+// renders it: theme-init.js preloads it only for a
+// last-known-authenticated load, and a fresh sign-in asks
+// for it here once auth resolves. font-display: swap means
+// names paint in the fallback first either way.
+let ubuntuFontRequested = false;
+function loadUbuntuFont() {
+  if (ubuntuFontRequested) return;
+  ubuntuFontRequested = true;
+  try {
+    document.fonts?.load("400 1em Ubuntu").catch(() => {});
+  } catch (e) {}
+}
+
 function checkAuthStatus() {
   // Boot-shell handshake (round 35, hardened round 36): auth
   // state is resolved, so the theme-init fallback timers have
@@ -2481,16 +2508,22 @@ function checkAuthStatus() {
       }, 0);
     }
   } finally {
-    window.__xarcvaultAppAlive = true;
+    window.__drivestashAppAlive = true;
+    // A sign-in attempted while app.js was still loading
+    // left theme-init.js's "Still loading" hint in the
+    // form; auth state is resolved now, so it must not
+    // linger over the login page (or the dashboard).
+    document.getElementById("boot-login-hint")?.remove();
+    if (isAuthenticated) loadUbuntuFont();
     document.documentElement.classList.remove("boot-authed");
     document.documentElement.classList.remove("boot-stalled");
-    if (window.__xarcvaultBootTimer) {
-      clearTimeout(window.__xarcvaultBootTimer);
-      window.__xarcvaultBootTimer = null;
+    if (window.__drivestashBootTimer) {
+      clearTimeout(window.__drivestashBootTimer);
+      window.__drivestashBootTimer = null;
     }
-    if (window.__xarcvaultBootReleaseTimer) {
-      clearTimeout(window.__xarcvaultBootReleaseTimer);
-      window.__xarcvaultBootReleaseTimer = null;
+    if (window.__drivestashBootReleaseTimer) {
+      clearTimeout(window.__drivestashBootReleaseTimer);
+      window.__drivestashBootReleaseTimer = null;
     }
   }
 }
@@ -2903,7 +2936,7 @@ const POOL_WARNING_TOAST_IDS = {
 // reload happens ~1s after the save, far too soon to read the
 // account list, and reloading the page does not restart the
 // pool, so the warning is still true afterwards.
-const POOL_WARNINGS_STORAGE_KEY = "xarcvault-pool-warnings";
+const POOL_WARNINGS_STORAGE_KEY = "drivestash-pool-warnings";
 
 function poolReloadWarnings(data) {
   const warnings = [];
@@ -8243,11 +8276,11 @@ function encodeBackupPassphrase(passphrase) {
 // (plaintext export and import never need the checker). A
 // failed load clears the cached promise so the next submit
 // retries instead of reusing the rejection forever.
-const PASSPHRASE_CHECK_SRC = "/passphrase-check.js?v=1";
+const PASSPHRASE_CHECK_SRC = "/passphrase-check.js?v=2";
 let passphraseCheckPromise = null;
 function loadPassphraseCheck() {
-  if (typeof window.__xarcvaultPassphraseWeak === "function") {
-    return Promise.resolve(window.__xarcvaultPassphraseWeak);
+  if (typeof window.__drivestashPassphraseWeak === "function") {
+    return Promise.resolve(window.__drivestashPassphraseWeak);
   }
   if (passphraseCheckPromise) return passphraseCheckPromise;
   passphraseCheckPromise = new Promise((resolve, reject) => {
@@ -8261,8 +8294,8 @@ function loadPassphraseCheck() {
     }, 30000);
     script.addEventListener("load", () => {
       clearTimeout(timer);
-      if (typeof window.__xarcvaultPassphraseWeak === "function") {
-        resolve(window.__xarcvaultPassphraseWeak);
+      if (typeof window.__drivestashPassphraseWeak === "function") {
+        resolve(window.__drivestashPassphraseWeak);
       } else {
         passphraseCheckPromise = null;
         reject(new Error("passphrase checker did not initialise"));
@@ -8591,7 +8624,7 @@ async function handleBackupExport() {
     const match = disposition.match(/filename="([^"]+)"/);
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
-    link.download = match ? match[1] : "xarcvault-backup.json";
+    link.download = match ? match[1] : "drivestash-backup.json";
     document.body.appendChild(link);
     link.click();
     link.remove();

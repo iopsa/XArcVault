@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/crypto"
+	"drivestash/internal/app/crypto"
 )
 
 // Regression: a download ticket must never act as an admin session.

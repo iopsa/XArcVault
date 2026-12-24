@@ -27,7 +27,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"xarcvault/internal/app/crypto"
+	"drivestash/internal/app/crypto"
 )
 
 // MaxSessionVersion bounds session_version. Values above 2^31 are
@@ -2097,7 +2097,7 @@ func (c *Config) loadConfigFile() error {
 	if c.secretKey != "" && c.secretKey != "SUPER_SECRET_SECURITY_KEY_CHANGE_ME" &&
 		len(c.secretKey) < 32 {
 		if !c.recovery {
-			return fmt.Errorf("secret_key in %s is too short (minimum 32 characters); refusing to start with a weak session signing key — run `xarcvault set-password` to reset the admin password, which rotates secret_key to a fresh 64-character key (revoking all sessions), or replace secret_key in the config file with a random value of at least 32 characters and restart", c.path)
+			return fmt.Errorf("secret_key in %s is too short (minimum 32 characters); refusing to start with a weak session signing key — run `drivestash set-password` to reset the admin password, which rotates secret_key to a fresh 64-character key (revoking all sessions), or replace secret_key in the config file with a random value of at least 32 characters and restart", c.path)
 		}
 		c.warnfKey("secret_key", "secret_key is too short (minimum 32 characters); set-password will rotate it")
 	}

@@ -756,7 +756,7 @@ function runeOccurrences(haystack, needle) {
 // and deletion variants are built once instead of per check.
 const COMMON_PASSPHRASE_WORDS = [
     "password", "passwd", "qwerty", "letmein", "welcome", "admin",
-    "changeme", "xarcvault", "xarchive", "123456", "654321", "123456789",
+    "changeme", "drivestash", "xarcvault", "xarchive", "123456", "654321", "123456789",
     "987654321", "abc123", "iloveyou", "monkey", "dragon", "football",
     "sunshine", "master", "shadow", "hello", "jakarta", "bismillah",
     "indonesia", "superman", "batman", "princess", "qwertyuiop", "asdfghjkl",
@@ -1155,5 +1155,5 @@ function backupPassphraseWeak(passphrase) {
   return entropyPerRune * counted < entropyFloor;
 }
 
-window.__xarcvaultPassphraseWeak = backupPassphraseWeak;
+window.__drivestashPassphraseWeak = backupPassphraseWeak;
 })();

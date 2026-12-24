@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"xarcvault/internal/app/crypto"
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/crypto"
+	"drivestash/internal/app/drive"
 )
 
 // Round 24 (Low) #1: case-variant/duplicate secret keys inside a

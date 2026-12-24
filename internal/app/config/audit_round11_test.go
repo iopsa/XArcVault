@@ -44,8 +44,8 @@ func TestLockPathsCollideByFileIdentity(t *testing.T) {
 		t.Skipf("symlink unsupported: %v", err)
 	}
 	collide, err := lockPathsCollide(
-		filepath.Join(aliasDir, ".xarcvault.lock"),
-		filepath.Join(realDir, ".xarcvault.lock"))
+		filepath.Join(aliasDir, ".drivestash.lock"),
+		filepath.Join(realDir, ".drivestash.lock"))
 	if err != nil || !collide {
 		t.Fatalf("same directory, different spelling: collide=%v err=%v, want true", collide, err)
 	}
@@ -53,15 +53,15 @@ func TestLockPathsCollideByFileIdentity(t *testing.T) {
 	// Same directory but different lock base names: no collision.
 	collide, err = lockPathsCollide(
 		filepath.Join(realDir, "oauth_config.json.lock"),
-		filepath.Join(realDir, ".xarcvault.lock"))
+		filepath.Join(realDir, ".drivestash.lock"))
 	if err != nil || collide {
 		t.Fatalf("same directory, different lock names: collide=%v err=%v, want false", collide, err)
 	}
 
 	// Different directories, same lock base name: no collision.
 	collide, err = lockPathsCollide(
-		filepath.Join(otherDir, ".xarcvault.lock"),
-		filepath.Join(realDir, ".xarcvault.lock"))
+		filepath.Join(otherDir, ".drivestash.lock"),
+		filepath.Join(realDir, ".drivestash.lock"))
 	if err != nil || collide {
 		t.Fatalf("different directories: collide=%v err=%v, want false", collide, err)
 	}
@@ -69,8 +69,8 @@ func TestLockPathsCollideByFileIdentity(t *testing.T) {
 	// Neither parent exists yet: nothing can be the same file,
 	// and that is not an error.
 	collide, err = lockPathsCollide(
-		filepath.Join(root, "missing-a", ".xarcvault.lock"),
-		filepath.Join(root, "missing-b", ".xarcvault.lock"))
+		filepath.Join(root, "missing-a", ".drivestash.lock"),
+		filepath.Join(root, "missing-b", ".drivestash.lock"))
 	if err != nil || collide {
 		t.Fatalf("missing directories: collide=%v err=%v, want false", collide, err)
 	}
@@ -78,7 +78,7 @@ func TestLockPathsCollideByFileIdentity(t *testing.T) {
 	// Hard-linked lock files in different directories are one
 	// file however they are named: collide by lock identity.
 	instanceLock := filepath.Join(otherDir, "instance.lock")
-	credLock := filepath.Join(realDir, ".xarcvault.lock")
+	credLock := filepath.Join(realDir, ".drivestash.lock")
 	if err := os.WriteFile(instanceLock, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -113,8 +113,8 @@ func TestLockPathsCollideSpellingVariantsFollowFilesystem(t *testing.T) {
 		}
 		want := sameDirIdentity(pair[0], pair[1])
 		collide, err := lockPathsCollide(
-			filepath.Join(pair[0], ".xarcvault.lock"),
-			filepath.Join(pair[1], ".xarcvault.lock"))
+			filepath.Join(pair[0], ".drivestash.lock"),
+			filepath.Join(pair[1], ".drivestash.lock"))
 		if err != nil || collide != want {
 			t.Fatalf("dirs %q / %q (same identity=%v): collide=%v err=%v, want %v",
 				pair[0], pair[1], want, collide, err, want)
@@ -122,7 +122,7 @@ func TestLockPathsCollideSpellingVariantsFollowFilesystem(t *testing.T) {
 	}
 }
 
-// Round 11 #2 (end to end): a config named .xarcvault reached
+// Round 11 #2 (end to end): a config named .drivestash reached
 // through a case-variant spelling of the credentials directory
 // collides exactly when that spelling is the same directory; a
 // config in a genuinely different directory never does.
@@ -135,21 +135,21 @@ func TestInstanceCredentialsLockCollisionDirSpellingVariant(t *testing.T) {
 	variantDir := filepath.Join(root, "credentials")
 	want := sameDirIdentity(credDir, variantDir)
 	collide, err := InstanceAndCredentialsLocksCollide(
-		filepath.Join(variantDir, ".xarcvault"), credDir)
+		filepath.Join(variantDir, ".drivestash"), credDir)
 	if err != nil || collide != want {
 		t.Fatalf("config via case-variant dir (same identity=%v): collide=%v err=%v, want %v",
 			want, collide, err, want)
 	}
 
 	// The exact-spelling collision from round 10 still holds, and
-	// a .xarcvault config elsewhere does not collide.
+	// a .drivestash config elsewhere does not collide.
 	collide, err = InstanceAndCredentialsLocksCollide(
-		filepath.Join(credDir, ".xarcvault"), credDir)
+		filepath.Join(credDir, ".drivestash"), credDir)
 	if err != nil || !collide {
 		t.Fatalf("config in credentials dir: collide=%v err=%v, want true", collide, err)
 	}
 	collide, err = InstanceAndCredentialsLocksCollide(
-		filepath.Join(root, ".xarcvault"), credDir)
+		filepath.Join(root, ".drivestash"), credDir)
 	if err != nil || collide {
 		t.Fatalf("config outside credentials dir: collide=%v err=%v, want false", collide, err)
 	}

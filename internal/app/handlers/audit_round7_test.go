@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/drive"
 )
 
 // Round 7 #1: edits to env-locked settings are discarded and

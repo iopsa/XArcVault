@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"unicode/utf8"
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/crypto"
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/crypto"
+	"drivestash/internal/app/drive"
 )
 
 // settingsResponse is the GET /api/admin/settings payload. Secrets (the bcrypt
@@ -241,7 +241,7 @@ func UpdateSettings(cfg *config.Config, pool *drive.Pool) http.Handler {
 			return
 		}
 		if len(password) > 72 {
-			writeErr(w, http.StatusBadRequest, "Admin password must be at most 72 characters.")
+			writeErr(w, http.StatusBadRequest, "Admin password must be at most 72 bytes.")
 			return
 		}
 		// The public default is never an acceptable new password,

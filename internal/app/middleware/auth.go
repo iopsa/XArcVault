@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"strings"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/crypto"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/crypto"
 )
 
 type userKey struct{}
@@ -23,11 +23,11 @@ type userKey struct{}
 // rejected by browsers (the prefix requires Secure); that fallback is only
 // reachable on loopback/dev deployments because hostCheck + the trusted
 // proxy model keep the production panel on HTTPS.
-const SessionCookieName = "xarcvault_session"
+const SessionCookieName = "drivestash_session"
 
 // SecureSessionCookieName is the __Host--prefixed session cookie name used
 // whenever the cookie is set with Secure (see SessionCookieName).
-const SecureSessionCookieName = "__Host-xarcvault_session"
+const SecureSessionCookieName = "__Host-drivestash_session"
 
 // HostPrefixedCookieName returns the cookie name to set for base: the
 // __Host--prefixed form when the cookie will carry Secure (callers must

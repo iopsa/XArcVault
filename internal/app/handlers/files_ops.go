@@ -14,8 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/drive"
 
 	gdrive "google.golang.org/api/drive/v3"
 	"google.golang.org/api/googleapi"
@@ -903,8 +903,15 @@ type deletePhaseEstimate struct {
 	// Round 40 M1/low: non-union accounts never probed
 	// on subfolders, priced at density 1 for crossFirst
 	// and the final aged re-probe; unknown-owner proof
-	// GETs priced as non-listing work.
-	crossUnprobed int
+	// GETs priced as non-listing work. Round 42 M1:
+	// crossUnprobed is a density-1-EQUIVALENT account
+	// count -- the full count before any sample probe,
+	// or the sampled-density equivalent after one (see
+	// unprobedEquivalent), so a tree every account can
+	// actually see is not false-413'd forever by the
+	// worst-case price. verifyUnprobed is the same
+	// equivalent for union fractions.
+	crossUnprobed float64
 	proofCalls    int
 	// Round 41 M1/M2: union accounts only partially
 	// probed by enumeration (fraction sum), priced at
@@ -980,6 +987,208 @@ func chunkFallbackCalls(folders, chunk int, density float64) int {
 	extra := int(math.Round(float64(fallbackChunks) *
 		float64(folders-chunks) / float64(chunks)))
 	return chunks + extra
+}
+
+// unprobedEquivalent converts one account's sampled
+// cannot-see density into the density-1-equivalent
+// account count the estimator prices (round 42 M1):
+// the fraction of the way from batch pricing
+// (density 0) to per-folder pricing (density 1) that
+// chunkFallbackCalls at the sampled density sits.
+// Pricing crossUnprobed/verifyUnprobed at the sum of
+// equivalents reproduces the sampled crossFirst /
+// verifyFirst call count (the remainder prices at the
+// measured global density, ~0 in the false-413 shape);
+// the aged re-probe prices separately at the summed
+// sampled densities (deletePhaseEstimateSampled), not
+// at this saturated equivalent. Density 1 maps to 1
+// and density 0 to 0, so an unsampled account (the
+// caller passes the full count) is unchanged.
+func unprobedEquivalent(sampledDensity float64, folders, chunk int) float64 {
+	if sampledDensity <= 0 || folders <= 0 {
+		return 0
+	}
+	if sampledDensity >= 1 {
+		return 1
+	}
+	batch := chunkFallbackCalls(folders, chunk, 0)
+	full := chunkFallbackCalls(folders, chunk, 1)
+	if full <= batch {
+		return sampledDensity
+	}
+	eq := float64(chunkFallbackCalls(folders, chunk, sampledDensity)-batch) /
+		float64(full-batch)
+	if eq < 0 {
+		return 0
+	}
+	if eq > 1 {
+		return 1
+	}
+	return eq
+}
+
+// deleteUnprobedSampleFolders caps the per-account
+// sample probe (round 42 M1): 512 folders spread
+// evenly over the enumeration order, listed in batch
+// chunks -- ~21 calls per account when seeable, at
+// most 512 per-folder fallbacks when not. A var so
+// tests can shrink it.
+var deleteUnprobedSampleFolders = 512
+
+// sampleFolderIDs picks up to n folder ids spread
+// evenly over ids (enumeration/BFS order, so a
+// non-shared subtree occupying a contiguous segment
+// is hit in proportion to its size).
+func sampleFolderIDs(ids []string, n int) []string {
+	if n <= 0 || len(ids) <= n {
+		return ids
+	}
+	out := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		out = append(out, ids[i*len(ids)/n])
+	}
+	return out
+}
+
+// errSampleListingProven stops a sample listing after
+// its first page: acceptance of the query is the whole
+// verdict, paging every child of a sampled folder
+// would make the "cheap" probe pay full listings.
+var errSampleListingProven = errors.New("sample listing accepted")
+
+// probeUnprobedSample measures each listed account's
+// cannot-see density over a spread sample of folders
+// (round 42 M1), so the first estimate gate can tell
+// "unprobed but seeable" (batch-cheap, must not
+// false-413 forever) from "unprobed and invisible"
+// (per-folder, refuse before burning the cross-check).
+// Batch chunks first; a refused chunk falls back
+// per-folder for that chunk only, exactly like the
+// cross-check, and every verdict lands in the shared
+// cache (probed/marked), so the real passes reuse it.
+// Returns one smoothed density per service, in order:
+// (marked+1)/(sampled+2), the cache density smoothing,
+// so a clean 512-sample still prices a small nonzero
+// density. A non-cannot-see error (auth/transient/
+// quota) aborts with that account's stamp -- the
+// caller answers transient, never a permanent 413 on
+// a failed probe.
+func probeUnprobedSample(ctx context.Context, cache *cannotSeeCache, svcs []enumService, folderIDs []string) ([]float64, error) {
+	sample := sampleFolderIDs(folderIDs, deleteUnprobedSampleFolders)
+	densities := make([]float64, len(svcs))
+	if len(sample) == 0 {
+		for i := range densities {
+			densities[i] = 1
+		}
+		return densities, nil
+	}
+	var nextIdx atomic.Int64
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	workers := deleteParallelism
+	if workers > len(svcs) {
+		workers = len(svcs)
+	}
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(svcs) {
+					return
+				}
+				es := svcs[i]
+				marked, sampled := 0, 0
+				var perr error
+				for start := 0; start < len(sample) && perr == nil; start += crossCheckChunkFolders {
+					end := start + crossCheckChunkFolders
+					if end > len(sample) {
+						end = len(sample)
+					}
+					chunk := cache.filter(es.svc, sample[start:end])
+					if len(chunk) == 0 {
+						// Every sampled folder already
+						// proven cannot-see for this
+						// account.
+						marked += end - start
+						sampled += end - start
+						continue
+					}
+					// Folders the filter dropped are
+					// proven cannot-see sample points.
+					marked += (end - start) - len(chunk)
+					sampled += (end - start) - len(chunk)
+					lerr := retryTransientDriveOp(ctx, func() error {
+						_, err := listChildrenQueryPagesFrom(ctx, es.svc,
+							parentsOrQuery(chunk),
+							"nextPageToken, files(id, parents)",
+							listingBudget(), "",
+							func([]*gdrive.File) error { return errSampleListingProven })
+						if errors.Is(err, errSampleListingProven) {
+							return nil
+						}
+						return err
+					})
+					if lerr == nil {
+						cache.noteBatchSuccess(es.svc, chunk)
+						sampled += len(chunk)
+						continue
+					}
+					if !isCannotSeeDriveError(lerr) {
+						perr = lerr
+						break
+					}
+					if len(chunk) == 1 {
+						cache.noteCannotSee(es.svc, chunk[0])
+						marked++
+						sampled++
+						continue
+					}
+					cache.noteFallback()
+					var cannotSeeIDs []string
+					for _, id := range chunk {
+						ferr := retryTransientDriveOp(ctx, func() error {
+							_, err := listChildrenPagesFrom(ctx, es.svc, id,
+								listingBudget(), "",
+								func([]*gdrive.File) error { return errSampleListingProven })
+							if errors.Is(err, errSampleListingProven) {
+								return nil
+							}
+							return err
+						})
+						if ferr == nil {
+							sampled++
+							continue
+						}
+						if !isCannotSeeDriveError(ferr) {
+							perr = ferr
+							break
+						}
+						cannotSeeIDs = append(cannotSeeIDs, id)
+						marked++
+						sampled++
+					}
+					cache.noteFallbackResult(es.svc, chunk, cannotSeeIDs)
+				}
+				if perr != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = &enumError{stamp: es.stamp, err: perr}
+					}
+					mu.Unlock()
+					continue
+				}
+				densities[i] = float64(marked+1) / float64(sampled+2)
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return densities, nil
 }
 
 // reprobeSubBatchSize is the folder sub-batch size while
@@ -1070,12 +1279,26 @@ func deletePhaseEstimateForDensity(files, folders, accounts, union, depth int, d
 //     Accounts enumeration DID probe keep the measured
 //     density; after the first cross-check every account
 //     is probed and the second estimate passes 0 here.
+//     Round 42 M1: that worst-case price also false-
+//     413'd PERMANENTLY a 10,000-folder / 12-account /
+//     union-2 tree every account could see (crossFirst
+//   - aged re-probe at density 1 for 10 accounts
+//     alone priced past the 28-minute budget, and every
+//     retry re-priced the same unprobed worst case
+//     without ever probing). crossUnprobed is therefore
+//     a density-1-equivalent count: when the first gate
+//     would refuse on unprobed pricing, the handler
+//     first sample-probes each unprobed account on a
+//     spread of folders (probeUnprobedSample) and
+//     re-prices at the sampled equivalent. A truly
+//     invisible tree samples at density ~1 and still
+//     refuses before burning the cross-check.
 //   - proofCalls (low): unknown-owner canDelete proof
 //     GETs (one per unknown-owner node, parallel,
 //     non-listing), previously unpriced work between
 //     verify and cross-check. The second estimate passes
 //     0 (already paid); remainingWork never includes it.
-func deletePhaseEstimateForDensityCross(files, folders, accounts, union, depth int, density float64, crossUnprobed, proofCalls int, verdictAgeSeed time.Duration) deletePhaseEstimate {
+func deletePhaseEstimateForDensityCross(files, folders, accounts, union, depth int, density float64, crossUnprobed float64, proofCalls int, verdictAgeSeed time.Duration) deletePhaseEstimate {
 	return deletePhaseEstimateForDensityCrossVerify(files, folders, accounts, union, depth, density, crossUnprobed, proofCalls, 0, verdictAgeSeed)
 }
 
@@ -1094,7 +1317,20 @@ func deletePhaseEstimateForDensityCross(files, folders, accounts, union, depth i
 // density 1; the probed remainder keeps the measured
 // density. After verify every union account is probed,
 // so later estimates pass 0.
-func deletePhaseEstimateForDensityCrossVerify(files, folders, accounts, union, depth int, density float64, crossUnprobed, proofCalls int, verifyUnprobed float64, verdictAgeSeed time.Duration) deletePhaseEstimate {
+func deletePhaseEstimateForDensityCrossVerify(files, folders, accounts, union, depth int, density float64, crossUnprobed float64, proofCalls int, verifyUnprobed float64, verdictAgeSeed time.Duration) deletePhaseEstimate {
+	return deletePhaseEstimateSampled(files, folders, accounts, union, depth, density, crossUnprobed, proofCalls, verifyUnprobed, crossUnprobed+verifyUnprobed, verdictAgeSeed)
+}
+
+// deletePhaseEstimateSampled is the estimator with a
+// sample-probed unprobed price (round 42 M1):
+// crossUnprobed/verifyUnprobed are chunk-fallback
+// equivalents (unprobedEquivalent, saturating at 1 per
+// account once every chunk would fall back), while
+// reprobeUnprobed is the sum of sampled densities --
+// the aged re-probe pays per marked folder, so pricing
+// it at the saturated chunk equivalent would charge a
+// density-0.1 account a full density-1 re-probe.
+func deletePhaseEstimateSampled(files, folders, accounts, union, depth int, density float64, crossUnprobed float64, proofCalls int, verifyUnprobed, reprobeUnprobed float64, verdictAgeSeed time.Duration) deletePhaseEstimate {
 	if accounts < 1 {
 		accounts = 1
 	}
@@ -1116,8 +1352,8 @@ func deletePhaseEstimateForDensityCrossVerify(files, folders, accounts, union, d
 	if crossUnprobed < 0 {
 		crossUnprobed = 0
 	}
-	if crossUnprobed > accounts-union {
-		crossUnprobed = accounts - union
+	if crossUnprobed > float64(accounts-union) {
+		crossUnprobed = float64(accounts - union)
 	}
 	if proofCalls < 0 {
 		proofCalls = 0
@@ -1134,9 +1370,10 @@ func deletePhaseEstimateForDensityCrossVerify(files, folders, accounts, union, d
 		float64(chunkFallbackCalls(folders, enumChunkFolders, density))+
 		verifyUnprobed*float64(chunkFallbackCalls(folders, enumChunkFolders, 1)))) +
 		union*pages
-	probedNonUnion := accounts - union - crossUnprobed
-	crossFirst := crossUnprobed*(chunkFallbackCalls(folders, crossCheckChunkFolders, 1)+pages) +
-		probedNonUnion*(chunkFallbackCalls(folders, crossCheckChunkFolders, density)+pages) +
+	probedNonUnion := float64(accounts-union) - crossUnprobed
+	crossFirst := int(math.Round(crossUnprobed*
+		float64(chunkFallbackCalls(folders, crossCheckChunkFolders, 1)+pages)+
+		probedNonUnion*float64(chunkFallbackCalls(folders, crossCheckChunkFolders, density)+pages))) +
 		union*(ceilDiv(folders, crossCheckChunkFolders)+pages)
 	crossRepeat := accounts * (ceilDiv(folders, crossCheckChunkFolders) + pages)
 	reverifyShare := base / 2
@@ -1171,8 +1408,14 @@ func deletePhaseEstimateForDensityCrossVerify(files, folders, accounts, union, d
 	finalCalls := 0
 	reprobeCalls := 0
 	elapsedFolder := time.Duration(0)
-	reprobeDensityAccounts := float64(accounts-crossUnprobed)*density +
-		float64(crossUnprobed) + verifyUnprobed*(1-density)
+	if reprobeUnprobed < 0 {
+		reprobeUnprobed = 0
+	}
+	if reprobeUnprobed > float64(accounts) {
+		reprobeUnprobed = float64(accounts)
+	}
+	reprobeDensityAccounts := (float64(accounts)-reprobeUnprobed)*density +
+		reprobeUnprobed
 	if reprobeDensityAccounts > float64(accounts) {
 		reprobeDensityAccounts = float64(accounts)
 	}
@@ -1274,11 +1517,11 @@ func deletePhaseEstimateForDensityCrossVerify(files, folders, accounts, union, d
 				return float64(chunkFallbackCalls(folders, enumChunkFolders, d) -
 					ceilDiv(folders, enumChunkFolders))
 			}
-			expiredAtDensity := float64(accounts-crossUnprobed) - verifyUnprobed
+			expiredAtDensity := float64(accounts) - crossUnprobed - verifyUnprobed
 			if expiredAtDensity < 0 {
 				expiredAtDensity = 0
 			}
-			expiredAtOne := float64(crossUnprobed) + verifyUnprobed
+			expiredAtOne := crossUnprobed + verifyUnprobed
 			preFolderExpiryCalls = int(math.Round(
 				expiredAtDensity*crossExtra(density) +
 					expiredAtOne*crossExtra(1) +
@@ -1821,20 +2064,31 @@ func neededAncestorFolders(topID string, remainingFiles, remainingFolders []dele
 	needed := map[string]bool{}
 	var mark func(parent string)
 	mark = func(parent string) {
-		for parent != "" && parent != topID && !needed[parent] {
-			node, ok := folderByID[parent]
-			if !ok {
-				return
-			}
-			needed[parent] = true
-			parent = node.parent
+		if parent == "" || parent == topID || needed[parent] {
+			return
+		}
+		node, ok := folderByID[parent]
+		if !ok {
+			return
+		}
+		needed[parent] = true
+		// Every parent link gates the chain (round 42
+		// M2): a multi-parent ancestor stays in-tree
+		// through any one of them, so verify them all
+		// instead of only the first-seen chain.
+		for _, up := range node.allParents() {
+			mark(up)
 		}
 	}
 	for _, n := range remainingFiles {
-		mark(n.parent)
+		for _, parent := range n.allParents() {
+			mark(parent)
+		}
 	}
 	for _, n := range remainingFolders {
-		mark(n.parent)
+		for _, parent := range n.allParents() {
+			mark(parent)
+		}
 	}
 	out := make([]deleteNode, 0, len(needed))
 	for _, n := range remainingFolders {
@@ -2196,23 +2450,22 @@ const (
 	claimConflictUpload
 )
 
-// claimFolderDelete claims id for token under the mutation
-// gate's write side (briefly: registration only, no Drive
-// calls). Re-claiming by the same token is a no-op success.
-// uploadSnapshot is the in-flight-destination snapshot taken
-// at the top claim (nil for the top claim itself, which uses
-// claimFolderDeleteTop).
-func claimFolderDelete(id string, token uint64, uploadSnapshot map[string]struct{}) deleteClaimResult {
-	mutationGate.Lock()
-	defer mutationGate.Unlock()
-	return claimFolderDeleteLocked(id, token, uploadSnapshot)
-}
-
-// claimFolderDeleteBatchCtx is claimFolderDeleteBatch
-// with a ctx-aware gate acquisition (round 37 M1): the
-// enumeration claim queueing behind mutations is bound
-// by the delete's overall deadline like every other
-// phase. A ctx error registers nothing.
+// claimFolderDeleteBatchCtx claims a page of descendant
+// folders under ONE mutationGate write acquisition
+// (round 14 M1: a claim per folder took the gate write
+// side + bumped the registry generation per descendant,
+// so concurrent mutations almost always saw a
+// generation change and re-ran their ancestor walk, and
+// each claim queued behind them), with a ctx-aware gate
+// acquisition (round 37 M1): the enumeration claim
+// queueing behind mutations is bound by the delete's
+// overall deadline like every other phase. A ctx error
+// registers nothing. Returns the ids actually claimed
+// (for release) even on conflict. Re-claiming by the
+// same token is a no-op success; uploadSnapshot is the
+// in-flight-destination snapshot taken at the top claim.
+// Round 42 low: the non-ctx claim wrappers were dead
+// production code (only tests called them) and are gone.
 func claimFolderDeleteBatchCtx(ctx context.Context, ids []string, token uint64, uploadSnapshot map[string]struct{}) ([]string, deleteClaimResult, error) {
 	if len(ids) == 0 {
 		return nil, claimOK, nil
@@ -2232,8 +2485,12 @@ func claimFolderDeleteBatchCtx(ctx context.Context, ids []string, token uint64, 
 	return claimed, claimOK, nil
 }
 
-// claimFolderDeleteTopCtx is claimFolderDeleteTop with a
-// ctx-aware gate acquisition (round 37 M1).
+// claimFolderDeleteTopCtx claims the delete's top folder
+// and, in the same gate critical section, snapshots the
+// in-flight upload destinations (see uploadDestRegistry),
+// with a ctx-aware gate acquisition (round 37 M1). The
+// snapshot is nil when no upload leg is in flight -- the
+// common case allocates nothing.
 func claimFolderDeleteTopCtx(ctx context.Context, id string, token uint64) (map[string]struct{}, deleteClaimResult, error) {
 	release, err := acquireMutationGateWrite(ctx)
 	if err != nil {
@@ -2253,52 +2510,6 @@ func claimFolderDeleteTopCtx(ctx context.Context, id string, token uint64) (map[
 		snapshot[dest] = struct{}{}
 	}
 	return snapshot, claimOK, nil
-}
-
-// claimFolderDeleteBatch claims a page of descendant folders
-// under ONE mutationGate write acquisition (round 14 M1: a
-// claim per folder took the gate write side + bumped the
-// registry generation per descendant, so concurrent mutations
-// almost always saw a generation change and re-ran their
-// ancestor walk, and each claim queued behind them). Returns
-// the ids actually claimed (for release) even on conflict.
-func claimFolderDeleteBatch(ids []string, token uint64, uploadSnapshot map[string]struct{}) ([]string, deleteClaimResult) {
-	if len(ids) == 0 {
-		return nil, claimOK
-	}
-	mutationGate.Lock()
-	defer mutationGate.Unlock()
-	claimed := make([]string, 0, len(ids))
-	for _, id := range ids {
-		if result := claimFolderDeleteLocked(id, token, uploadSnapshot); result != claimOK {
-			return claimed, result
-		}
-		claimed = append(claimed, id)
-	}
-	return claimed, claimOK
-}
-
-// claimFolderDeleteTop claims the delete's top folder and, in
-// the same gate critical section, snapshots the in-flight
-// upload destinations (see uploadDestRegistry). The snapshot
-// is nil when no upload leg is in flight — the common case
-// allocates nothing.
-func claimFolderDeleteTop(id string, token uint64) (map[string]struct{}, deleteClaimResult) {
-	mutationGate.Lock()
-	defer mutationGate.Unlock()
-	if result := claimFolderDeleteLocked(id, token, nil); result != claimOK {
-		return nil, result
-	}
-	uploadDestRegistry.Lock()
-	defer uploadDestRegistry.Unlock()
-	if len(uploadDestRegistry.byDest) == 0 {
-		return nil, claimOK
-	}
-	snapshot := make(map[string]struct{}, len(uploadDestRegistry.byDest))
-	for dest := range uploadDestRegistry.byDest {
-		snapshot[dest] = struct{}{}
-	}
-	return snapshot, claimOK
 }
 
 // claimFolderDeleteLocked registers the claim; caller holds
@@ -2342,12 +2553,69 @@ func releaseFolderDeleteToken(token uint64, ids []string) {
 }
 
 type deleteNode struct {
-	id       string
-	parent   string // enumerating parent folder id
+	id     string
+	parent string // first enumerating parent folder id
+	// parents is EVERY parent link enumeration observed
+	// for this node (round 42 M2). A multi-parent item
+	// whose first-seen parent moved out of the tree was
+	// dropped by the pre-verify kept filter even though
+	// another parent was still in-tree; the all-account
+	// cross-check then listed that in-tree parent, saw
+	// the item as an outside child, and aborted 502 --
+	// identically on every retry, since enumeration
+	// re-attributed the same first parent each time.
+	// Kept/reverify decisions now ask anyParentOK.
+	parents  []string
 	owner    string // normalized; "" = unknown (shared drive), proven via capabilities/canDelete before delete
 	size     int64  // bytes freed by deleting (0 for folders); cancels pending quota deductions (round 33 M2)
 	depth    int
 	isFolder bool
+}
+
+// anyParentOK reports whether any observed parent link
+// satisfies ok (round 42 M2); nodes built without a
+// parents list (tests, older paths) fall back to the
+// single enumerating parent.
+func (n deleteNode) anyParentOK(ok func(parent string) bool) bool {
+	if len(n.parents) == 0 {
+		return ok(n.parent)
+	}
+	for _, parent := range n.parents {
+		if ok(parent) {
+			return true
+		}
+	}
+	return false
+}
+
+// allParents lists every observed parent link, with
+// the single-parent fallback (round 42 M2).
+func (n deleteNode) allParents() []string {
+	if len(n.parents) == 0 {
+		return []string{n.parent}
+	}
+	return n.parents
+}
+
+// mergeDeleteNodeParents adds parent links to a node,
+// deduplicated (round 42 M2). Parent lists are tiny
+// (Drive multi-parent items), so linear dedup.
+func mergeDeleteNodeParents(n *deleteNode, parents []string) {
+	for _, parent := range parents {
+		if parent == "" {
+			continue
+		}
+		seen := false
+		for _, have := range n.parents {
+			if have == parent {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			n.parents = append(n.parents, parent)
+		}
+	}
 }
 
 // enumerationBudget is the shared descendant budget across the
@@ -2688,8 +2956,12 @@ func enumerateDescendantsSvc(ctx context.Context, svc *gdrive.Service, folderID 
 // fallback on every pass.
 func enumerateDescendantsSvcCache(ctx context.Context, svc *gdrive.Service, folderID string, claim func(ids []string) error, svcForFolder func(id, owner string) []enumService, cache *cannotSeeCache) ([]deleteNode, error) {
 	nodes := make([]deleteNode, 0, 1024)
-	visited := make(map[string]struct{}, 1024)
-	visited[folderID] = struct{}{}
+	// visited maps id -> index into nodes (-1 for the
+	// top folder), so a duplicate sighting can merge
+	// its parent links into the existing node instead
+	// of dropping them (round 42 M2).
+	visited := make(map[string]int, 1024)
+	visited[folderID] = -1
 	// Owner emails repeat across a tree; intern the normalized
 	// form instead of allocating it per node.
 	var ownerIntern map[string]string
@@ -3126,10 +3398,25 @@ func enumerateDescendantsSvcCache(ctx context.Context, svc *gdrive.Service, fold
 				if f == nil || f.Id == "" {
 					continue
 				}
-				if _, seen := visited[f.Id]; seen {
+				if idx, seen := visited[f.Id]; seen {
+					// Duplicate sighting (multi-parent
+					// item, or the same chunk listed
+					// through two services): merge every
+					// parent link this sighting reports
+					// into the existing node (round 42
+					// M2), so a later move-out of the
+					// first-seen parent does not drop an
+					// item another in-tree parent holds.
+					if idx >= 0 {
+						mergeDeleteNodeParents(&nodes[idx], f.Parents)
+						if len(f.Parents) == 0 {
+							parentID, _ := parentOf(f)
+							mergeDeleteNodeParents(&nodes[idx], []string{parentID})
+						}
+					}
 					continue
 				}
-				visited[f.Id] = struct{}{}
+				visited[f.Id] = len(nodes)
 				isFolder := f.MimeType == drive.FolderMimeType
 				owner := ""
 				for _, o := range f.Owners {
@@ -3145,7 +3432,10 @@ func enumerateDescendantsSvcCache(ctx context.Context, svc *gdrive.Service, fold
 					nodeSize = f.QuotaBytesUsed
 				}
 				parentID, parentDepth := parentOf(f)
-				nodes = append(nodes, deleteNode{id: f.Id, parent: parentID, owner: owner, size: nodeSize, depth: parentDepth + 1, isFolder: isFolder})
+				node := deleteNode{id: f.Id, parent: parentID, owner: owner, size: nodeSize, depth: parentDepth + 1, isFolder: isFolder}
+				mergeDeleteNodeParents(&node, f.Parents)
+				mergeDeleteNodeParents(&node, []string{parentID})
+				nodes = append(nodes, node)
 				if len(nodes) > maxDeleteDescendants {
 					firstErr = errTooManyDescendants
 					cancelLevel()
@@ -4232,7 +4522,19 @@ func verifyFolderChainsCache(ctx context.Context, pool *drive.Pool, topID string
 			continue
 		}
 		svc, _ := svcFor(n)
-		if listedBy[svc][n.parent] {
+		// Definitively out only when the owner listed
+		// EVERY observed parent and the folder appeared
+		// under none (round 42 M2): listing one parent
+		// of a multi-parent folder proves nothing about
+		// the others.
+		listedAll := true
+		for _, parent := range n.allParents() {
+			if !listedBy[svc][parent] {
+				listedAll = false
+				break
+			}
+		}
+		if listedAll {
 			continue
 		}
 		targeted = append(targeted, n)
@@ -4886,21 +5188,33 @@ func deleteFolderTreeDeadline(cfg *config.Config, pool *drive.Pool, w http.Respo
 	// listed the subfolders already keeps the measured
 	// density in the estimator.
 	crossUnprobed := 0
+	var crossUnprobedSvcs []enumService
 	// Round 41 M1: the same biased sample inside the
 	// union. Enumeration lists a subfolder through
 	// top+owner only, so a union account owning few
 	// folders was probed on few folders, but verifyFirst
 	// lists every folder through every union account.
 	// Sum each union account's unprobed folder fraction;
-	// the estimator prices that fraction at density 1.
+	// the estimator prices that fraction at density 1
+	// (or at its sampled equivalent, round 42 M1).
 	verifyUnprobed := 0.0
+	type unionUnprobedShare struct {
+		es       enumService
+		fraction float64
+	}
+	var unionUnprobedShares []unionUnprobedShare
 	if folderCount > 1 {
 		for _, es := range unionSvcs {
 			probed := cache.probedCount(es.svc)
 			if probed > folderCount {
 				probed = folderCount
 			}
-			verifyUnprobed += 1 - float64(probed)/float64(folderCount)
+			fraction := 1 - float64(probed)/float64(folderCount)
+			verifyUnprobed += fraction
+			if fraction > 0 {
+				unionUnprobedShares = append(unionUnprobedShares,
+					unionUnprobedShare{es: es, fraction: fraction})
+			}
 		}
 	}
 	if folderCount > 1 {
@@ -4909,14 +5223,40 @@ func deleteFolderTreeDeadline(cfg *config.Config, pool *drive.Pool, w http.Respo
 			unionSvcSet[es.svc] = true
 		}
 		for _, email := range pool.Emails() {
-			svc, _ := pool.ClientByEmailStamped(email)
+			svc, stamp := pool.ClientByEmailStamped(email)
 			if svc == nil || unionSvcSet[svc] {
 				continue
 			}
 			if cache.probedCount(svc) < folderCount {
 				crossUnprobed++
+				crossUnprobedSvcs = append(crossUnprobedSvcs,
+					enumService{svc: svc, stamp: stamp})
 			}
 		}
+	}
+	// Round 42 M1: sampled cannot-see densities for the
+	// cross-unprobed accounts, measured lazily only
+	// when a gate would refuse on the density-1 price
+	// (probeUnprobedSample) and reused by the kept-set
+	// gate. Nil until probed.
+	var sampledCrossDensities []float64
+	sampleCrossDensities := func(folderIDs []string) error {
+		if sampledCrossDensities != nil || len(crossUnprobedSvcs) == 0 {
+			return nil
+		}
+		densities, err := probeUnprobedSample(ctx, cache, crossUnprobedSvcs, folderIDs)
+		if err != nil {
+			return err
+		}
+		sampledCrossDensities = densities
+		return nil
+	}
+	crossEquivalent := func(folders int) float64 {
+		eq := 0.0
+		for _, d := range sampledCrossDensities {
+			eq += unprobedEquivalent(d, folders, crossCheckChunkFolders)
+		}
+		return eq
 	}
 	// Round 39 M1/M2/M3: price at the MEASURED cannot-see
 	// density (one sparse fallback chunk no longer prices
@@ -4935,7 +5275,7 @@ func deleteFolderTreeDeadline(cfg *config.Config, pool *drive.Pool, w http.Respo
 	// crossFirst at density 1 (biased-sample fix) and
 	// unknown-owner proof GETs are priced work; the
 	// scaleDown sample is successful listings only.
-	phaseEst := deletePhaseEstimateForDensityCrossVerify(fileCount, folderCount, pool.Size(), len(unionSvcs), maxDepth, density, crossUnprobed, unknownOwners, verifyUnprobed, enumElapsed)
+	phaseEst := deletePhaseEstimateForDensityCrossVerify(fileCount, folderCount, pool.Size(), len(unionSvcs), maxDepth, density, float64(crossUnprobed), unknownOwners, verifyUnprobed, enumElapsed)
 	if listCounter.okSample() >= deleteEstimateMinListSample {
 		phaseEst.scaleDown(listCounter.measuredLatency())
 	}
@@ -4954,9 +5294,71 @@ func deleteFolderTreeDeadline(cfg *config.Config, pool *drive.Pool, w http.Respo
 	// kept set and refuses there if it still overflows.
 	proofModel := time.Duration(unknownOwners) * deleteModelCallLatency /
 		time.Duration(deleteParallelism)
-	if (cache.fallbackTriggered() || phaseEst.tooDeep() || crossUnprobed > 0 ||
-		verifyUnprobed > 0) &&
-		phaseEst.est-proofModel > time.Until(overallDeadline) {
+	gateRefuses := func() bool {
+		return (cache.fallbackTriggered() || phaseEst.tooDeep() || crossUnprobed > 0 ||
+			verifyUnprobed > 0) &&
+			phaseEst.est-proofModel > time.Until(overallDeadline)
+	}
+	if gateRefuses() && (crossUnprobed > 0 || verifyUnprobed > 0) {
+		// Round 42 M1: before refusing on the density-1
+		// unprobed price -- which false-413'd a seeable
+		// tree identically on every retry, since the
+		// refusal itself prevented any probing -- sample
+		// each unprobed account on a spread of folders
+		// and re-price at the sampled equivalent. A
+		// truly invisible tree samples at density ~1
+		// and still refuses here, before the verify /
+		// cross-check burn. A failed probe is transient
+		// (502), never a permanent 413.
+		folderIDs := make([]string, 0, folderCount)
+		for _, n := range nodes {
+			if n.isFolder {
+				folderIDs = append(folderIDs, n.id)
+			}
+		}
+		verifyEq := verifyUnprobed
+		verifyReprobe := verifyUnprobed
+		if len(unionUnprobedShares) > 0 {
+			svcs := make([]enumService, len(unionUnprobedShares))
+			for i, share := range unionUnprobedShares {
+				svcs[i] = share.es
+			}
+			densities, perr := probeUnprobedSample(ctx, cache, svcs, folderIDs)
+			if perr != nil {
+				handleEnumErrorMarks(pool, topStamp, perr)
+				log.Printf("Folder delete: unprobed sample probe for %s failed: %s; nothing deleted", logRef(folderID), logErrStatus(perr))
+				w.Header().Set("Retry-After", retryAfterHeader(5))
+				writeErr(w, http.StatusBadGateway, "Storage is temporarily unavailable. Try again shortly.")
+				return
+			}
+			verifyEq = 0
+			verifyReprobe = 0
+			for i, share := range unionUnprobedShares {
+				verifyEq += share.fraction *
+					unprobedEquivalent(densities[i], folderCount, enumChunkFolders)
+				verifyReprobe += share.fraction * densities[i]
+			}
+		}
+		if perr := sampleCrossDensities(folderIDs); perr != nil {
+			handleEnumErrorMarks(pool, topStamp, perr)
+			log.Printf("Folder delete: unprobed sample probe for %s failed: %s; nothing deleted", logRef(folderID), logErrStatus(perr))
+			w.Header().Set("Retry-After", retryAfterHeader(5))
+			writeErr(w, http.StatusBadGateway, "Storage is temporarily unavailable. Try again shortly.")
+			return
+		}
+		if d, ok := cache.density(); ok {
+			density = d
+		}
+		crossReprobe := 0.0
+		for _, d := range sampledCrossDensities {
+			crossReprobe += d
+		}
+		phaseEst = deletePhaseEstimateSampled(fileCount, folderCount, pool.Size(), len(unionSvcs), maxDepth, density, crossEquivalent(folderCount), unknownOwners, verifyEq, crossReprobe+verifyReprobe, enumElapsed)
+		if listCounter.okSample() >= deleteEstimateMinListSample {
+			phaseEst.scaleDown(listCounter.measuredLatency())
+		}
+	}
+	if gateRefuses() {
 		log.Printf("Folder delete: %d descendants depth %d, projected %v exceeds remaining overall budget; too large for one delete", enumTotal, maxDepth, phaseEst.est)
 		writeErr(w, http.StatusRequestEntityTooLarge, tooLargeMessage(phaseEst))
 		return
@@ -5036,7 +5438,15 @@ func deleteFolderTreeDeadline(cfg *config.Config, pool *drive.Pool, w http.Respo
 				log.Printf("Folder delete: subfolder %s moved out of %s meanwhile; subtree skipped", logRef(n.id), logRef(folderID))
 				continue
 			}
-		} else if n.parent != folderID && !folderInTree[n.parent] {
+		} else if !n.anyParentOK(func(parent string) bool {
+			// Kept through ANY in-tree parent (round 42
+			// M2): dropping a multi-parent file whose
+			// first-seen parent moved out left it for
+			// the cross-check to report as an outside
+			// child of its other, in-tree parent --
+			// a 502 abort on every identical retry.
+			return parent == folderID || folderInTree[parent]
+		}) {
 			skipped++
 			continue
 		}
@@ -5114,26 +5524,88 @@ func deleteFolderTreeDeadline(cfg *config.Config, pool *drive.Pool, w http.Respo
 				}
 			}
 		}
-		keptEst := deletePhaseEstimateForDensityCross(keptFiles, keptFolders,
-			pool.Size(), len(unionSvcs), keptDepth, density,
-			crossUnprobedKept, len(unknownOwnerIDs),
-			actualVerdictAgeSeed(time.Since(enumStart), phaseEst.verifyFirst/2))
-		ratio := 1.0
-		if listCounter.okSample() >= deleteEstimateMinListSample {
-			if m := listCounter.measuredLatency(); m > 0 &&
-				m < deleteModelCallLatency {
-				ratio = float64(m) / float64(deleteModelCallLatency)
-				if ratio < 0.25 {
-					ratio = 0.25
+		// Round 42 M1: price the cross-unprobed accounts
+		// at their sampled equivalent when the first
+		// gate already probed them; the full count only
+		// when no sample exists yet.
+		crossEqKept := float64(crossUnprobedKept)
+		crossReprobeKept := float64(crossUnprobedKept)
+		if sampledCrossDensities != nil {
+			crossEqKept = crossEquivalent(keptFolders)
+			if crossEqKept > float64(crossUnprobedKept) {
+				crossEqKept = float64(crossUnprobedKept)
+			}
+			crossReprobeKept = 0
+			for _, d := range sampledCrossDensities {
+				crossReprobeKept += d
+			}
+			if crossReprobeKept > float64(crossUnprobedKept) {
+				crossReprobeKept = float64(crossUnprobedKept)
+			}
+		}
+		makeKeptEst := func(eq, reprobe float64) (deletePhaseEstimate, time.Duration) {
+			est := deletePhaseEstimateSampled(keptFiles, keptFolders,
+				pool.Size(), len(unionSvcs), keptDepth, density,
+				eq, len(unknownOwnerIDs), 0, reprobe,
+				actualVerdictAgeSeed(time.Since(enumStart), phaseEst.verifyFirst/2))
+			ratio := 1.0
+			if listCounter.okSample() >= deleteEstimateMinListSample {
+				if m := listCounter.measuredLatency(); m > 0 &&
+					m < deleteModelCallLatency {
+					ratio = float64(m) / float64(deleteModelCallLatency)
+					if ratio < 0.25 {
+						ratio = 0.25
+					}
+				}
+				est.scaleDown(listCounter.measuredLatency())
+			}
+			paid := time.Duration(float64(time.Duration(est.verifyFirst)*
+				deleteModelCallLatency/time.Duration(deleteParallelism)) * ratio)
+			return est, paid
+		}
+		keptEst, verifyPaid := makeKeptEst(crossEqKept, crossReprobeKept)
+		keptGateRefuses := func() bool {
+			return (cache.fallbackTriggered() || keptEst.tooDeep() ||
+				crossUnprobedKept > 0) &&
+				keptEst.est-verifyPaid > time.Until(overallDeadline)
+		}
+		if keptGateRefuses() && sampledCrossDensities == nil &&
+			crossUnprobedKept > 0 {
+			// Round 42 M1, kept-set twin of the first
+			// gate: the first estimate fit at density 1
+			// (or only the proof term now overflows),
+			// so no sample exists; probe before
+			// refusing on the unprobed worst case.
+			folderIDs := make([]string, 0, keptFolders)
+			for _, n := range nodes {
+				if n.isFolder {
+					folderIDs = append(folderIDs, n.id)
 				}
 			}
-			keptEst.scaleDown(listCounter.measuredLatency())
+			if perr := sampleCrossDensities(folderIDs); perr != nil {
+				handleEnumErrorMarks(pool, topStamp, perr)
+				log.Printf("Folder delete: unprobed sample probe for %s failed: %s; nothing deleted", logRef(folderID), logErrStatus(perr))
+				w.Header().Set("Retry-After", retryAfterHeader(5))
+				writeErr(w, http.StatusBadGateway, "Storage is temporarily unavailable. Try again shortly.")
+				return
+			}
+			if d, ok := cache.density(); ok {
+				density = d
+			}
+			crossEqKept = crossEquivalent(keptFolders)
+			if crossEqKept > float64(crossUnprobedKept) {
+				crossEqKept = float64(crossUnprobedKept)
+			}
+			crossReprobeKept = 0
+			for _, d := range sampledCrossDensities {
+				crossReprobeKept += d
+			}
+			if crossReprobeKept > float64(crossUnprobedKept) {
+				crossReprobeKept = float64(crossUnprobedKept)
+			}
+			keptEst, verifyPaid = makeKeptEst(crossEqKept, crossReprobeKept)
 		}
-		verifyPaid := time.Duration(float64(time.Duration(keptEst.verifyFirst)*
-			deleteModelCallLatency/time.Duration(deleteParallelism)) * ratio)
-		if (cache.fallbackTriggered() || keptEst.tooDeep() ||
-			crossUnprobedKept > 0) &&
-			keptEst.est-verifyPaid > time.Until(overallDeadline) {
+		if keptGateRefuses() {
 			log.Printf("Folder delete: kept-set projection %v ahead exceeds remaining overall budget; too large for one delete, nothing deleted", keptEst.est-verifyPaid)
 			writeErr(w, http.StatusRequestEntityTooLarge, tooLargeMessage(keptEst))
 			return
@@ -5592,7 +6064,7 @@ func deleteFolderTreeDeadline(cfg *config.Config, pool *drive.Pool, w http.Respo
 		}
 		keptFolders := remainingFolders[:0]
 		for _, n := range remainingFolders {
-			if parentOK(n.parent) && (!all || folderInTree[n.id]) {
+			if n.anyParentOK(parentOK) && (!all || folderInTree[n.id]) {
 				keptFolders = append(keptFolders, n)
 			} else {
 				skipped++
@@ -5602,7 +6074,7 @@ func deleteFolderTreeDeadline(cfg *config.Config, pool *drive.Pool, w http.Respo
 		remainingFolders = keptFolders
 		keptFiles := remainingFiles[:0]
 		for _, n := range remainingFiles {
-			if parentOK(n.parent) {
+			if n.anyParentOK(parentOK) {
 				keptFiles = append(keptFiles, n)
 			} else {
 				skipped++

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/config"
+	"drivestash/internal/app/config"
 )
 
 // Round 13 performance benchmarks: the per-request middleware chain

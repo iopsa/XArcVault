@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="static/favicon.svg" width="120" alt="XArcVault logo">
+  <img src="static/logo.png" width="120" alt="DriveStash logo">
 </p>
 
-<h1 align="center">XArcVault</h1>
+<h1 align="center">DriveStash</h1>
 
 <p align="center"><strong>Many Google Drive accounts, one storage pool, one simple web panel.</strong></p>
 
-Connect several Google Drive accounts and XArcVault treats them as a
+Connect several Google Drive accounts and DriveStash treats them as a
 single big storage. Upload a file and it automatically goes to the
 account with the most free space. Browse, preview, download, rename,
 move, and delete everything from one page.
@@ -16,7 +16,7 @@ Only you can open it — every page needs your admin password.
 
 ![Dashboard](docs/screenshot.jpg)
 
-*The XArcVault dashboard — pool overview and connected Drive accounts at a glance.*
+*The DriveStash dashboard — pool overview and connected Drive accounts at a glance.*
 
 ## Screenshots
 
@@ -53,22 +53,22 @@ Only you can open it — every page needs your admin password.
 ### Option A: download a release (easiest)
 
 Download the tarball for your system from the
-[Releases page](https://github.com/iopsa/XArcVault/releases), then:
+[Releases page](https://github.com/iopsa/DriveStash/releases), then:
 
 ```bash
-mkdir xarcvault
-tar -xzf XArcVault-<version>-linux-x64.tar.gz -C xarcvault
-cd xarcvault
-./xarcvault
+mkdir drivestash
+tar -xzf DriveStash-<version>-linux-x64.tar.gz -C drivestash
+cd drivestash
+./drivestash
 ```
 
 ### Option B: build from source
 
 ```bash
-git clone https://github.com/iopsa/XArcVault.git
-cd XArcVault
-go build -o xarcvault .
-./xarcvault
+git clone https://github.com/iopsa/DriveStash.git
+cd DriveStash
+go build -o drivestash .
+./drivestash
 ```
 
 ### First login
@@ -86,21 +86,23 @@ client and checks everything before saving.
 ## Run it on a server (systemd)
 
 ```bash
-sudo useradd --system --home /opt/xarcvault --shell /usr/sbin/nologin xarcvault
-sudo install -d -o root -g root -m 0755 /opt/xarcvault
-sudo install -o root -g root -m 0755 xarcvault /opt/xarcvault/xarcvault
-sudo cp -r static /opt/xarcvault/static
-sudo install -d -o xarcvault -g xarcvault -m 0700 /var/lib/xarcvault
-# Edit APP_DOMAIN in deploy/xarcvault.service first (your real domain),
+sudo useradd --system --home /opt/drivestash --shell /usr/sbin/nologin drivestash
+sudo install -d -o root -g root -m 0755 /opt/drivestash
+sudo install -o root -g root -m 0755 drivestash /opt/drivestash/drivestash
+sudo cp -r static /opt/drivestash/static
+sudo install -d -o drivestash -g drivestash -m 0700 /var/lib/drivestash
+# Edit APP_DOMAIN in deploy/drivestash.service first (your real domain),
 # then install and start:
-sudo install -o root -g root -m 0644 deploy/xarcvault.service /etc/systemd/system/
+sudo install -o root -g root -m 0644 deploy/drivestash.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now xarcvault
+sudo systemctl enable --now drivestash
 ```
 
-Your data (config + connected accounts) lives in `/var/lib/xarcvault`.
+Your data (config + connected accounts) lives in `/var/lib/drivestash`,
+and uploads are staged on disk in `/var/lib/drivestash/tmp-uploads`
+(not in RAM-backed `/tmp`).
 To upgrade: replace the binary and `static/` together, then
-`sudo systemctl restart xarcvault`. Your data is not touched.
+`sudo systemctl restart drivestash`. Your data is not touched.
 
 ## Run with Docker
 
@@ -108,9 +110,9 @@ Docker needs the source code (the Dockerfile is not in the release
 tarball), so clone the repo first (Option B above), then:
 
 ```bash
-docker build -t xarcvault .
-docker run -d --name xarcvault -p 127.0.0.1:3098:3098 \
-  -e APP_DOMAIN=panel.your-domain.com -v xarcvault-data:/data xarcvault
+docker build -t drivestash .
+docker run -d --name drivestash -p 127.0.0.1:3098:3098 \
+  -e APP_DOMAIN=panel.your-domain.com -v drivestash-data:/data drivestash
 ```
 
 ## Domain / remote access
@@ -118,9 +120,20 @@ docker run -d --name xarcvault -p 127.0.0.1:3098:3098 \
 By default the panel only listens on `127.0.0.1:3098` (this computer
 only). For remote access, put it behind your HTTPS reverse proxy
 (nginx, Caddy, Cloudflare Tunnel, …) and set `APP_DOMAIN` to your
-domain, e.g. `APP_DOMAIN=panel.your-domain.com ./xarcvault`.
+domain, e.g. `APP_DOMAIN=panel.your-domain.com ./drivestash`.
 Only your domain (and localhost) may open the panel; other hosts
 get `403`.
+
+Keep the panel itself reachable **only** from that proxy/tunnel on
+the same computer (the loopback default above does this; if you
+bind a public address, firewall the port). Forwarded client-IP
+headers are trusted only from a loopback peer, so a proxy on
+another machine — or Cloudflare proxying directly to a public
+origin — cannot pass the real client IP through: rate limits and
+the audit log then see the proxy's address instead. With
+Cloudflare Tunnel (`cloudflared` on the same computer), also set
+`TRUST_CF_CONNECTING_IP=1` so the client IP Cloudflare reports is
+used; leave it off behind nginx/Caddy.
 
 ## Settings
 
@@ -139,10 +152,11 @@ Useful environment variables (all optional):
 | `CREDENTIALS_DIR` | `credentials/` | Connected-account data |
 | `MAX_UPLOAD_BYTES` | 16 GiB | Per-file upload limit |
 | `ACCOUNT_STORAGE_CAP_BYTES` | 13 GiB | Per-account cap for upload routing (`0` = unlimited) |
-| `TRUST_CF_CONNECTING_IP` | off | Set `1` **only** when Cloudflare itself terminates the connection and overwrites the header |
+| `UPLOAD_TMP_DIR` | `/tmp` | Where uploads are staged; use a disk-backed directory for large uploads (`/tmp` is often RAM). The systemd unit sets `/var/lib/drivestash/tmp-uploads` |
+| `TRUST_CF_CONNECTING_IP` | off | Set `1` **only** behind Cloudflare Tunnel with `cloudflared` on the same computer (loopback peer). It has no effect for direct Cloudflare-to-origin proxying, and must stay off behind nginx/Caddy |
 
-Commands: `./xarcvault` (run), `./xarcvault set-password`,
-`./xarcvault --version`, `./xarcvault --help`.
+Commands: `./drivestash` (run), `./drivestash set-password`,
+`./drivestash --version`, `./drivestash --help`.
 
 ## Security basics
 

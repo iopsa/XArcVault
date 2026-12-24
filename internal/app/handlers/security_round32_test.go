@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/crypto"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/crypto"
 )
 
 // Export passphrase strength: common patterns and short
@@ -25,7 +25,7 @@ func TestBackupPassphraseWeakRound32(t *testing.T) {
 		"abcd1234EFGH",   // sequence run
 		"correct horse",  // 13 bytes, 2 classes (lower+space)
 		"abcabcabcabc",   // repetitive
-		"XArcVault2026!", // app name
+		"DriveStash2026!", // app name
 	}
 	for _, p := range weak {
 		if !backupPassphraseWeak(p) {

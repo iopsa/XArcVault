@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/crypto"
-	"xarcvault/internal/app/drive"
-	"xarcvault/internal/app/middleware"
+	"drivestash/internal/app/crypto"
+	"drivestash/internal/app/drive"
+	"drivestash/internal/app/middleware"
 )
 
 // Forced default-password change: gate blocks API routes except

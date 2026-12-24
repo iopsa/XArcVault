@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/crypto"
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/crypto"
+	"drivestash/internal/app/drive"
 )
 
 // deadlineRecorder captures SetWriteDeadline calls (the
@@ -171,7 +171,7 @@ func TestGzipCacheBoundedSingleflightAndINM(t *testing.T) {
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "app.js")
-	body := strings.Repeat("console.log('xarcvault');\n", 4000)
+	body := strings.Repeat("console.log('drivestash');\n", 4000)
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +186,10 @@ func TestGzipCacheBoundedSingleflightAndINM(t *testing.T) {
 	// 304 claims the variant that actually serves --
 	// an early 304 could claim a variant that turns
 	// out incompressible.
-	etag := fmt.Sprintf("\"%x-%x-gzip\"", info.Size(), info.ModTime().UnixNano())
+	plainReq := httptest.NewRequest("GET", "/app.js", nil)
+	plainRec := httptest.NewRecorder()
+	serveStaticFile(plainRec, plainReq, path, "public, max-age=3600")
+	etag := strings.TrimSuffix(plainRec.Header().Get("ETag"), `"`) + `-gzip"`
 	req := httptest.NewRequest("GET", "/app.js", nil)
 	req.Header.Set("Accept-Encoding", "gzip")
 	req.Header.Set("If-None-Match", etag)

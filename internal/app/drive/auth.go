@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"xarcvault/internal/app/config"
+	"drivestash/internal/app/config"
 
 	"golang.org/x/oauth2"
 	"google.golang.org/api/googleapi"

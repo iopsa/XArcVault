@@ -23,7 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"xarcvault/internal/app/config"
+	"drivestash/internal/app/config"
 
 	gdrive "google.golang.org/api/drive/v3"
 	"google.golang.org/api/option"

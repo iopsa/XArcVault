@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/drive"
 
 	gdrive "google.golang.org/api/drive/v3"
 )
@@ -39,7 +39,7 @@ func TestFolderDeleteBlocksAncestorChain(t *testing.T) {
 		t.Fatalf("no delete running: blocked=%v err=%v, want false/nil", blocked, err)
 	}
 	token := nextDeleteToken()
-	if claimFolderDelete("fold1", token, nil) != claimOK {
+	if claimFolderDeleteForTest("fold1", token, nil) != claimOK {
 		t.Fatal("claim fold1 failed")
 	}
 	defer releaseFolderDeleteToken(token, []string{"fold1"})
@@ -67,7 +67,7 @@ func TestDeleteFolderTreeOverlapConflict(t *testing.T) {
 	svc := fake.service(t)
 	pool.SetClient("a@example.com", svc)
 	other := nextDeleteToken()
-	if claimFolderDelete("sub1", other, nil) != claimOK {
+	if claimFolderDeleteForTest("sub1", other, nil) != claimOK {
 		t.Fatal("claim sub1 failed")
 	}
 	defer releaseFolderDeleteToken(other, []string{"sub1"})

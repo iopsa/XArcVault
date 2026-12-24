@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"xarcvault/internal/app/config"
-	"xarcvault/internal/app/crypto"
+	"drivestash/internal/app/config"
+	"drivestash/internal/app/crypto"
 )
 
 // TOTP two-factor management. Setup only generates a candidate secret —
@@ -113,9 +113,9 @@ func TOTPSetup(cfg *config.Config) http.Handler {
 		}
 		releaseWrites()
 		auditLogReq(cfg, r, "totp_setup_candidate", cfg.AdminUsername())
-		label := url.PathEscape("XArcVault:" + cfg.AdminUsername())
+		label := url.PathEscape("DriveStash:" + cfg.AdminUsername())
 		uri := "otpauth://totp/" + label + "?secret=" + secret +
-			"&issuer=XArcVault&algorithm=SHA1&digits=6&period=30"
+			"&issuer=DriveStash&algorithm=SHA1&digits=6&period=30"
 		writeJSON(w, http.StatusOK, map[string]string{
 			"secret":      secret,
 			"otpauth_uri": uri,

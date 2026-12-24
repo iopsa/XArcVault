@@ -14,7 +14,7 @@ func TestRound34MeasureAssets(t *testing.T) {
 		t.Skip("set MEASURE_ASSETS=1")
 	}
 	names := []string{"index.html", "app.js", "style.css", "theme-init.js",
-		"passphrase-check.js", "favicon.svg",
+		"passphrase-check.js", "logo.png",
 		"fonts/ubuntu-400.woff2", "fonts/ubuntu-500.woff2"}
 	for _, name := range names {
 		path := filepath.Join("..", "..", "..", "static", name)

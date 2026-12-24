@@ -3,6 +3,8 @@ package handlers
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,7 +18,7 @@ import (
 
 	"github.com/andybalholm/brotli"
 
-	"xarcvault/internal/app/drive"
+	"drivestash/internal/app/drive"
 )
 
 // Round 34 H1: the adaptive reverify interval scales with
@@ -203,8 +205,39 @@ func TestRound34BrotliStatic(t *testing.T) {
 		return rec
 	}
 
-	// Brotli preferred on tie, decodes to the asset, ETag -br.
+	// Cold load: brotli is preferred on tie, but a cold
+	// quality-11 compression must not block the request
+	// when gzip is also accepted -- gzip serves now, brotli
+	// finishes in the background for the next request.
 	rec := serve("GET", "gzip, deflate, br", "", "")
+	if rec.Code != 200 || rec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("cold: code=%d enc=%q, want 200 gzip (br deferred)",
+			rec.Code, rec.Header().Get("Content-Encoding"))
+	}
+	// Strong ETag is content-derived: SHA-256 prefix of the
+	// asset bytes plus the variant suffix, not size+mtime.
+	sum := sha256.Sum256(content)
+	wantGzipETag := `"` + hex.EncodeToString(sum[:])[:32] + `-gzip"`
+	if etag := rec.Header().Get("ETag"); etag != wantGzipETag {
+		t.Fatalf("gzip ETag %q, want content-hash %q", etag, wantGzipETag)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, ok := compressedVariantCached(path, info, "br"); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("background brotli never landed in cache")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Warm: brotli preferred on tie, decodes to the asset,
+	// ETag -br.
+	rec = serve("GET", "gzip, deflate, br", "", "")
 	if rec.Code != 200 || rec.Header().Get("Content-Encoding") != "br" {
 		t.Fatalf("br: code=%d enc=%q", rec.Code, rec.Header().Get("Content-Encoding"))
 	}
